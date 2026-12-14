@@ -379,7 +379,7 @@ impl Vat {
                 // Persist (content-addressed snapshot → L3 store).
                 if entry.policy.persist_on_turn {
                     if let Ok(bytes) = entry.cell.snapshot() {
-                        match self.store.put(&bytes) {
+                        match self.store.put_deferred(&bytes) {
                             Ok(h) => entry.last_snapshot = hex_to_bytes32(&h),
                             Err(e) => tracing::warn!(error = %e, "snapshot persist failed"),
                         }
@@ -524,7 +524,8 @@ impl Vat {
             return None;
         };
         let bytes = entry.cell.snapshot().ok()?;
-        let h = self.store.put(&bytes).ok()?;
+        let h = self.store.put_deferred(&bytes).ok()?;
+        self.store.flush().ok()?;
         let snap = hex_to_bytes32(&h)?;
         entry.last_snapshot = Some(snap);
         self.entries.insert(
@@ -662,10 +663,11 @@ impl Vat {
             }
             VatCtrl::Snapshot { name, reply } => {
                 let res = match self.live_entry(&name) {
-                    Some(entry) => entry
-                        .cell
-                        .snapshot()
-                        .and_then(|b| self.store.put(&b).map_err(CellError::from)),
+                    Some(entry) => entry.cell.snapshot().and_then(|b| {
+                        let h = self.store.put_deferred(&b).map_err(CellError::from)?;
+                        self.store.flush().map_err(CellError::from)?;
+                        Ok(h)
+                    }),
                     None => Err(CellError::NotFound(name.clone())),
                 };
                 let _ = reply.send(res);
