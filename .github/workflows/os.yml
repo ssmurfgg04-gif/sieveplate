@@ -47,7 +47,7 @@ jobs:
         run: |
           set -o pipefail
           timeout 900 qemu-system-x86_64 \
-            -m 1024 -smp 2 -nographic \
+            -m 1024 -smp 2 -nographic -cpu max \
             -kernel ./os-image/vmlinuz \
             -initrd ./os-image/initramfs.cpio \
             -append "console=ttyS0 panic=-1 nokaslr sieve-pkg=ripgrep sieve-demo=1" \

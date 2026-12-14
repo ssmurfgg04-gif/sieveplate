@@ -1,0 +1,107 @@
+# Heavy benchmarks + destructive recovery demo on GitHub runners.
+# Manual dispatch only (workflow_dispatch) — jobs run in parallel.
+name: heavy-benchmarks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sieve-bench:
+    name: bench (all + linux suites)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release ctl
+        run: cargo build --release -p sieveplate-ctl
+      - name: Bench suite all
+        run: |
+          ./target/release/sieve bench --suite all > bench-all.log 2>&1
+          cat bench-all.log
+      - name: Bench suite linux (json)
+        run: |
+          ./target/release/sieve bench --suite linux --json bench-linux.json
+          cat bench-linux.json
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## sieve bench --suite all'
+            echo '```'
+            cat bench-all.log 2>/dev/null || true
+            echo '```'
+            echo '## sieve bench --suite linux (json)'
+            echo '```json'
+            cat bench-linux.json 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload bench logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sieve-bench-logs
+          path: |
+            bench-all.log
+            bench-linux.json
+
+  solar-demo:
+    name: solar fleet destructive test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build solar example
+        run: cargo build --release -p sieveplate-ctl --example solar
+      - name: Run -> SIGKILL after day-10 checkpoint -> recover -> resume -> jail
+        run: |
+          set -uo pipefail
+          rm -rf target/solar-demo-root
+          ./target/release/examples/solar run target/solar-demo-root 1000 30 5 > solar-phase1.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 300); do
+            grep -q "CHECKPOINT day=10" solar-phase1.log && break
+            kill -0 $pid 2>/dev/null || break
+            sleep 2
+          done
+          grep -E "CREATE|CHECKPOINT" solar-phase1.log || true
+          sleep 2
+          echo "--- SIGKILL after day-10 checkpoint ---"
+          kill -9 $pid || true
+          wait $pid 2>/dev/null || true
+          ./target/release/examples/solar recover target/solar-demo-root 1000 30 | tee solar-recover.log
+          grep -q "SOLAR-RECOVERED" solar-recover.log || exit 1
+          grep -q "mismatches=0" solar-recover.log || exit 1
+          ./target/release/examples/solar run target/solar-demo-root 1000 30 5 | tee solar-resume.log
+          grep -q "SOLAR-COMPLETE" solar-resume.log || exit 1
+          grep -q "mismatches=0" solar-resume.log || exit 1
+          ./target/release/examples/solar jail | tee solar-jail.log
+          grep -q "JAIL-DEMO-OK" solar-jail.log || exit 1
+          echo "SOLAR DESTRUCTIVE TEST PASS"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## solar demo logs'
+            echo '```'
+            grep -E "CREATE|CHECKPOINT|SOLAR|PERM-DENIED|JAIL" solar-phase1.log solar-recover.log solar-resume.log solar-jail.log 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload solar logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: solar-demo-logs
+          path: |
+            solar-phase1.log
+            solar-recover.log
+            solar-resume.log
+            solar-jail.log
