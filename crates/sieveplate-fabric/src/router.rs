@@ -420,15 +420,21 @@ impl Fabric {
         self.deliver(env).await?;
         let rx = self.inner.promises.waiter(pid);
         let res = tokio::time::timeout(timeout, rx).await;
-        match res {
+        let out = match res {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(reason))) => Err(CellError::Other(reason)),
             Ok(Err(_)) => Err(CellError::Other("promise waiter dropped".into())),
             Err(_) => {
                 self.inner.promises.cancel(pid);
-                Err(CellError::Timeout(timeout.as_millis() as u64))
+                return Err(CellError::Timeout(timeout.as_millis() as u64));
             }
-        }
+        };
+        // Call completed: its reply was already peeked/resolved on the
+        // reply path before the waiter woke. Drop the settled slot so
+        // completed calls do not accumulate promise state unboundedly
+        // (settled outcomes stay peekable/pipeable via the tombstone cache).
+        self.inner.promises.cancel(pid);
+        out
     }
 
     /// Fire a pipelined chain: send `first`; when its reply resolves, the

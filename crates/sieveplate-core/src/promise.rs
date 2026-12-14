@@ -50,13 +50,44 @@ impl Slot {
         // Continuations fire only on success.
         match &self.done {
             Some(Ok(_)) => std::mem::take(&mut self.piped),
-            _ => Vec::new(),
+            _ => {
+                self.piped.clear();
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Bounded tombstone cache for settled promises: after a slot is
+/// consumed (waiter handed off), its outcome stays peekable / pipeable
+/// for late callers until evicted (FIFO, SETTLED_CAP entries). This keeps
+/// completed calls from accumulating live slots unboundedly (~250 B/call
+/// leaked before) while preserving late pipe/peek semantics.
+const SETTLED_CAP: usize = 4096;
+
+struct State {
+    live: HashMap<PromiseId, Slot>,
+    settled: HashMap<PromiseId, PromiseResult>,
+    settled_order: std::collections::VecDeque<PromiseId>,
+}
+
+impl State {
+    fn remember_settled(&mut self, pid: PromiseId, outcome: &PromiseResult) {
+        if self.settled.insert(pid, outcome.clone()).is_none() {
+            self.settled_order.push_back(pid);
+            while self.settled.len() > SETTLED_CAP {
+                if let Some(old) = self.settled_order.pop_front() {
+                    self.settled.remove(&old);
+                } else {
+                    break;
+                }
+            }
         }
     }
 }
 
 struct Inner {
-    map: Mutex<HashMap<PromiseId, Slot>>,
+    state: Mutex<State>,
 }
 
 /// Registry of in-flight promises. Share via `Arc`/clone.
@@ -75,7 +106,11 @@ impl Promises {
     pub fn new() -> Self {
         Promises {
             inner: Arc::new(Inner {
-                map: Mutex::new(HashMap::new()),
+                state: Mutex::new(State {
+                    live: HashMap::new(),
+                    settled: HashMap::new(),
+                    settled_order: std::collections::VecDeque::new(),
+                }),
             }),
         }
     }
@@ -86,9 +121,10 @@ impl Promises {
     pub fn mint(&self) -> PromiseId {
         let pid = next_id();
         self.inner
-            .map
+            .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .live
             .entry(pid)
             .or_default();
         pid
@@ -98,13 +134,26 @@ impl Promises {
     /// receiver is immediately ready.
     pub fn waiter(&self, pid: PromiseId) -> oneshot::Receiver<PromiseResult> {
         let (tx, rx) = oneshot::channel();
-        let mut map = self.inner.map.lock().unwrap_or_else(|p| p.into_inner());
-        let slot = map.entry(pid).or_default();
-        match &slot.done {
-            Some(done) => {
-                let _ = tx.send(done.clone());
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(slot) = st.live.get_mut(&pid) {
+            match &slot.done {
+                Some(done) => {
+                    let _ = tx.send(done.clone());
+                    let done = slot.done.clone().unwrap();
+                    st.live.remove(&pid);
+                    st.remember_settled(pid, &done);
+                }
+                None => slot.waiter = Some(tx),
             }
-            None => slot.waiter = Some(tx),
+            return rx;
+        }
+        match st.settled.get(&pid).cloned() {
+            Some(done) => {
+                let _ = tx.send(done);
+            }
+            None => {
+                st.live.entry(pid).or_default().waiter = Some(tx);
+            }
         }
         rx
     }
@@ -112,15 +161,20 @@ impl Promises {
     /// Pipe a continuation onto a promise. If already resolved, the
     /// continuation is returned to the caller for immediate delivery.
     pub fn pipe(&self, pid: PromiseId, cont: Continuation) -> Option<Continuation> {
-        let mut map = self.inner.map.lock().unwrap_or_else(|p| p.into_inner());
-        let slot = map.entry(pid).or_default();
-        match &slot.done {
-            Some(Ok(_)) => Some(cont), // fire now
-            Some(Err(_)) => None,      // failed promise: continuation dropped
-            None => {
-                slot.piped.push(cont);
-                None
-            }
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(slot) = st.live.get_mut(&pid) {
+            return match &slot.done {
+                Some(Ok(_)) => Some(cont), // fire now
+                Some(Err(_)) => None,      // failed promise: continuation dropped
+                None => {
+                    slot.piped.push(cont);
+                    None
+                }
+            };
+        }
+        match st.settled.get(&pid) {
+            Some(Ok(_)) => Some(cont), // settled + consumed: fire now
+            _ => None,
         }
     }
 
@@ -129,44 +183,63 @@ impl Promises {
     /// ids (promises minted by a *foreign* registry — e.g. a reply hopping
     /// through this host) are ignored without allocating state.
     pub fn resolve_notify(&self, pid: PromiseId, payload: Vec<u8>) -> Vec<Continuation> {
-        let mut map = self.inner.map.lock().unwrap_or_else(|p| p.into_inner());
-        if !map.contains_key(&pid) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.live.contains_key(&pid) {
             return Vec::new();
         }
-        let slot = map.get_mut(&pid).unwrap();
-        slot.settle(Ok(payload))
+        let had_waiter = st
+            .live
+            .get(&pid)
+            .map(|s| s.waiter.is_some())
+            .unwrap_or(false);
+        let conts = st.live.get_mut(&pid).unwrap().settle(Ok(payload));
+        if had_waiter {
+            let done = st.live.get(&pid).and_then(|s| s.done.clone()).unwrap();
+            st.live.remove(&pid);
+            st.remember_settled(pid, &done);
+        }
+        conts
     }
 
     /// Fail a promise (rolled-back turn, unknown cell, ...). The waiter
     /// receives the error; piped continuations are dropped. Unknown ids are
     /// ignored (foreign registry).
     pub fn resolve_fail(&self, pid: PromiseId, reason: String) {
-        let mut map = self.inner.map.lock().unwrap_or_else(|p| p.into_inner());
-        if !map.contains_key(&pid) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.live.contains_key(&pid) {
             return;
         }
-        let slot = map.get_mut(&pid).unwrap();
-        slot.settle(Err(reason));
+        let had_waiter = st
+            .live
+            .get(&pid)
+            .map(|s| s.waiter.is_some())
+            .unwrap_or(false);
+        st.live.get_mut(&pid).unwrap().settle(Err(reason));
+        if had_waiter {
+            let done = st.live.get(&pid).and_then(|s| s.done.clone()).unwrap();
+            st.live.remove(&pid);
+            st.remember_settled(pid, &done);
+        }
     }
 
     /// Peek at a resolved promise's payload without registering a waiter.
     /// `None` for failed or pending promises.
     pub fn peek(&self, pid: PromiseId) -> Option<Vec<u8>> {
-        self.inner
-            .map
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.live
             .get(&pid)
             .and_then(|s| s.done.clone())
             .and_then(|r| r.ok())
+            .or_else(|| st.settled.get(&pid).and_then(|r| r.clone().ok()))
     }
 
     /// Drop a promise (e.g. after timeout) so late continuations fail fast.
     pub fn cancel(&self, pid: PromiseId) {
         self.inner
-            .map
+            .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .live
             .remove(&pid);
     }
 }

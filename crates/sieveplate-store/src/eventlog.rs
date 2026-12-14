@@ -68,24 +68,63 @@ impl EventLog {
             fs::create_dir_all(parent)?;
         }
         let (seq, head) = if path.exists() {
+            // Crash-tolerant open: a SIGKILL mid-append can tear the final
+            // line. Only newline-terminated, hash-verified records count
+            // as committed; a parse failure on the LAST line (nothing but
+            // whitespace after it) truncates the torn tail and replays to
+            // the last good record. Corruption anywhere else stays fatal.
+            let bytes = fs::read(&path)?;
             let mut seq = 0u64;
             let mut head = GENESIS.to_string();
-            for rec in read_records(&path)? {
-                let expected = rec.compute_hash();
-                if expected != rec.hash {
-                    return Err(StoreError::Corrupt {
-                        seq: rec.seq,
-                        why: "record hash mismatch".into(),
-                    });
+            let mut pos = 0usize;
+            let mut torn_at: Option<usize> = None;
+            while pos < bytes.len() {
+                let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
+                    torn_at = Some(pos);
+                    break;
+                };
+                let line_end = pos + rel_end;
+                let next_pos = line_end + 1;
+                let line = &bytes[pos..line_end];
+                if line.iter().all(|b| b.is_ascii_whitespace()) {
+                    pos = next_pos;
+                    continue;
                 }
-                if rec.prev != head {
-                    return Err(StoreError::Corrupt {
-                        seq: rec.seq,
-                        why: "chain broken".into(),
-                    });
+                match serde_json::from_slice::<EventRecord>(line) {
+                    Ok(rec) => {
+                        let expected = rec.compute_hash();
+                        if expected != rec.hash {
+                            return Err(StoreError::Corrupt {
+                                seq: rec.seq,
+                                why: "record hash mismatch".into(),
+                            });
+                        }
+                        if rec.prev != head {
+                            return Err(StoreError::Corrupt {
+                                seq: rec.seq,
+                                why: "chain broken".into(),
+                            });
+                        }
+                        head = rec.hash.clone();
+                        seq = rec.seq;
+                        pos = next_pos;
+                    }
+                    Err(e) => {
+                        if bytes[next_pos..].iter().any(|b| !b.is_ascii_whitespace()) {
+                            return Err(e.into());
+                        }
+                        torn_at = Some(pos);
+                        break;
+                    }
                 }
-                head = rec.hash.clone();
-                seq = rec.seq;
+            }
+            if let Some(at) = torn_at {
+                let f = OpenOptions::new().write(true).open(&path)?;
+                f.set_len(at as u64)?;
+                f.sync_all()?;
+                eprintln!(
+                    "eventlog: truncated torn tail at offset {at} (crash mid-append); replayed to seq {seq}"
+                );
             }
             (seq, head)
         } else {
@@ -299,6 +338,39 @@ mod tests {
         let facts = log.facts().unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].pred, "wake");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn open_truncates_torn_tail() {
+        let dir = std::env::temp_dir().join(format!("sp-torn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("e.jsonl");
+        {
+            let log = EventLog::open(&path).unwrap();
+            log.append("cell.create", vec![("cell".into(), "c1".into())])
+                .unwrap();
+            log.append("cell.create", vec![("cell".into(), "c2".into())])
+                .unwrap();
+        }
+        // Simulate SIGKILL mid-append: chop the last line in half.
+        let data = fs::read(&path).unwrap();
+        let last_nl = data.len() - 1;
+        let prev_nl = data[..last_nl].iter().rposition(|b| *b == b'\n').unwrap();
+        let cut = prev_nl + 1 + (last_nl - prev_nl) / 2;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(cut as u64)
+            .unwrap();
+        // Reopen: torn tail discarded, chain to seq 1 intact, new appends valid.
+        let log = EventLog::open(&path).unwrap();
+        assert_eq!(log.len().unwrap(), 1);
+        assert!(log.verify().is_ok());
+        log.append("cell.create", vec![("cell".into(), "c3".into())])
+            .unwrap();
+        assert!(log.verify().is_ok());
+        assert_eq!(log.len().unwrap(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }
