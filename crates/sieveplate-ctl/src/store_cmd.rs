@@ -38,10 +38,9 @@ pub fn gc(root: &str) -> Result<()> {
     let s = store(root)?;
     // Keep everything reachable from the event log + plans is out of scope
     // for the raw store command; users should know what they keep.
-    let all = s.list()?;
-    let removed = s.gc(all)?;
-    println!("gc removed 0 unreachable objects (all listed as reachable)");
-    let _ = removed;
+    let all: std::collections::HashSet<String> = s.list()?.into_iter().collect();
+    let (removed, _freed) = s.gc(&all)?;
+    println!("gc removed {removed} unreachable objects (all listed as reachable)");
     Ok(())
 }
 

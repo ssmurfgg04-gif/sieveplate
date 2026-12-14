@@ -7,11 +7,38 @@
 //! Tamper evidence: each record commits to the hash of the previous record
 //! (a blockchain-style chain, content-addressed via the CAS hash function).
 //! `verify()` walks the chain and proves it intact.
+//!
+//! Concurrency: a dedicated writer thread owns the file(s), the sequence
+//! counter and the chain head. `append()` only enqueues `(kind, attrs)` on
+//! an mpsc channel with a oneshot reply; the writer batches every message
+//! already queued (try_recv drain) into ONE `write_all`, then replies per
+//! append — so a record is visible to `records()`/`verify()`/`len()` as
+//! soon as its `append()` returns (all three flush through a barrier
+//! message first). There is no global mutex on the append path. Durability
+//! matches the original design (written to the OS, not fsynced per append);
+//! call [`EventLog::flush`] for an fdatasync, and the writer syncs a segment
+//! when sealing it at rotation.
+//!
+//! Segmentation: at [`SEGMENT_ROTATE_BYTES`] the log rotates to a new
+//! segment file (`{path}.seg-N`; segment 0 is `{path}` itself, so small
+//! logs keep the exact historical layout). The chain continues across
+//! segments: the first record of a new segment is a `log.rotate` record
+//! whose `prev` is the last hash of the previous segment. `open()` replays
+//! segments in order; only the LAST segment gets torn-tail truncation
+//! (a sealed segment is immutable, so damage there is fatal corruption,
+//! never silently truncated).
+//!
+//! Compaction: [`EventLog::compact`] deletes whole segments whose records
+//! are all before `keep_from_seq` (segment-granular — the active segment is
+//! never deleted). Events before the boundary are gone by design, and
+//! `verify()` then necessarily starts its chain check at the first retained
+//! record, accepting its `prev` as the anchor (that predecessor is gone).
 
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +48,9 @@ use crate::datalog::{Fact, Term};
 use crate::error::StoreError;
 
 const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Rotate to a new segment once the active one reaches this size (16 MiB).
+pub const SEGMENT_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One event in the system history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,151 +78,601 @@ impl EventRecord {
     }
 }
 
-/// Append-only, hash-chained event log stored as JSON lines.
-pub struct EventLog {
-    path: PathBuf,
-    inner: Mutex<LogState>,
+// ---------------------------------------------------------------------
+// Writer-thread plumbing
+
+enum Msg {
+    Append {
+        kind: String,
+        attrs: Vec<(String, String)>,
+        reply: mpsc::Sender<Result<EventRecord, StoreError>>,
+    },
+    Barrier(mpsc::Sender<u64>),
+    Flush(mpsc::Sender<Result<(), StoreError>>),
+    Compact {
+        keep_from_seq: u64,
+        reply: mpsc::Sender<Result<u64, StoreError>>,
+    },
 }
 
-struct LogState {
+enum Action {
+    Barrier(mpsc::Sender<u64>),
+    Flush(mpsc::Sender<Result<(), StoreError>>),
+    Compact {
+        keep_from_seq: u64,
+        reply: mpsc::Sender<Result<u64, StoreError>>,
+    },
+}
+
+struct CapturedErr {
+    kind: ErrorKind,
+    msg: String,
+}
+
+fn capture(e: &io::Error) -> CapturedErr {
+    CapturedErr {
+        kind: e.kind(),
+        msg: e.to_string(),
+    }
+}
+
+fn fresh_err(c: &CapturedErr) -> StoreError {
+    StoreError::Io(io::Error::new(c.kind, c.msg.clone()))
+}
+
+fn writer_stopped() -> StoreError {
+    StoreError::Io(io::Error::new(
+        ErrorKind::BrokenPipe,
+        "event log writer stopped",
+    ))
+}
+
+/// Writer-thread state: owns the active file, seq, head and segment size.
+struct Writer {
+    base: PathBuf,
     file: fs::File,
+    seg_idx: u64,
+    seg_bytes: u64,
+    threshold: u64,
     seq: u64,
     head: String,
 }
 
-impl EventLog {
-    /// Open (or create) the log at `path`. An existing log is verified.
-    pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
-        let path = path.into();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let (seq, head) = if path.exists() {
-            // Crash-tolerant open: a SIGKILL mid-append can tear the final
-            // line. Only newline-terminated, hash-verified records count
-            // as committed; a parse failure on the LAST line (nothing but
-            // whitespace after it) truncates the torn tail and replays to
-            // the last good record. Corruption anywhere else stays fatal.
-            let bytes = fs::read(&path)?;
-            let mut seq = 0u64;
-            let mut head = GENESIS.to_string();
-            let mut pos = 0usize;
-            let mut torn_at: Option<usize> = None;
-            while pos < bytes.len() {
-                let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
-                    torn_at = Some(pos);
-                    break;
-                };
-                let line_end = pos + rel_end;
-                let next_pos = line_end + 1;
-                let line = &bytes[pos..line_end];
-                if line.iter().all(|b| b.is_ascii_whitespace()) {
-                    pos = next_pos;
-                    continue;
-                }
-                match serde_json::from_slice::<EventRecord>(line) {
-                    Ok(rec) => {
-                        let expected = rec.compute_hash();
-                        if expected != rec.hash {
-                            return Err(StoreError::Corrupt {
-                                seq: rec.seq,
-                                why: "record hash mismatch".into(),
-                            });
-                        }
-                        if rec.prev != head {
-                            return Err(StoreError::Corrupt {
-                                seq: rec.seq,
-                                why: "chain broken".into(),
-                            });
-                        }
-                        head = rec.hash.clone();
-                        seq = rec.seq;
-                        pos = next_pos;
-                    }
-                    Err(e) => {
-                        if bytes[next_pos..].iter().any(|b| !b.is_ascii_whitespace()) {
-                            return Err(e.into());
-                        }
-                        torn_at = Some(pos);
-                        break;
-                    }
-                }
-            }
-            if let Some(at) = torn_at {
-                let f = OpenOptions::new().write(true).open(&path)?;
-                f.set_len(at as u64)?;
-                f.sync_all()?;
-                eprintln!(
-                    "eventlog: truncated torn tail at offset {at} (crash mid-append); replayed to seq {seq}"
-                );
-            }
-            (seq, head)
-        } else {
-            (0, GENESIS.to_string())
-        };
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        Ok(Self {
-            path,
-            inner: Mutex::new(LogState { file, seq, head }),
-        })
-    }
-
-    /// Append an event and return the record (including its chain hash).
-    pub fn append(
-        &self,
-        kind: &str,
-        attrs: Vec<(String, String)>,
-    ) -> Result<EventRecord, StoreError> {
-        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let rec = EventRecord {
-            seq: st.seq + 1,
+impl Writer {
+    fn make_record(&self, kind: &str, attrs: Vec<(String, String)>) -> EventRecord {
+        let mut rec = EventRecord {
+            seq: self.seq + 1,
             ts_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0),
             kind: kind.to_string(),
             attrs,
-            prev: st.head.clone(),
+            prev: self.head.clone(),
             hash: String::new(),
         };
-        let hash = rec.compute_hash();
-        let mut rec = rec;
-        rec.hash = hash;
-        writeln!(st.file, "{}", rec.canonical_line())?;
-        st.seq = rec.seq;
-        st.head = rec.hash.clone();
-        Ok(rec)
+        rec.hash = rec.compute_hash();
+        rec
+    }
+
+    /// Serialize `rec` into `buf` and advance seq/head/segment size.
+    fn push_record(&mut self, rec: EventRecord, buf: &mut Vec<u8>) -> EventRecord {
+        let mut line = rec.canonical_line().into_bytes();
+        line.push(b'\n');
+        self.seg_bytes += line.len() as u64;
+        buf.extend_from_slice(&line);
+        self.seq = rec.seq;
+        self.head = rec.hash.clone();
+        rec
+    }
+
+    /// Flush `buf`, fdatasync + seal the active segment, open the next one
+    /// and emit the `log.rotate` record as its first record (prev = last
+    /// hash of the sealed segment, by construction of the chain).
+    fn rotate(&mut self, buf: &mut Vec<u8>) -> Result<(), CapturedErr> {
+        if !buf.is_empty() {
+            self.file.write_all(buf).map_err(|e| capture(&e))?;
+            buf.clear();
+        }
+        self.file.sync_data().map_err(|e| capture(&e))?;
+        self.seg_idx += 1;
+        let path = segment_path(&self.base, self.seg_idx);
+        self.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| capture(&e))?;
+        self.seg_bytes = 0;
+        let prev_seg = self.seg_idx - 1;
+        let attrs = vec![
+            ("segment".into(), self.seg_idx.to_string()),
+            ("prev_segment".into(), prev_seg.to_string()),
+        ];
+        self.push_record(self.make_record("log.rotate", attrs), buf);
+        Ok(())
+    }
+
+    fn compact(&mut self, keep_from_seq: u64) -> Result<u64, StoreError> {
+        // Seal-side anchor durability first: the retained tail's first
+        // `prev` points into a segment we are about to delete.
+        self.file.sync_data()?;
+        let mut deleted = 0u64;
+        for (idx, path) in discover_segments(&self.base) {
+            if idx == self.seg_idx {
+                continue; // never delete the active segment
+            }
+            let deletable = match segment_max_seq(&path)? {
+                Some(max) => max < keep_from_seq,
+                None => true, // empty sealed segment carries no records
+            };
+            if deletable {
+                fs::remove_file(&path)?;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+}
+
+type AppendReply = mpsc::Sender<Result<EventRecord, StoreError>>;
+
+struct AppendItem {
+    kind: String,
+    attrs: Vec<(String, String)>,
+    reply: AppendReply,
+}
+
+fn classify(msg: Msg, appends: &mut Vec<AppendItem>, actions: &mut Vec<Action>) {
+    match msg {
+        Msg::Append { kind, attrs, reply } => appends.push(AppendItem { kind, attrs, reply }),
+        Msg::Barrier(tx) => actions.push(Action::Barrier(tx)),
+        Msg::Flush(tx) => actions.push(Action::Flush(tx)),
+        Msg::Compact {
+            keep_from_seq,
+            reply,
+        } => actions.push(Action::Compact {
+            keep_from_seq,
+            reply,
+        }),
+    }
+}
+
+fn run_writer(rx: mpsc::Receiver<Msg>, mut w: Writer) {
+    loop {
+        let first = match rx.recv() {
+            Ok(m) => m,
+            Err(_) => break,
+        };
+        let mut appends: Vec<AppendItem> = Vec::new();
+        let mut actions: Vec<Action> = Vec::new();
+        classify(first, &mut appends, &mut actions);
+        while let Ok(m) = rx.try_recv() {
+            classify(m, &mut appends, &mut actions);
+        }
+        if !appends.is_empty() {
+            w.process_batch(appends);
+        }
+        for a in actions {
+            match a {
+                Action::Barrier(tx) => {
+                    let _ = tx.send(w.seq);
+                }
+                Action::Flush(tx) => {
+                    let r = w.file.sync_data().map_err(StoreError::from);
+                    let _ = tx.send(r);
+                }
+                Action::Compact {
+                    keep_from_seq,
+                    reply,
+                } => {
+                    let r = w.compact(keep_from_seq);
+                    let _ = reply.send(r);
+                }
+            }
+        }
+    }
+    // Clean shutdown: channel closed and drained — one last fdatasync.
+    let _ = w.file.sync_data();
+}
+
+impl Writer {
+    fn process_batch(&mut self, items: Vec<AppendItem>) {
+        // Senders are moved out of `items` (oneshot::Sender is not Clone).
+        // Replies are collected and only sent after the single write_all,
+        // preserving the guarantee that a returned record is in the file.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut done: Vec<(EventRecord, AppendReply)> = Vec::new();
+        let mut items = items.into_iter().enumerate();
+        let mut failure: Option<CapturedErr> = None;
+        let mut pending: Vec<(usize, AppendReply)> = Vec::new();
+        for (idx, item) in items.by_ref() {
+            let AppendItem { kind, attrs, reply } = item;
+            let peek_len = {
+                let r = self.make_record(&kind, attrs.clone());
+                r.canonical_line().len() as u64 + 1
+            };
+            if self.seg_bytes > 0 && self.seg_bytes + peek_len > self.threshold {
+                if let Err(e) = self.rotate(&mut buf) {
+                    failure = Some(e);
+                    pending.push((idx, reply));
+                    break;
+                }
+            }
+            let rec = self.push_record(self.make_record(&kind, attrs), &mut buf);
+            done.push((rec, reply));
+        }
+        if failure.is_none() && !buf.is_empty() {
+            if let Err(e) = self.file.write_all(&buf) {
+                failure = Some(capture(&e));
+            }
+        }
+        match failure {
+            None => {
+                for (rec, reply) in done {
+                    let _ = reply.send(Ok(rec));
+                }
+            }
+            Some(cap) => {
+                for (_, reply) in &done {
+                    let _ = reply.send(Err(fresh_err(&cap)));
+                }
+                for (_, reply) in &pending {
+                    let _ = reply.send(Err(fresh_err(&cap)));
+                }
+                for (_, item) in items {
+                    let _ = item.reply.send(Err(fresh_err(&cap)));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Segment layout helpers
+
+fn segment_path(base: &Path, idx: u64) -> PathBuf {
+    if idx == 0 {
+        return base.to_path_buf();
+    }
+    let mut s = base.as_os_str().to_owned();
+    s.push(format!(".seg-{idx}"));
+    PathBuf::from(s)
+}
+
+fn segment_index(base: &Path, candidate: &Path) -> Option<u64> {
+    let name = candidate.file_name()?.to_str()?;
+    let base_name = base.file_name()?.to_str()?;
+    if name == base_name {
+        return Some(0);
+    }
+    let prefix = format!("{base_name}.seg-");
+    name.strip_prefix(&prefix)?.parse::<u64>().ok()
+}
+
+/// All segment files for `base`, ordered by segment index. Segment 0 is
+/// `base` itself. Gaps (from compaction) are fine and simply skipped.
+fn discover_segments(base: &Path) -> Vec<(u64, PathBuf)> {
+    let parent = base
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let rd = match fs::read_dir(parent) {
+        Ok(r) => r,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+    let mut out: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(idx) = segment_index(base, &p) {
+                out.push((idx, p));
+            }
+        }
+    }
+    out.sort();
+    out.dedup_by_key(|(idx, _)| *idx);
+    out
+}
+
+fn segment_max_seq(path: &Path) -> Result<Option<u64>, StoreError> {
+    let bytes = fs::read(path)?;
+    let mut max: Option<u64> = None;
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let rec: EventRecord = serde_json::from_slice(line)?;
+        max = Some(max.map_or(rec.seq, |m| m.max(rec.seq)));
+    }
+    Ok(max)
+}
+
+/// Replay one segment's bytes into `(seq, head)`, verifying each record's
+/// hash and (once a head exists) its chain link. When `allow_torn` (last
+/// segment only), an unterminated or unparseable tail with nothing but
+/// whitespace after it yields `Some(offset)` = truncation point instead of
+/// an error. Hash/chain violations are always fatal.
+fn replay_segment(
+    bytes: &[u8],
+    seq: &mut u64,
+    head: &mut Option<String>,
+    allow_torn: bool,
+) -> Result<Option<usize>, StoreError> {
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
+            if allow_torn {
+                return Ok(Some(pos));
+            }
+            return Err(StoreError::Corrupt {
+                seq: *seq + 1,
+                why: "unterminated record in sealed segment".into(),
+            });
+        };
+        let line_end = pos + rel_end;
+        let next_pos = line_end + 1;
+        let line = &bytes[pos..line_end];
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            pos = next_pos;
+            continue;
+        }
+        match serde_json::from_slice::<EventRecord>(line) {
+            Ok(rec) => {
+                if rec.compute_hash() != rec.hash {
+                    return Err(StoreError::Corrupt {
+                        seq: rec.seq,
+                        why: "record hash mismatch".into(),
+                    });
+                }
+                if let Some(h) = &head {
+                    if rec.prev != *h {
+                        return Err(StoreError::Corrupt {
+                            seq: rec.seq,
+                            why: "chain broken".into(),
+                        });
+                    }
+                }
+                *head = Some(rec.hash.clone());
+                *seq = rec.seq;
+                pos = next_pos;
+            }
+            Err(e) => {
+                if allow_torn && bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
+                    return Ok(Some(pos));
+                }
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Read every record from disk (segments in order). The last segment may
+/// end in a not-yet-complete line (a writer batch in flight past the
+/// caller's barrier); that unterminated tail is skipped, never parsed.
+fn read_all_records(base: &Path) -> Result<Vec<EventRecord>, StoreError> {
+    let segs = discover_segments(base);
+    let n = segs.len();
+    let mut out: Vec<EventRecord> = Vec::new();
+    for (i, (_, path)) in segs.iter().enumerate() {
+        let is_last = i + 1 == n;
+        let bytes = fs::read(path)?;
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
+                if is_last {
+                    break; // incomplete tail: not yet committed-visible
+                }
+                return Err(StoreError::Corrupt {
+                    seq: out.last().map(|r: &EventRecord| r.seq + 1).unwrap_or(1),
+                    why: "unterminated record in sealed segment".into(),
+                });
+            };
+            let line_end = pos + rel_end;
+            let next_pos = line_end + 1;
+            let line = &bytes[pos..line_end];
+            if !line.iter().all(|b| b.is_ascii_whitespace()) {
+                match serde_json::from_slice::<EventRecord>(line) {
+                    Ok(rec) => out.push(rec),
+                    Err(e) => {
+                        if is_last && bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
+                            // Torn tail from a crash mid-append that open()
+                            // has not truncated yet in this process view:
+                            // cannot happen via records() after a barrier on
+                            // a live writer, but stay strict otherwise.
+                            return Err(e.into());
+                        }
+                        return Err(e.into());
+                    }
+                }
+            }
+            pos = next_pos;
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------
+// EventLog
+
+/// Append-only, hash-chained event log stored as JSON lines, segmented at
+/// 16 MiB. See module docs for the writer-thread and compaction design.
+pub struct EventLog {
+    path: PathBuf,
+    tx: Option<mpsc::Sender<Msg>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for EventLog {
+    fn drop(&mut self) {
+        // Closing the channel lets the writer drain queued appends, do its
+        // final fdatasync and exit; join so files are settled before the
+        // caller proceeds (e.g. tests that rewrite the file right after).
+        if let Some(tx) = self.tx.take() {
+            drop(tx);
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl EventLog {
+    /// Open (or create) the log at `path`. An existing log is verified.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        Self::open_with_threshold(path.into(), SEGMENT_ROTATE_BYTES)
+    }
+
+    fn open_with_threshold(path: PathBuf, threshold: u64) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let segs = discover_segments(&path);
+        let mut seq = 0u64;
+        let mut head: Option<String> = None;
+        let (seg_idx, file) = if segs.is_empty() {
+            let f = OpenOptions::new().create(true).append(true).open(&path)?;
+            (0u64, f)
+        } else {
+            let n = segs.len();
+            for (i, (_, segpath)) in segs.iter().enumerate() {
+                // Crash-tolerant open: a SIGKILL mid-append can tear the
+                // final line of the LAST segment. Only newline-terminated,
+                // hash-verified records count as committed; a parse failure
+                // on the last line truncates the torn tail and replays to
+                // the last good record. Sealed segments are strict.
+                let bytes = fs::read(segpath)?;
+                if let Some(at) = replay_segment(&bytes, &mut seq, &mut head, i + 1 == n)? {
+                    let f = OpenOptions::new().write(true).open(segpath)?;
+                    f.set_len(at as u64)?;
+                    f.sync_all()?;
+                    eprintln!(
+                        "eventlog: truncated torn tail at offset {at} in {} (crash mid-append); replayed to seq {seq}",
+                        segpath.display()
+                    );
+                }
+            }
+            let last_idx = segs.last().unwrap().0;
+            let last_path = segment_path(&path, last_idx);
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&last_path)?;
+            (last_idx, f)
+        };
+        let seg_bytes = file.metadata()?.len();
+        let writer = Writer {
+            base: path.clone(),
+            file,
+            seg_idx,
+            seg_bytes,
+            threshold,
+            seq,
+            head: head.unwrap_or_else(|| GENESIS.to_string()),
+        };
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let handle = std::thread::Builder::new()
+            .name("eventlog-writer".to_string())
+            .spawn(move || run_writer(rx, writer))
+            .map_err(StoreError::from)?;
+        Ok(Self {
+            path,
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    fn send(&self, msg: Msg) -> Result<(), StoreError> {
+        let tx = self.tx.as_ref().ok_or_else(writer_stopped)?;
+        tx.send(msg).map_err(|_| writer_stopped())
+    }
+
+    /// Barrier: every append enqueued before this call has been written by
+    /// the writer thread when it returns. Yields the current head seq.
+    fn barrier_seq(&self) -> Result<u64, StoreError> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Msg::Barrier(tx))?;
+        rx.recv().map_err(|_| writer_stopped())
+    }
+
+    /// Append an event and return the record (including its chain hash).
+    /// The record is written to the log file before this returns (the
+    /// writer replies only after its batched `write_all` completes), so it
+    /// is visible to subsequent `records()`/`verify()`/`len()` calls.
+    pub fn append(
+        &self,
+        kind: &str,
+        attrs: Vec<(String, String)>,
+    ) -> Result<EventRecord, StoreError> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Msg::Append {
+            kind: kind.to_string(),
+            attrs,
+            reply: tx,
+        })?;
+        rx.recv().map_err(|_| writer_stopped())?
+    }
+
+    /// fdatasync the active segment (appends are otherwise only written to
+    /// the OS, exactly as in the original mutex implementation).
+    pub fn flush(&self) -> Result<(), StoreError> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Msg::Flush(tx))?;
+        rx.recv().map_err(|_| writer_stopped())?
+    }
+
+    /// Delete whole sealed segments whose records are all before
+    /// `keep_from_seq`; returns the number of segments deleted. The active
+    /// segment is never deleted. Events before the boundary are gone by
+    /// design; afterwards `verify()` anchors its chain check at the first
+    /// retained record's `prev` (see module docs).
+    pub fn compact(&self, keep_from_seq: u64) -> Result<u64, StoreError> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Msg::Compact {
+            keep_from_seq,
+            reply: tx,
+        })?;
+        rx.recv().map_err(|_| writer_stopped())?
     }
 
     /// Read every record in order.
     pub fn records(&self) -> Result<Vec<EventRecord>, StoreError> {
-        read_records(&self.path)
+        self.barrier_seq()?;
+        read_all_records(&self.path)
     }
 
-    /// Verify the full chain. Ok(()) = intact.
+    /// Verify the full chain. Ok(()) = intact. After compaction the chain
+    /// check starts at the first retained record (its `prev` is accepted as
+    /// the anchor, since its predecessor was compacted away).
     pub fn verify(&self) -> Result<(), StoreError> {
-        let mut head = GENESIS.to_string();
-        for rec in read_records(&self.path)? {
+        self.barrier_seq()?;
+        let mut head: Option<String> = None;
+        for rec in read_all_records(&self.path)? {
             if rec.compute_hash() != rec.hash {
                 return Err(StoreError::Corrupt {
                     seq: rec.seq,
                     why: "record hash mismatch".into(),
                 });
             }
-            if rec.prev != head {
-                return Err(StoreError::Corrupt {
-                    seq: rec.seq,
-                    why: "chain broken".into(),
-                });
+            if let Some(h) = &head {
+                if rec.prev != *h {
+                    return Err(StoreError::Corrupt {
+                        seq: rec.seq,
+                        why: "chain broken".into(),
+                    });
+                }
             }
-            head = rec.hash;
+            head = Some(rec.hash);
         }
         Ok(())
     }
 
     /// Number of records.
     pub fn len(&self) -> Result<u64, StoreError> {
-        Ok(self.inner.lock().unwrap_or_else(|p| p.into_inner()).seq)
+        self.barrier_seq()
     }
 
     /// True when the log has no records.
@@ -276,22 +756,6 @@ impl EventLog {
     }
 }
 
-fn read_records(path: &Path) -> Result<Vec<EventRecord>, StoreError> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let f = fs::File::open(path)?;
-    let mut out = Vec::new();
-    for line in BufReader::new(f).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        out.push(serde_json::from_str(&line)?);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +804,7 @@ mod tests {
         assert_eq!(facts[0].pred, "wake");
         let _ = fs::remove_dir_all(&dir);
     }
+
     #[test]
     fn open_truncates_torn_tail() {
         let dir = std::env::temp_dir().join(format!("sp-torn-{}", std::process::id()));
@@ -371,6 +836,64 @@ mod tests {
             .unwrap();
         assert!(log.verify().is_ok());
         assert_eq!(log.len().unwrap(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_chain_and_compaction() {
+        let dir = std::env::temp_dir().join(format!("sp-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("e.jsonl");
+        let last_seq;
+        {
+            let log = EventLog::open_with_threshold(path.clone(), 2048).unwrap();
+            for i in 0..40 {
+                log.append(
+                    "cell.create",
+                    vec![
+                        ("cell".into(), format!("c{i}")),
+                        ("pad".into(), "x".repeat(100)),
+                    ],
+                )
+                .unwrap();
+            }
+            let segs = discover_segments(&path);
+            assert!(segs.len() >= 3, "expected rotation, got {segs:?}");
+            assert!(log.verify().is_ok());
+            let recs = log.records().unwrap();
+            assert_eq!(recs.len() as u64, log.len().unwrap());
+            assert!(
+                recs.iter().any(|r| r.kind == "log.rotate"),
+                "rotation records must be in the chain"
+            );
+            last_seq = log.len().unwrap();
+            // Keep only the tail (from the last seq): every sealed segment
+            // is fully before it and must be deleted; the active one stays.
+            let deleted = log.compact(last_seq).unwrap();
+            assert!(deleted >= 1, "sealed segments compacted");
+            let recs = log.records().unwrap();
+            assert!(!recs.is_empty());
+            assert!(recs[0].seq > 1, "head anchored within retained tail");
+            assert!(log.verify().is_ok(), "verify anchors at retained head");
+            log.append("cell.create", vec![("cell".into(), "after".into())])
+                .unwrap();
+            assert!(log.verify().is_ok());
+        }
+        // Reopen: remaining segments replay (first prev = compacted-away
+        // predecessor) and a torn tail on the last segment still truncates.
+        let log = EventLog::open(&path).unwrap();
+        assert!(log.verify().is_ok());
+        let len_before = log.len().unwrap();
+        drop(log);
+        let segs = discover_segments(&path);
+        let last_path = segs.last().unwrap().1.clone();
+        {
+            let mut f = OpenOptions::new().append(true).open(&last_path).unwrap();
+            f.write_all(b"{\"seq\":9999,\"kind\":\"torn").unwrap();
+        }
+        let log = EventLog::open(&path).unwrap();
+        assert_eq!(log.len().unwrap(), len_before);
+        assert!(log.verify().is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }
