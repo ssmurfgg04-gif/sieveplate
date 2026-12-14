@@ -125,8 +125,10 @@ pub fn main() -> Result<()> {
     }
 
     // ---- 5b. serial REPL on the console (ttyS0) ---------------------------
-    if let Some(demo_host) = &demo_host {
-        repl(&rt, demo_host, &cas_root);
+    if !demo_mode {
+        if let Some(demo_host) = &demo_host {
+            repl(&rt, demo_host, &cas_root);
+        }
     }
     if let Some(demo_host) = demo_host {
         rt.block_on(demo_host.shutdown());
