@@ -9,15 +9,25 @@
 //! `verify()` walks the chain and proves it intact.
 //!
 //! Concurrency: a dedicated writer thread owns the file(s), the sequence
-//! counter and the chain head. `append()` only enqueues `(kind, attrs)` on
-//! an mpsc channel with a oneshot reply; the writer batches every message
-//! already queued (try_recv drain) into ONE `write_all`, then replies per
-//! append — so a record is visible to `records()`/`verify()`/`len()` as
-//! soon as its `append()` returns (all three flush through a barrier
-//! message first). There is no global mutex on the append path. Durability
-//! matches the original design (written to the OS, not fsynced per append);
-//! call [`EventLog::flush`] for an fdatasync, and the writer syncs a segment
-//! when sealing it at rotation.
+//! counter and the chain head. `append()` is fire-and-forget: it enqueues
+//! `(kind, attrs)` on a bounded `sync_channel` (8192) with no reply and
+//! returns a *provisional* record immediately (see [`EventLog::append`]).
+//! The writer batches every message already queued (try_recv drain) into
+//! ONE `write_all`. Real `seq`/`hash`/`prev` are assigned async by the
+//! writer and become visible after a barrier — `flush()`, `records()`,
+//! `verify()` or `len()` (all flush through a barrier message first).
+//! If the channel is full, `append()` first calls `flush()` (a barrier)
+//! and retries, falling back to a blocking send if still full. If a batch
+//! write fails, fire-and-forget records in it are lost (audit-only — the
+//! CAS/manifest path is the durability record) and the writer logs one
+//! line per failed batch. There is no global mutex on the append path.
+//! Durability matches the original design (written to the OS, not fsynced
+//! per append); call [`EventLog::flush`] for an fdatasync, and the writer
+//! syncs a segment when sealing it at rotation.
+//!
+//! Single opener: `open()` takes an exclusive non-blocking `flock` on the
+//! log path and holds the fd for the log's lifetime; a second opener gets
+//! [`StoreError::AlreadyOpen`]. Dropping the log releases the lock.
 //!
 //! Segmentation: at [`SEGMENT_ROTATE_BYTES`] the log rotates to a new
 //! segment file (`{path}.seg-N`; segment 0 is `{path}` itself, so small
@@ -36,6 +46,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -51,6 +62,16 @@ const GENESIS: &str = "000000000000000000000000000000000000000000000000000000000
 
 /// Rotate to a new segment once the active one reaches this size (16 MiB).
 pub const SEGMENT_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Bounded writer-queue depth for fire-and-forget appends.
+const APPEND_QUEUE_CAPACITY: usize = 8192;
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
 
 /// One event in the system history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,7 +106,9 @@ enum Msg {
     Append {
         kind: String,
         attrs: Vec<(String, String)>,
-        reply: mpsc::Sender<Result<EventRecord, StoreError>>,
+        /// `None` = fire-and-forget (the public `append()` path): no reply
+        /// is ever sent; a failed batch logs once instead.
+        reply: Option<mpsc::Sender<Result<EventRecord, StoreError>>>,
     },
     Barrier(mpsc::Sender<u64>),
     Flush(mpsc::Sender<Result<(), StoreError>>),
@@ -142,10 +165,7 @@ impl Writer {
     fn make_record(&self, kind: &str, attrs: Vec<(String, String)>) -> EventRecord {
         let mut rec = EventRecord {
             seq: self.seq + 1,
-            ts_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
+            ts_ms: now_ms(),
             kind: kind.to_string(),
             attrs,
             prev: self.head.clone(),
@@ -219,7 +239,8 @@ type AppendReply = mpsc::Sender<Result<EventRecord, StoreError>>;
 struct AppendItem {
     kind: String,
     attrs: Vec<(String, String)>,
-    reply: AppendReply,
+    /// `None` for fire-and-forget appends (see `Msg::Append`).
+    reply: Option<AppendReply>,
 }
 
 fn classify(msg: Msg, appends: &mut Vec<AppendItem>, actions: &mut Vec<Action>) {
@@ -278,13 +299,16 @@ fn run_writer(rx: mpsc::Receiver<Msg>, mut w: Writer) {
 impl Writer {
     fn process_batch(&mut self, items: Vec<AppendItem>) {
         // Senders are moved out of `items` (oneshot::Sender is not Clone).
-        // Replies are collected and only sent after the single write_all,
-        // preserving the guarantee that a returned record is in the file.
+        // Replies (when present) are collected and only sent after the
+        // single write_all, preserving the guarantee that a replied record
+        // is in the file. Fire-and-forget items (`reply: None`) have no
+        // caller waiting, so on failure they are counted and reported in
+        // one log line per batch instead of a per-record reply.
         let mut buf: Vec<u8> = Vec::new();
-        let mut done: Vec<(EventRecord, AppendReply)> = Vec::new();
+        let mut done: Vec<(EventRecord, Option<AppendReply>)> = Vec::new();
         let mut items = items.into_iter().enumerate();
         let mut failure: Option<CapturedErr> = None;
-        let mut pending: Vec<(usize, AppendReply)> = Vec::new();
+        let mut pending: Vec<(usize, Option<AppendReply>)> = Vec::new();
         for (idx, item) in items.by_ref() {
             let AppendItem { kind, attrs, reply } = item;
             let peek_len = {
@@ -309,18 +333,46 @@ impl Writer {
         match failure {
             None => {
                 for (rec, reply) in done {
-                    let _ = reply.send(Ok(rec));
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(rec));
+                    }
                 }
             }
             Some(cap) => {
+                let mut lost_fire_and_forget = 0usize;
                 for (_, reply) in &done {
-                    let _ = reply.send(Err(fresh_err(&cap)));
+                    match reply {
+                        Some(reply) => {
+                            let _ = reply.send(Err(fresh_err(&cap)));
+                        }
+                        None => lost_fire_and_forget += 1,
+                    }
                 }
                 for (_, reply) in &pending {
-                    let _ = reply.send(Err(fresh_err(&cap)));
+                    match reply {
+                        Some(reply) => {
+                            let _ = reply.send(Err(fresh_err(&cap)));
+                        }
+                        None => lost_fire_and_forget += 1,
+                    }
                 }
                 for (_, item) in items {
-                    let _ = item.reply.send(Err(fresh_err(&cap)));
+                    match item.reply {
+                        Some(reply) => {
+                            let _ = reply.send(Err(fresh_err(&cap)));
+                        }
+                        None => lost_fire_and_forget += 1,
+                    }
+                }
+                if lost_fire_and_forget > 0 {
+                    // Once per failed batch, not per record. These records
+                    // are audit-only; CAS/manifest writes are the durability
+                    // records and are not affected by this path.
+                    eprintln!(
+                        "eventlog: writer batch failed ({:?}: {}); \
+                         {lost_fire_and_forget} fire-and-forget record(s) lost",
+                        cap.kind, cap.msg
+                    );
                 }
             }
         }
@@ -499,8 +551,12 @@ fn read_all_records(base: &Path) -> Result<Vec<EventRecord>, StoreError> {
 /// Append-only, hash-chained event log stored as JSON lines, segmented at
 /// 16 MiB. See module docs for the writer-thread and compaction design.
 pub struct EventLog {
+    /// Held for the log's lifetime: the exclusive `flock` on `path` is
+    /// released only when this fd closes (after the writer thread has
+    /// been joined in `Drop`). Never read otherwise.
+    _lock_file: fs::File,
     path: PathBuf,
-    tx: Option<mpsc::Sender<Msg>>,
+    tx: Option<mpsc::SyncSender<Msg>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -529,6 +585,19 @@ impl EventLog {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
+        }
+        // Single opener, taken BEFORE any replay/truncation so a second
+        // opener cannot mutate the log out from under the first. The fd
+        // is moved into the returned `EventLog` and held for its lifetime.
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(StoreError::AlreadyOpen(path.display().to_string()));
         }
         let segs = discover_segments(&path);
         let mut seq = 0u64;
@@ -573,12 +642,13 @@ impl EventLog {
             seq,
             head: head.unwrap_or_else(|| GENESIS.to_string()),
         };
-        let (tx, rx) = mpsc::channel::<Msg>();
+        let (tx, rx) = mpsc::sync_channel::<Msg>(APPEND_QUEUE_CAPACITY);
         let handle = std::thread::Builder::new()
             .name("eventlog-writer".to_string())
             .spawn(move || run_writer(rx, writer))
             .map_err(StoreError::from)?;
         Ok(Self {
+            _lock_file: lock_file,
             path,
             tx: Some(tx),
             handle: Some(handle),
@@ -598,22 +668,57 @@ impl EventLog {
         rx.recv().map_err(|_| writer_stopped())
     }
 
-    /// Append an event and return the record (including its chain hash).
-    /// The record is written to the log file before this returns (the
-    /// writer replies only after its batched `write_all` completes), so it
-    /// is visible to subsequent `records()`/`verify()`/`len()` calls.
+    /// Append an event, fire-and-forget: enqueue it for the writer thread
+    /// and return immediately with a *provisional* record.
+    ///
+    /// The provisional record has `seq = 0`, `hash = ""` and `prev = ""`;
+    /// its `kind`/`attrs` are cloned from the arguments and `ts_ms` is
+    /// set to now. The real `seq`, `hash` and `prev` are assigned
+    /// asynchronously by the writer thread and are NOT reflected in the
+    /// returned value — read the committed record back via `records()`
+    /// after a barrier (`flush()`/`records()`/`verify()`/`len()`), all of
+    /// which wait until every previously enqueued append has been written.
+    ///
+    /// Backpressure: the writer queue is bounded (8192). `append()` first
+    /// `try_send`s; on `Full` it calls `flush()` (a barrier that lets the
+    /// writer drain) and retries once, then falls back to a blocking send
+    /// if the queue is still full.
     pub fn append(
         &self,
         kind: &str,
         attrs: Vec<(String, String)>,
     ) -> Result<EventRecord, StoreError> {
-        let (tx, rx) = mpsc::channel();
-        self.send(Msg::Append {
+        let provisional = EventRecord {
+            seq: 0,
+            ts_ms: now_ms(),
+            kind: kind.to_string(),
+            attrs: attrs.clone(),
+            prev: String::new(),
+            hash: String::new(),
+        };
+        let tx = self.tx.as_ref().ok_or_else(writer_stopped)?;
+        let msg = Msg::Append {
             kind: kind.to_string(),
             attrs,
-            reply: tx,
-        })?;
-        rx.recv().map_err(|_| writer_stopped())?
+            reply: None,
+        };
+        match tx.try_send(msg) {
+            Ok(()) => Ok(provisional),
+            Err(mpsc::TrySendError::Full(msg)) => {
+                // Queue saturated: barrier-flush so the writer drains what
+                // is queued ahead of us, then retry without blocking.
+                self.flush()?;
+                match tx.try_send(msg) {
+                    Ok(()) => Ok(provisional),
+                    Err(mpsc::TrySendError::Full(msg)) => {
+                        tx.send(msg).map_err(|_| writer_stopped())?;
+                        Ok(provisional)
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => Err(writer_stopped()),
+                }
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(writer_stopped()),
+        }
     }
 
     /// fdatasync the active segment (appends are otherwise only written to
@@ -778,6 +883,9 @@ mod tests {
             )
             .unwrap();
             assert!(log.verify().is_ok());
+            // Barrier before the direct file rewrite below: appends are
+            // fire-and-forget, so make the queued writes land first.
+            log.flush().unwrap();
         }
         // tamper: rewrite a line
         let data = fs::read_to_string(&path)
@@ -806,6 +914,34 @@ mod tests {
     }
 
     #[test]
+    fn second_open_same_path_fails_until_first_dropped() {
+        let dir = std::env::temp_dir().join(format!("sp-flock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("e.jsonl");
+        let log = EventLog::open(&path).unwrap();
+        match EventLog::open(&path) {
+            Err(StoreError::AlreadyOpen(opened)) => {
+                assert!(
+                    opened.contains("e.jsonl"),
+                    "AlreadyOpen should name the path, got {opened}"
+                );
+            }
+            Ok(_) => panic!("second open of the same path must fail while first is alive"),
+            Err(e) => panic!("expected AlreadyOpen, got {e:?}"),
+        }
+        // The failed second open must not disturb the live log.
+        log.append("cell.create", vec![("cell".into(), "c1".into())])
+            .unwrap();
+        assert!(log.verify().is_ok());
+        drop(log);
+        // Lock released on drop: reopening succeeds and replays the chain.
+        let log = EventLog::open(&path).unwrap();
+        assert_eq!(log.len().unwrap(), 1);
+        assert!(log.verify().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn open_truncates_torn_tail() {
         let dir = std::env::temp_dir().join(format!("sp-torn-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -816,6 +952,8 @@ mod tests {
                 .unwrap();
             log.append("cell.create", vec![("cell".into(), "c2".into())])
                 .unwrap();
+            // Barrier before manipulating the file directly below.
+            log.flush().unwrap();
         }
         // Simulate SIGKILL mid-append: chop the last line in half.
         let data = fs::read(&path).unwrap();
@@ -857,6 +995,9 @@ mod tests {
                 )
                 .unwrap();
             }
+            // Barrier: appends are fire-and-forget, so wait for the writer
+            // to land (and rotate) them before inspecting segment files.
+            log.flush().unwrap();
             let segs = discover_segments(&path);
             assert!(segs.len() >= 3, "expected rotation, got {segs:?}");
             assert!(log.verify().is_ok());

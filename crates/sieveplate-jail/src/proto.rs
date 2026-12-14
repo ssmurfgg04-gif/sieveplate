@@ -36,8 +36,9 @@ pub enum ParentToWorker {
 /// Worker → Parent.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum WorkerToParent {
-    /// Cell instantiated and ready to receive.
-    Ready,
+    /// Cell instantiated and ready to receive. `report` is the JSON
+    /// serialization of the worker's `SandboxReport` (enforcement result).
+    Ready { report: String },
     /// An envelope produced by the cell (sends, calls, replies).
     Envelope(Envelope),
     /// Register a pipelined continuation with the parent's fabric.

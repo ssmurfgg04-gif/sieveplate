@@ -317,15 +317,31 @@ impl ContentStore {
     /// (the set a checkpoint/manifest actually has at hand) and reports
     /// freed bytes too. Call site updated: `crates/sieveplate-ctl/src/store_cmd.rs`.
     ///
-    /// Assumes quiescent writers: a `put`/`put_deferred` racing this call
-    /// may have its half-written temp file cleared, or its just-renamed
-    /// object collected as unreachable. Pending deferred handles for
-    /// deleted objects are dropped from the pending list.
+    /// Quiescent writers are still recommended: a `put`/`put_deferred`
+    /// that starts (or renames into place) after the pending snapshot
+    /// below may still race collection. Two hazards are now guarded
+    /// against even without quiescence:
+    ///
+    /// - Objects that are pending (deferred puts not yet flushed) at gc
+    ///   start are never deleted, reachable or not.
+    /// - Temp files younger than 3600s are left alone — they may belong
+    ///   to a racing put; only older temps are treated as stale
+    ///   (crash mid-put debris). Pending handles for deleted objects are
+    ///   dropped from the pending list.
     pub fn gc(&self, reachable: &HashSet<Hash>) -> Result<(usize, u64), StoreError> {
+        // Snapshot pending final paths up front: anything a deferred put
+        // has renamed into place but not yet flushed must survive gc.
+        let pending_paths: HashSet<PathBuf> = {
+            let g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            g.iter().map(|p| p.final_path.clone()).collect()
+        };
         let mut deleted = 0usize;
         let mut freed = 0u64;
         let mut deleted_paths: HashSet<PathBuf> = HashSet::new();
         for (full, path) in walk_objects(&self.root.join("objects"))? {
+            if pending_paths.contains(&path) {
+                continue;
+            }
             if !reachable.contains(&full) {
                 let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 if fs::remove_file(&path).is_ok() {
@@ -335,17 +351,27 @@ impl ContentStore {
                 }
             }
         }
-        // Stale temp files (crash mid-put). Live deferred temp files do not
-        // exist at this point of the protocol: pending handles refer to
-        // already-renamed final paths.
+        // Stale temp files (crash mid-put) only: a temp younger than
+        // 3600s may belong to a racing put, so it is left alone. Live
+        // deferred temp files do not exist at this point of the protocol:
+        // pending handles refer to already-renamed final paths.
         let tmpdir = self.root.join("tmp");
         if tmpdir.exists() {
             for entry in fs::read_dir(&tmpdir)? {
                 let p = entry?.path();
                 if p.is_file() {
-                    let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                    if fs::remove_file(&p).is_ok() {
-                        freed += len;
+                    let md = match fs::metadata(&p) {
+                        Ok(md) => md,
+                        Err(_) => continue,
+                    };
+                    let stale = md
+                        .modified()
+                        .ok()
+                        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                        .map(|age| age > std::time::Duration::from_secs(3600))
+                        .unwrap_or(false);
+                    if stale && fs::remove_file(&p).is_ok() {
+                        freed += md.len();
                     }
                 }
             }
@@ -463,8 +489,20 @@ mod tests {
         let store = ContentStore::open(&dir).unwrap();
         let h1 = store.put(b"keep me").unwrap();
         let _h2 = store.put(b"drop me").unwrap();
-        // Stale temp file from a crashed put must be cleared too.
-        std::fs::write(dir.join("tmp").join("stale-partial"), b"stale!").unwrap();
+        // Stale temp file from a crashed put must be cleared too — but
+        // only once it is older than 3600s. Backdate it accordingly.
+        let stale = dir.join("tmp").join("stale-partial");
+        std::fs::write(&stale, b"stale!").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        // A fresh temp file may belong to a racing put: gc must keep it.
+        let fresh = dir.join("tmp").join("fresh-partial");
+        std::fs::write(&fresh, b"fresh!").unwrap();
         let keep: HashSet<Hash> = HashSet::from([h1.clone()]);
         let (removed, freed) = store.gc(&keep).unwrap();
         assert_eq!(removed, 1);
@@ -473,7 +511,30 @@ mod tests {
             "freed={freed} must cover object + stale tmp"
         );
         assert!(store.has(&h1));
-        assert!(!dir.join("tmp").join("stale-partial").exists());
+        assert!(!stale.exists());
+        assert!(fresh.exists(), "fresh tmp file must survive gc");
+    }
+
+    #[test]
+    fn gc_keeps_pending_deferred_objects() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-gc-pending-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let store = ContentStore::open(&dir).unwrap();
+        let h = store
+            .put_deferred(b"pending object gc must not collect")
+            .unwrap();
+        // Unreachable AND pending at gc start: must be skipped, not deleted.
+        let (removed, _) = store.gc(&HashSet::new()).unwrap();
+        assert_eq!(removed, 0);
+        assert!(store.has(&h), "pending deferred object survives gc");
+        // Once flushed it is no longer pending: gc collects it normally.
+        assert_eq!(store.flush().unwrap(), 1);
+        let (removed, _) = store.gc(&HashSet::new()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!store.has(&h));
     }
 
     #[test]

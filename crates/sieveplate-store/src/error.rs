@@ -22,4 +22,7 @@ pub enum StoreError {
 
     #[error("event log corrupt at seq {seq}: {why}")]
     Corrupt { seq: u64, why: String },
+
+    #[error("eventlog already open: {0}")]
+    AlreadyOpen(String),
 }

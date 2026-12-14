@@ -76,7 +76,9 @@ pub fn run_worker(
             return Err(e.into());
         }
     };
-    send_out(&WorkerToParent::Ready)?;
+    send_out(&WorkerToParent::Ready {
+        report: serde_json::to_string(&report).unwrap_or_default(),
+    })?;
     tracing::info!(?report, "worker sandboxed");
 
     let route = Arc::new(ParentRoute);
@@ -116,7 +118,9 @@ pub fn run_worker(
                         );
                         runner = Some(r);
                         cell = Some(c);
-                        send_out(&WorkerToParent::Ready)?;
+                        send_out(&WorkerToParent::Ready {
+                            report: serde_json::to_string(&report).unwrap_or_default(),
+                        })?;
                     }
                     Err(e) => {
                         send_out(&WorkerToParent::Fault {

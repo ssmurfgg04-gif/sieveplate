@@ -25,6 +25,9 @@ use sieveplate_core::CellError;
 /// A running jailed worker.
 pub struct JailProc {
     pub stdin_tx: mpsc::Sender<ParentToWorker>,
+    /// JSON `SandboxReport` from the worker's first `Ready` (empty until
+    /// the sandbox-applied handshake completes).
+    pub sandbox_report: String,
     child: Arc<Mutex<Option<Child>>>,
     /// Set when the pipe to the worker breaks (worker died).
     dead: Arc<AtomicBool>,
@@ -51,11 +54,8 @@ impl JailProc {
 
 /// Spawn `exe __worker` with the given template + optional restored state.
 /// Returns the handle plus a receiver of everything the worker emits.
-pub async fn spawn_worker(
+pub async fn spawn_process_only(
     exe: &std::path::Path,
-    template: &str,
-    restore_state: Option<Vec<u8>>,
-    caps: Vec<sieveplate_core::Cap>,
     policy: &SandboxPolicy,
 ) -> Result<(JailProc, mpsc::Receiver<WorkerToParent>), CellError> {
     let mut cmd = Command::new(exe);
@@ -143,13 +143,37 @@ pub async fn spawn_worker(
         });
     }
 
-    let handle = JailProc {
+    let mut handle = JailProc {
         stdin_tx,
+        sandbox_report: String::new(),
         child: Arc::new(Mutex::new(Some(child))),
         dead,
     };
+    // First Ready: sandbox applied, before any cell code or Init.
+    match tokio::time::timeout(std::time::Duration::from_secs(30), out_rx.recv()).await {
+        Ok(Some(WorkerToParent::Ready { report })) => {
+            tracing::info!(target: "worker_sandbox", report = %report, "worker sandbox enforced");
+            handle.sandbox_report = report;
+            Ok((handle, out_rx))
+        }
+        Ok(Some(WorkerToParent::Fault { reason })) => {
+            Err(CellError::Other(format!("worker fault at init: {reason}")))
+        }
+        Ok(Some(_)) => Err(CellError::Other("unexpected frame before Init".into())),
+        Ok(None) => Err(CellError::Other("worker EOF at init".into())),
+        Err(_) => Err(CellError::Other(
+            "worker init timeout (waiting ready #0)".into(),
+        )),
+    }
+}
 
-    // Init handshake: two Ready frames (sandbox applied, cell built).
+pub async fn init_worker(
+    handle: JailProc,
+    mut out_rx: mpsc::Receiver<WorkerToParent>,
+    template: &str,
+    restore_state: Option<Vec<u8>>,
+    caps: Vec<sieveplate_core::Cap>,
+) -> Result<(JailProc, mpsc::Receiver<WorkerToParent>), CellError> {
     handle
         .stdin_tx
         .send(ParentToWorker::Init {
@@ -159,20 +183,26 @@ pub async fn spawn_worker(
         })
         .await
         .map_err(|_| CellError::Other("worker died during init".into()))?;
-    for expected in 0..2 {
-        match tokio::time::timeout(std::time::Duration::from_secs(30), out_rx.recv()).await {
-            Ok(Some(WorkerToParent::Ready)) => {}
-            Ok(Some(WorkerToParent::Fault { reason })) => {
-                return Err(CellError::Other(format!("worker fault at init: {reason}")));
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(CellError::Other("worker EOF at init".into())),
-            Err(_) => {
-                return Err(CellError::Other(format!(
-                    "worker init timeout (waiting ready #{expected})"
-                )))
-            }
+    match tokio::time::timeout(std::time::Duration::from_secs(30), out_rx.recv()).await {
+        Ok(Some(WorkerToParent::Ready { .. })) => Ok((handle, out_rx)),
+        Ok(Some(WorkerToParent::Fault { reason })) => {
+            Err(CellError::Other(format!("worker fault at init: {reason}")))
         }
+        Ok(Some(_)) => Err(CellError::Other("unexpected frame during init".into())),
+        Ok(None) => Err(CellError::Other("worker EOF at init".into())),
+        Err(_) => Err(CellError::Other(
+            "worker init timeout (waiting ready #1)".into(),
+        )),
     }
-    Ok((handle, out_rx))
+}
+
+pub async fn spawn_worker(
+    exe: &std::path::Path,
+    template: &str,
+    restore_state: Option<Vec<u8>>,
+    caps: Vec<sieveplate_core::Cap>,
+    policy: &SandboxPolicy,
+) -> Result<(JailProc, mpsc::Receiver<WorkerToParent>), CellError> {
+    let (handle, out_rx) = spawn_process_only(exe, policy).await?;
+    init_worker(handle, out_rx, template, restore_state, caps).await
 }

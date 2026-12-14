@@ -169,14 +169,14 @@ governor unless stated, and the `ubuntu-latest` CI runner in
 Million-cell probe (measured at 100k minimal counter cells on this machine,
 extrapolated linearly): create 5.3 µs/cell (~5 s per million, single vat),
 awake RSS ≈341 B/cell (~340 MB per million; within-capacity marginal ≈96 B/cell,
-the rest is hash-table capacity), asleep RSS ≈766 B/cell (~770 MB per million;
-dominated by retained map capacity + stub allocations, not the event log —
-the log is the 468 B/cell DISK term: ~234 B per create/evict record, while
-CAS snapshots of identical state deduplicate to 16 B total). Wake-all at
-100k: p50 18 µs current-thread / 29 µs multi-thread (p99 47/86 µs); 8-vat
-concurrent wake is only ~2.7× sequential because every wake/turn takes the
-global event-log mutex. A single-map Entry::{Live,Stub} redesign is
-estimated at ~230–280 B per asleep cell, below awake.
+the rest is hash-table capacity), asleep RSS ≈352 B/cell after the single-map
+refactor (~350 MB per million; was ≈766 B/cell with the old dual maps — asleep
+now ≈ awake), not the event log — the log is the 468 B/cell DISK term at
+100k: ~234 B per create/evict record, while CAS snapshots of identical state
+deduplicate to ~16 B total. Wake-all at
+100k: p50 18 µs current-thread / 29 µs multi-thread (p99 47/86 µs); the
+cross-vat ceiling is the global event-log writer at ~70–83k records/s
+(writer-thread batching + fire-and-forget appends in tree).
 Per-object costs scale with each cell's own state size; the floor above is
 the governed-environment overhead itself.
 
@@ -221,7 +221,7 @@ What that buys, structurally:
 Known costs, honestly: process-isolated (jail) cells pay real fork+exec +
 seccomp + Landlock + handshake (~1.5 ms here — isolation is paid for where
 it is used, and the in-process path remains microseconds); CAS hashing on
-CPUs without SHA-NI uses the AVX2 path; sleeping stubs retain hash-map capacity and heap-allocated snapshot keys (single-map redesign estimated ~230–280 B/cell); completed calls currently retain ~253 B of promise-slot state (leak under fix); the event log is disk-dominant (234 B/record) and its per-turn append + global mutex serializes multi-vat wake/turn paths. Benchmark methodology and further numbers:
+CPUs without SHA-NI uses the AVX2 path; sleeping stubs cost ≈352 B/cell asleep after the single-map refactor (≈ awake at 341 B/cell; was 766 B/cell with dual maps); completed calls retain only a bounded 4,096-entry settled-promise tombstone cache (the earlier unbounded promise-slot leak is fixed); the event log is disk-dominant (234 B/record) and its append path is the cross-vat ceiling at ~70–83k records/s (writer-thread batching + fire-and-forget appends in tree). Benchmark methodology and further numbers:
 [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Workspace

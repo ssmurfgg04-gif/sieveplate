@@ -302,7 +302,7 @@ impl WasmCellManager {
         let errored = messages.iter().any(|m| matches!(m, GuestMessage::Error(_)));
         if !errored {
             if let Ok(state) = std::fs::read(cell.state_file()) {
-                if let Ok(h) = cell.store.put(&state) {
+                if let Ok(h) = cell.store.put_deferred(&state) {
                     *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
                 }
             }
@@ -325,8 +325,11 @@ impl WasmCellManager {
             .state_hash
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        hash.ok_or_else(|| CellError::Store("wasm cell has no persisted state yet".into()))
+            .clone()
+            .ok_or_else(|| CellError::Store("wasm cell has no persisted state yet".into()))?;
+        // Turn commits use put_deferred: flush so the hash we return is durable.
+        cell.store.flush().map_err(CellError::from)?;
+        Ok(hash)
     }
 
     /// Scale to zero: wasm cells are structurally at zero between turns —

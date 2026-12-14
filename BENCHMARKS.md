@@ -201,3 +201,111 @@ above), i.e. marginal cost per turn ~0 until CPU saturation. DO and
 Lambda numbers buy managed replication/durability this single-node
 runtime does not provide; the comparison is unit economics and
 latency semantics, not managed-service equivalence.
+
+## Scale & durability proofs (2026-12-14)
+
+This section adds measured scale and durability numbers on top of the
+external comparisons above. It does not restate them: the Rivet Actors /
+Cloudflare Durable Objects published comparison is in
+[External comparisons & scale proofs](#external-comparisons--scale-proofs-2026-12-14)
+above and is cross-referenced, not duplicated, here. Honesty rule
+(applies to every row below): each number claims only what its row
+says it measures. In-process create/wake/schedule rows are not network
+or distributed rows; a single-node fsync-bound CAS put is not a quorum
+write; categories differ across those rows and they are not ranked
+against each other.
+
+### Million-cell scale (100k measured; 1M destructive cycle)
+
+Minimal counter cells on the local i5-8350U, release build. The 100k
+probe and the 1M cycle are different runs at different scales — they
+are listed separately and must not be averaged together.
+
+| measurement | scale / mode | result | what it measures |
+|---|---|---|---|
+| create, sequential probe | 100k, current-thread | 5.3 µs/cell | in-process cell creation on one vat, one thread |
+| create, bench row | bench suite | 16 µs p50 | the `cells: create` bench row (template instantiation + cap-table wiring) |
+| create, 1M cycle | 1M cells | 27.9 µs/cell | creating one million cells in the destructive cycle (includes 1M-scale overheads the 100k probe does not see) |
+| scale-to-zero | 1M cycle | 31.1 µs/cell | snapshot → CAS + evict, per cell, at 1M scale (in-process) |
+| cold restore | 1M, after SIGABRT of the cycle | 62.8 µs/cell (~63 s total), 0 mismatches | rebuilding all 1M cells from the on-disk manifest/snapshots after process death; sampled cells verified against expected state |
+| host start replay | 1M, on cold start | 4.2 s total | event-log/manifest replay cost at host start after the 1M cycle |
+| wake-all, sequential | 100k asleep cells, current-thread | p50 18 µs, p95 35 µs, p99 47 µs | waking every sleeping cell in-process on one thread |
+| wake-all, multi-thread | 100k asleep cells, multi-thread | p50 29 µs, p95 47 µs, p99 86 µs | same wake-all workload, multi-threaded executor |
+| wake, 8-vat concurrent | 8 vats | 69k ops/s, p50 109 µs | concurrent wakes across 8 vats in one process |
+| schedule woken turns, 1-vat | 100k woken turns, current-thread | 85k ops/s, p50 11 µs, p99 26 µs | delivering turns to already-woken cells (scheduling, not waking) |
+| schedule woken turns, 8-vat | 100k woken turns, 8 vats concurrent | 83k ops/s, p50 90 µs | same scheduled-turn workload spread over 8 vats |
+
+Memory and disk footprints at the same 100k scale (measured, not
+extrapolated): awake RSS 341 B/cell exactly (340–342 B/cell over three
+runs; within-capacity marginal cost ≈96 B/cell, the rest is hash-table
+capacity). Asleep RSS after the single-map refactor is 352 B/cell —
+asleep now costs about the same as awake (was 766 B/cell with the old
+dual maps). Disk at 100k is 468 B/cell, which is the event-log lines
+(~234 B per create/evict record); CAS snapshots of identical state
+deduplicate, so they contribute almost nothing at this scale.
+
+Bottleneck, stated plainly: the single global `EventLog` writer caps
+cross-vat throughput at ~70–83k records/s, which is why the 8-vat rows
+above barely beat the 1-vat rows despite 8× the vats. A dedicated
+multi-vat re-measure on the writer-thread tree (100k cells,
+multi-thread runtime, performance governor; 1-vat sequential vs 8-vat
+concurrent wake/turns) showed the ceiling moved rather than lifted:
+8-vat wake 62k ops/s at p50 248µs, concurrent turns 60–62k ops/s at
+p50 ~120µs, sequential create 34.5k ops/s and scale-to-zero 21k ops/s.
+Fire-and-forget appends (no per-append reply rendezvous; bounded queue
+with flush backpressure; real seq/hash visible after a barrier) land
+in the same change as this note and remove that rendezvous; the
+numbers above predate them, so no post-change multi-vat claim is made
+here yet. Multi-vat parallelism beyond the writer ceiling should not
+be claimed from the rows above.
+
+### Durable writes: put vs deferred + group flush
+
+Unique-data CAS puts (each put writes distinct content, so the
+exists/dedup fast path cannot hide the write). `btrfs` is the local
+disk filesystem; `tmpfs` is RAM-backed and is shown only to separate
+CPU/serialization cost from fsync cost — it is not a durability claim.
+
+| path | filesystem | 1 thread | 4 threads | 8 threads | what it measures |
+|---|---|---|---|---|---|
+| unique CAS put, single-thread latency (immediate, fsync per put) | btrfs | p50 ~10 ms | — | — | temp-file → fsync → atomic rename per put, fsync-bound |
+| unique CAS puts, concurrent series (immediate) | btrfs | 258 ops/s | 582 ops/s | 1162 ops/s | sustained put throughput at 1/4/8 threads |
+| deferred put + group flush (1 flush / 100 puts) | btrfs | 481 ops/s | 1124 ops/s | 1584 ops/s | puts deferred and fsynced in batches of 100; flush p50 170–303 ms per batch of 100 |
+| unique CAS puts, concurrent series (immediate) | tmpfs | ~29k ops/s | ~140k ops/s | ~149k ops/s | same put path with fsync cost removed (tmpfs); an upper bound on throughput, not a durability result |
+
+The single-thread p50 latency row and the concurrent-throughput rows
+are different measurements of the fsync-bound path (latency of one put
+vs sustained ops; the concurrent series is reported as measured, at
+1/4/8 threads). Neither is a quorum/network write. For the published
+Rivet/DO durable-write comparison, see the cross-reference at the top
+of this section — single-node fsync granularity, not network round
+trips, dominates the btrfs rows here.
+
+`fdatasync` was measured against `sync_all` on this path and showed
+≈no difference (no win), so no `fdatasync` fast path is claimed.
+
+### Distributed and security status (what exists, what does not)
+
+Distributed behaviour is routing and invocation only: the mesh plus
+the three-host demo (green in CI) prove that a call can be routed
+across hosts to the cell's home host and answered. There is **no
+state replication, no consensus, and no live migration** — cells are
+single-homed, so if a cell's home host dies that cell is simply
+unreachable until the host (or a restore from CAS snapshot) returns.
+The available portability primitive is CAS snapshot transfer by hash:
+copy the hash-addressed snapshot blobs to another host and
+`restore_cell(hash)` there. That is a manual snapshot/restore, not
+replication, and it should not be described as either.
+
+Security mechanisms that are real and tested (see
+[SECURITY.md](SECURITY.md) for scope): seccomp default-deny (44
+syscalls denied with `EPERM`, not a kill), Landlock best-effort on
+kernels ≥5.13, `NO_NEW_PRIVS`, environment wipe, CAS verify-on-read,
+and the hash-chained event log as tamper evidence. Known gaps, stated
+honestly: no external audit and no formal verification of this code;
+Landlock is fail-open where unsupported (documented in SECURITY.md);
+the event log is plaintext — tamper-evident, with no confidentiality;
+the sandbox report is now surfaced to the parent (`Ready{report}` →
+`JailProc.sandbox_report`); a single-open `flock` guard makes a second
+`EventLog::open()` on the same path fail with `AlreadyOpen`. None of
+the above is presented as an external audit result.

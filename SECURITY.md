@@ -91,3 +91,48 @@ See CONTRIBUTING.md for the disclosure process. Security-relevant files:
 `fabric/src/secure.rs` (protocol), `fabric/src/identity.rs` (trust),
 `jail/src/sandbox.rs` (seccomp/Landlock), `jail/src/worker.rs` (mediated
 worker), `engine/src/proc_cell.rs` (parent-side mediation).
+
+## 8. Audit status (2026-12-14)
+
+**No external or third-party security audit has been performed on this
+project.** Do not present sieveplate as audited, certified, or
+formally verified. What exists today is internal testing, detailed
+below and scoped exactly as §6 states.
+
+Internal evidence as of 2026-12-14:
+
+- The adversarial, jail, and sandbox CI jobs are green. These exercise
+  the §2 mechanisms with real workers: seccomp default-deny returns
+  `EPERM` for denied syscalls (44 syscalls checked, denied rather than
+  killing the worker), Landlock is attempted best-effort on kernels
+  ≥5.13, `NO_NEW_PRIVS` and the empty environment are applied before
+  cell code runs, CAS reads verify by re-hashing (§4), and opening the
+  event log verifies its hash chain.
+- A capability-bypass found by the adversarial suite was fixed. It is
+  recorded here as exactly that — a bypass found internally and fixed,
+  covered by the suite that caught it — not as an audit finding.
+
+Remaining gaps (still open, not closed by the above):
+
+- **No external audit, no formal verification** of this repository's
+  code (see §6; seL4's proofs do not extend to this integration).
+- **Landlock is fail-open where unsupported:** below kernel 5.13 (or
+  where Landlock is unavailable) a process cell runs without the
+  Landlock filesystem restriction. This is documented behaviour, not a
+  silent assumption, but it is a weaker sandbox on such kernels.
+- **The event log is plaintext.** The hash chain gives tamper
+  evidence only; it provides no confidentiality for logged records.
+- **Sandbox report surfacing is landing:** reporting the applied
+  sandbox back to the parent (`Ready{report}`) is part of a concurrent
+  change, not yet the shipped behaviour described in §2.
+- **Single-open store guard is landing:** a flock-based guard so a
+  store is opened by one process at a time is likewise in a concurrent
+  change, not yet shipped.
+- Side channels and denial of service between hosts remain out of
+  scope (§6).
+
+Distributed scope, for the avoidance of doubt: the mesh and three-host
+demo prove routing and invocation across hosts. There is no state
+replication, consensus, or live migration — cells are single-homed
+and an unreachable home host makes the cell unreachable. CAS snapshot
+transfer by hash is the available portability primitive.

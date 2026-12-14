@@ -105,3 +105,87 @@ jobs:
             solar-recover.log
             solar-resume.log
             solar-jail.log
+
+  # Dedicated attempt jobs below are dispatch-only probes against
+  # external benchmark suites. They are not gates: no step sets any
+  # error-swallowing option, so a failed dispatch run honestly reports
+  # a failed attempt (the always() Summary step only records outcomes;
+  # it does not mask them).
+
+  savina-attempt:
+    name: savina attempt (compile only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Savina/pom.xml (inspected 2026-12-14 in a local clone of
+      # shamsimam/savina @ master, pom at repo root) still declares
+      # http://scala-tools.org/repo-releases and the Rice habanero
+      # repo, Scala 2.11.0, maven-scala-plugin 2.15.2. Dead-repo
+      # dependency resolution failure is the expected outcome; this
+      # job records the attempt.
+      - uses: actions/checkout@v4
+        with:
+          repository: shamsimam/savina
+          path: Savina
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+      - name: Compile Savina (mvn compile, tests skipped)
+        id: savina-compile
+        timeout-minutes: 20
+        run: mvn -q -DskipTests compile -f Savina/pom.xml
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## savina attempt'
+            echo "compile outcome: ${{ steps.savina-compile.outcome }}"
+            echo 'Expected failure mode: dead scala-tools.org / Rice habanero repositories in Savina/pom.xml (Scala 2.11 era).'
+            ls Savina/pom.xml 2>/dev/null || echo 'Savina/pom.xml not present (checkout failed?)'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deathstar-attempt:
+    name: deathstarbench hotelReservation attempt
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      # Paths verified 2026-12-14 against delimitrou/DeathStarBench
+      # @ master: hotelReservation/docker-compose.yml defines the
+      # frontend service with ports "5000:5000";
+      # hotelReservation/services/frontend/server.go registers
+      # mux.Handle("/hotels", searchHandler); the bundled static
+      # index.html queries
+      # /hotels?inDate=2015-04-09&outDate=2015-04-10&lat=37.7749&lon=-122.4194
+      - uses: actions/checkout@v4
+        with:
+          repository: delimitrou/DeathStarBench
+          path: DeathStarBench
+      - name: Validate hotelReservation compose config
+        id: deathstar-config
+        working-directory: DeathStarBench
+        run: docker compose -f hotelReservation/docker-compose.yml config -q
+      - name: Bring up hotelReservation (docker compose up -d)
+        id: deathstar-up
+        working-directory: DeathStarBench
+        run: timeout 900 docker compose -f hotelReservation/docker-compose.yml up -d
+      - name: Wait for services
+        run: sleep 30
+      - name: Probe frontend hotels search endpoint
+        id: deathstar-frontend
+        run: |
+          curl -fsS --max-time 60 "http://127.0.0.1:5000/hotels?inDate=2015-04-09&outDate=2015-04-10&lat=37.7749&lon=-122.4194" | tee deathstar-hotels.json
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## deathstarbench hotelReservation attempt'
+            echo "compose config outcome: ${{ steps.deathstar-config.outcome }}"
+            echo "compose up outcome: ${{ steps.deathstar-up.outcome }}"
+            echo "frontend /hotels probe outcome: ${{ steps.deathstar-frontend.outcome }}"
+            echo '```'
+            docker compose -f DeathStarBench/hotelReservation/docker-compose.yml ps 2>&1 || true
+            head -c 2000 deathstar-hotels.json 2>/dev/null || true
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

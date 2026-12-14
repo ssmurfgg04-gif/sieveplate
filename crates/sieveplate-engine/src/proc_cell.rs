@@ -15,14 +15,18 @@
 //! the fabric. State persists in the CAS: every committed turn ships a
 //! fresh snapshot (`Persist`), so eviction loses nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sieveplate_core::{Cap, CapTable, CellError, Envelope, Port, Rights, Route};
 use sieveplate_jail::proto::ParentToWorker;
-use sieveplate_jail::{parent::spawn_worker, proto::WorkerToParent, JailProc, SandboxPolicy};
+use sieveplate_jail::{
+    parent::{init_worker, spawn_process_only, spawn_worker},
+    proto::WorkerToParent,
+    JailProc, SandboxPolicy,
+};
 use sieveplate_store::{ContentStore, Hash};
 use tokio::sync::{mpsc, oneshot};
 
@@ -113,6 +117,12 @@ pub struct ProcCellManager {
     pub store: Arc<ContentStore>,
     pub exe: PathBuf,
     cells: Mutex<HashMap<String, Arc<ProcCell>>>,
+    /// Warm workers that have exec'd + sandboxed but not yet received
+    /// Init, keyed by serialized SandboxPolicy. Checkout skips the
+    /// exec+sandbox segment of spawn latency; the worker is still
+    /// single-use (discarded after its cell dies, never reused).
+    pool: Mutex<HashMap<String, VecDeque<(JailProc, mpsc::Receiver<WorkerToParent>)>>>,
+    refilling: AtomicBool,
 }
 
 impl ProcCellManager {
@@ -121,6 +131,8 @@ impl ProcCellManager {
             store,
             exe,
             cells: Mutex::new(HashMap::new()),
+            pool: Mutex::new(HashMap::new()),
+            refilling: AtomicBool::new(false),
         }
     }
 
@@ -144,6 +156,75 @@ impl ProcCellManager {
             .values()
             .map(|c| (c.vat.clone(), c.name.clone(), c.is_running()))
             .collect()
+    }
+
+    /// Warm-pool target per sandbox policy.
+    const POOL_TARGET: usize = 4;
+
+    fn pool_key(policy: &SandboxPolicy) -> String {
+        serde_json::to_string(policy).unwrap_or_default()
+    }
+
+    /// Spawn (or check out a warm worker and Init it) for one cell.
+    /// Pooled workers have already exec'd and applied the sandbox;
+    /// checkout only waits for the Init/Ready handshake. A pooled
+    /// worker that fails Init falls back to a fresh spawn.
+    async fn spawn_for_cell(
+        self: &Arc<Self>,
+        template: &str,
+        restore_state: Option<Vec<u8>>,
+        caps: Vec<Cap>,
+        policy: &SandboxPolicy,
+    ) -> Result<(JailProc, mpsc::Receiver<WorkerToParent>), CellError> {
+        let key = Self::pool_key(policy);
+        let pooled = {
+            let mut g = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+            g.get_mut(&key).and_then(|q| q.pop_front())
+        };
+        if let Some((jp, rx)) = pooled {
+            match init_worker(jp, rx, template, restore_state.clone(), caps.clone()).await {
+                Ok(pair) => {
+                    self.kick_refill(key, policy.clone());
+                    return Ok(pair);
+                }
+                Err(_) => {} // dead pooled worker: fall through to fresh spawn
+            }
+        }
+        let pair = spawn_worker(&self.exe, template, restore_state, caps, policy).await;
+        if pair.is_ok() {
+            self.kick_refill(key, policy.clone());
+        }
+        pair
+    }
+
+    fn kick_refill(self: &Arc<Self>, key: String, policy: SandboxPolicy) {
+        if self.refilling.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let need = {
+                    let g = mgr.pool.lock().unwrap_or_else(|p| p.into_inner());
+                    Self::POOL_TARGET.saturating_sub(g.get(&key).map(|q| q.len()).unwrap_or(0))
+                };
+                if need == 0 {
+                    break;
+                }
+                match spawn_process_only(&mgr.exe, &policy).await {
+                    Ok(pair) => {
+                        mgr.pool
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .entry(key.clone())
+                            .or_default()
+                            .push_back(pair);
+                    }
+                    Err(_) => break,
+                }
+            }
+            mgr.refilling.store(false, Ordering::SeqCst);
+        });
     }
 
     /// Instantiate a process cell: spawn the worker, wire the fabric proxy,
@@ -173,15 +254,15 @@ impl ProcCellManager {
             req_counter: AtomicU64::new(1),
         });
 
-        // Spawn the jailed worker (Init handshake happens inside).
-        let (jproc, out_rx) = spawn_worker(
-            &self.exe,
-            &template,
-            restore_state.map(|(s, _)| s),
-            caps,
-            &cell.sandbox,
-        )
-        .await?;
+        // Spawn the jailed worker (pooled when warm; Init handshake inside).
+        let (jproc, out_rx) = self
+            .spawn_for_cell(
+                &template,
+                restore_state.map(|(s, _)| s),
+                caps,
+                &cell.sandbox,
+            )
+            .await?;
         *cell.proc.lock().unwrap_or_else(|p| p.into_inner()) = Some(jproc);
 
         // Inbound pump: fabric proxy mailbox → worker stdin (with respawn).
@@ -197,14 +278,14 @@ impl ProcCellManager {
                 let needs_spawn = !cell2.is_running();
                 if needs_spawn {
                     let restore = cell2.current_state();
-                    match spawn_worker(
-                        &manager.exe,
-                        &cell2.template,
-                        restore,
-                        cell2.caps.list().into_iter().map(|(_, c)| c).collect(),
-                        &cell2.sandbox,
-                    )
-                    .await
+                    match manager
+                        .spawn_for_cell(
+                            &cell2.template,
+                            restore,
+                            cell2.caps.list().into_iter().map(|(_, c)| c).collect(),
+                            &cell2.sandbox,
+                        )
+                        .await
                     {
                         Ok((jp, out_rx2)) => {
                             *cell2.proc.lock().unwrap_or_else(|p| p.into_inner()) = Some(jp);
@@ -341,7 +422,7 @@ impl ProcCellManager {
                     WorkerToParent::Fault { reason } => {
                         tracing::warn!(cell = %cell.full_name(), %reason, "worker fault");
                     }
-                    WorkerToParent::Ready => {}
+                    WorkerToParent::Ready { .. } => {}
                     WorkerToParent::Pong { pid } => {
                         if pid != 0 {
                             fabric.promises().resolve_notify(pid, b"pong".to_vec());
