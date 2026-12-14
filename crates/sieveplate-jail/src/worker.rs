@@ -89,7 +89,7 @@ pub fn run_worker(
         let msg: ParentToWorker = msg;
         match msg {
             ParentToWorker::Shutdown => break,
-            ParentToWorker::Ping => send_out(&WorkerToParent::Pong)?,
+            ParentToWorker::Ping { pid } => send_out(&WorkerToParent::Pong { pid })?,
             ParentToWorker::Init {
                 template,
                 restore_state,
@@ -196,6 +196,13 @@ fn run_turn(
             }
             if let Some(reply) = runner.take_reply() {
                 let mut rep = Envelope::new(reply_target(&env), Envelope::KIND_REPLY, reply);
+                rep.id = env.reply_to.unwrap_or(rep.id);
+                send_out(&WorkerToParent::Envelope(rep))?;
+            } else if env.reply_to.is_some() {
+                // Auto-reply (mirrors the vat turn path): reply-less verbs
+                // (e.g. kv `put`) must still resolve the caller's promise,
+                // or Fabric::call on a jailed cell hangs until timeout.
+                let mut rep = Envelope::new(reply_target(&env), Envelope::KIND_REPLY, Vec::new());
                 rep.id = env.reply_to.unwrap_or(rep.id);
                 send_out(&WorkerToParent::Envelope(rep))?;
             }

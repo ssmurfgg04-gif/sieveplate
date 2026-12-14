@@ -28,7 +28,7 @@ pub enum ParentToWorker {
     /// Ask the worker to serialize its state.
     SnapshotReq { req_id: u64 },
     /// Kernel-level wake probe (no handler invocation).
-    Ping,
+    Ping { pid: u64 },
     /// Flush and exit cleanly.
     Shutdown,
 }
@@ -49,7 +49,7 @@ pub enum WorkerToParent {
     /// The turn failed (error or panic); state was rolled back.
     Fault { reason: String },
     /// Response to Ping.
-    Pong,
+    Pong { pid: u64 },
 }
 
 /// Serialize + frame a message.

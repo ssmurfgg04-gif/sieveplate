@@ -110,7 +110,7 @@ async fn phase1_vertical_slice_success_criteria() {
     // 5. Destruction: destroy → restore from content hash.
     let hash = host.snapshot_cell("core", "counter").await.unwrap();
     host.destroy_cell("core", "counter").await.unwrap();
-    host.restore_cell("core", "counter", "builtin:counter", &hash)
+    host.restore_cell("core", "counter", "builtin:counter", &hash, true)
         .await
         .unwrap();
     let c = host

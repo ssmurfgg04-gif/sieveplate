@@ -610,7 +610,7 @@ async fn cas_boot(root: &Path, persistent: bool, demo: bool) -> Option<sieveplat
         let mut restored_any = false;
         for e in &entries {
             match host
-                .restore_cell("core", &e.name, &e.template, &e.hash)
+                .restore_cell("core", &e.name, &e.template, &e.hash, true)
                 .await
             {
                 Ok(()) => {

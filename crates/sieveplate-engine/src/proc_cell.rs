@@ -29,6 +29,37 @@ use tokio::sync::{mpsc, oneshot};
 /// Waiters for outstanding SnapshotReq calls.
 type SnapshotWaiters = HashMap<u64, oneshot::Sender<Result<Vec<u8>, String>>>;
 
+/// Parent-side authorization for envelopes emitted by a jailed worker.
+/// The worker is the untrusted side: its self-port stamp is verified AND
+/// the parent CapTable is consulted on every non-reply envelope — a
+/// correctly-stamped but unauthorized send is denied, as is any
+/// forged/missing stamp on any envelope (replies included).
+fn envelope_authorized(caps: &CapTable, self_port: &Port, env: &Envelope) -> bool {
+    if env.kind == Envelope::KIND_REPLY {
+        // Worker-runtime replies (explicit or auto) carry from=None by
+        // construction and route by promise id; a foreign stamp is forged.
+        return env.from.is_none() || env.from.as_ref() == Some(self_port);
+    }
+    if env.from.as_ref() != Some(self_port) {
+        return false;
+    }
+    let bit = if env.reply_to.is_some() {
+        Rights::CALL
+    } else {
+        Rights::SEND
+    };
+    caps.grants(&env.to, bit)
+}
+
+fn continuation_authorized(caps: &CapTable, cont: &sieveplate_core::Continuation) -> bool {
+    let bit = if cont.next.is_some() {
+        Rights::CALL
+    } else {
+        Rights::SEND
+    };
+    caps.grants(&cont.to, bit)
+}
+
 /// Everything known about one process-backed cell.
 pub struct ProcCell {
     pub name: String,
@@ -195,7 +226,9 @@ impl ProcCellManager {
                 }
                 let is_ping = env.kind == Envelope::KIND_PING;
                 let fwd = if is_ping {
-                    ParentToWorker::Ping
+                    ParentToWorker::Ping {
+                        pid: env.reply_to.unwrap_or(0),
+                    }
                 } else {
                     ParentToWorker::Envelope(env)
                 };
@@ -243,46 +276,58 @@ impl ProcCellManager {
             while let Some(msg) = out_rx.recv().await {
                 match msg {
                     WorkerToParent::Envelope(env) => {
-                        // Re-check the parent-side capability table: the
-                        // worker's own check is advisory; this is the real
-                        // authority boundary. Replies always flow back.
-                        if let Some(from) = &env.from {
-                            if from != &self_port && env.kind != Envelope::KIND_REPLY {
-                                let bit = if env.reply_to.is_some() {
-                                    Rights::CALL
-                                } else {
-                                    Rights::SEND
-                                };
-                                if !cell.caps.grants(&env.to, bit) {
-                                    tracing::warn!(
-                                        cell = %cell.full_name(),
-                                        to = %env.to.to_path(),
-                                        "worker envelope denied by capability table"
+                        // Parent-side authority boundary: validate the
+                        // worker's self-port stamp AND re-check the parent
+                        // CapTable on every non-reply envelope. The worker's
+                        // own copy of both is advisory only — a jailed cell
+                        // that forges frames on its stdout pipe gets neither
+                        // a free pass for a wrong/missing stamp nor for an
+                        // unauthorized target.
+                        if !envelope_authorized(&cell.caps, &self_port, &env) {
+                            tracing::warn!(
+                                cell = %cell.full_name(),
+                                to = %env.to.to_path(),
+                                from = ?env.from,
+                                "worker envelope denied by parent authorization"
+                            );
+                            if env.kind != Envelope::KIND_REPLY {
+                                if let Some(pid) = env.reply_to {
+                                    let rep = fault_reply(
+                                        &env,
+                                        pid,
+                                        "denied by capability table (parent check)",
                                     );
-                                    if let Some(pid) = env.reply_to {
-                                        let rep = fault_reply(
-                                            &env,
-                                            pid,
-                                            "denied by capability table (parent check)",
-                                        );
-                                        let _ = fabric.deliver(rep).await;
-                                    }
-                                    continue;
+                                    let _ = fabric.deliver(rep).await;
                                 }
                             }
+                            continue;
                         }
                         let _ = fabric.deliver(env).await;
                     }
                     WorkerToParent::Pipe { pid, cont } => {
-                        let _ = fabric.pipe_continuation(pid, cont);
+                        if continuation_authorized(&cell.caps, &cont) {
+                            let _ = fabric.pipe_continuation(pid, cont);
+                        } else {
+                            tracing::warn!(
+                                cell = %cell.full_name(),
+                                to = %cont.to.to_path(),
+                                "worker continuation denied by capability table"
+                            );
+                            if let Some(next) = cont.next {
+                                fabric.promises().resolve_fail(
+                                    next,
+                                    "denied by capability table (parent check)".into(),
+                                );
+                            }
+                        }
                     }
                     WorkerToParent::Persist { state } => {
-                        if let Ok(h) = store.put(&state) {
+                        if let Ok(h) = store.put_deferred(&state) {
                             *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
                         }
                     }
                     WorkerToParent::Snapshot { req_id, state } => {
-                        let h = store.put(&state).ok();
+                        let h = store.put_deferred(&state).ok();
                         *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = h;
                         if let Some(tx) = cell
                             .snapshot_waiters
@@ -296,7 +341,12 @@ impl ProcCellManager {
                     WorkerToParent::Fault { reason } => {
                         tracing::warn!(cell = %cell.full_name(), %reason, "worker fault");
                     }
-                    WorkerToParent::Pong | WorkerToParent::Ready => {}
+                    WorkerToParent::Ready => {}
+                    WorkerToParent::Pong { pid } => {
+                        if pid != 0 {
+                            fabric.promises().resolve_notify(pid, b"pong".to_vec());
+                        }
+                    }
                 }
             }
         });
@@ -328,6 +378,7 @@ impl ProcCellManager {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or_else(|| CellError::Store("snapshot hash missing".into()))?;
+        self.store.flush().map_err(CellError::from)?;
         Ok(h)
     }
 
@@ -413,4 +464,94 @@ fn failure_reply(pid: u64, reason: &str) -> Envelope {
     );
     rep.id = pid;
     rep
+}
+
+#[cfg(test)]
+mod cap_gate_tests {
+    use super::*;
+
+    fn caps() -> CapTable {
+        let mut t = CapTable::default();
+        t.insert(Cap {
+            target: Port::new("h", "core", "allowed"),
+            rights: Rights(Rights::SEND | Rights::CALL),
+        });
+        t
+    }
+
+    fn env(from: Option<Port>, to: &str, kind: &str, reply_to: bool) -> Envelope {
+        let mut e = Envelope::new(Port::new("h", "core", to), kind, vec![]);
+        e.from = from;
+        if reply_to {
+            e.reply_to = Some(sieveplate_core::Promises::new().mint());
+        }
+        e
+    }
+
+    #[test]
+    fn legit_send_and_call_authorized() {
+        let caps = caps();
+        let self_port = Port::new("h", "core", "worker");
+        let send = env(Some(self_port.clone()), "allowed", "put", false);
+        assert!(envelope_authorized(&caps, &self_port, &send));
+        let call = env(Some(self_port.clone()), "allowed", "get", true);
+        assert!(envelope_authorized(&caps, &self_port, &call));
+    }
+
+    #[test]
+    fn forged_or_missing_stamp_denied() {
+        let caps = caps();
+        let self_port = Port::new("h", "core", "worker");
+        let forged = env(
+            Some(Port::new("h", "core", "someone-else")),
+            "allowed",
+            "put",
+            false,
+        );
+        assert!(!envelope_authorized(&caps, &self_port, &forged));
+        let unstamped = env(None, "allowed", "put", false);
+        assert!(!envelope_authorized(&caps, &self_port, &unstamped));
+        // Worker-runtime replies legitimately carry from=None.
+        let unstamped_reply = env(None, "allowed", Envelope::KIND_REPLY, false);
+        assert!(envelope_authorized(&caps, &self_port, &unstamped_reply));
+        let forged_reply = env(
+            Some(Port::new("h", "core", "someone-else")),
+            "allowed",
+            Envelope::KIND_REPLY,
+            false,
+        );
+        assert!(!envelope_authorized(&caps, &self_port, &forged_reply));
+    }
+
+    #[test]
+    fn unauthorized_target_denied_but_reply_exempt() {
+        let caps = caps();
+        let self_port = Port::new("h", "core", "worker");
+        let bad = env(Some(self_port.clone()), "secret", "put", false);
+        assert!(!envelope_authorized(&caps, &self_port, &bad));
+        let reply = env(
+            Some(self_port.clone()),
+            "secret",
+            Envelope::KIND_REPLY,
+            false,
+        );
+        assert!(envelope_authorized(&caps, &self_port, &reply));
+    }
+
+    #[test]
+    fn continuation_checked_against_caps() {
+        let caps = caps();
+        let ok = sieveplate_core::Continuation {
+            to: Port::new("h", "core", "allowed"),
+            kind: "next".into(),
+            next: Some(sieveplate_core::Promises::new().mint()),
+        };
+        assert!(continuation_authorized(&caps, &ok));
+        let denied = sieveplate_core::Continuation {
+            to: Port::new("h", "core", "secret"),
+            kind: "next".into(),
+            next: None,
+        };
+        assert!(!continuation_authorized(&caps, &denied));
+    }
 }

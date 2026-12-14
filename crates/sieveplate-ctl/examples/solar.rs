@@ -129,29 +129,78 @@ fn kv_spec(name: &str, persist_on_turn: bool, isolation: Isolation) -> CellSpec 
 
 /// Atomic manifest: temp file -> fsync -> rename -> dir fsync. Written
 /// LAST at each checkpoint, after every snapshot it references is durable.
-fn write_manifest(
+fn write_checkpoint(
     root: &std::path::Path,
+    day: u32,
     entries: &[(String, String, String)],
+    totals: &[f64],
 ) -> std::io::Result<()> {
     use std::io::Write as _;
-    let tmp = root.join("root.manifest.tmp");
-    let mut content = String::new();
-    for (n, t, h) in entries {
-        content.push_str(&format!("{n} {t} {h}\n"));
-    }
+    // Single atomic unit: manifest entries + reference totals + day in ONE
+    // file (temp + fsync + rename + dir fsync), written LAST after every
+    // snapshot it references is durable. A kill anywhere in checkpointing
+    // leaves either the whole previous checkpoint or the whole new one —
+    // never manifest/reference skew.
+    let body = serde_json::json!({
+        "day": day,
+        "entries": entries,
+        "totals_kwh": totals,
+    })
+    .to_string();
+    let tmp = root.join("checkpoint.json.tmp");
     {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
+        f.write_all(body.as_bytes())?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, root.join("root.manifest"))?;
+    std::fs::rename(&tmp, root.join("checkpoint.json"))?;
     if let Ok(d) = std::fs::File::open(root) {
         let _ = d.sync_all();
     }
     Ok(())
 }
 
+struct Checkpoint {
+    day: u32,
+    entries: Vec<(String, String, String)>,
+    totals: Vec<f64>,
+}
+
+fn read_checkpoint(root: &std::path::Path) -> Option<Checkpoint> {
+    let text = std::fs::read_to_string(root.join("checkpoint.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let day = v.get("day")?.as_u64()? as u32;
+    let entries = v
+        .get("entries")?
+        .as_array()?
+        .iter()
+        .filter_map(|e| {
+            let a = e.as_array()?;
+            Some((
+                a.first()?.as_str()?.to_string(),
+                a.get(1)?.as_str()?.to_string(),
+                a.get(2)?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let totals = v
+        .get("totals_kwh")?
+        .as_array()?
+        .iter()
+        .map(|x| x.as_f64().unwrap_or(0.0))
+        .collect();
+    Some(Checkpoint {
+        day,
+        entries,
+        totals,
+    })
+}
+
 fn read_manifest(root: &std::path::Path) -> Vec<(String, String, String)> {
+    if let Some(cp) = read_checkpoint(root) {
+        return cp.entries;
+    }
+    // Legacy fallback: pre-unification roots (root.manifest + reference.json).
     let Ok(text) = std::fs::read_to_string(root.join("root.manifest")) else {
         return Vec::new();
     };
@@ -167,18 +216,10 @@ fn read_manifest(root: &std::path::Path) -> Vec<(String, String, String)> {
         .collect()
 }
 
-fn write_reference(root: &std::path::Path, day: u32, totals: &[f64]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let body = serde_json::json!({"checkpoint_day": day, "totals_kwh": totals}).to_string();
-    let tmp = root.join("reference.json.tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(body.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, root.join("reference.json"))
-}
-
 fn read_reference(root: &std::path::Path) -> Option<(u32, Vec<f64>)> {
+    if let Some(cp) = read_checkpoint(root) {
+        return Some((cp.day, cp.totals));
+    }
     let text = std::fs::read_to_string(root.join("reference.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let day = v.get("checkpoint_day")?.as_u64()? as u32;
@@ -204,8 +245,8 @@ async fn checkpoint(
         let hash = host.snapshot_cell(VAT, &name).await?;
         entries.push((name, TEMPLATE.to_string(), hash));
     }
-    write_manifest(root, &entries)?;
-    write_reference(root, day_completed, totals)?;
+    write_checkpoint(root, day_completed, &entries, totals)?;
+    let _ = &entries; // entries+totals+day committed atomically above
     Ok(())
 }
 
@@ -216,7 +257,7 @@ async fn restore_all(
     let entries = read_manifest(root);
     let mut ok = 0usize;
     for (name, template, hash) in &entries {
-        host.restore_cell(VAT, name, template, hash).await?;
+        host.restore_cell(VAT, name, template, hash, false).await?;
         ok += 1;
     }
     Ok(ok)
@@ -391,7 +432,26 @@ async fn jail_mode() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("sieve-solar-jail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let exe = std::env::current_exe()?;
-    let host = Host::start(host_cfg(Some(exe)), &root)?;
+    // The jail worker protocol lives in the `sieve` binary (__worker
+    // dispatch), not in this example binary. Locate the sibling `sieve`
+    // (target/release/sieve when run from target/release/examples/),
+    // overridable via SIEVE_BIN.
+    let worker_exe = match std::env::var_os("SIEVE_BIN") {
+        Some(v) => std::path::PathBuf::from(v),
+        None => exe
+            .parent()
+            .and_then(|d| d.parent())
+            .map(|d| d.join("sieve"))
+            .unwrap_or_else(|| exe.clone()),
+    };
+    if !worker_exe.exists() {
+        return Err(format!(
+            "sieve binary not found at {} (set SIEVE_BIN)",
+            worker_exe.display()
+        )
+        .into());
+    }
+    let host = Host::start(host_cfg(Some(worker_exe)), &root)?;
     let mut spawns = Vec::new();
     for i in 0..5 {
         let name = format!("jail-{i}");
@@ -418,7 +478,7 @@ async fn jail_mode() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("run");

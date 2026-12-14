@@ -84,6 +84,25 @@ pub async fn spawn_worker(
         .take()
         .ok_or_else(|| CellError::Other("no worker stdout".into()))?;
 
+    // Drain worker stderr on a thread: the pipe is never read otherwise,
+    // so a chatty/faulting worker would block on a full 64KiB pipe buffer
+    // and hang its caller until timeout. Lines forward to tracing at WARN
+    // (stdout remains the protocol channel).
+    if let Some(mut stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let mut reader = BufReader::new(&mut stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => tracing::warn!(target: "worker_stderr", "{}", line.trim_end()),
+                }
+            }
+        });
+    }
+
     let dead = Arc::new(AtomicBool::new(false));
 
     // Writer thread: tokio channel → blocking pipe writes.

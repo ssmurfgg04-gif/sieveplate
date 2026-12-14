@@ -373,6 +373,7 @@ impl Host {
         name: &str,
         template: &str,
         hash: &Hash,
+        persist_on_turn: bool,
     ) -> Result<(), CellError> {
         let bytes = self
             .store
@@ -383,7 +384,7 @@ impl Host {
 
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: None,
-            persist_on_turn: true,
+            persist_on_turn,
         };
         let (tx, rx) = oneshot::channel();
         self.vat_handle(vat)?
@@ -497,6 +498,7 @@ impl Host {
     /// with `drain_on_shutdown = false` vats are aborted mid-turn — the
     /// crash semantics the adversarial tests rely on.
     pub async fn shutdown(&self) {
+        let _ = self.store.flush();
         for (_, h) in &self.vats {
             if !self.drain_on_shutdown {
                 h.abort();

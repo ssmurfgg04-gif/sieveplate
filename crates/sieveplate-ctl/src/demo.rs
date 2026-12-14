@@ -163,7 +163,7 @@ pub async fn run() -> Result<()> {
     host.destroy_cell("core", "counter").await?;
     kv("vat destroyed", "cell gone from memory");
     let t4 = Instant::now();
-    host.restore_cell("core", "counter", "builtin:counter", &snap2)
+    host.restore_cell("core", "counter", "builtin:counter", &snap2, true)
         .await?;
     kv(
         "rebuilt from content hash",
