@@ -322,7 +322,8 @@ fn worker_main(rest: &[std::ffi::OsString]) -> anyhow::Result<()> {
             sandbox_json = Some(v.to_owned());
         }
     }
-    let sandbox = sandbox_json.ok_or_else(|| anyhow::anyhow!("__worker requires --sandbox <json>"))?;
+    let sandbox =
+        sandbox_json.ok_or_else(|| anyhow::anyhow!("__worker requires --sandbox <json>"))?;
     init_logging(true);
     let policy: sieveplate_jail::SandboxPolicy =
         serde_json::from_str(&sandbox).map_err(|e| anyhow::anyhow!("bad sandbox policy: {e}"))?;
