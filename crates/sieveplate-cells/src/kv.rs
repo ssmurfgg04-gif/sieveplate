@@ -45,6 +45,33 @@ impl Cell for KvCell {
                 let k = String::from_utf8(env.payload.clone()).unwrap_or_default();
                 self.state.map.remove(&k);
             }
+            "scan" => {
+                // payload: json {"prefix": "...", "limit": N} — lexicographic
+                // range scan over keys with prefix (BTreeMap order), at most
+                // limit entries (default 1000, cap 10000). Reply: JSON
+                // [[key, value], ...] sorted by key.
+                let v: serde_json::Value = serde_json::from_slice(&env.payload)
+                    .map_err(|e| CellError::Other(format!("scan payload: {e}")))?;
+                let prefix = v.get("prefix").and_then(|x| x.as_str()).unwrap_or("");
+                let limit = v
+                    .get("limit")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(1000)
+                    .min(10000) as usize;
+                let mut out: Vec<(String, String)> = Vec::new();
+                for (k, val) in self.state.map.range(prefix.to_string()..) {
+                    if !k.starts_with(prefix) {
+                        break;
+                    }
+                    out.push((k.clone(), val.clone()));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+                ctx.set_reply(
+                    serde_json::to_vec(&out).map_err(|e| CellError::Other(e.to_string()))?,
+                );
+            }
             "len" => {
                 ctx.set_reply((self.state.map.len() as u64).to_le_bytes().to_vec());
             }
@@ -73,6 +100,6 @@ impl CellFactory for KvFactory {
     }
 
     fn descriptor(&self) -> String {
-        "kv/v1/{state:{map:{string:string}},verbs:[put,get,del,len]}".into()
+        "kv/v1/{state:{map:{string:string}},verbs:[put,get,del,len,scan]}".into()
     }
 }

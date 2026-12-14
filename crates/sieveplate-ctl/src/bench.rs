@@ -190,6 +190,53 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
             evict_samples,
             None,
         ));
+
+        // kv scan: prefix range scan over 1000 entries (in-process).
+        {
+            let spec = CellSpec {
+                name: "scanbench".into(),
+                vat: "core".into(),
+                template: "builtin:kv".into(),
+                caps: vec![],
+                sleep_after_ms: None,
+                persist_on_turn: false,
+                max_restarts: 0,
+                isolation: sieveplate_engine::Isolation::Thread,
+                sandbox: Default::default(),
+            };
+            host.create_cell(&spec).await?;
+            let scan_port = sieveplate_core::Port::new(&host.host, "core", "scanbench");
+            for i in 0..1000 {
+                let payload =
+                    serde_json::json!({"k": format!("scan:{i:04}"), "v": format!("value-{i}")})
+                        .to_string();
+                host.fabric
+                    .call(
+                        scan_port.clone(),
+                        "put",
+                        payload.into_bytes(),
+                        Duration::from_secs(10),
+                    )
+                    .await?;
+            }
+            let mut samples = Vec::new();
+            for _ in 0..20 {
+                let s = Instant::now();
+                let out = host
+                    .fabric
+                    .call(
+                        scan_port.clone(),
+                        "scan",
+                        br#"{"prefix":"scan:","limit":1000}"#.to_vec(),
+                        Duration::from_secs(10),
+                    )
+                    .await?;
+                assert!(String::from_utf8_lossy(&out).contains("scan:0999"));
+                samples.push(s.elapsed().as_micros() as u64);
+            }
+            rows.push(summarize("kv: scan 1000 entries (prefix)", samples, None));
+            let _ = host.destroy_cell("core", "scanbench").await;
+        }
     }
 
     // ---- honest isolation + security benchmarks (ADR-0004/0005) ----

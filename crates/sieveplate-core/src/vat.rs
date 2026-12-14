@@ -40,12 +40,44 @@ use crate::route::Route;
 /// Live references stay valid: a message to the stub wakes the cell.
 #[derive(Debug, Clone)]
 pub struct CellStub {
-    pub name: String,
     pub template: String,
     pub caps: CapTable,
     pub policy: SleepPolicy,
-    pub snapshot: Hash,
+    /// Snapshot digest bytes (CAS hash decoded from hex).
+    pub snapshot: [u8; 32],
     pub last_activity: Instant,
+}
+
+enum VatEntry {
+    Live(CellEntry),
+    Stub(CellStub),
+}
+
+enum WakeOutcome {
+    AlreadyLive,
+    Woke,
+    Unknown,
+}
+
+fn hex_to_bytes32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)? as u8;
+        let lo = (chunk[1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn bytes_to_hex(b: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for byte in b {
+        s.push_str(&format!("{byte:02x}"));
+    }
+    s
 }
 
 struct CellEntry {
@@ -54,7 +86,7 @@ struct CellEntry {
     policy: SleepPolicy,
     restart: RestartPolicy,
     template: String,
-    last_snapshot: Option<Hash>,
+    last_snapshot: Option<[u8; 32]>,
     last_activity: Instant,
     fail_count: u32,
 }
@@ -155,8 +187,7 @@ pub struct VatDeps {
 struct Vat {
     host: String,
     name: String,
-    cells: HashMap<String, CellEntry>,
-    sleeping: HashMap<String, CellStub>,
+    entries: HashMap<String, VatEntry>,
     store: Arc<ContentStore>,
     log: Arc<EventLog>,
     metrics: Arc<Metrics>,
@@ -171,8 +202,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
     let vat = Vat {
         host: deps.host,
         name: deps.name.clone(),
-        cells: HashMap::new(),
-        sleeping: HashMap::new(),
+        entries: HashMap::new(),
         store: deps.store,
         log: deps.log,
         metrics: deps.metrics,
@@ -189,6 +219,31 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
 }
 
 impl Vat {
+    fn live_entry(&self, name: &str) -> Option<&CellEntry> {
+        match self.entries.get(name) {
+            Some(VatEntry::Live(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Wake a sleeping cell (restore from CAS) if present. On rebuild
+    /// error the stub stays consumed (same as the previous inline paths):
+    /// the caller signals failure for this envelope.
+    fn wake_if_sleeping(&mut self, cname: &str) -> Result<WakeOutcome, CellError> {
+        match self.entries.get(cname) {
+            Some(VatEntry::Live(_)) => return Ok(WakeOutcome::AlreadyLive),
+            Some(VatEntry::Stub(_)) => {}
+            None => return Ok(WakeOutcome::Unknown),
+        }
+        let Some(VatEntry::Stub(stub)) = self.entries.remove(cname) else {
+            return Ok(WakeOutcome::Unknown);
+        };
+        let entry = self.rebuild_from_stub(&stub)?;
+        self.entries
+            .insert(cname.to_string(), VatEntry::Live(entry));
+        Ok(WakeOutcome::Woke)
+    }
+
     async fn run(mut self, mut rx: mpsc::Receiver<VatInput>) {
         loop {
             // Control-plane sweep for idle eviction. The message hot path
@@ -230,37 +285,33 @@ impl Vat {
         let cname = env.to.cell.clone();
 
         // Wake-from-store path (sleeping actor).
-        if !self.cells.contains_key(&cname) {
-            match self.sleeping.remove(&cname) {
-                Some(stub) => match self.rebuild_from_stub(&stub) {
-                    Ok(entry) => {
-                        self.metrics
-                            .record_us("wake_us", started.elapsed().as_micros() as u64);
-                        let _ = self.log.append(
-                            "cell.wake",
-                            vec![
-                                ("cell".into(), cname.clone()),
-                                ("us".into(), started.elapsed().as_micros().to_string()),
-                            ],
-                        );
-                        self.cells.insert(cname.clone(), entry);
-                    }
-                    Err(e) => {
-                        tracing::warn!(cell = %cname, error = %e, "wake failed");
-                        self.signal_failure(&env, format!("wake failed: {e}"));
-                        return;
-                    }
-                },
-                None => {
-                    self.signal_failure(&env, format!("unknown cell '{cname}'"));
-                    return;
-                }
+        match self.wake_if_sleeping(&cname) {
+            Ok(WakeOutcome::Woke) => {
+                self.metrics
+                    .record_us("wake_us", started.elapsed().as_micros() as u64);
+                let _ = self.log.append(
+                    "cell.wake",
+                    vec![
+                        ("cell".into(), cname.clone()),
+                        ("us".into(), started.elapsed().as_micros().to_string()),
+                    ],
+                );
+            }
+            Ok(WakeOutcome::AlreadyLive) => {}
+            Ok(WakeOutcome::Unknown) => {
+                self.signal_failure(&env, format!("unknown cell '{cname}'"));
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(cell = %cname, error = %e, "wake failed");
+                self.signal_failure(&env, format!("wake failed: {e}"));
+                return;
             }
         }
 
         // Snapshot = rollback point.
         let rollback_point = {
-            let entry = self.cells.get(&cname).unwrap();
+            let entry = self.live_entry(&cname).unwrap();
             entry.cell.snapshot()
         };
 
@@ -269,7 +320,10 @@ impl Vat {
 
         let self_port = Port::new(&self.host, &self.name, &cname);
         let outcome = {
-            let entry = self.cells.get_mut(&cname).unwrap();
+            let entry = match self.entries.get_mut(&cname) {
+                Some(VatEntry::Live(e)) => e,
+                _ => unreachable!("live entry invariant"),
+            };
             let CellEntry { cell, caps, .. } = &mut *entry;
             let mut ctx = TurnCtx {
                 outbox: &mut outbox,
@@ -284,7 +338,10 @@ impl Vat {
             AssertUnwindSafe(fut).catch_unwind().await
         };
 
-        let entry = self.cells.get_mut(&cname).unwrap();
+        let entry = match self.entries.get_mut(&cname) {
+            Some(VatEntry::Live(e)) => e,
+            _ => unreachable!("live entry invariant"),
+        };
         let elapsed_us = started.elapsed().as_micros() as u64;
 
         let committed = match outcome {
@@ -323,7 +380,7 @@ impl Vat {
                 if entry.policy.persist_on_turn {
                     if let Ok(bytes) = entry.cell.snapshot() {
                         match self.store.put(&bytes) {
-                            Ok(h) => entry.last_snapshot = Some(h),
+                            Ok(h) => entry.last_snapshot = hex_to_bytes32(&h),
                             Err(e) => tracing::warn!(error = %e, "snapshot persist failed"),
                         }
                     }
@@ -355,7 +412,7 @@ impl Vat {
 
         // Supervisor: exponential backoff restart on repeated failures.
         if !committed {
-            let restart = entry_restart(&mut self.cells, &cname);
+            let restart = entry_restart(&mut self.entries, &cname);
             if restart.exceeded {
                 self.metrics.count("supervisor_restarts");
                 let _ = self.respawn(&cname).await;
@@ -375,13 +432,13 @@ impl Vat {
         elapsed_us: u64,
     ) {
         if let Ok(bytes) = rollback_point {
-            if let Some(entry) = self.cells.get_mut(cname) {
+            if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
                 if let Err(e) = entry.cell.restore(bytes) {
                     tracing::error!(cell = %cname, error = %e, "rollback restore failed");
                 }
             }
         }
-        if let Some(entry) = self.cells.get_mut(cname) {
+        if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
             entry.fail_count += 1;
         }
         self.metrics.count("turns_failed");
@@ -432,13 +489,12 @@ impl Vat {
     // Sleeping actors: evict / wake
     // -----------------------------------------------------------------
     async fn maybe_evict(&mut self, cname: &str) {
-        let idle = match self.cells.get(cname) {
+        let idle = match self.live_entry(cname) {
             Some(e) => e.last_activity.elapsed(),
             None => return,
         };
         let after = self
-            .cells
-            .get(cname)
+            .live_entry(cname)
             .and_then(|e| e.policy.after_idle_ms)
             .map(Duration::from_millis);
         if let Some(after) = after {
@@ -449,7 +505,14 @@ impl Vat {
     }
 
     async fn sweep(&mut self) {
-        let names: Vec<String> = self.cells.keys().cloned().collect();
+        let names: Vec<String> = self
+            .entries
+            .iter()
+            .filter_map(|(n, e)| match e {
+                VatEntry::Live(_) => Some(n.clone()),
+                VatEntry::Stub(_) => None,
+            })
+            .collect();
         for n in names {
             self.maybe_evict(&n).await;
         }
@@ -457,20 +520,22 @@ impl Vat {
 
     /// Evict (scale to zero): snapshot → store → drop, leaving a stub.
     async fn evict(&mut self, cname: &str) -> Option<Hash> {
-        let mut entry = self.cells.remove(cname)?;
+        let VatEntry::Live(mut entry) = self.entries.remove(cname)? else {
+            return None;
+        };
         let bytes = entry.cell.snapshot().ok()?;
         let h = self.store.put(&bytes).ok()?;
-        entry.last_snapshot = Some(h.clone());
-        self.sleeping.insert(
+        let snap = hex_to_bytes32(&h)?;
+        entry.last_snapshot = Some(snap);
+        self.entries.insert(
             cname.to_string(),
-            CellStub {
-                name: cname.to_string(),
+            VatEntry::Stub(CellStub {
                 template: entry.template,
                 caps: entry.caps,
                 policy: entry.policy,
-                snapshot: h.clone(),
+                snapshot: snap,
                 last_activity: entry.last_activity,
-            },
+            }),
         );
         self.metrics.count("evictions");
         let _ = self
@@ -483,7 +548,7 @@ impl Vat {
     fn rebuild_from_stub(&self, stub: &CellStub) -> Result<CellEntry, CellError> {
         let bytes = self
             .store
-            .get(&stub.snapshot)?
+            .get(&bytes_to_hex(&stub.snapshot))?
             .ok_or_else(|| CellError::Store("snapshot object missing".into()))?;
         let mut cell = self.registry.build(&stub.template)?;
         cell.restore(&bytes)?;
@@ -493,7 +558,7 @@ impl Vat {
             policy: stub.policy.clone(),
             restart: RestartPolicy::default(),
             template: stub.template.clone(),
-            last_snapshot: Some(stub.snapshot.clone()),
+            last_snapshot: Some(stub.snapshot),
             last_activity: Instant::now(),
             fail_count: 0,
         })
@@ -503,20 +568,19 @@ impl Vat {
     async fn respawn(&mut self, cname: &str) -> Result<(), CellError> {
         let (template, last_snapshot) = {
             let e = self
-                .cells
-                .get(cname)
+                .live_entry(cname)
                 .ok_or(CellError::NotFound(cname.into()))?;
-            (e.template.clone(), e.last_snapshot.clone())
+            (e.template.clone(), e.last_snapshot)
         };
         let mut cell = self.registry.build(&template)?;
         let mut last_snapshot_new = None;
         if let Some(h) = &last_snapshot {
-            if let Some(bytes) = self.store.get(h)? {
+            if let Some(bytes) = self.store.get(&bytes_to_hex(h))? {
                 cell.restore(&bytes)?;
-                last_snapshot_new = Some(h.clone());
+                last_snapshot_new = Some(*h);
             }
         }
-        if let Some(entry) = self.cells.get_mut(cname) {
+        if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
             entry.cell = cell;
             entry.fail_count = 0;
             entry.last_snapshot = last_snapshot_new;
@@ -526,7 +590,10 @@ impl Vat {
             "cell.restore",
             vec![
                 ("cell".into(), cname.to_string()),
-                ("hash".into(), last_snapshot.unwrap_or_default()),
+                (
+                    "hash".into(),
+                    last_snapshot.map(|b| bytes_to_hex(&b)).unwrap_or_default(),
+                ),
             ],
         );
         tracing::info!(cell = %cname, "supervisor respawned cell from template");
@@ -548,11 +615,10 @@ impl Vat {
                 restart,
                 reply,
             } => {
-                let existed =
-                    self.sleeping.remove(&name).is_some() || self.cells.remove(&name).is_some();
-                self.cells.insert(
+                let existed = self.entries.remove(&name).is_some();
+                self.entries.insert(
                     name.clone(),
-                    CellEntry {
+                    VatEntry::Live(CellEntry {
                         cell,
                         caps,
                         policy,
@@ -561,7 +627,7 @@ impl Vat {
                         last_snapshot: None,
                         last_activity: Instant::now(),
                         fail_count: 0,
-                    },
+                    }),
                 );
                 if !existed {
                     let _ = self
@@ -572,9 +638,9 @@ impl Vat {
                 false
             }
             VatCtrl::Evict { name, reply } => {
-                if let Some(stub) = self.sleeping.get(&name) {
+                if let Some(VatEntry::Stub(stub)) = self.entries.get(&name) {
                     // Already asleep: report its snapshot hash.
-                    let h = stub.snapshot.clone();
+                    let h = bytes_to_hex(&stub.snapshot);
                     let _ = reply.send(Ok(h));
                 } else {
                     let _ = reply.send(
@@ -586,8 +652,7 @@ impl Vat {
                 false
             }
             VatCtrl::Destroy { name, reply } => {
-                let gone =
-                    self.cells.remove(&name).is_some() || self.sleeping.remove(&name).is_some();
+                let gone = self.entries.remove(&name).is_some();
                 let _ = reply.send(if gone {
                     Ok(())
                 } else {
@@ -596,7 +661,7 @@ impl Vat {
                 false
             }
             VatCtrl::Snapshot { name, reply } => {
-                let res = match self.cells.get(&name) {
+                let res = match self.live_entry(&name) {
                     Some(entry) => entry
                         .cell
                         .snapshot()
@@ -609,8 +674,22 @@ impl Vat {
             VatCtrl::Status { reply } => {
                 let _ = reply.send(VatStatus {
                     name: self.name.clone(),
-                    active: self.cells.keys().cloned().collect(),
-                    sleeping: self.sleeping.keys().cloned().collect(),
+                    active: self
+                        .entries
+                        .iter()
+                        .filter_map(|(n, e)| match e {
+                            VatEntry::Live(_) => Some(n.clone()),
+                            VatEntry::Stub(_) => None,
+                        })
+                        .collect(),
+                    sleeping: self
+                        .entries
+                        .iter()
+                        .filter_map(|(n, e)| match e {
+                            VatEntry::Stub(_) => Some(n.clone()),
+                            VatEntry::Live(_) => None,
+                        })
+                        .collect(),
                 });
                 false
             }
@@ -639,36 +718,32 @@ impl Vat {
     async fn handle_ping(&mut self, env: Envelope) {
         let started = Instant::now();
         let cname = env.to.cell.clone();
-        if !self.cells.contains_key(&cname) {
-            match self.sleeping.remove(&cname) {
-                Some(stub) => match self.rebuild_from_stub(&stub) {
-                    Ok(entry) => {
-                        self.metrics
-                            .record_us("wake_us", started.elapsed().as_micros() as u64);
-                        let _ = self.log.append(
-                            "cell.wake",
-                            vec![
-                                ("cell".into(), cname.clone()),
-                                ("us".into(), started.elapsed().as_micros().to_string()),
-                            ],
-                        );
-                        self.cells.insert(cname.clone(), entry);
-                    }
-                    Err(e) => {
-                        let _ = self
-                            .fabric
-                            .deliver(self.fault_env(&env, format!("wake failed: {e}")))
-                            .await;
-                        return;
-                    }
-                },
-                None => {
-                    let _ = self
-                        .fabric
-                        .deliver(self.fault_env(&env, format!("unknown cell '{cname}'")))
-                        .await;
-                    return;
-                }
+        match self.wake_if_sleeping(&cname) {
+            Ok(WakeOutcome::Woke) => {
+                self.metrics
+                    .record_us("wake_us", started.elapsed().as_micros() as u64);
+                let _ = self.log.append(
+                    "cell.wake",
+                    vec![
+                        ("cell".into(), cname.clone()),
+                        ("us".into(), started.elapsed().as_micros().to_string()),
+                    ],
+                );
+            }
+            Ok(WakeOutcome::AlreadyLive) => {}
+            Ok(WakeOutcome::Unknown) => {
+                let _ = self
+                    .fabric
+                    .deliver(self.fault_env(&env, format!("unknown cell '{cname}'")))
+                    .await;
+                return;
+            }
+            Err(e) => {
+                let _ = self
+                    .fabric
+                    .deliver(self.fault_env(&env, format!("wake failed: {e}")))
+                    .await;
+                return;
             }
         }
         let reply = Envelope {
@@ -694,10 +769,10 @@ struct RestartCheck {
     exceeded: bool,
 }
 
-fn entry_restart(cells: &mut HashMap<String, CellEntry>, cname: &str) -> RestartCheck {
-    let e = match cells.get(cname) {
-        Some(e) => e,
-        None => return RestartCheck { exceeded: false },
+fn entry_restart(entries: &mut HashMap<String, VatEntry>, cname: &str) -> RestartCheck {
+    let e = match entries.get(cname) {
+        Some(VatEntry::Live(e)) => e,
+        _ => return RestartCheck { exceeded: false },
     };
     RestartCheck {
         exceeded: e.fail_count > e.restart.max_restarts,
