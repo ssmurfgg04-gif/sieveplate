@@ -7,12 +7,17 @@
 //! 4. proves the SIEVE1 secure-link stack on loopback TCP (handshake +
 //!    sealed envelope between two Host instances)
 //! 5. installs real Arch Linux packages with `spore` and RUNS them
-//! 6. reaps zombies like a polite PID 1, then powers off cleanly
+//! 6. mounts the virtio-blk CAS disk at /var/cas (after NIC modules load),
+//!    resurrects the root cell from its manifest, and serves a serial REPL
+//!    (ls / send / reboot) before poweroff
+//! 7. reaps zombies like a polite PID 1, then powers off cleanly
 //!
 //! Milestones printed to the console (CI greps these):
-//!   OS-UP, NET-UP, CELL-OK, SIEVE1-LINK-OK, PKG-OK, SHUTDOWN-CLEAN
+//!   OS-UP, NET-UP, CELL-OK, CELL-CREATED / CELL-RESTORED, SIEVE1-LINK-OK, PKG-OK, SHUTDOWN-CLEAN
 
 use anyhow::Result;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 pub fn main() -> Result<()> {
     // ---- 1. mounts -----------------------------------------------------
@@ -45,6 +50,14 @@ pub fn main() -> Result<()> {
     // ---- 2. network ------------------------------------------------------
     bring_up_network();
 
+    // ---- 2b. persistent CAS disk (virtio-blk -> /var/cas) ------------------
+    // Modules (incl. virtio_blk) are now loaded by bring_up_network, so
+    // /dev/vda exists if QEMU attached a disk.
+    let (cas_root, cas_persistent) = mount_cas_disk();
+    let demo_mode = std::fs::read_to_string("/proc/cmdline")
+        .map(|c| c.split_whitespace().any(|tok| tok == "sieve-demo=1"))
+        .unwrap_or(false);
+
     // ---- 3. cell grid smoke ----------------------------------------------
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -56,6 +69,9 @@ pub fn main() -> Result<()> {
     } else {
         println!("CELL-FAIL");
     }
+
+    // ---- 3b. persistent root cell: create-or-restore from CAS -------------
+    let demo_host = rt.block_on(cas_boot(&cas_root, cas_persistent, demo_mode));
 
     // ---- 4. SIEVE1 secure link on loopback TCP ----------------------------
     // bring loopback up FIRST — 127.0.0.1 is not bound on a fresh boot
@@ -106,6 +122,14 @@ pub fn main() -> Result<()> {
             }
             Err(e) => println!("PKG-FAIL err={e:#}"),
         }
+    }
+
+    // ---- 5b. serial REPL on the console (ttyS0) ---------------------------
+    if let Some(demo_host) = &demo_host {
+        repl(&rt, demo_host, &cas_root);
+    }
+    if let Some(demo_host) = demo_host {
+        rt.block_on(demo_host.shutdown());
     }
 
     // ---- 6. clean poweroff -------------------------------------------------
@@ -458,5 +482,281 @@ fn test_binary(pkg: &str) -> Option<(&'static str, &'static str)> {
         "tree" => Some(("tree", "/usr/bin/tree")),
         "curl" => Some(("curl", "/usr/bin/curl")),
         _ => None,
+    }
+}
+
+/// Mount /dev/vda (virtio-blk CAS disk image) at /var/cas. Falls back to
+/// the volatile initramfs rootfs when no disk is attached or mount fails
+/// (demo then cannot survive reboot — reported honestly).
+fn mount_cas_disk() -> (PathBuf, bool) {
+    let root = PathBuf::from("/var/cas");
+    let _ = std::fs::create_dir_all(&root);
+    if Path::new("/dev/vda").exists() {
+        let c_src = std::ffi::CString::new("/dev/vda").unwrap();
+        let c_tgt = std::ffi::CString::new("/var/cas").unwrap();
+        let c_fs = std::ffi::CString::new("ext4").unwrap();
+        let rc = unsafe {
+            libc::mount(
+                c_src.as_ptr(),
+                c_tgt.as_ptr(),
+                c_fs.as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc == 0 {
+            println!("CAS-DISK device=/dev/vda mount=/var/cas persistent=true");
+            return (root, true);
+        }
+        println!(
+            "CAS-WARN mount /dev/vda ext4 failed rc={rc} errno={} — volatile CAS",
+            unsafe { *libc::__errno_location() }
+        );
+    } else {
+        println!("CAS-WARN no /dev/vda (virtio-blk disk not attached) — volatile CAS");
+    }
+    (root, false)
+}
+
+struct ManifestEntry {
+    name: String,
+    template: String,
+    hash: String,
+}
+
+fn read_manifest(root: &Path) -> Vec<ManifestEntry> {
+    let Ok(text) = std::fs::read_to_string(root.join("root.manifest")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some(ManifestEntry {
+                name: it.next()?.to_string(),
+                template: it.next()?.to_string(),
+                hash: it.next().unwrap_or("-").to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Atomic manifest write (temp + fsync + rename + dir fsync), written
+/// LAST after the CAS snapshot it points at is durable. Restore skips
+/// entries whose hash is missing from the CAS.
+fn write_manifest_atomic(root: &Path, entries: &[ManifestEntry]) -> Result<()> {
+    let tmp = root.join("root.manifest.tmp");
+    let mut content = String::new();
+    for e in entries {
+        content.push_str(&format!("{} {} {}\n", e.name, e.template, e.hash));
+    }
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, root.join("root.manifest"))?;
+    if let Ok(d) = std::fs::File::open(root) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+async fn persist_and_manifest(
+    host: &sieveplate_engine::Host,
+    root: &Path,
+    vat: &str,
+    name: &str,
+    template: &str,
+) -> Result<String, String> {
+    let hash = host
+        .snapshot_cell(vat, name)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut entries = read_manifest(root);
+    entries.retain(|e| e.name != name);
+    entries.push(ManifestEntry {
+        name: name.to_string(),
+        template: template.to_string(),
+        hash: hash.clone(),
+    });
+    write_manifest_atomic(root, &entries).map_err(|e| e.to_string())?;
+    Ok(hash)
+}
+
+/// Persistent-root demo: first boot creates the root kv cell, seeds it,
+/// snapshots it into the CAS + manifest, and (sieve-demo=1) reboots.
+/// Later boots restore every manifest entry and verify root state.
+async fn cas_boot(root: &Path, persistent: bool, demo: bool) -> Option<sieveplate_engine::Host> {
+    let host = match sieveplate_engine::Host::start(
+        sieveplate_engine::HostConfig {
+            host: "init".into(),
+            vats: vec!["core".into()],
+            mailbox_capacity: 1024,
+            worker_exe: None,
+            drain_on_shutdown: true,
+        },
+        root,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            println!("CAS-DEMO-FAIL host start: {e}");
+            return None;
+        }
+    };
+    let entries = read_manifest(root);
+    if !entries.is_empty() {
+        let mut restored_any = false;
+        for e in &entries {
+            match host
+                .restore_cell("core", &e.name, &e.template, &e.hash)
+                .await
+            {
+                Ok(()) => {
+                    println!("CELL-RESTORED {}", e.name);
+                    restored_any = true;
+                }
+                Err(err) => println!("CELL-RESTORE-FAIL {} err={err}", e.name),
+            }
+        }
+        if restored_any {
+            let v = host
+                .fabric
+                .call(
+                    sieveplate_core::Port::new("init", "core", "root"),
+                    "get",
+                    b"boot".to_vec(),
+                    std::time::Duration::from_secs(10),
+                )
+                .await;
+            match v {
+                Ok(b) if String::from_utf8_lossy(&b) == "restored" => {
+                    println!("CELL-STATE-OK root boot=restored");
+                }
+                Ok(b) => println!("CELL-STATE-MISMATCH got={:?}", String::from_utf8_lossy(&b)),
+                Err(err) => println!("CELL-STATE-FAIL err={err}"),
+            }
+        }
+        return Some(host);
+    }
+    // First boot on this disk: create the default root cell + seed it.
+    let spec = sieveplate_engine::CellSpec {
+        name: "root".into(),
+        vat: "core".into(),
+        template: "builtin:kv".into(),
+        caps: vec![],
+        sleep_after_ms: None,
+        persist_on_turn: true,
+        max_restarts: 3,
+        isolation: sieveplate_engine::Isolation::Thread,
+        sandbox: Default::default(),
+    };
+    if let Err(e) = host.create_cell(&spec).await {
+        println!("CAS-DEMO-FAIL create root: {e}");
+        return None;
+    }
+    let put = host
+        .fabric
+        .call(
+            sieveplate_core::Port::new("init", "core", "root"),
+            "put",
+            br#"{"k":"boot","v":"restored"}"#.to_vec(),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+    if let Err(e) = &put {
+        println!("CAS-DEMO-FAIL seed put: {e}");
+        return None;
+    }
+    match persist_and_manifest(&host, root, "core", "root", "builtin:kv").await {
+        Ok(hash) => println!("CELL-CREATED root hash={hash} persistent={persistent}"),
+        Err(e) => {
+            println!("CAS-DEMO-FAIL persist: {e}");
+            return None;
+        }
+    }
+    if demo && persistent {
+        println!("DEMO-REBOOT rebooting now; next boot must restore root");
+        unsafe {
+            libc::sync();
+            libc::reboot(libc::RB_AUTOBOOT);
+        }
+        println!("DEMO-REBOOT-FAIL reboot syscall returned — continuing");
+    }
+    Some(host)
+}
+
+/// Serial REPL on the PID-1 console: ls | send <cell> <method> [payload]
+/// | reboot | exit. EOF (closed stdin) leaves the REPL.
+fn repl(rt: &tokio::runtime::Runtime, host: &sieveplate_engine::Host, root: &Path) {
+    use std::io::BufRead as _;
+    println!("REPL ready: ls | send <cell> <method> [payload] | reboot | exit");
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        print!("> ");
+        let _ = std::io::stdout().flush();
+        let Some(Ok(line)) = lines.next() else {
+            println!("REPL EOF — leaving REPL");
+            break;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, ' ');
+        match parts.next().unwrap_or("") {
+            "ls" => {
+                let cells = rt.block_on(host.cells_status());
+                if cells.is_empty() {
+                    println!("(no cells)");
+                }
+                for c in &cells {
+                    println!("CELL {} vat={} state={}", c.name, c.vat, c.state);
+                }
+            }
+            "send" => {
+                let cell = parts.next().unwrap_or("");
+                let method = parts.next().unwrap_or("");
+                if cell.is_empty() || method.is_empty() {
+                    println!("usage: send <cell> <method> [payload]");
+                    continue;
+                }
+                let payload = parts.next().unwrap_or("").to_string();
+                let cell_name = cell.to_string();
+                let reply = rt.block_on(host.fabric.call(
+                    sieveplate_core::Port::new("init", "core", cell),
+                    method,
+                    payload.into_bytes(),
+                    std::time::Duration::from_secs(10),
+                ));
+                match reply {
+                    Ok(b) => {
+                        println!("OK {}", String::from_utf8_lossy(&b));
+                        let entries = read_manifest(root);
+                        if let Some(e) = entries.iter().find(|e| e.name == cell_name) {
+                            let tpl = e.template.clone();
+                            if let Err(err) = rt.block_on(persist_and_manifest(
+                                host, root, "core", &cell_name, &tpl,
+                            )) {
+                                println!("PERSIST-FAIL {err}");
+                            }
+                        }
+                    }
+                    Err(e) => println!("ERR {e}"),
+                }
+            }
+            "reboot" => {
+                println!("REBOOTING");
+                unsafe {
+                    libc::sync();
+                    libc::reboot(libc::RB_AUTOBOOT);
+                }
+                println!("REBOOT-FAIL reboot syscall returned");
+            }
+            "exit" | "quit" => break,
+            other => println!(
+                "unknown command `{other}` (ls | send <cell> <method> [payload] | reboot | exit)"
+            ),
+        }
     }
 }

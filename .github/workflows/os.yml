@@ -47,16 +47,19 @@ jobs:
         run: |
           set -o pipefail
           timeout 900 qemu-system-x86_64 \
-            -m 1024 -smp 2 -nographic -no-reboot \
+            -m 1024 -smp 2 -nographic \
             -kernel ./os-image/vmlinuz \
             -initrd ./os-image/initramfs.cpio \
-            -append "console=ttyS0 panic=-1 nokaslr sieve-pkg=ripgrep" \
+            -append "console=ttyS0 panic=-1 nokaslr sieve-pkg=ripgrep sieve-demo=1" \
+            -drive file=./os-image/cas.img,if=virtio,format=raw \
             -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
             2>&1 | tee boot.log
 
           echo "--- milestone assertions ---"
           grep -q "OS-UP"              boot.log || { echo "FAIL: OS-UP";              exit 1; }
           grep -q "CELL-OK"            boot.log || { echo "FAIL: CELL-OK";            exit 1; }
+          grep -q "CELL-CREATED"          boot.log || { echo "FAIL: CELL-CREATED";          exit 1; }
+          grep -q "CELL-RESTORED"         boot.log || { echo "FAIL: CELL-RESTORED";         exit 1; }
           grep -q "SIEVE1-LINK-OK"     boot.log || { echo "FAIL: SIEVE1-LINK-OK";     exit 1; }
           grep -q "NET-UP"             boot.log || { echo "FAIL: NET-UP";             exit 1; }
           grep -q "PKG-OK ripgrep"     boot.log || { echo "FAIL: PKG-OK ripgrep";     exit 1; }
@@ -73,4 +76,5 @@ jobs:
           path: |
             os-image/vmlinuz
             os-image/initramfs.cpio
+            os-image/cas.img
             boot.log

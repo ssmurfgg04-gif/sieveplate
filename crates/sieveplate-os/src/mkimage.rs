@@ -31,7 +31,7 @@ const APPLETS: &[&str] = &[
 ];
 
 /// Kernel modules (by module NAME, no path) needed to see a QEMU NIC.
-const WANTED_MODULES: &[&str] = &["virtio_net", "e1000", "8139cp", "af_packet"];
+const WANTED_MODULES: &[&str] = &["virtio_net", "virtio_blk", "e1000", "8139cp", "af_packet"];
 
 pub struct MkimageOpts {
     pub out: PathBuf,
@@ -384,6 +384,22 @@ pub fn mkimage(opts: MkimageOpts) -> Result<()> {
 
     // kernel + gzip'd initramfs for convenience
     std::fs::write(opts.out.join("vmlinuz"), &vmlinuz)?;
+    // ---- 6. persistent CAS disk image (virtio-blk) ----------------------
+    // 64MB ext4 image attached as /dev/vda in QEMU; PID 1 mounts it at
+    // /var/cas so cell snapshots + root.manifest survive reboot.
+    let cas_path = opts.out.join("cas.img");
+    {
+        let f = std::fs::File::create(&cas_path)?;
+        f.set_len(64 * 1024 * 1024)?;
+    }
+    let st = std::process::Command::new("mkfs.ext4")
+        .args(["-q", "-F", "-L", "sieve-cas"])
+        .arg(&cas_path)
+        .status()?;
+    if !st.success() {
+        anyhow::bail!("mkfs.ext4 failed for {}", cas_path.display());
+    }
+    println!("mkimage: wrote {} (64MB ext4 CAS disk)", cas_path.display());
     println!(
         "mkimage: wrote {} ({}), {} ({})",
         cpio_path.display(),

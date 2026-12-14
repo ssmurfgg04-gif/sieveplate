@@ -147,6 +147,79 @@ itself proves on its port target (and seL4's proofs cover the kernel, not
 this integration code); post-quantum **at-rest** encryption (transport is
 hybrid-PQ, storage is not).
 
+## Why sieveplate: the cost curve
+
+Most systems charge you an environment per unit of work — a container per
+service, a VM per tenant, a database row plus a process per object. Sieveplate
+inverts the economics: **the cost of giving one thing its own governed
+environment drops to microseconds and hundreds of bytes**, so "one
+environment per thing" stops being aspirational. The claims below are scoped
+to what is measured (release build; local i5-8350U at the performance
+governor unless stated, and the `ubuntu-latest` CI runner in
+[BENCHMARKS.md](BENCHMARKS.md)).
+
+| Unit of isolation | Measured cost (p50) | Comparison |
+|---|---|---|
+| In-process cell turn | 7–9 µs | same-machine pipe IPC 26–48 µs; UDS 12 µs |
+| Cell create (in-process) | 16 µs (5.3 µs sequential probe) | bare fork+exec floor 449 µs here (~28× cheaper) |
+| Sleeping cell wake | 31 µs (12 µs ping-wake probe) | Lambda cold start is industry-typical 100–500 ms |
+| Process cell spawn (seccomp jail) | 1.51 ms (`bench --suite jail`) | ~3.4× the bare fork+exec floor on this machine |
+| Hybrid-PQ handshake (SIEVE1 full) | 4.9 ms | sealed round-trip 24 µs vs raw UDS 12 µs (×2 here) |
+
+Million-cell probe (measured at 100k minimal counter cells on this machine,
+extrapolated linearly): create 5.3 µs/cell (~5 s per million, single vat),
+awake RSS ≈341 B/cell (~340 MB per million), asleep RSS ≈766 B/cell
+(including the in-memory event log; ~770 MB per million) plus 468 B/cell of
+CAS snapshots on disk (~470 MB per million). Wake p50 measured 12 µs.
+Per-object costs scale with each cell's own state size; the floor above is
+the governed-environment overhead itself.
+
+What that buys, structurally:
+
+- **Undo at any granularity — "Git for running state".** Every cell's state
+  is a content-addressed snapshot (a hash). Roll back one cell's last
+  transaction with `restore_cell(hash)` without touching anything else;
+  snapshot a whole system as a set of hashes; branch live state, experiment,
+  merge or discard. In-process snapshot/restore is proven (demo Phase-1);
+  OS-level persistence across reboot via the virtio-blk CAS disk is asserted
+  in `os.yml` (`CELL-CREATED` → reboot → `CELL-RESTORED`).
+- **Crash-consistency by construction.** The CAS write path is
+  temp-file → fsync → atomic rename, verify-on-read by re-hashing; the boot
+  manifest is written atomically last. A crash leaves the last completed
+  transaction — no journal replay, no fsck, no startup repair on the data
+  path.
+- **Serverless economics without cold starts.** A sleeping cell costs no
+  CPU and wakes in tens of microseconds, so one cell per user, device,
+  document, or conversation is affordable at idle. The object *is* the
+  compute; there is no separate container to keep warm.
+- **An agent runtime that is safe by structure.** Per-agent cells with
+  transactional actions (roll a bad action back), capability keys checked
+  at the parent boundary on every envelope (a cell can only do what it was
+  given a key for), process jail isolation available per agent, and
+  persistent memory across restarts. "The agent took a bad action and the
+  system cleanly undid it, with no collateral damage" is a primitive here,
+  not a framework promise.
+- **Moving one object between machines** is copying a hash-addressed blob
+  and calling `restore_cell` — no VM/container migration, no state rebuild
+  from a database.
+- **Audit and replay as structure.** Every snapshot and restore is appended
+  to the event log with its hash; capability reachability is a query over
+  the cap tables and that log, not a logging afterthought.
+- **No serialize/migrate layer.** Memory is storage for cell state: the
+  CAS snapshot is the storage object, so the DB and the process cannot
+  disagree.
+- **Promise pipelining with persistence.** Sending to a sleeping cell
+  wakes/creates it and the promise resolves on reply; that wake-on-message
+  path is the same one the scale-to-zero benchmarks measure.
+
+Known costs, honestly: process-isolated (jail) cells pay real fork+exec +
+seccomp + Landlock + handshake (~1.5 ms here — isolation is paid for where
+it is used, and the in-process path remains microseconds); CAS hashing on
+CPUs without SHA-NI uses the AVX2 path; the event log is retained in memory
+and is the dominant per-sleeping-cell RSS term at million scale (log
+compaction is future work). Benchmark methodology and further numbers:
+[BENCHMARKS.md](BENCHMARKS.md).
+
 ## Workspace
 
 | crate | layer | role |
