@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - name: Build solar example
-        run: cargo build --release -p sieveplate-ctl --example solar
+        run: cargo build --release -p sieveplate-ctl --example solar --bin sieve
       - name: Run -> SIGKILL after day-10 checkpoint -> recover -> resume -> jail
         run: |
           set -uo pipefail

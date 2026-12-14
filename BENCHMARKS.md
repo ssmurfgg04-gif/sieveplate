@@ -116,3 +116,88 @@ against a 176 ms Firecracker boot and printed "beats the spec by
 a VM boot are different cost categories — and the claim was removed. The
 correct comparison for isolation costs is now in the table above, measured
 in this repo instead of imported from a different one.
+
+## External comparisons & scale proofs (2026-12-14)
+
+Added after the first end-to-end OS persistence proof (`os.yml`
+`CELL-CREATED -> reboot -> CELL-RESTORED`, green) and the solar-fleet
+destructive test. Local = i5-8350U laptop; runner = GitHub
+`ubuntu-latest`. Categories matter: in-process rows are not
+network/distributed rows (see the honesty rule at the top).
+
+### GitHub runner measurement (`heavy-benchmarks`, ubuntu-latest)
+
+| benchmark | n | p50 | p95 |
+|---|---|---|---|
+| turn: call round-trip (in-proc) | 2000 | 4 µs | 15 µs |
+| wake: scale-to-zero → wake cycle | 200 | 10 µs | 11 µs |
+| store: put 4 KiB (exists-hit) | 1000 | 3 µs | 3 µs |
+| store: get+verify 4 KiB | 1000 | 4 µs | 4 µs |
+| jail: process cell spawn | 20 | 1.02 ms | 1.24 ms |
+| jail: first turn round-trip | 20 | 70 µs | 92 µs |
+| handshake: SIEVE1 full (hybrid PQ) | 50 | 2.88 ms | 4.63 ms |
+| linux: UDS round-trip (64 B) | 2000 | 7 µs | 10 µs |
+| linux: fork+exec /bin/true | 50 | 319 µs | 452 µs |
+| linux: SIEVE1 sealed round-trip (64 B) | 2000 | 17 µs | 34 µs |
+
+The runner CPU has SHA-NI (store exists-hit path is hash+stat only);
+the laptop i5-8350U has AVX2 but no SHA-NI, hence its 18-21 µs there.
+
+### Vs Rivet Actors and Cloudflare Durable Objects (published, 2026-11-05)
+
+Rivet's vendor benchmark (3x Azure L8as_v5, DO in IAD/EWR) measured:
+create 4.30 ms (Rivet) / 222 ms named-id (DO); wake-after-sleep 6.26 ms /
+49 ms read; warm round trip 0.45 ms / 11 ms; durable write round trip
+1.24 ms / 30 ms; scan 1000 rows 1.07 ms / 12 ms. Sieveplate local
+in-process equivalents: create 16 µs (bench) / 5.3 µs sequential probe,
+wake 25-31 µs, warm turn 9-11 µs external, kv scan 285 µs/1000 entries.
+These are locality statements (same process vs distributed/quorum/
+network), not like-for-like speedups. The one durability-class local
+row is unique-data CAS put on btrfs: p50 ~10 ms single-threaded
+(fsync-bound, ~89/s sequential; concurrent and group-commit numbers in
+the store crate tests), vs Rivet's 1.24 ms quorum round trip and DO's
+30 ms — single-node fsync granularity dominates that row.
+
+### Million-cell probe (measured 100k, destructive cycle at 1M)
+
+Create 5.3 µs/cell (current-thread); awake RSS 341 B/cell (within-
+capacity marginal ~96 B/cell); asleep after the single-map
+live/stub redesign 352 B/cell (was 766 B with dual maps); disk
+468 B/cell for create+evict event records (CAS deduplicates identical
+snapshots). Wake-all at 100k: p50 18 µs current-thread / 29 µs
+multi-thread, p95 35/47 µs, p99 47/86 µs. One million cells:
+create 27.9 µs/cell, scale-to-zero 31.1 µs/cell, SIGKILL, cold restore
+of all 1M from manifest in 62.8 µs/cell (~63 s total), 0 mismatches on
+sampled verification. Multi-vat (8 vats, 100k): concurrent wake
+69k ops/s, concurrent turns 83k ops/s at p50 90-109 µs — the global
+event-log writer is the cross-vat serialization ceiling (~70-83k
+records/s) even with the writer-thread design.
+
+### Solar fleet workload (1,000 independently governed assets)
+
+Each asset is one kv cell (lifecycle, maintenance history,
+transactions) checkpointed to CAS every 5 simulated days with an
+atomic manifest. Local destructive run: SIGKILL after the day-10
+checkpoint -> 1000/1000 restored, mismatches=0 -> resumed
+deterministically to day 30 (501,192 turns, final totals verify
+mismatches=0). A kill during checkpointing exposed (and we fixed) a
+torn event-log tail bricking restart; log open now truncates a torn
+final record and replays to the last good chain record. GC of the
+demo root by manifest reachability plus log compaction shrinks it
+from 7.57 GB to 20.6 MB (502,192 superseded snapshot objects freed).
+
+### Cost model at fleet scale (modelled, sources in commit history)
+
+Workload: 1,000 assets (~5 MWp fleet), 5-minute SCADA telemetry =
+8.64M turns/month. Cloudflare Durable Objects (Paid plan): $5/mo
+floor incl. 1M requests + 400k GB-s + 5 GB storage; 8.64M requests
+cost ~$1.15 beyond included, duration/storage within included tiers
+at this volume -> ~$6.15/mo; ~$18/mo at 30 s telemetry; ~$96/mo at
+5 s telemetry (requests + duration scale linearly). Conventional
+Lambda + HTTP API + DynamoDB at 5-minute telemetry models to
+~$21-43/mo. Sieveplate on one small VM is a flat ~$5-10/mo with
+measured in-process capacity ~97k turns/s/core (148k/s on the runner
+above), i.e. marginal cost per turn ~0 until CPU saturation. DO and
+Lambda numbers buy managed replication/durability this single-node
+runtime does not provide; the comparison is unit economics and
+latency semantics, not managed-service equivalence.
