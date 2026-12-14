@@ -160,17 +160,23 @@ governor unless stated, and the `ubuntu-latest` CI runner in
 
 | Unit of isolation | Measured cost (p50) | Comparison |
 |---|---|---|
-| In-process cell turn | 7–9 µs | same-machine pipe IPC 26–48 µs; UDS 12 µs |
+| In-process cell turn | 11 µs external p50 (7–9 µs internal metric) | same-machine pipe IPC 26–48 µs; UDS 12 µs |
 | Cell create (in-process) | 16 µs (5.3 µs sequential probe) | bare fork+exec floor 449 µs here (~28× cheaper) |
-| Sleeping cell wake | 31 µs (12 µs ping-wake probe) | Lambda cold start is industry-typical 100–500 ms |
+| Sleeping cell wake | 31 µs (100k-scale external: p50 18 µs current-thread / 29 µs multi-thread, p95 35/47 µs, p99 47/86 µs) | Lambda cold start is industry-typical 100–500 ms |
 | Process cell spawn (seccomp jail) | 1.51 ms (`bench --suite jail`) | ~3.4× the bare fork+exec floor on this machine |
 | Hybrid-PQ handshake (SIEVE1 full) | 4.9 ms | sealed round-trip 24 µs vs raw UDS 12 µs (×2 here) |
 
 Million-cell probe (measured at 100k minimal counter cells on this machine,
 extrapolated linearly): create 5.3 µs/cell (~5 s per million, single vat),
-awake RSS ≈341 B/cell (~340 MB per million), asleep RSS ≈766 B/cell
-(including the in-memory event log; ~770 MB per million) plus 468 B/cell of
-CAS snapshots on disk (~470 MB per million). Wake p50 measured 12 µs.
+awake RSS ≈341 B/cell (~340 MB per million; within-capacity marginal ≈96 B/cell,
+the rest is hash-table capacity), asleep RSS ≈766 B/cell (~770 MB per million;
+dominated by retained map capacity + stub allocations, not the event log —
+the log is the 468 B/cell DISK term: ~234 B per create/evict record, while
+CAS snapshots of identical state deduplicate to 16 B total). Wake-all at
+100k: p50 18 µs current-thread / 29 µs multi-thread (p99 47/86 µs); 8-vat
+concurrent wake is only ~2.7× sequential because every wake/turn takes the
+global event-log mutex. A single-map Entry::{Live,Stub} redesign is
+estimated at ~230–280 B per asleep cell, below awake.
 Per-object costs scale with each cell's own state size; the floor above is
 the governed-environment overhead itself.
 
@@ -215,9 +221,7 @@ What that buys, structurally:
 Known costs, honestly: process-isolated (jail) cells pay real fork+exec +
 seccomp + Landlock + handshake (~1.5 ms here — isolation is paid for where
 it is used, and the in-process path remains microseconds); CAS hashing on
-CPUs without SHA-NI uses the AVX2 path; the event log is retained in memory
-and is the dominant per-sleeping-cell RSS term at million scale (log
-compaction is future work). Benchmark methodology and further numbers:
+CPUs without SHA-NI uses the AVX2 path; sleeping stubs retain hash-map capacity and heap-allocated snapshot keys (single-map redesign estimated ~230–280 B/cell); completed calls currently retain ~253 B of promise-slot state (leak under fix); the event log is disk-dominant (234 B/record) and its per-turn append + global mutex serializes multi-vat wake/turn paths. Benchmark methodology and further numbers:
 [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Workspace
