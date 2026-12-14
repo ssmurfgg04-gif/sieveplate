@@ -67,7 +67,9 @@ impl ContentStore {
             f.sync_all()?;
         }
         if let Some(parent) = obj_path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
         }
         fs::rename(&tmp, &obj_path)?;
         Ok(hash)
@@ -80,10 +82,11 @@ impl ContentStore {
             return Err(StoreError::MalformedHash(hash.to_string()));
         }
         let path = self.object_path(hash);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let data = fs::read(&path)?;
+        let data = match fs::read(&path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         let actual = content_hash(&data);
         if actual != hash {
             return Err(StoreError::Integrity {

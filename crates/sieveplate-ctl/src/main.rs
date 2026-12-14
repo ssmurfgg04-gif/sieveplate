@@ -296,8 +296,43 @@ fn init_logging(quiet: bool) {
         .init();
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Fast path for the jail worker: it is spawned per cell (~2ms budget),
+    // and turns are synchronous (futures::executor::block_on per turn), so
+    // building a multi-thread Tokio runtime + full clap parse first would
+    // be pure startup tax. Dispatch __worker before either.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if argv.get(1).map(|a| a == "__worker").unwrap_or(false) {
+        return worker_main(&argv[2..]);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(cli_main())
+}
+
+fn worker_main(rest: &[std::ffi::OsString]) -> anyhow::Result<()> {
+    let mut sandbox_json: Option<String> = None;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let s = a.to_string_lossy();
+        if s == "--sandbox" {
+            sandbox_json = it.next().map(|v| v.to_string_lossy().into_owned());
+        } else if let Some(v) = s.strip_prefix("--sandbox=") {
+            sandbox_json = Some(v.to_owned());
+        }
+    }
+    let sandbox = sandbox_json.ok_or_else(|| anyhow::anyhow!("__worker requires --sandbox <json>"))?;
+    init_logging(true);
+    let policy: sieveplate_jail::SandboxPolicy =
+        serde_json::from_str(&sandbox).map_err(|e| anyhow::anyhow!("bad sandbox policy: {e}"))?;
+    let registry = sieveplate_cells::builtin_registry();
+    let mut stdin = std::io::stdin();
+    sieveplate_jail::run_worker(&registry, &policy, &mut stdin)
+        .map_err(|e| anyhow::anyhow!("worker exited: {e}"))
+}
+
+async fn cli_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::__Worker { sandbox } => {
