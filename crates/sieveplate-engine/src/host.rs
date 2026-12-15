@@ -689,6 +689,96 @@ impl Host {
         Ok(h)
     }
 
+    /// Resolve journaled 2PC participants against the local coordinator
+    /// ledger. Committed → retire the journal entry. Aborted / undecided →
+    /// re-arm the rollback point and send the abort the dead coordinator
+    /// could not. Unknown to the ledger → leave armed (remote coordinator).
+    async fn recover_prepared(
+        &self,
+        prepared: &std::collections::BTreeMap<String, String>,
+        rep: &mut crate::recovery::RecoveryReport,
+    ) {
+        for (k, rollback) in prepared {
+            // k = "vat/cell/tx"; cell names may not contain '/', tx ids are
+            // the last segment.
+            let mut it = k.splitn(3, '/');
+            let (Some(vat), Some(cell), Some(tx)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            let Ok(handle) = self.vat_handle(vat) else {
+                rep.failed.push((k.clone(), "vat not configured".into()));
+                continue;
+            };
+            let phase = self
+                .transactions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(tx)
+                .map(|t| t.phase);
+            match phase {
+                Some(TransactionPhase::Committed) => {
+                    let _ = self.log.append(
+                        "tx.done",
+                        vec![
+                            ("cell".into(), cell.into()),
+                            ("vat".into(), vat.into()),
+                            ("tx".into(), tx.into()),
+                        ],
+                    );
+                    let _ = self.log.flush();
+                    rep.tx_committed.push(k.clone());
+                }
+                None => {
+                    let (rtx, rrx) = oneshot::channel();
+                    let sent = handle
+                        .ctrl(VatCtrl::RestoreStash {
+                            tx: tx.into(),
+                            cell: cell.into(),
+                            rollback: rollback.clone(),
+                            reply: rtx,
+                        })
+                        .await;
+                    match sent {
+                        Ok(()) => match rrx.await {
+                            Ok(Ok(())) => rep.tx_in_doubt.push(k.clone()),
+                            _ => rep.failed.push((k.clone(), "stash restore failed".into())),
+                        },
+                        Err(e) => rep.failed.push((k.clone(), e.to_string())),
+                    }
+                }
+                Some(_) => {
+                    let (rtx, rrx) = oneshot::channel();
+                    let sent = handle
+                        .ctrl(VatCtrl::RestoreStash {
+                            tx: tx.into(),
+                            cell: cell.into(),
+                            rollback: rollback.clone(),
+                            reply: rtx,
+                        })
+                        .await;
+                    let armed = matches!(sent, Ok(())) && matches!(rrx.await, Ok(Ok(())));
+                    if !armed {
+                        rep.failed.push((k.clone(), "stash restore failed".into()));
+                        continue;
+                    }
+                    let r = self
+                        .fabric
+                        .call(
+                            Port::new(&self.host, vat, cell),
+                            Envelope::KIND_TX_ABORT,
+                            tx.as_bytes().to_vec(),
+                            Duration::from_secs(10),
+                        )
+                        .await;
+                    match r {
+                        Ok(_) => rep.tx_aborted.push(k.clone()),
+                        Err(e) => rep.failed.push((k.clone(), format!("abort: {e}"))),
+                    }
+                }
+            }
+        }
+    }
+
     /// Restart recovery: re-register every thread cell that existed when
     /// the previous run stopped (or crashed), at its last committed
     /// snapshot. Call once, right after [`Host::start`] and before creating
@@ -778,6 +868,7 @@ impl Host {
                 }
             }
         }
+        self.recover_prepared(&table.prepared, &mut rep).await;
         tracing::info!(
             recovered = rep.recovered.len(),
             fresh = rep.fresh.len(),

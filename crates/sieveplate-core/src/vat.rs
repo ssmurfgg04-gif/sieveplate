@@ -128,6 +128,14 @@ pub enum VatCtrl {
         snapshot: Hash,
         reply: oneshot::Sender<Result<(), CellError>>,
     },
+    /// Recovery of a journaled 2PC participant: re-arm the rollback point
+    /// of a prepared-but-undecided transaction. Logs nothing.
+    RestoreStash {
+        tx: String,
+        cell: String,
+        rollback: Hash,
+        reply: oneshot::Sender<Result<(), CellError>>,
+    },
     Destroy {
         name: String,
         reply: oneshot::Sender<Result<(), CellError>>,
@@ -249,9 +257,9 @@ struct Vat {
     outbox_seq: u64,
     /// Two-phase-commit participant state: (tx_id, cell) → rollback hash
     /// (hex) held between `__tx_prepare` and the coordinator's decision.
-    /// In-memory by design: a participant crash loses its stash, which the
-    /// coordinator's abort path treats as "nothing to undo" (documented
-    /// limitation — a durable participant journal is future work).
+    /// Journaled: `tx.prepared` is logged and flushed BEFORE the prepare is
+    /// acknowledged, and `tx.done`/`tx.abort` retires it, so a participant
+    /// crash is recoverable (`VatCtrl::RestoreStash` from the log replay).
     tx_stash: HashMap<(String, String), String>,
 }
 
@@ -1015,6 +1023,21 @@ impl Vat {
                 let _ = reply.send(res);
                 false
             }
+            VatCtrl::RestoreStash {
+                tx,
+                cell,
+                rollback,
+                reply,
+            } => {
+                let res = if self.store.has(&rollback) {
+                    self.tx_stash.insert((tx, cell), rollback);
+                    Ok(())
+                } else {
+                    Err(CellError::NotFound(format!("rollback object {rollback}")))
+                };
+                let _ = reply.send(res);
+                false
+            }
             VatCtrl::Evict { name, reply } => {
                 if let Some(VatEntry::Stub(stub)) = self.entries.get(&name) {
                     // Already asleep: report its snapshot hash.
@@ -1236,13 +1259,55 @@ impl Vat {
                         .await;
                     return;
                 }
+                // Journal first: the "ok" below is a promise that this
+                // participant can still undo after a crash.
+                let journaled = self
+                    .log
+                    .append(
+                        "tx.prepared",
+                        vec![
+                            ("cell".into(), cname.clone()),
+                            ("vat".into(), self.name.clone()),
+                            ("tx".into(), tx_id.clone()),
+                            ("rollback".into(), rollback_hash.clone()),
+                        ],
+                    )
+                    .and_then(|_| self.log.flush());
+                if let Err(e) = journaled {
+                    let _ =
+                        self.fabric
+                            .deliver(self.fault_env(
+                                &env,
+                                format!("tx {tx_id}: prepare journal failed: {e}"),
+                            ))
+                            .await;
+                    return;
+                }
                 self.tx_stash.insert((tx_id, cname.clone()), rollback_hash);
                 let reply = self.tx_reply_env(&env, cname, b"ok");
                 let _ = self.fabric.deliver(reply).await;
             }
             Envelope::KIND_TX_COMMIT => {
                 // Idempotent: a retried commit (lost reply) finds no stash.
-                self.tx_stash.remove(&(tx_id, cname.clone()));
+                if self
+                    .tx_stash
+                    .remove(&(tx_id.clone(), cname.clone()))
+                    .is_some()
+                {
+                    // Retire the journal entry. If this record is lost the
+                    // coordinator's ledger (Committed) still resolves it.
+                    let _ = self
+                        .log
+                        .append(
+                            "tx.done",
+                            vec![
+                                ("cell".into(), cname.clone()),
+                                ("vat".into(), self.name.clone()),
+                                ("tx".into(), tx_id),
+                            ],
+                        )
+                        .and_then(|_| self.log.flush());
+                }
                 let reply = self.tx_reply_env(&env, cname, b"ok");
                 let _ = self.fabric.deliver(reply).await;
             }
@@ -1321,6 +1386,7 @@ impl Vat {
                 "tx.abort",
                 vec![
                     ("cell".into(), cname.to_string()),
+                    ("vat".into(), self.name.clone()),
                     ("tx".into(), tx_id.to_string()),
                     ("hash".into(), h),
                 ],

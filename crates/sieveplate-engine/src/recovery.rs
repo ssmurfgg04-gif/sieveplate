@@ -60,6 +60,10 @@ pub struct TableEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CellTable {
     pub cells: BTreeMap<String, TableEntry>,
+    /// Journaled 2PC participant state: "vat/cell/tx" → rollback hash, for
+    /// transactions prepared here and not yet committed or aborted.
+    #[serde(default)]
+    pub prepared: BTreeMap<String, String>,
 }
 
 pub fn key(vat: &str, cell: &str) -> String {
@@ -104,6 +108,16 @@ impl CellTable {
                 "cell.destroy" => {
                     self.cells.remove(&k);
                 }
+                "tx.prepared" => {
+                    if let (Some(tx), Some(rb)) = (attr(r, "tx"), attr(r, "rollback")) {
+                        self.prepared.insert(format!("{k}/{tx}"), rb.to_string());
+                    }
+                }
+                "tx.done" | "tx.abort" => {
+                    if let Some(tx) = attr(r, "tx") {
+                        self.prepared.remove(&format!("{k}/{tx}"));
+                    }
+                }
                 _ => {}
             }
         }
@@ -128,6 +142,14 @@ pub struct RecoveryReport {
     /// Anything else that stopped a cell coming back (unknown vat, bad
     /// template, undecodable caps, name already present).
     pub failed: Vec<(String, String)>,
+    /// Prepared 2PC participants resolved at boot from the coordinator
+    /// ledger: committed (journal retired) or aborted (undone to the
+    /// rollback point).
+    pub tx_committed: Vec<String>,
+    pub tx_aborted: Vec<String>,
+    /// Prepared here but the coordinator ledger has no record (remote
+    /// coordinator): the rollback point stays armed for its decision.
+    pub tx_in_doubt: Vec<String>,
 }
 
 impl RecoveryReport {
