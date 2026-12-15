@@ -7,3 +7,4 @@
 hearth-smoke/
 # local OS boot-test artifacts (CI rebuilds these)
 os-image/
+/core

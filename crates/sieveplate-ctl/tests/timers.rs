@@ -71,7 +71,7 @@ async fn durable_timer_fires_and_is_removed() {
 
     host.schedule_timer_after(
         "renew-1",
-        200,
+        2000,
         "node-a/core/ctr",
         "add",
         7u64.to_le_bytes().to_vec(),
@@ -80,7 +80,7 @@ async fn durable_timer_fires_and_is_removed() {
     // Same key, same payload: idempotent no-op.
     host.schedule_timer_after(
         "renew-1",
-        200,
+        2000,
         "node-a/core/ctr",
         "add",
         7u64.to_le_bytes().to_vec(),
