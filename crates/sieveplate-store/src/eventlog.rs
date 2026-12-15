@@ -23,7 +23,12 @@
 //! line per failed batch. There is no global mutex on the append path.
 //! Durability matches the original design (written to the OS, not fsynced
 //! per append); call [`EventLog::flush`] for an fdatasync, and the writer
-//! syncs a segment when sealing it at rotation.
+//! syncs a segment when sealing it at rotation. Directory durability: the
+//! segment directory is fsynced (see `fsync_dir`) whenever a segment is
+//! created (first open), rotated (new segment + its inode synced) or
+//! removed by compaction — before any append into the affected segment can
+//! be acknowledged, because an fdatasync of the file alone cannot persist
+//! its directory entry.
 //!
 //! Single opener: `open()` takes an exclusive non-blocking `flock` on the
 //! log path and holds the fd for the log's lifetime; a second opener gets
@@ -49,6 +54,7 @@ use std::io::{self, ErrorKind, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -150,6 +156,82 @@ fn writer_stopped() -> StoreError {
     ))
 }
 
+// ---------------------------------------------------------------------
+// Directory durability
+//
+// The segment files all live in one directory. Creating a segment
+// (rotation) or unlinking one (compaction) changes that directory's
+// entries, and an fdatasync of the file itself does NOT persist them:
+// after a power loss the rename/unlink/creation can be lost even though
+// the file contents were synced. Every such mutation therefore goes
+// through `fsync_dir` before anything that depends on it is acknowledged.
+
+/// Every successful `fsync_dir` appends the directory path here. This is
+/// an observability/test hook, not a correctness mechanism: dir syncs only
+/// happen on segment creation, rotation and compaction, so the mutex push
+/// is negligible. Tests assert per-path counts — each test owns its own
+/// temp directory, so parallel tests never inflate each other's counts.
+static DIR_SYNCS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Directory holding the segment files of the log at `base`: its parent,
+/// or "." when `base` is a bare relative file name.
+fn segment_parent_dir(base: &Path) -> PathBuf {
+    base.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// fsync a directory so its entries (file creation, rename, unlink)
+/// survive a power loss.
+fn fsync_dir(dir: &Path) -> io::Result<()> {
+    let f = fs::File::open(dir)?;
+    f.sync_all()?;
+    DIR_SYNCS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(dir.to_path_buf());
+    Ok(())
+}
+
+/// Number of times `fsync_dir` has synced `dir` in this process (tests).
+#[cfg(test)]
+fn dir_sync_count(dir: &Path) -> usize {
+    DIR_SYNCS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|p| p.as_path() == dir)
+        .count()
+}
+
+/// Create `dir` (recursively) and, when it did not exist before, make the
+/// new directory entries durable: each created level is fsynced through
+/// its parent, shallowest first, so the log's directory itself cannot be
+/// forgotten by a power loss. No-op when `dir` already exists.
+fn create_dir_durable(dir: &Path) -> Result<(), StoreError> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(dir.to_path_buf());
+    while let Some(p) = cur {
+        if p.is_dir() {
+            break;
+        }
+        created.push(p.clone());
+        cur = p.parent().map(Path::to_path_buf);
+    }
+    fs::create_dir_all(dir)?;
+    for d in created.into_iter().rev() {
+        fsync_dir(match d.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(p) => p,
+            None => Path::new("."),
+        })?;
+    }
+    Ok(())
+}
+
 /// Writer-thread state: owns the active file, seq, head and segment size.
 struct Writer {
     base: PathBuf,
@@ -189,6 +271,14 @@ impl Writer {
     /// Flush `buf`, fdatasync + seal the active segment, open the next one
     /// and emit the `log.rotate` record as its first record (prev = last
     /// hash of the sealed segment, by construction of the chain).
+    ///
+    /// Rotation durability, completed BEFORE this returns (and therefore
+    /// before the batch's write_all and any reply/ack of records written
+    /// into the new segment): the sealed segment is fdatasynced, the new
+    /// segment file is sync_all'ed (its inode exists) and the containing
+    /// directory is fsynced (its entry exists). A later `flush()` only
+    /// fdatasyncs the active file, which cannot recreate a lost creation
+    /// — so the creation must already be on disk by then.
     fn rotate(&mut self, buf: &mut Vec<u8>) -> Result<(), CapturedErr> {
         if !buf.is_empty() {
             self.file.write_all(buf).map_err(|e| capture(&e))?;
@@ -202,6 +292,10 @@ impl Writer {
             .append(true)
             .open(&path)
             .map_err(|e| capture(&e))?;
+        self.file
+            .sync_all()
+            .map_err(|e| capture(&e))?;
+        fsync_dir(&segment_parent_dir(&self.base)).map_err(|e| capture(&e))?;
         self.seg_bytes = 0;
         let prev_seg = self.seg_idx - 1;
         let attrs = vec![
@@ -231,12 +325,9 @@ impl Writer {
             }
         }
         if deleted > 0 {
-            if let Some(parent) = self.base.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let dir = fs::File::open(parent)?;
-                dir.sync_all()?;
-            } else {
-                fs::File::open(".")?.sync_all()?;
-            }
+            // The unlinks above changed this directory's entries; fsync it
+            // so a power loss cannot resurrect compacted segments.
+            fsync_dir(&segment_parent_dir(&self.base))?;
         }
         Ok(deleted)
     }
@@ -590,13 +681,15 @@ impl EventLog {
 
     fn open_with_threshold(path: PathBuf, threshold: u64) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+            // Make a freshly created log directory durable too: if the
+            // power loss forgets the directory, the file entry inside it
+            // is gone with it.
+            create_dir_durable(parent)?;
         }
         // Single opener, taken BEFORE any replay/truncation so a second
         // opener cannot mutate the log out from under the first. The fd
         // is moved into the returned `EventLog` and held for its lifetime.
+        let created = !path.exists();
         let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -606,6 +699,15 @@ impl EventLog {
         let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             return Err(StoreError::AlreadyOpen(path.display().to_string()));
+        }
+        // When the lock open above just created the log file, it IS
+        // segment 0: make the file and its directory entry durable now,
+        // before any append can be acknowledged. A later flush() only
+        // fdatasyncs the file, which cannot persist a directory entry the
+        // kernel has not yet written back.
+        if created {
+            lock_file.sync_all()?;
+            fsync_dir(&segment_parent_dir(&path))?;
         }
         let segs = discover_segments(&path);
         let mut seq = 0u64;
@@ -1043,6 +1145,179 @@ mod tests {
         let log = EventLog::open(&path).unwrap();
         assert_eq!(log.len().unwrap(), len_before);
         assert!(log.verify().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------
+    // Directory durability (segment creation / rotation / compaction)
+
+    #[test]
+    fn rotation_durability_dir_synced_before_ack_and_reopen_clean() {
+        let dir = std::env::temp_dir().join(format!("sp-rotdur-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("e.jsonl");
+        let written: Vec<(u64, String, String)>;
+        {
+            let log = EventLog::open_with_threshold(path.clone(), 2048).unwrap();
+            // Fresh path: the lock open above created segment 0; open must
+            // have made that creation durable (file sync_all + dir fsync).
+            assert!(
+                dir_sync_count(&dir) >= 1,
+                "creating the active segment must fsync its parent directory"
+            );
+            let before = dir_sync_count(&dir);
+            for i in 0..60 {
+                log.append(
+                    "cell.create",
+                    vec![
+                        ("cell".into(), format!("c{i}")),
+                        ("pad".into(), "x".repeat(120)),
+                    ],
+                )
+                .unwrap();
+            }
+            log.flush().unwrap();
+            let segs = discover_segments(&path);
+            assert!(segs.len() >= 3, "expected rotation, got {segs:?}");
+            // Exactly one dir fsync per rotation (per-path counting makes
+            // this exact even with other tests running in parallel).
+            assert_eq!(
+                dir_sync_count(&dir) - before,
+                segs.len() - 1,
+                "every rotation must fsync the segment directory"
+            );
+            let recs = log.records().unwrap();
+            assert!(recs.iter().any(|r| r.kind == "log.rotate"));
+            assert!(log.verify().is_ok());
+            written = recs
+                .iter()
+                .map(|r| (r.seq, r.hash.clone(), r.prev.clone()))
+                .collect();
+        }
+        // Fresh EventLog on the same path: all records present, chain OK.
+        let log = EventLog::open(&path).unwrap();
+        assert_eq!(log.len().unwrap(), written.len() as u64);
+        let read_back: Vec<(u64, String, String)> = log
+            .records()
+            .unwrap()
+            .iter()
+            .map(|r| (r.seq, r.hash.clone(), r.prev.clone()))
+            .collect();
+        assert_eq!(read_back, written, "all records must survive reopen");
+        assert!(log.verify().is_ok());
+        // Reopening an existing log creates and rotates nothing: no dir syncs.
+        let before = dir_sync_count(&dir);
+        drop(log);
+        let log = EventLog::open(&path).unwrap();
+        assert!(log.verify().is_ok());
+        assert_eq!(
+            dir_sync_count(&dir),
+            before,
+            "reopening an existing log must not dir-sync"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_unlinks_dir_fsynced_and_fresh_reopen_clean() {
+        let dir = std::env::temp_dir().join(format!("sp-compdur-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("e.jsonl");
+        let sealed_paths: Vec<PathBuf>;
+        let kept: Vec<(u64, String)>;
+        {
+            let log = EventLog::open_with_threshold(path.clone(), 2048).unwrap();
+            for i in 0..40 {
+                log.append(
+                    "cell.create",
+                    vec![
+                        ("cell".into(), format!("c{i}")),
+                        ("pad".into(), "x".repeat(120)),
+                    ],
+                )
+                .unwrap();
+            }
+            log.flush().unwrap();
+            let total = log.len().unwrap();
+            let segs = discover_segments(&path);
+            assert!(segs.len() >= 3, "need multiple segments, got {segs:?}");
+            let active_idx = segs.last().unwrap().0;
+            sealed_paths = segs
+                .into_iter()
+                .filter(|(idx, _)| *idx != active_idx)
+                .map(|(_, p)| p)
+                .collect();
+            assert!(!sealed_paths.is_empty(), "expected sealed segments");
+            let before = dir_sync_count(&dir);
+            // keep_from_seq = last seq: every sealed segment is entirely
+            // before it and must be deleted.
+            let deleted = log.compact(total).unwrap();
+            assert_eq!(deleted as usize, sealed_paths.len());
+            assert!(
+                dir_sync_count(&dir) > before,
+                "compaction must fsync the segment directory after unlinks"
+            );
+            for p in &sealed_paths {
+                assert!(!p.exists(), "compacted segment {p:?} must be gone");
+            }
+            let recs = log.records().unwrap();
+            assert!(!recs.is_empty());
+            assert!(recs[0].seq > 1, "head anchored within retained tail");
+            assert!(log.verify().is_ok());
+            kept = recs.iter().map(|r| (r.seq, r.hash.clone())).collect();
+        }
+        // Fresh EventLog on the same path: verify passes and records()
+        // returns exactly the kept records — no resurrected segments.
+        let log = EventLog::open(&path).unwrap();
+        assert!(log.verify().is_ok());
+        let read_back: Vec<(u64, String)> = log
+            .records()
+            .unwrap()
+            .iter()
+            .map(|r| (r.seq, r.hash.clone()))
+            .collect();
+        assert_eq!(read_back, kept, "only the kept records must survive");
+        for p in &sealed_paths {
+            if *p == path {
+                // Segment 0 is the base path, which doubles as the flock
+                // file: `open` re-creates it as an EMPTY file when it was
+                // compacted away. That carries no records and resurrects
+                // nothing (replay anchors at the first retained record).
+                let len = fs::metadata(p).map(|m| m.len()).unwrap_or(u64::MAX);
+                assert_eq!(len, 0, "re-created base path must be empty");
+            } else {
+                assert!(!p.exists(), "compacted segment {p:?} must stay deleted");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fsync_dir_helper_effect_and_counting() {
+        let dir = std::env::temp_dir().join(format!("sp-dirsync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let before = dir_sync_count(&dir);
+        fsync_dir(&dir).unwrap();
+        assert_eq!(dir_sync_count(&dir), before + 1);
+        // Effect: a file created inside stays after the dir is synced and
+        // the handle dropped.
+        let file = dir.join("entry.jsonl");
+        fs::write(&file, b"x").unwrap();
+        fsync_dir(&dir).unwrap();
+        assert_eq!(dir_sync_count(&dir), before + 2);
+        assert!(file.exists());
+        // Missing directory: error, not panic.
+        assert!(fsync_dir(&dir.join("missing")).is_err());
+        // create_dir_durable: fresh nested dirs are created and their
+        // entries fsynced (one fsync of `dir` for entry "a", one of "a"
+        // for entry "b"); an existing dir is a no-op.
+        let nested = dir.join("a").join("b");
+        create_dir_durable(&nested).unwrap();
+        assert!(nested.is_dir());
+        assert_eq!(dir_sync_count(&dir), before + 3);
+        create_dir_durable(&nested).unwrap();
+        assert_eq!(dir_sync_count(&dir), before + 3, "no-op must not dir-sync");
         let _ = fs::remove_dir_all(&dir);
     }
 }
