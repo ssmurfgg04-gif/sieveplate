@@ -34,7 +34,14 @@ pub fn child(a: &[String]) -> anyhow::Result<()> {
             _ => {
                 // ~8 KiB events so segment rotation (16 MiB) happens within seconds.
                 let big = "x".repeat(8192);
-                log.append("crash", vec![("pad".into(), big), ("run".into(), seed.to_string()), ("i".into(), i.to_string())])?;
+                log.append(
+                    "crash",
+                    vec![
+                        ("pad".into(), big),
+                        ("run".into(), seed.to_string()),
+                        ("i".into(), i.to_string()),
+                    ],
+                )?;
                 log.flush()?;
                 writeln!(o, "E {seed}:{i}")?;
             }
@@ -52,7 +59,8 @@ pub fn parent(a: &[String]) -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let exe = std::env::current_exe()?;
     let (mut ap, mut ad, mut ae) = (0u64, 0u64, 0u64);
-    let (mut missing_obj, mut corrupt_obj, mut missing_ev, mut chain_bad, mut open_fail) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut missing_obj, mut corrupt_obj, mut missing_ev, mut chain_bad, mut open_fail) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut x = 0x1234_5678_9abc_def1u64;
     let mut max_tmp = 0usize;
     for run in 0..runs {
@@ -63,7 +71,9 @@ pub fn parent(a: &[String]) -> anyhow::Result<()> {
             .spawn()?;
         let rd = BufReader::new(ch.stdout.take().unwrap());
         let t = std::thread::spawn(move || rd.lines().map_while(Result::ok).collect::<Vec<_>>());
-        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
         std::thread::sleep(Duration::from_millis(80 + x % 1400));
         let _ = ch.kill();
         let _ = ch.wait();
@@ -74,9 +84,18 @@ pub fn parent(a: &[String]) -> anyhow::Result<()> {
         for l in &lines {
             let mut it = l.splitn(2, ' ');
             match (it.next(), it.next()) {
-                (Some("P"), Some(h)) => { ap += 1; hashes.push(h.into()) }
-                (Some("D"), Some(h)) => { ad += 1; hashes.push(h.into()) }
-                (Some("E"), Some(s)) => { ae += 1; seqs.insert(s.to_string()); }
+                (Some("P"), Some(h)) => {
+                    ap += 1;
+                    hashes.push(h.into())
+                }
+                (Some("D"), Some(h)) => {
+                    ad += 1;
+                    hashes.push(h.into())
+                }
+                (Some("E"), Some(s)) => {
+                    ae += 1;
+                    seqs.insert(s.to_string());
+                }
                 _ => {}
             }
         }
@@ -89,22 +108,35 @@ pub fn parent(a: &[String]) -> anyhow::Result<()> {
         }
         match EventLog::open(dir.join("ev.jsonl")) {
             Ok(log) => {
-                if log.verify().is_err() { chain_bad += 1; }
-                let present: HashSet<String> = log.records()?.iter().filter(|r| r.kind == "crash").filter_map(|r| {
-                    let g = |k: &str| r.attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
-                    Some(format!("{}:{}", g("run")?, g("i")?))
-                }).collect();
-                missing_ev += seqs.iter().filter(|s| !present.contains(s)).count() as u64;
+                if log.verify().is_err() {
+                    chain_bad += 1;
+                }
+                let present: HashSet<String> = log
+                    .records()?
+                    .iter()
+                    .filter(|r| r.kind == "crash")
+                    .filter_map(|r| {
+                        let g =
+                            |k: &str| r.attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+                        Some(format!("{}:{}", g("run")?, g("i")?))
+                    })
+                    .collect();
+                missing_ev += seqs.iter().filter(|s| !present.contains(*s)).count() as u64;
             }
             Err(_) => open_fail += 1,
         }
-        let tmpn = std::fs::read_dir(dir.join("cas/tmp")).map(|d| d.count()).unwrap_or(0);
+        let tmpn = std::fs::read_dir(dir.join("cas/tmp"))
+            .map(|d| d.count())
+            .unwrap_or(0);
         max_tmp = max_tmp.max(tmpn);
     }
-    println!("RESULT {}", serde_json::json!({"test":"sigkill_recovery","runs":runs,
+    println!(
+        "RESULT {}",
+        serde_json::json!({"test":"sigkill_recovery","runs":runs,
         "acked_put":ap,"acked_deferred_flushed":ad,"acked_event_flushed":ae,
         "missing_objects":missing_obj,"corrupt_objects":corrupt_obj,"missing_events":missing_ev,
-        "chain_verify_failures":chain_bad,"eventlog_open_failures":open_fail,"max_orphan_tmp_files":max_tmp}));
+        "chain_verify_failures":chain_bad,"eventlog_open_failures":open_fail,"max_orphan_tmp_files":max_tmp})
+    );
     Ok(())
 }
 
@@ -125,10 +157,16 @@ pub fn multiopen(a: &[String]) -> anyhow::Result<()> {
     drop(l1);
     let reopen = EventLog::open(&p);
     let verdict = match reopen {
-        Ok(l) => match l.verify() { Ok(_) => "chain ok".to_string(), Err(e) => format!("chain BROKEN: {e}") },
+        Ok(l) => match l.verify() {
+            Ok(_) => "chain ok".to_string(),
+            Err(e) => format!("chain BROKEN: {e}"),
+        },
         Err(e) => format!("reopen FAILS: {e}"),
     };
-    println!("RESULT {}", serde_json::json!({"test":"eventlog_two_openers","second_open":second_open,"after":verdict}));
+    println!(
+        "RESULT {}",
+        serde_json::json!({"test":"eventlog_two_openers","second_open":second_open,"after":verdict})
+    );
     Ok(())
 }
 
@@ -140,14 +178,23 @@ pub fn torn_object(a: &[String]) -> anyhow::Result<()> {
     let data = blob(7, 4096);
     let h = s.put(&data)?;
     let path = std::fs::read_dir(root.join("objects"))?
-        .flatten().flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
-        .map(|e| e.path()).next().unwrap();
-    std::fs::OpenOptions::new().write(true).open(&path)?.set_len(0)?;
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .next()
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_len(0)?;
     let get_before = format!("{:?}", s.get(&h).map(|o| o.map(|v| v.len())));
     let reput = s.put(&data);
     let get_after = format!("{:?}", s.get(&h).map(|o| o.map(|v| v.len())));
-    println!("RESULT {}", serde_json::json!({"test":"torn_object_heal","get_after_corruption":get_before,
-        "put_again":format!("{:?}",reput.is_ok()),"get_after_reput":get_after,"healed":get_after.contains("4096")}));
+    println!(
+        "RESULT {}",
+        serde_json::json!({"test":"torn_object_heal","get_after_corruption":get_before,
+        "put_again":format!("{:?}",reput.is_ok()),"get_after_reput":get_after,"healed":get_after.contains("4096")})
+    );
     Ok(())
 }
 
@@ -159,7 +206,9 @@ pub fn audit_ops(a: &[String]) -> anyhow::Result<()> {
     let s = ContentStore::open(root.join("cas"))?;
     s.put(&blob(1, 4096))?;
     eprintln!("ACK 1");
-    for i in 10..13 { s.put_deferred(&blob(i, 4096))?; }
+    for i in 10..13 {
+        s.put_deferred(&blob(i, 4096))?;
+    }
     s.flush()?;
     eprintln!("ACK 2");
     {

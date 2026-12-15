@@ -669,6 +669,37 @@ fn read_all_records(base: &Path) -> Result<Vec<EventRecord>, StoreError> {
     Ok(out)
 }
 
+/// Exclusive maintenance lock on an event log (see
+/// [`EventLog::lock_exclusive`]). Released on drop.
+#[derive(Debug)]
+pub struct LogGuard {
+    _file: Option<fs::File>,
+}
+
+/// Verify hashes and the chain over `records` (anchored at the first
+/// record's `prev`, as after compaction). Returns the record count.
+fn verify_records(records: &[EventRecord]) -> Result<u64, StoreError> {
+    let mut head: Option<&str> = None;
+    for rec in records {
+        if rec.compute_hash() != rec.hash {
+            return Err(StoreError::Corrupt {
+                seq: rec.seq,
+                why: "record hash mismatch".into(),
+            });
+        }
+        if let Some(h) = head {
+            if rec.prev != h {
+                return Err(StoreError::Corrupt {
+                    seq: rec.seq,
+                    why: "chain broken".into(),
+                });
+            }
+        }
+        head = Some(rec.hash.as_str());
+    }
+    Ok(records.len() as u64)
+}
+
 // ---------------------------------------------------------------------
 // EventLog
 
@@ -925,25 +956,45 @@ impl EventLog {
     /// the anchor, since its predecessor was compacted away).
     pub fn verify(&self) -> Result<(), StoreError> {
         self.barrier_seq()?;
-        let mut head: Option<String> = None;
-        for rec in read_all_records(&self.path)? {
-            if rec.compute_hash() != rec.hash {
-                return Err(StoreError::Corrupt {
-                    seq: rec.seq,
-                    why: "record hash mismatch".into(),
-                });
-            }
-            if let Some(h) = &head {
-                if rec.prev != *h {
-                    return Err(StoreError::Corrupt {
-                        seq: rec.seq,
-                        why: "chain broken".into(),
-                    });
-                }
-            }
-            head = Some(rec.hash);
+        verify_records(&read_all_records(&self.path)?).map(|_| ())
+    }
+
+    /// Read every record of the log at `path` WITHOUT opening it for
+    /// writing: no flock, no torn-tail truncation, no power-loss repair, no
+    /// file creation. Safe to call while a host holds the log open (the
+    /// reader sees a consistent prefix; a half-written final line is ignored
+    /// exactly like an uncommitted torn tail). This is the entry point for
+    /// inspection tooling (`sieve store verify|query`), which must never
+    /// mutate or contend with a running host.
+    pub fn read_records(path: impl AsRef<Path>) -> Result<Vec<EventRecord>, StoreError> {
+        read_all_records(path.as_ref())
+    }
+
+    /// Read-only chain verification of the log at `path` (see
+    /// [`EventLog::read_records`]); returns the number of records verified.
+    pub fn verify_path(path: impl AsRef<Path>) -> Result<u64, StoreError> {
+        verify_records(&read_all_records(path.as_ref())?)
+    }
+
+    /// Take the log's exclusive lock WITHOUT replaying or repairing it, as a
+    /// maintenance barrier. While the returned guard lives no host (and no
+    /// other maintenance tool) can open the log, and if a host already holds
+    /// it this fails with [`StoreError::AlreadyOpen`]. Offline maintenance
+    /// that shares the store with a host (GC, backup) must hold this guard:
+    /// the in-process maintenance lock of [`crate::ContentStore`] does not
+    /// span processes, the log flock does. A root with no log yet cannot be
+    /// held by a host, so it yields an empty guard and is not created.
+    pub fn lock_exclusive(path: impl AsRef<Path>) -> Result<LogGuard, StoreError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(LogGuard { _file: None });
         }
-        Ok(())
+        let f = OpenOptions::new().read(true).write(true).open(path)?;
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(StoreError::AlreadyOpen(path.display().to_string()));
+        }
+        Ok(LogGuard { _file: Some(f) })
     }
 
     /// Number of records.
@@ -968,8 +1019,17 @@ impl EventLog {
     /// - `restore(seq, cell, hash)`
     /// - `sense(seq, source, name)`
     pub fn facts(&self) -> Result<Vec<Fact>, StoreError> {
+        Ok(facts_from_records(&self.records()?))
+    }
+}
+
+/// Project already-read records into Datalog facts (see
+/// [`EventLog::facts`] for the fact shapes). Used by read-only tooling that
+/// obtained its records via [`EventLog::read_records`].
+pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
+    {
         let mut facts = Vec::new();
-        for rec in self.records()? {
+        for rec in records {
             let get = |k: &str| -> String {
                 rec.attrs
                     .iter()
@@ -1028,7 +1088,7 @@ impl EventLog {
                 _ => {}
             }
         }
-        Ok(facts)
+        facts
     }
 }
 
@@ -1404,8 +1464,10 @@ mod tests {
             .position(|w| w == mark)
             .expect("hash field present");
         let start = hp + mark.len();
-        bytes[start] = b'0';
-        bytes[start + 1] = b'0';
+        // Flip the digit to a DIFFERENT hex digit. (Forcing it to '0' made
+        // this test a no-op ~1 run in 256, whenever the timestamp-dependent
+        // hash already started with "00".)
+        bytes[start] = if bytes[start] == b'0' { b'1' } else { b'0' };
         fs::write(damaged, &bytes).unwrap();
         assert!(
             EventLog::open_with_threshold(path.clone(), 2048).is_err(),
@@ -1513,6 +1575,117 @@ mod tests {
         assert_eq!(dir_sync_count(&dir), before + 3);
         create_dir_durable(&nested).unwrap();
         assert_eq!(dir_sync_count(&dir), before + 3, "no-op must not dir-sync");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- read-only access + maintenance barrier ------------------------
+
+    #[test]
+    fn read_only_reader_works_while_a_host_holds_the_log_open() {
+        let dir = std::env::temp_dir().join(format!("sp-ro-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("events.jsonl");
+        let log = EventLog::open(&path).unwrap();
+        for i in 0..5 {
+            log.append("turn.ok", vec![("cell".into(), format!("c{i}"))])
+                .unwrap();
+        }
+        log.flush().unwrap();
+        // The live log still holds the flock; the read-only paths must not care.
+        assert!(matches!(
+            EventLog::open(&path),
+            Err(StoreError::AlreadyOpen(_))
+        ));
+        let recs = EventLog::read_records(&path).unwrap();
+        assert_eq!(recs.len(), 5);
+        assert_eq!(EventLog::verify_path(&path).unwrap(), 5);
+        assert_eq!(facts_from_records(&recs).len(), 5);
+        // ...and the live log is undisturbed.
+        log.append("turn.ok", vec![("cell".into(), "c5".into())])
+            .unwrap();
+        assert_eq!(log.len().unwrap(), 6);
+        drop(log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_reader_never_repairs_a_torn_tail() {
+        let dir = std::env::temp_dir().join(format!("sp-ro-torn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("events.jsonl");
+        {
+            let log = EventLog::open(&path).unwrap();
+            log.append("cell.create", vec![("cell".into(), "a".into())])
+                .unwrap();
+            log.flush().unwrap();
+        }
+        let before = fs::read(&path).unwrap();
+        let mut torn = before.clone();
+        torn.extend_from_slice(b"{\"seq\":2,\"ts_ms\":0,\"kind\":\"tu"); // no newline
+        fs::write(&path, &torn).unwrap();
+        assert_eq!(EventLog::verify_path(&path).unwrap(), 1);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            torn,
+            "read-only verification must not truncate or rewrite the log"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_verify_detects_tampering() {
+        let dir = std::env::temp_dir().join(format!("sp-ro-tamper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("events.jsonl");
+        {
+            let log = EventLog::open(&path).unwrap();
+            log.append("cell.create", vec![("cell".into(), "honest".into())])
+                .unwrap();
+            log.append("turn.ok", vec![("cell".into(), "honest".into())])
+                .unwrap();
+            log.flush().unwrap();
+        }
+        let data = fs::read_to_string(&path)
+            .unwrap()
+            .replace("honest", "forged");
+        fs::write(&path, data).unwrap();
+        assert!(EventLog::verify_path(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_exclusive_excludes_hosts_and_other_maintenance() {
+        let dir = std::env::temp_dir().join(format!("sp-lockx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("events.jsonl");
+
+        // No log yet: nothing can hold it, the guard is empty and creates nothing.
+        fs::create_dir_all(&dir).unwrap();
+        let g = EventLog::lock_exclusive(&path).unwrap();
+        assert!(!path.exists());
+        drop(g);
+
+        // A running host (open log) blocks maintenance.
+        let log = EventLog::open(&path).unwrap();
+        assert!(matches!(
+            EventLog::lock_exclusive(&path),
+            Err(StoreError::AlreadyOpen(_))
+        ));
+        drop(log);
+
+        // With the host gone, maintenance gets the barrier, and while it
+        // holds it no host can start and no second maintenance tool can run.
+        let g = EventLog::lock_exclusive(&path).unwrap();
+        assert!(matches!(
+            EventLog::open(&path),
+            Err(StoreError::AlreadyOpen(_))
+        ));
+        assert!(matches!(
+            EventLog::lock_exclusive(&path),
+            Err(StoreError::AlreadyOpen(_))
+        ));
+        drop(g);
+        assert!(EventLog::open(&path).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -261,7 +261,7 @@ enum StoreCmd {
         #[arg(long, default_value = "./runtime")]
         root: String,
     },
-    /// Garbage-collect unreachable objects
+    /// Remove stale temp files (refused while a host runs; retains all objects)
     Gc {
         #[arg(long, default_value = "./runtime")]
         root: String,
@@ -283,12 +283,17 @@ enum StoreCmd {
         #[arg(long, default_value = "./runtime")]
         root: String,
     },
-    /// Create a copy of a stopped runtime root
+    /// Create a verified backup of a runtime root (refused while a host runs)
     Backup {
         #[arg(long, default_value = "./runtime")]
         root: String,
         #[arg(long)]
         destination: String,
+    },
+    /// Verify a backup end to end (hashes, objects, event-log chain)
+    BackupVerify {
+        #[arg(long)]
+        backup: String,
     },
     /// Restore a backup into a new, absent runtime root
     Restore {
@@ -468,6 +473,7 @@ async fn cli_main() -> anyhow::Result<()> {
                 StoreCmd::Verify { root } => store_cmd::verify(&root),
                 StoreCmd::Query { goal, rules, root } => store_cmd::query(&goal, &rules, &root),
                 StoreCmd::Backup { root, destination } => store_cmd::backup(&root, &destination),
+                StoreCmd::BackupVerify { backup } => store_cmd::backup_verify(&backup),
                 StoreCmd::Restore {
                     backup,
                     destination,

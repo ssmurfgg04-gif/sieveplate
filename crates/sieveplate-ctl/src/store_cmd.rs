@@ -2,10 +2,12 @@
 
 use anyhow::{anyhow, Result};
 
-use sieveplate_store::{datalog_query, parse_program, ContentStore, EventLog};
+use sieveplate_store::{
+    backup as store_backup, datalog_query, facts_from_records, parse_program, ContentStore,
+    EventLog,
+};
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn store(root: &str) -> Result<ContentStore> {
     Ok(ContentStore::open(format!("{root}/objects"))?)
@@ -38,25 +40,45 @@ pub fn stats(root: &str) -> Result<()> {
 }
 
 pub fn gc(root: &str) -> Result<()> {
+    // Maintenance barrier. The store's in-process GC lock cannot see another
+    // process, so a GC beside a running host could delete an object the host
+    // just wrote (this command's own listing races any concurrent put). A
+    // running host holds the event-log flock for its whole life, so holding
+    // that lock here makes "no host is running" a checked fact, not a hope.
+    let _barrier = EventLog::lock_exclusive(format!("{root}/events.jsonl")).map_err(|e| {
+        anyhow!("refusing to run gc: {e} (a host has this root open; stop it first)")
+    })?;
     let s = store(root)?;
     // Keep everything reachable from the event log + plans is out of scope
     // for the raw store command; users should know what they keep.
     let all: std::collections::HashSet<String> = s.list()?.into_iter().collect();
-    let (removed, _freed) = s.gc(&all)?;
-    println!("gc removed {removed} unreachable objects (all listed as reachable)");
+    let (removed, freed) = s.gc(&all)?;
+    println!(
+        "gc: {removed} objects removed, {freed} bytes of stale temp files freed; all {} objects retained (this command computes no reachability roots)",
+        all.len()
+    );
     Ok(())
 }
 
 pub fn verify(root: &str) -> Result<()> {
-    let log = EventLog::open(format!("{root}/events.jsonl"))?;
-    log.verify()?;
-    println!("✓ event log intact ({} records, hash-chained)", log.len()?);
+    // Read-only: never takes the log lock, never repairs, never creates —
+    // so it is safe beside a running host and cannot alter what it inspects.
+    let path = format!("{root}/events.jsonl");
+    if !Path::new(&path).exists() {
+        return Err(anyhow!("no event log at {path}"));
+    }
+    let n = EventLog::verify_path(&path)?;
+    println!("✓ event log intact ({n} records, hash-chained)");
     Ok(())
 }
 
 pub fn query(goal: &str, rules: &[String], root: &str) -> Result<()> {
-    let log = EventLog::open(format!("{root}/events.jsonl"))?;
-    let facts = log.facts()?;
+    // Read-only (see `verify`).
+    let path = format!("{root}/events.jsonl");
+    if !Path::new(&path).exists() {
+        return Err(anyhow!("no event log at {path}"));
+    }
+    let facts = facts_from_records(&EventLog::read_records(&path)?);
     let mut rule_src = String::new();
     for r in rules {
         rule_src.push_str(r.trim());
@@ -91,89 +113,42 @@ pub fn query(goal: &str, rules: &[String], root: &str) -> Result<()> {
     Ok(())
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<u64> {
-    if !src.exists() {
-        return Ok(0);
-    }
-    if src.is_file() {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(src, dst)?;
-        return Ok(fs::metadata(dst)?.len());
-    }
-    fs::create_dir_all(dst)?;
-    let mut bytes = 0u64;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        bytes += copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
-    }
-    fs::File::open(dst)?.sync_all()?;
-    Ok(bytes)
-}
-
-/// Create a consistent backup of the runtime root.
-/// The caller must stop writers before invoking this backup boundary.
+/// Create a verified, durable backup of a runtime root. Refuses a root a
+/// running host has open; see `sieveplate_store::backup` for the guarantees.
 pub fn backup(root: &str, destination: &str) -> Result<()> {
-    let src = Path::new(root);
-    let dst = PathBuf::from(destination);
-    if dst.exists() {
-        return Err(anyhow!(
-            "backup destination already exists: {}",
-            dst.display()
-        ));
-    }
-    fs::create_dir_all(&dst)?;
-    let bytes = copy_tree(src, &dst)?;
-    fs::write(
-        dst.join("BACKUP-MANIFEST.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "format": "sieveplate-backup-v1",
-            "source_root": src.canonicalize()?.display().to_string(),
-            "bytes": bytes,
-        }))?,
-    )?;
-    fs::File::open(&dst)?.sync_all()?;
-    println!("backup complete: {} bytes -> {}", bytes, dst.display());
+    let r = store_backup::create_backup(Path::new(root), Path::new(destination))?;
+    println!(
+        "backup complete and verified: {} objects ({} B), {} files ({} B), {} log records -> {destination}",
+        r.objects, r.object_bytes, r.files, r.file_bytes, r.event_records
+    );
     Ok(())
 }
 
-/// Restore a runtime root only after verifying the backup manifest.
+/// Check a backup end to end without restoring it.
+pub fn backup_verify(backup: &str) -> Result<()> {
+    let r = store_backup::verify_backup(Path::new(backup))?;
+    println!(
+        "backup verified: {} objects ({} B), {} files ({} B), {} log records",
+        r.objects, r.object_bytes, r.files, r.file_bytes, r.event_records
+    );
+    Ok(())
+}
+
+/// Restore a backup into a new, absent runtime root, after verifying it.
+/// The destination appears only when complete.
 pub fn restore(backup: &str, destination: &str) -> Result<()> {
-    let src = Path::new(backup);
-    let dst = PathBuf::from(destination);
-    let manifest = src.join("BACKUP-MANIFEST.json");
-    if !manifest.is_file() {
-        return Err(anyhow!("invalid backup: missing BACKUP-MANIFEST.json"));
-    }
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
-    if value["format"] != "sieveplate-backup-v1" {
-        return Err(anyhow!("invalid backup format"));
-    }
-    if dst.exists() {
-        return Err(anyhow!(
-            "restore destination already exists: {}",
-            dst.display()
-        ));
-    }
-    fs::create_dir_all(&dst)?;
-    let mut bytes = 0u64;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == "BACKUP-MANIFEST.json" {
-            continue;
-        }
-        bytes += copy_tree(&entry.path(), &dst.join(name))?;
-    }
-    fs::File::open(&dst)?.sync_all()?;
-    println!("restore complete: {} bytes -> {}", bytes, dst.display());
+    let r = store_backup::restore_backup(Path::new(backup), Path::new(destination))?;
+    println!(
+        "restore complete and verified: {} objects ({} B), {} files ({} B), {} log records -> {destination}",
+        r.objects, r.object_bytes, r.files, r.file_bytes, r.event_records
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn backup_restore_round_trip() {
@@ -194,5 +169,54 @@ mod tests {
             fs::read(restored.join("manifest.json")).unwrap(),
             b"{\"ok\":true}"
         );
+    }
+
+    fn tmp_root(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("sp-cli-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// While a host (an open EventLog) holds the root: inspection works and
+    /// does not disturb it; GC and backup are refused rather than racing it.
+    #[test]
+    fn maintenance_is_refused_beside_a_live_host_but_inspection_is_not() {
+        let root = tmp_root("live");
+        let r = root.to_str().unwrap();
+        let log = EventLog::open(root.join("events.jsonl")).unwrap();
+        for i in 0..3 {
+            log.append("turn.ok", vec![("cell".into(), format!("c{i}"))])
+                .unwrap();
+        }
+        log.flush().unwrap();
+
+        verify(r).expect("verify is read-only and must work beside a host");
+        query("turn_ok(S, C, M, U)?", &[], r).expect("query is read-only too");
+        assert!(gc(r).is_err(), "gc must refuse while a host holds the log");
+        let bk = root.with_extension("bk");
+        assert!(backup(r, bk.to_str().unwrap()).is_err());
+        assert!(!bk.exists());
+        // the host is undisturbed
+        log.append("turn.ok", vec![("cell".into(), "c3".into())])
+            .unwrap();
+        assert_eq!(log.len().unwrap(), 4);
+
+        drop(log);
+        gc(r).expect("gc runs once no host holds the root");
+        backup(r, bk.to_str().unwrap()).expect("backup runs once no host holds the root");
+        backup_verify(bk.to_str().unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bk);
+    }
+
+    #[test]
+    fn verify_reports_missing_log_and_does_not_create_one() {
+        let root = tmp_root("nolog");
+        let r = root.to_str().unwrap();
+        assert!(verify(r).is_err());
+        assert!(query("turn_ok(S, C, M, U)?", &[], r).is_err());
+        assert!(!root.join("events.jsonl").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

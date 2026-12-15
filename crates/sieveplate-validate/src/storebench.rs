@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 fn tmp(tag: &str, base: Option<&String>) -> std::path::PathBuf {
-    let b = base.map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let b = base
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let p = b.join(format!("sv-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
@@ -42,8 +44,11 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
         let mut all: Vec<f64> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
         let el = t0.elapsed().as_secs_f64();
         let n = all.len();
-        println!("RESULT {}", serde_json::json!({"test":"put_sync","threads":threads,"size":size,"ops_s":(n as f64/el).round(),
-            "p50_ms":pct(&mut all,0.5),"p95_ms":pct(&mut all,0.95),"p99_ms":pct(&mut all,0.99)}));
+        println!(
+            "RESULT {}",
+            serde_json::json!({"test":"put_sync","threads":threads,"size":size,"ops_s":(n as f64/el).round(),
+            "p50_ms":pct(&mut all,0.5),"p95_ms":pct(&mut all,0.95),"p99_ms":pct(&mut all,0.99)})
+        );
     }
 
     // B. put_deferred x batch + flush, measuring the WHOLE durable txn.
@@ -74,8 +79,11 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
             let mut all: Vec<f64> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
             let el = t0.elapsed().as_secs_f64();
             let objs = threads * rounds * batch;
-            println!("RESULT {}", serde_json::json!({"test":"deferred_flush","threads":threads,"batch":batch,"size":size,
-                "obj_s":(objs as f64/el).round(),"txn_p50_ms":pct(&mut all,0.5),"txn_p95_ms":pct(&mut all,0.95),"txn_p99_ms":pct(&mut all,0.99)}));
+            println!(
+                "RESULT {}",
+                serde_json::json!({"test":"deferred_flush","threads":threads,"batch":batch,"size":size,
+                "obj_s":(objs as f64/el).round(),"txn_p50_ms":pct(&mut all,0.5),"txn_p95_ms":pct(&mut all,0.95),"txn_p99_ms":pct(&mut all,0.99)})
+            );
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -87,7 +95,9 @@ pub fn evlog(a: &[String]) -> anyhow::Result<()> {
     let dir = tmp("ev", a.first());
     for writers in [1usize, 2, 4, 8, 16, 32] {
         for durable in [false, true] {
-            let log = Arc::new(EventLog::open(dir.join(format!("e-{writers}-{durable}.jsonl")))?);
+            let log = Arc::new(EventLog::open(
+                dir.join(format!("e-{writers}-{durable}.jsonl")),
+            )?);
             let n = if durable { 300 } else { 20000 };
             let t0 = Instant::now();
             let hs: Vec<_> = (0..writers)
@@ -97,7 +107,11 @@ pub fn evlog(a: &[String]) -> anyhow::Result<()> {
                         let mut lat = Vec::new();
                         for i in 0..n {
                             let st = Instant::now();
-                            l.append("bench", vec![("w".into(), w.to_string()), ("i".into(), i.to_string())]).unwrap();
+                            l.append(
+                                "bench",
+                                vec![("w".into(), w.to_string()), ("i".into(), i.to_string())],
+                            )
+                            .unwrap();
                             if durable {
                                 l.flush().unwrap();
                             }
@@ -109,8 +123,11 @@ pub fn evlog(a: &[String]) -> anyhow::Result<()> {
                 .collect();
             let mut all: Vec<f64> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
             let el = t0.elapsed().as_secs_f64();
-            println!("RESULT {}", serde_json::json!({"test":"evlog_append","writers":writers,"durable_each":durable,
-                "ops_s":(all.len() as f64/el).round(),"p50_ms":pct(&mut all,0.5),"p95_ms":pct(&mut all,0.95),"p99_ms":pct(&mut all,0.99)}));
+            println!(
+                "RESULT {}",
+                serde_json::json!({"test":"evlog_append","writers":writers,"durable_each":durable,
+                "ops_s":(all.len() as f64/el).round(),"p50_ms":pct(&mut all,0.5),"p95_ms":pct(&mut all,0.95),"p99_ms":pct(&mut all,0.99)})
+            );
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

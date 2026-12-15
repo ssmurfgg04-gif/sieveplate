@@ -9,6 +9,7 @@
 //! 3. [`datalog`] — embedded Datalog engine for semantic/temporal queries
 //!    over the projected event log.
 
+pub mod backup;
 pub mod cas;
 pub mod chunkdedup;
 pub mod compress;
@@ -26,4 +27,4 @@ pub use compress::{compress, decompress, DEFAULT_LEVEL};
 pub use datalog::{parse_program, query as datalog_query, Fact, Rule, Term};
 pub use encrypted::{AtRestKey, EncryptedEnvelope, ENCRYPTED_OBJECT_VERSION};
 pub use error::StoreError;
-pub use eventlog::{EventLog, EventRecord, SEGMENT_ROTATE_BYTES};
+pub use eventlog::{facts_from_records, EventLog, EventRecord, LogGuard, SEGMENT_ROTATE_BYTES};

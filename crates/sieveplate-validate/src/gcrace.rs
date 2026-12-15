@@ -1,7 +1,10 @@
 use crate::blob;
 use sieveplate_store::ContentStore;
 use std::collections::HashSet;
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 /// gc-race <dir>: writers keep putting objects they then "publish" (ack) while GC runs
 /// with a reachable set snapshotted before the writers' newest objects existed.
@@ -21,7 +24,9 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
             while !st.load(Ordering::Relaxed) {
                 match s.put(&blob(t * 10_000_000 + i, 4096)) {
                     Ok(h) => ac.lock().unwrap().push(h),
-                    Err(_) => { errs.fetch_add(1, Ordering::Relaxed); }
+                    Err(_) => {
+                        errs.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 i += 1;
             }
@@ -37,7 +42,9 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
         gcs += 1;
     }
     stop.store(true, Ordering::Relaxed);
-    for h in hs { h.join().unwrap(); }
+    for h in hs {
+        h.join().unwrap();
+    }
     let _ = reach;
     // Every acked object was concurrently-written AFTER or DURING some gc's snapshot, but the
     // contract of a writer that has been acked is that it is *either* reachable-by-the-next-manifest
@@ -48,11 +55,18 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
     let all = acked.lock().unwrap().clone();
     let (mut present, mut missing_in_reach) = (0, 0);
     for h in &all {
-        if store.has(h) { present += 1 } else if reach.contains(h) { missing_in_reach += 1 }
+        if store.has(h) {
+            present += 1
+        } else if reach.contains(h) {
+            missing_in_reach += 1
+        }
     }
     let missing_total = all.len() - present;
-    println!("RESULT {}", serde_json::json!({"test":"gc_vs_concurrent_put","gc_runs":gcs,"acked_puts":all.len(),
+    println!(
+        "RESULT {}",
+        serde_json::json!({"test":"gc_vs_concurrent_put","gc_runs":gcs,"acked_puts":all.len(),
         "missing_total":missing_total,"missing_even_though_reachable":missing_in_reach,
-        "put_calls_failed_by_gc":put_errs.load(Ordering::Relaxed)}));
+        "put_calls_failed_by_gc":put_errs.load(Ordering::Relaxed)})
+    );
     Ok(())
 }

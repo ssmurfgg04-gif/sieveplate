@@ -9,7 +9,9 @@ use tokio::task::JoinSet;
 fn hexval(seed: u64, len: usize) -> String {
     let b = crate::blob(seed, len / 2);
     let mut s = String::with_capacity(len);
-    for x in b { s.push_str(&format!("{x:02x}")); }
+    for x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
     s
 }
 
@@ -18,7 +20,9 @@ fn hexval(seed: u64, len: usize) -> String {
 pub fn run(a: &[String]) -> anyhow::Result<()> {
     let dir = std::path::PathBuf::from(&a[0]);
     let n: usize = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(50_000);
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     rt.block_on(async move {
         let root = dir.join("cells");
         let _ = std::fs::remove_dir_all(&root);

@@ -2,11 +2,11 @@
 //! Every subcommand prints machine-readable `RESULT ` lines (JSON) so a
 //! report can be generated from raw data.
 
+#[cfg(feature = "cells")]
+mod cells;
 mod crash;
 mod gcrace;
 mod storebench;
-#[cfg(feature = "cells")]
-mod cells;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
