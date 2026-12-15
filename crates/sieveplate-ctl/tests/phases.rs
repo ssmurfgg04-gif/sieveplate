@@ -127,14 +127,22 @@ async fn phase3_sense_wakes_sleeping_cell() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
-
-    let (vats, _) = host.status().await.unwrap();
-    assert!(
-        vats.iter()
-            .any(|v| v.sleeping.iter().any(|c| c == "greeter")),
-        "greeter must be asleep before the wake test"
-    );
+    // Wait until the greeter actually falls asleep (idle timer: 100 ms).
+    // A fixed sleep is flaky on loaded CI runners — poll with a generous
+    // deadline instead.
+    let mut asleep = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (vats, _) = host.status().await.unwrap();
+        if vats
+            .iter()
+            .any(|v| v.sleeping.iter().any(|c| c == "greeter"))
+        {
+            asleep = true;
+            break;
+        }
+    }
+    assert!(asleep, "greeter must be asleep before the wake test");
 
     // The signal wakes the sleeping cell.
     tx.send(Signal {
@@ -144,19 +152,27 @@ async fn phase3_sense_wakes_sleeping_cell() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    let n = host
-        .fabric
-        .call(
-            Port::new("p3", "core", "greeter"),
-            "count",
-            vec![],
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-    assert_eq!(u64::from_le_bytes(n[..8].try_into().unwrap()), 2); // alice + bob
+    // Poll until both greets are counted: a fixed sleep here is flaky on
+    // loaded CI runners (the wake turn may take longer than 150 ms).
+    let mut count = 0u64;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let n = host
+            .fabric
+            .call(
+                Port::new("p3", "core", "greeter"),
+                "count",
+                vec![],
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        count = u64::from_le_bytes(n[..8].try_into().unwrap());
+        if count == 2 {
+            break;
+        }
+    }
+    assert_eq!(count, 2); // alice + bob
 
     // Wake latency recorded by the runtime.
     let wake = host.metrics.summarize("wake_us");
