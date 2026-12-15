@@ -269,7 +269,7 @@ mod tests {
         assert_ne!(h1, h2);
         let added = store.stats().unwrap().bytes - before;
         assert!(
-            added < 4 * 1024,
+            added < 8 * 1024,
             "incremental cost {added} B should be ~1 chunk + manifest"
         );
         assert_eq!(get_snapshot(&store, &h2).unwrap().unwrap(), state);

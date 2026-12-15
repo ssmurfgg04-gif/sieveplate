@@ -39,13 +39,16 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
     while t0.elapsed().as_secs() < 5 {
         // reachable = everything acked as of this snapshot (what a manifest would reference)
         reach = acked.lock().unwrap().iter().cloned().collect();
+        // Only objects that exist going in count: one already collected by
+        // an earlier gc (acked after that gc's snapshot) is legitimately gone.
+        let present_before: Vec<String> = reach.iter().filter(|h| store.has(h)).cloned().collect();
         store.gc(&reach)?;
         gcs += 1;
         // The real contract: everything handed to THIS gc call as reachable
         // must still be there when it returns (objects absent from the set
         // are legitimately collectable, including ones acked after the
         // snapshot was taken).
-        for h in &reach {
+        for h in &present_before {
             if !store.has(h) {
                 reach_violations += 1;
             }

@@ -62,8 +62,11 @@ jobs:
         if: always()
         run: |
           V=./target/release/sieveplate-validate
+          sudo rm -rf /mnt/plvol/* # probes leave GBs behind; the 6G volume must be empty
           { $V store-bench /mnt/plvol 4096
+            sudo rm -rf /mnt/plvol/*
             $V store-bench /mnt/plvol 16384
+            sudo rm -rf /mnt/plvol/*
             $V evlog-bench /mnt/plvol; } | grep RESULT | tee bench-${{ matrix.fs }}.txt
           { uname -a; lscpu | grep -E "Model name|^CPU\(s\)"; free -g | sed -n 2p; df -h /mnt/plvol | tail -1; } > machine-${{ matrix.fs }}.txt
       - uses: actions/upload-artifact@v4
