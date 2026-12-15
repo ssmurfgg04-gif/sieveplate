@@ -7,7 +7,7 @@
 //! * no double ownership: at most one node serves the cell at any time.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sieveplate_engine::{
@@ -19,7 +19,7 @@ use sieveplate_store::fencing::FenceError;
 use sieveplate_store::{FsBucket, LeaseConfig, ObjectStore};
 
 /// Failpoints are process-global: serialize every test in this binary.
-static SERIAL: Mutex<()> = Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn tmp(tag: &str) -> std::path::PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -98,7 +98,7 @@ fn servers(nodes: &[&ClusterNode], cell: &str) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restore_host_from_bucket_alone_recovers_all_cells() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SERIAL.lock().await;
     let b = bucket("restore");
     let root_a = tmp("restore-a");
     {
@@ -133,7 +133,7 @@ async fn restore_host_from_bucket_alone_recovers_all_cells() {
         let v = h
             .fabric
             .call(
-                sieveplate_core::Port::new("hB", "core", &format!("c{i}")),
+                sieveplate_core::Port::new("hB", "core", format!("c{i}")),
                 "get",
                 b"v".to_vec(),
                 Duration::from_secs(5),
@@ -148,7 +148,7 @@ async fn restore_host_from_bucket_alone_recovers_all_cells() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn async_tier_acks_before_upload_and_flush_drains() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SERIAL.lock().await;
     let b = bucket("async");
     let h = host("hA", &tmp("async-a"));
     h.create_cell(&kv("x")).await.unwrap();
@@ -175,7 +175,7 @@ async fn async_tier_acks_before_upload_and_flush_drains() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn takeover_fences_zombie_owner() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SERIAL.lock().await;
     let b = bucket("zombie");
     let a = ClusterNode::new(host("hA", &tmp("z-a")), b.clone(), fast());
     let c = ClusterNode::new(host("hB", &tmp("z-b")), b.clone(), fast());
@@ -203,7 +203,7 @@ async fn takeover_fences_zombie_owner() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wake_with_caller_policy_moves_cell_and_old_host_redirects() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SERIAL.lock().await;
     let b = bucket("place");
     let lc = LeaseConfig {
         ttl: Duration::from_secs(30),
@@ -255,7 +255,7 @@ const STEPS: [&str; 6] = ["export", "upload", "release", "claim", "import", "des
 /// rolls back; the acknowledged value survives; never two servers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handoff_failure_at_every_step_rolls_back_with_zero_loss() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SERIAL.lock().await;
     for step in STEPS {
         failpoint::disarm_all();
         let b = bucket(&format!("hf-{step}"));
@@ -300,7 +300,7 @@ async fn handoff_failure_at_every_step_rolls_back_with_zero_loss() {
 /// two servers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handoff_crash_at_every_step_survivor_recovers_with_zero_loss() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SERIAL.lock().await;
     for step in STEPS {
         // Which node dies: source for steps it runs, target for claim/import.
         let target_dies = matches!(step, "claim" | "import");

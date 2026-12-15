@@ -29,11 +29,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Start MinIO
         run: |
+          # Docker Hub's minio/minio is gone; the official image lives on quay.io.
           docker run -d --name minio -p 9000:9000 \
             -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-            minio/minio:latest server /data
+            quay.io/minio/minio:latest server /data
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
-          docker logs minio | tail -5
+          curl -sf http://127.0.0.1:9000/minio/health/live
+          docker logs minio | head -5
       - name: Contract suite (mem, fs, MinIO)
         run: SIEVE_REQUIRE_S3=1 cargo test --release -p sieveplate-store --test objstore_contract -- --nocapture
       - name: Cluster / placement / handoff-crash tests

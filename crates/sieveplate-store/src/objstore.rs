@@ -178,10 +178,7 @@ pub struct FsBucket {
 struct FileLock(fs::File);
 impl Drop for FileLock {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.0.unlock();
     }
 }
 
@@ -203,12 +200,8 @@ impl FsBucket {
     }
 
     fn lock(&self) -> Result<FileLock, ObjError> {
-        use std::os::fd::AsRawFd;
         let f = fs::OpenOptions::new().write(true).open(&self.lock_path)?;
-        let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
-        if r != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
+        f.lock()?; // flock(LOCK_EX) on Linux
         Ok(FileLock(f))
     }
 
