@@ -121,11 +121,42 @@ impl ProcCell {
     }
 }
 
+/// Shared, closable handle to the event log for pump tasks. After
+/// `close()` returns, no pump holds (or will take) a strong log reference,
+/// so the log flock is released when the host drops it.
+pub struct LogGate {
+    log: std::sync::Weak<sieveplate_store::EventLog>,
+    closed: AtomicBool,
+    inflight: std::sync::atomic::AtomicUsize,
+}
+
+impl LogGate {
+    fn with<F: FnOnce(&sieveplate_store::EventLog)>(&self, f: F) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.inflight.fetch_add(1, SeqCst);
+        if !self.closed.load(SeqCst) {
+            if let Some(l) = self.log.upgrade() {
+                f(&l);
+            }
+        }
+        self.inflight.fetch_sub(1, SeqCst);
+    }
+
+    async fn close(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.closed.store(true, SeqCst);
+        let t0 = std::time::Instant::now();
+        while self.inflight.load(SeqCst) > 0 && t0.elapsed() < std::time::Duration::from_secs(5) {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+}
+
 /// Manager for all process cells of a host.
 pub struct ProcCellManager {
     pub store: Arc<ContentStore>,
     /// Where state-pointer records (`cell.pstate`) go, for restart recovery.
-    log: std::sync::OnceLock<std::sync::Weak<sieveplate_store::EventLog>>,
+    log: std::sync::OnceLock<Arc<LogGate>>,
     pub exe: PathBuf,
     cells: Mutex<HashMap<String, Arc<ProcCell>>>,
     /// Warm workers that have exec'd + sandboxed but not yet received
@@ -150,26 +181,35 @@ impl ProcCellManager {
 
     /// Attach the event log (once, at host start).
     pub fn set_log(&self, log: Arc<sieveplate_store::EventLog>) {
-        let _ = self.log.set(Arc::downgrade(&log));
+        let _ = self.log.set(Arc::new(LogGate {
+            log: Arc::downgrade(&log),
+            closed: AtomicBool::new(false),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+        }));
+    }
+
+    /// Stop all pump access to the event log and wait for in-flight appends.
+    pub async fn close_log(&self) {
+        if let Some(g) = self.log.get() {
+            g.close().await;
+        }
     }
 
     /// Durably record that `cell`'s committed state is now `hash`.
-    fn log_state(
-        log: &Option<std::sync::Weak<sieveplate_store::EventLog>>,
-        cell: &ProcCell,
-        hash: &str,
-    ) {
-        if let Some(l) = log.as_ref().and_then(|w| w.upgrade()) {
-            let _ = l
-                .append(
-                    "cell.pstate",
-                    vec![
-                        ("vat".into(), cell.vat.clone()),
-                        ("cell".into(), cell.name.clone()),
-                        ("snap".into(), hash.to_string()),
-                    ],
-                )
-                .and_then(|_| l.flush());
+    fn log_state(log: &Option<Arc<LogGate>>, cell: &ProcCell, hash: &str) {
+        if let Some(g) = log {
+            g.with(|l| {
+                let _ = l
+                    .append(
+                        "cell.pstate",
+                        vec![
+                            ("vat".into(), cell.vat.clone()),
+                            ("cell".into(), cell.name.clone()),
+                            ("snap".into(), hash.to_string()),
+                        ],
+                    )
+                    .and_then(|_| l.flush());
+            });
         }
     }
 

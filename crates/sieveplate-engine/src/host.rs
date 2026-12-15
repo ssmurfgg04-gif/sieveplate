@@ -1557,6 +1557,8 @@ impl Host {
                 let _ = rx.await;
             }
         }
+        // Pumps of process cells must not hold the log past shutdown.
+        self.procs.close_log().await;
         // Kill any jailed workers too: crash, not drain.
         for (vat, name, _) in self.procs.list() {
             let _ = self.procs.destroy(&vat, &name).await;
