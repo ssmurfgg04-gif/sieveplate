@@ -896,9 +896,7 @@ impl Host {
         let cell = rx
             .await
             .map_err(|_| CellError::VatClosed(vat.to_string()))??;
-        let bytes = self
-            .store
-            .get(&cell.snapshot_hash)?
+        let bytes = sieveplate_store::get_snapshot(&self.store, &cell.snapshot_hash)?
             .ok_or_else(|| CellError::Store(format!("snapshot {} missing", cell.snapshot_hash)))?;
         Ok(CellExport {
             vat: vat.to_string(),
@@ -913,7 +911,9 @@ impl Host {
     /// arrival. Routing does NOT move automatically: the fabric learns the
     /// new owner when the source host destroys its copy and peers refresh.
     pub async fn import_cell(&self, export: CellExport) -> Result<Hash, CellError> {
-        let h = self.store.put(&export.bytes)?;
+        // Same chunking rule as the source, so the snapshot hash (manifest
+        // hash for large states) is reproducible and doubles as the check.
+        let h = sieveplate_store::put_snapshot(&self.store, &export.bytes)?;
         if h != export.cell.snapshot_hash {
             return Err(CellError::Store(format!(
                 "migrated snapshot hash mismatch: got {h}, want {}",
@@ -1062,9 +1062,7 @@ impl Host {
         hash: &Hash,
         persist_on_turn: bool,
     ) -> Result<(), CellError> {
-        let bytes = self
-            .store
-            .get(hash)?
+        let bytes = sieveplate_store::get_snapshot(&self.store, hash)?
             .ok_or_else(|| CellError::Store(format!("snapshot {hash} missing")))?;
         let mut cell = self.registry.build(template)?;
         cell.restore(&bytes)?;

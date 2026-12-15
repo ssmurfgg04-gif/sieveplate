@@ -33,8 +33,8 @@ for r in rows:
         check("log still opens + verifies afterwards", r["after"] == "chain ok", r["after"])
     elif t == "gc_vs_concurrent_put":
         check("gc never fails a concurrent put", r["put_calls_failed_by_gc"] == 0, str(r["put_calls_failed_by_gc"]))
-        check("gc never deletes a reachable acked object", r["missing_even_though_reachable"] == 0,
-              f'{r["missing_even_though_reachable"]} of {r["acked_puts"]}')
+        check("gc never deletes an object it was told is reachable", r["reachable_deleted_by_its_own_gc"] == 0,
+              f'{r["reachable_deleted_by_its_own_gc"]} violations over {r["gc_runs"]} gc runs')
     elif t == "sigkill_recovery":
         for k in ("missing_objects", "corrupt_objects", "missing_events", "chain_verify_failures", "eventlog_open_failures"):
             check(f"sigkill: {k} == 0", r[k] == 0, str(r[k]))

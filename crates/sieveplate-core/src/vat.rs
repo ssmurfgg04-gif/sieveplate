@@ -608,7 +608,8 @@ impl Vat {
                 .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
             e.cell.snapshot()?
         };
-        let h = self.store.put_deferred(&bytes).map_err(CellError::from)?;
+        let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
+            .map_err(CellError::from)?;
         // Transactional outbox: serialize the delivery set into its own
         // content-addressed object so the snapshot and the outgoing
         // messages reach disk in ONE store flush (one fsync batch), and the
@@ -844,7 +845,7 @@ impl Vat {
                 return Err(e);
             }
         };
-        let h = match self.store.put_deferred(&bytes) {
+        let h = match sieveplate_store::put_snapshot_deferred(&self.store, &bytes) {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!(cell = %cname, error = %e, "snapshot persist failed before eviction");
@@ -902,9 +903,7 @@ impl Vat {
     }
 
     fn rebuild_from_stub(&self, stub: &CellStub) -> Result<CellEntry, CellError> {
-        let bytes = self
-            .store
-            .get(&bytes_to_hex(&stub.snapshot))?
+        let bytes = sieveplate_store::get_snapshot(&self.store, &bytes_to_hex(&stub.snapshot))?
             .ok_or_else(|| CellError::Store("snapshot object missing".into()))?;
         let mut cell = self.registry.build(&stub.template)?;
         cell.restore(&bytes)?;
@@ -931,7 +930,7 @@ impl Vat {
         let mut cell = self.registry.build(&template)?;
         let mut last_snapshot_new = None;
         if let Some(h) = &last_snapshot {
-            if let Some(bytes) = self.store.get(&bytes_to_hex(h))? {
+            if let Some(bytes) = sieveplate_store::get_snapshot(&self.store, &bytes_to_hex(h))? {
                 cell.restore(&bytes)?;
                 last_snapshot_new = Some(*h);
             }
@@ -1060,7 +1059,8 @@ impl Vat {
             VatCtrl::Snapshot { name, reply } => {
                 let res = match self.live_entry(&name) {
                     Some(entry) => entry.cell.snapshot().and_then(|b| {
-                        let h = self.store.put_deferred(&b).map_err(CellError::from)?;
+                        let h = sieveplate_store::put_snapshot_deferred(&self.store, &b)
+                            .map_err(CellError::from)?;
                         self.store.flush().map_err(CellError::from)?;
                         Ok(h)
                     }),
@@ -1072,7 +1072,8 @@ impl Vat {
             VatCtrl::ExportState { name, reply } => {
                 let res = match self.entries.get(&name) {
                     Some(VatEntry::Live(e)) => e.cell.snapshot().and_then(|bytes| {
-                        let h = self.store.put_deferred(&bytes).map_err(CellError::from)?;
+                        let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
+                            .map_err(CellError::from)?;
                         self.store.flush().map_err(CellError::from)?;
                         bincode::serialize(&e.caps)
                             .map(|caps| VatCellExport {
@@ -1344,9 +1345,7 @@ impl Vat {
     /// restored state durably — an abort that only rewound memory would be
     /// silently undone by the next wake from the CAS.
     fn tx_undo(&mut self, cname: &str, tx_id: &str, rollback_hash: &str) -> Result<(), CellError> {
-        let bytes = self
-            .store
-            .get(rollback_hash)
+        let bytes = sieveplate_store::get_snapshot(&self.store, rollback_hash)
             .map_err(CellError::from)?
             .ok_or_else(|| CellError::NotFound(format!("rollback object {rollback_hash}")))?;
         {
@@ -1369,7 +1368,8 @@ impl Vat {
             };
             e.cell.snapshot()?
         };
-        let h = self.store.put_deferred(&snap).map_err(CellError::from)?;
+        let h =
+            sieveplate_store::put_snapshot_deferred(&self.store, &snap).map_err(CellError::from)?;
         self.store.flush().map_err(CellError::from)?;
         {
             let e = self

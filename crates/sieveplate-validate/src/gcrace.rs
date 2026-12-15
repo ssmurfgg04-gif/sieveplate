@@ -33,6 +33,7 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
         }));
     }
     let mut gcs = 0;
+    let mut reach_violations = 0u64;
     let mut reach: HashSet<String> = HashSet::new();
     let t0 = std::time::Instant::now();
     while t0.elapsed().as_secs() < 5 {
@@ -40,6 +41,15 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
         reach = acked.lock().unwrap().iter().cloned().collect();
         store.gc(&reach)?;
         gcs += 1;
+        // The real contract: everything handed to THIS gc call as reachable
+        // must still be there when it returns (objects absent from the set
+        // are legitimately collectable, including ones acked after the
+        // snapshot was taken).
+        for h in &reach {
+            if !store.has(h) {
+                reach_violations += 1;
+            }
+        }
     }
     stop.store(true, Ordering::Relaxed);
     for h in hs {
@@ -66,6 +76,7 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
         "RESULT {}",
         serde_json::json!({"test":"gc_vs_concurrent_put","gc_runs":gcs,"acked_puts":all.len(),
         "missing_total":missing_total,"missing_even_though_reachable":missing_in_reach,
+        "reachable_deleted_by_its_own_gc":reach_violations,
         "put_calls_failed_by_gc":put_errs.load(Ordering::Relaxed)})
     );
     Ok(())

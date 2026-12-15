@@ -166,3 +166,36 @@ async fn missing_snapshot_is_reported_not_papered_over() {
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Large states are chunk-deduplicated in the CAS: a revision that changes a
+/// few bytes costs about one chunk, not a whole new snapshot, and the cell
+/// still comes back intact after a restart.
+#[tokio::test]
+async fn large_state_is_chunk_deduplicated_and_recovers() {
+    let root = fresh_root("dedup");
+    let big = "x".repeat(40_000);
+    let bytes_before_edit;
+    let bytes_after_edit;
+    {
+        let host = mk_host(&root);
+        host.create_cell(&kv_spec("blob")).await.unwrap();
+        kv_put(&host, "blob", "big", &big).await;
+        kv_put(&host, "blob", "k", "aaaa").await;
+        bytes_before_edit = host.store.stats().unwrap().bytes;
+        kv_put(&host, "blob", "k", "bbbb").await; // same length, tiny change
+        bytes_after_edit = host.store.stats().unwrap().bytes;
+        host.shutdown().await;
+    }
+    let added = bytes_after_edit - bytes_before_edit;
+    println!("DEDUP state~40KB edit_added_bytes={added}");
+    assert!(
+        added < 10_000,
+        "a tiny edit to a 40 KB state added {added} bytes; chunk dedup should keep it near one chunk"
+    );
+    let host = mk_host(&root);
+    host.recover_cells().await.unwrap();
+    assert_eq!(kv_get(&host, "blob", "big").await.unwrap(), big);
+    assert_eq!(kv_get(&host, "blob", "k").await.unwrap(), "bbbb");
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

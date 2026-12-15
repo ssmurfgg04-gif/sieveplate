@@ -141,6 +141,96 @@ pub fn get_manifest(store: &ContentStore, hash: &str) -> Result<ChunkManifest, S
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+// ---------------------------------------------------------------------
+// Snapshot layer: what the engine uses for cell state.
+// ---------------------------------------------------------------------
+
+/// States at or above this size are stored chunked; smaller ones stay one
+/// plain object (a manifest would cost more than it saves).
+pub const SNAPSHOT_CHUNK_THRESHOLD: usize = 4096;
+
+const SNAPSHOT_MAGIC: &str = "sieveplate-chunked-snapshot-v1";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotManifest {
+    magic: String,
+    #[serde(flatten)]
+    manifest: ChunkManifest,
+}
+
+fn parse_snapshot_manifest(bytes: &[u8]) -> Option<ChunkManifest> {
+    // Cheap pre-check so ordinary states are not JSON-parsed.
+    if bytes.first() != Some(&b'{') || bytes.len() > (1 << 24) {
+        return None;
+    }
+    let m: SnapshotManifest = serde_json::from_slice(bytes).ok()?;
+    (m.magic == SNAPSHOT_MAGIC).then_some(m.manifest)
+}
+
+/// Store cell state, chunk-deduplicated when large. Returns the snapshot
+/// hash: the hash of the state itself for small states, the hash of the
+/// manifest object for chunked ones. Deferred like `put_deferred`: the
+/// caller's `flush()` makes the manifest AND every chunk durable together.
+///
+/// Every chunk goes through `put_deferred` even when it "already exists":
+/// that call re-verifies the on-disk bytes (a torn object from an earlier
+/// crash is rewritten), so dedup saves space but never trusts unverified
+/// files.
+pub fn put_snapshot_deferred(store: &ContentStore, state: &[u8]) -> Result<Hash, StoreError> {
+    // A small state that happens to look like a manifest would be misread
+    // on the way back; chunk it so it is stored as bytes inside chunks.
+    let looks_like_manifest = parse_snapshot_manifest(state).is_some();
+    if state.len() < SNAPSHOT_CHUNK_THRESHOLD && !looks_like_manifest {
+        return store.put_deferred(state);
+    }
+    let refs = chunk_hashes(state, DEFAULT_CHUNK_SIZE);
+    for (hash, range) in &refs {
+        let stored = store.put_deferred(&state[range.clone()])?;
+        debug_assert_eq!(stored, *hash);
+    }
+    let m = SnapshotManifest {
+        magic: SNAPSHOT_MAGIC.into(),
+        manifest: ChunkManifest {
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            total_len: state.len() as u64,
+            chunk_hashes: refs.into_iter().map(|(h, _)| h).collect(),
+        },
+    };
+    store.put_deferred(&serde_json::to_vec(&m)?)
+}
+
+/// [`put_snapshot_deferred`] + flush: durable on return.
+pub fn put_snapshot(store: &ContentStore, state: &[u8]) -> Result<Hash, StoreError> {
+    let h = put_snapshot_deferred(store, state)?;
+    store.flush()?;
+    Ok(h)
+}
+
+/// Read cell state by snapshot hash (plain or chunked). `Ok(None)` if the
+/// snapshot object is absent; a missing chunk or any hash mismatch is an
+/// error, never a silent truncation.
+pub fn get_snapshot(store: &ContentStore, hash: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(bytes) = store.get(hash)? else {
+        return Ok(None);
+    };
+    match parse_snapshot_manifest(&bytes) {
+        Some(m) => Ok(Some(materialize(store, &m)?)),
+        None => Ok(Some(bytes)),
+    }
+}
+
+/// Hashes (manifest + chunks) a snapshot depends on; for reachability.
+pub fn snapshot_closure(store: &ContentStore, hash: &str) -> Result<Vec<Hash>, StoreError> {
+    let mut out = vec![hash.to_string()];
+    if let Some(bytes) = store.get(hash)? {
+        if let Some(m) = parse_snapshot_manifest(&bytes) {
+            out.extend(m.chunk_hashes);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +253,63 @@ mod tests {
     /// On-disk object path (git-style 2-char fan-out under `objects/`).
     fn object_path(root: &std::path::Path, hash: &str) -> PathBuf {
         root.join("objects").join(&hash[..2]).join(&hash[2..])
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_dedups_large_states() {
+        let (store, _root) = test_store();
+        let mut state = vec![0u8; 64 * 1024];
+        getrandom::fill(&mut state).unwrap();
+        let h1 = put_snapshot(&store, &state).unwrap();
+        let before = store.stats().unwrap().bytes;
+        assert_eq!(get_snapshot(&store, &h1).unwrap().unwrap(), state);
+        // Edit 100 bytes: the new revision adds ~1 chunk + a manifest, not 64 KiB.
+        state[5000..5100].fill(7);
+        let h2 = put_snapshot(&store, &state).unwrap();
+        assert_ne!(h1, h2);
+        let added = store.stats().unwrap().bytes - before;
+        assert!(
+            added < 4 * 1024,
+            "incremental cost {added} B should be ~1 chunk + manifest"
+        );
+        assert_eq!(get_snapshot(&store, &h2).unwrap().unwrap(), state);
+        // Old revision still readable.
+        assert_eq!(get_snapshot(&store, &h1).unwrap().unwrap().len(), 64 * 1024);
+    }
+
+    #[test]
+    fn small_states_stay_plain_objects() {
+        let (store, _root) = test_store();
+        let h = put_snapshot(&store, b"tiny").unwrap();
+        assert_eq!(h, content_hash(b"tiny"));
+        assert_eq!(get_snapshot(&store, &h).unwrap().unwrap(), b"tiny");
+        assert_eq!(get_snapshot(&store, &"0".repeat(64)).unwrap(), None);
+    }
+
+    #[test]
+    fn state_that_looks_like_a_manifest_is_not_misread() {
+        let (store, _root) = test_store();
+        let (inner, _, _) = put_chunks(&store, &vec![9u8; 5000], 1024).unwrap();
+        let evil = serde_json::to_vec(&SnapshotManifest {
+            magic: SNAPSHOT_MAGIC.into(),
+            manifest: inner,
+        })
+        .unwrap();
+        let h = put_snapshot(&store, &evil).unwrap();
+        assert_eq!(get_snapshot(&store, &h).unwrap().unwrap(), evil);
+    }
+
+    #[test]
+    fn missing_or_corrupt_chunk_is_an_error_not_truncation() {
+        let (store, root) = test_store();
+        let mut state = vec![0u8; 8192];
+        getrandom::fill(&mut state).unwrap();
+        let h = put_snapshot(&store, &state).unwrap();
+        let first = content_hash(&state[..1024]);
+        fs::remove_file(object_path(&root, &first)).ok();
+        // object_path layout varies; fall back to deleting through the store
+        store.delete(&first).unwrap();
+        assert!(get_snapshot(&store, &h).is_err());
     }
 
     #[test]
