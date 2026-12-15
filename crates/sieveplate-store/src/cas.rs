@@ -12,20 +12,27 @@
 //! the rename, and the shard directory, `objects/`, `tmp/` and the root are
 //! fsynced afterwards, so both the data and the directory entries survive a
 //! crash. `put` also never trusts the mere *presence* of an existing file:
-//! it opens the object, compares its length against the data, and then
-//! either repairs it (length mismatch, unreadable or unstable file → full
-//! rewrite via the durable path) or fsyncs the existing file plus its
-//! directories before returning. This closes two holes: `put` after an
-//! unflushed [`ContentStore::put_deferred`] now makes the object durable
-//! instead of silently inheriting the deferred (non-durable) state, and
-//! truncated/zero-length objects are repaired instead of reported present.
+//! it opens the object, compares its length **and content hash** against the
+//! data, and then either repairs it (hash or length mismatch, unreadable or
+//! unstable file → full rewrite via the durable path) or fsyncs the existing
+//! file plus its directories before returning. This closes two holes: `put`
+//! after an unflushed [`ContentStore::put_deferred`] now makes the object
+//! durable instead of silently inheriting the deferred (non-durable) state,
+//! and truncated/zero-length/same-length-corrupted objects are repaired
+//! instead of reported present.
 //!
 //! Group commit: [`ContentStore::put_deferred`] performs the same
 //! write-temp → rename dance without the per-file fsync, retaining an open
 //! handle per deferred object. [`ContentStore::flush`] then syncs all
 //! pending files plus the affected shard directories in one batch, so a
 //! caller persisting N objects pays N writes but only one durability round
-//! (see `flush` docs for the exact guarantee).
+//! (see `flush` docs for the exact guarantee). Flushes are serialized
+//! against each other, so a flush that begins after a `put_deferred` has
+//! returned always covers that object. An *existing, intact* object found by
+//! `put_deferred` is re-queued for the next flush (dedup by inode, so
+//! same-process duplicates add no handle): this keeps the guarantee true
+//! even when the pre-existing bytes were never fsynced, e.g. an unflushed
+//! `put_deferred` from a previous run whose file survived the crash.
 //!
 //! Maintenance locking: writers (`put`, `put_deferred`, `flush`) take the
 //! *shared* guard of an in-process `std::sync::RwLock`; maintenance (`gc`)
@@ -48,7 +55,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -79,9 +86,18 @@ pub struct StoreStats {
     /// unreadable/unstable file) and rewrote it through the durable path.
     pub puts_existing_repaired: u64,
     /// `put` calls that found an existing object of the right length and
-    /// fsynced it plus its directories before returning (e.g. `put` after an
-    /// unflushed `put_deferred`, or an idempotent re-put).
+    /// content hash and fsynced it plus its directories before returning
+    /// (e.g. `put` after an unflushed `put_deferred`, or an idempotent
+    /// re-put).
     pub puts_existing_verified: u64,
+    /// `put_deferred` calls that found an existing object with a content
+    /// hash or length mismatch (or an unreadable file) and replaced it via
+    /// the deferred write path.
+    pub puts_deferred_existing_repaired: u64,
+    /// `put_deferred` calls that found an existing intact object and
+    /// re-queued its handle for the next flush (dedup by inode: duplicates
+    /// of an object already pending add no handle and are not counted).
+    pub puts_deferred_existing_requeued: u64,
     /// `flush` invocations, including no-op flushes.
     pub flush_calls: u64,
 }
@@ -92,6 +108,8 @@ struct Counters {
     puts_new: AtomicU64,
     puts_existing_repaired: AtomicU64,
     puts_existing_verified: AtomicU64,
+    puts_deferred_existing_repaired: AtomicU64,
+    puts_deferred_existing_requeued: AtomicU64,
     flush_calls: AtomicU64,
 }
 
@@ -132,6 +150,17 @@ type SyncOutcome = (
 pub struct ContentStore {
     root: PathBuf,
     pending: Arc<Mutex<Vec<PendingFile>>>,
+    /// Inodes currently queued in `pending`, so `put_deferred` can skip
+    /// re-queueing a duplicate handle for an object whose original handle is
+    /// still pending (flush clears the set when it takes the list).
+    pending_inodes: Arc<Mutex<HashSet<u64>>>,
+    /// Serializes `flush` calls: a flush that begins after a `put_deferred`
+    /// returned must have synced that object when it returns, even if other
+    /// threads flush concurrently. Without this, a racing flush could take
+    /// the just-enqueued handle and this caller's flush would return before
+    /// that sync completes — breaking "durable on return" for the deferred
+    /// path.
+    flush_lock: Arc<Mutex<()>>,
     /// Shared for writer phases (`put`, `put_deferred`, `flush`), exclusive
     /// for maintenance (`gc`). See the module docs for the guarantees and
     /// the single-process caveat.
@@ -148,6 +177,8 @@ impl ContentStore {
         Ok(Self {
             root,
             pending: Arc::new(Mutex::new(Vec::new())),
+            pending_inodes: Arc::new(Mutex::new(HashSet::new())),
+            flush_lock: Arc::new(Mutex::new(())),
             maintenance: Arc::new(RwLock::new(())),
             counters: Arc::new(Counters::default()),
         })
@@ -159,11 +190,11 @@ impl ContentStore {
     /// Durable on return: a new object goes through temp file → `sync_all` →
     /// atomic rename → fsync of the shard directory, `objects/`, `tmp/` and
     /// root. An *existing* object is not trusted on presence alone: it is
-    /// opened, its length is checked against `data`, and it is either
-    /// repaired (mismatch / unreadable / unstable inode → full rewrite) or
-    /// fsynced together with its directories before `Ok` is returned. That
-    /// last step is what makes `put` after an unflushed `put_deferred`
-    /// actually durable.
+    /// opened, its length and content hash are checked against `data`, and
+    /// it is either repaired (mismatch / unreadable / unstable inode → full
+    /// rewrite) or fsynced together with its directories before `Ok` is
+    /// returned. That last step is what makes `put` after an unflushed
+    /// `put_deferred` actually durable.
     pub fn put(&self, data: &[u8]) -> Result<Hash, StoreError> {
         let _maintenance = self.maintenance.read().unwrap_or_else(|p| p.into_inner());
         self.put_locked(data)
@@ -176,7 +207,7 @@ impl ContentStore {
     fn put_locked(&self, data: &[u8]) -> Result<Hash, StoreError> {
         let hash = content_hash(data);
         let obj_path = self.object_path(&hash);
-        match self.make_existing_durable(&obj_path, data)? {
+        match self.make_existing_durable(&obj_path, data, &hash)? {
             ExistingState::Verified => {
                 self.counters
                     .puts_existing_verified
@@ -200,15 +231,17 @@ impl ContentStore {
     /// Inspect an already-linked object file and make it durable before
     /// `put` may report success.
     /// - `Absent`: nothing at `obj_path`; caller does a normal write.
-    /// - `Verified`: length matched, the file was `sync_all`ed while still
-    ///   linked at `obj_path`, and the directory entries were fsynced.
-    /// - `NeedsRepair`: length mismatched, file unreadable, or the inode
-    ///   kept being replaced mid-sync (persistent same-content rename
+    /// - `Verified`: length and content hash matched, the file was
+    ///   `sync_all`ed while still linked at `obj_path`, and the directory
+    ///   entries were fsynced.
+    /// - `NeedsRepair`: hash or length mismatched, file unreadable, or the
+    ///   inode kept being replaced mid-sync (persistent same-content rename
     ///   churn); caller rewrites via the durable path.
     fn make_existing_durable(
         &self,
         obj_path: &Path,
         data: &[u8],
+        hash: &str,
     ) -> Result<ExistingState, StoreError> {
         let mut f = match fs::File::open(obj_path) {
             Ok(f) => f,
@@ -223,6 +256,12 @@ impl ContentStore {
             // on-disk bytes cannot be `data`. Rewrite instead of silently
             // reporting the corrupt object as present.
             return Ok(ExistingState::NeedsRepair);
+        }
+        match file_content_matches(&f, hash, data.len() as u64) {
+            Ok(true) => {}
+            // Same-length garbage: the on-disk bytes are not `data` even
+            // though the size matches. Rewrite.
+            Ok(false) | Err(_) => return Ok(ExistingState::NeedsRepair),
         }
         // fsync the existing file, then confirm the inode we synced is still
         // the one linked at obj_path: a concurrent put_deferred of identical
@@ -250,6 +289,10 @@ impl ContentStore {
             };
             if f.metadata()?.len() != data.len() as u64 {
                 return Ok(ExistingState::NeedsRepair);
+            }
+            match file_content_matches(&f, hash, data.len() as u64) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => return Ok(ExistingState::NeedsRepair),
             }
         }
         Ok(ExistingState::NeedsRepair)
@@ -295,8 +338,19 @@ impl ContentStore {
     /// after a `flush()` that begins after this call has returned. Until
     /// then a power loss may lose it (the rename may also be lost). Callers
     /// that checkpoint must `flush()` before publishing anything that
-    /// references this hash (e.g. a manifest). Idempotent like `put`: if the
-    /// object already exists, nothing is queued.
+    /// references this hash (e.g. a manifest).
+    ///
+    /// An existing object is not trusted on presence alone (same contract as
+    /// `put`): its content is hashed and compared. If it is intact, its
+    /// handle is re-queued for the next flush — dedup by inode, so a
+    /// same-process duplicate of an object whose original handle is still
+    /// pending adds no second handle. Re-queueing keeps the durability
+    /// guarantee above true even when the pre-existing bytes were never
+    /// fsynced, e.g. an unflushed `put_deferred` from a previous run whose
+    /// file survived the crash: without it, `put_deferred` + `flush` would
+    /// report an object durable that no fsync ever covered. Corrupt /
+    /// wrong-length / unreadable content is replaced by the deferred write
+    /// below.
     ///
     /// Takes the shared maintenance guard like `put`, so a concurrent `gc`
     /// cannot delete the object between its rename and the queue push.
@@ -304,8 +358,60 @@ impl ContentStore {
         let _maintenance = self.maintenance.read().unwrap_or_else(|p| p.into_inner());
         let hash = content_hash(data);
         let obj_path = self.object_path(&hash);
-        if obj_path.exists() {
-            return Ok(hash);
+        match fs::File::open(&obj_path) {
+            Ok(f) => match file_content_matches(&f, &hash, data.len() as u64) {
+                Ok(true) => {
+                    // Skip the requeue when a handle for this inode is
+                    // already pending: its flush covers the object.
+                    let ino = fd_inode(&f);
+                    let already_pending = match ino {
+                        Some(ino) => self
+                            .pending_inodes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains(&ino),
+                        None => false,
+                    };
+                    if !already_pending {
+                        let parent = obj_path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| self.root.join("objects"));
+                        self.pending
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(PendingFile {
+                                file: f,
+                                final_path: obj_path,
+                                dir: parent,
+                            });
+                        if let Some(ino) = ino {
+                            self.pending_inodes
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(ino);
+                        }
+                        self.counters
+                            .puts_deferred_existing_requeued
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok(hash);
+                }
+                Ok(false) | Err(_) => {
+                    // Same-length garbage / wrong length / unreadable
+                    // content: replace via the deferred write below.
+                    self.counters
+                        .puts_deferred_existing_repaired
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                // Unreadable (permissions, wrong type, ...): replace.
+                self.counters
+                    .puts_deferred_existing_repaired
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         let tmp = self
             .root
@@ -322,6 +428,7 @@ impl ContentStore {
             fs::create_dir_all(&parent)?;
         }
         fs::rename(&tmp, &obj_path)?;
+        let ino = fd_inode(&f);
         self.pending
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -330,6 +437,12 @@ impl ContentStore {
                 final_path: obj_path,
                 dir: parent,
             });
+        if let Some(ino) = ino {
+            self.pending_inodes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(ino);
+        }
         Ok(hash)
     }
 
@@ -354,16 +467,33 @@ impl ContentStore {
     /// fdatasync vs sync_all also showed no fdatasync advantage
     /// (p50 5.39ms vs 5.16ms), hence `sync_all` here.
     ///
-    /// The pending list is taken up front, so deferred puts racing with this
-    /// call are NOT necessarily covered — they remain pending for the next
-    /// flush. On error, files that failed to sync are re-queued and the
+    /// The pending list is taken up front, so deferred puts that *race with
+    /// a running flush* (pushed after its list was taken) are NOT covered —
+    /// they remain pending for the next flush. That is the only uncovered
+    /// window: flushes are serialized by an internal lock, so any flush that
+    /// begins after a `put_deferred` has returned either takes that object's
+    /// handle itself, or an earlier flush took it — and an earlier flush
+    /// completes (file syncs and directory fsyncs) before this one starts.
+    /// On error, files that failed to sync are re-queued and the
     /// first error is returned; files that did sync stay durable.
     pub fn flush(&self) -> Result<usize, StoreError> {
+        // Serialize flushes (see the doc above): two concurrent flushes
+        // would otherwise each take part of the pending list and the later
+        // caller's flush could return while the earlier one's syncs are
+        // still in flight.
+        let _flush_guard = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
         let _maintenance = self.maintenance.read().unwrap_or_else(|p| p.into_inner());
         self.counters.flush_calls.fetch_add(1, Ordering::Relaxed);
         let pending: Vec<PendingFile> = {
             let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut *g)
+            let taken = std::mem::take(&mut *g);
+            // The taken handles left the queue; drop their dedup markers so
+            // a later put_deferred (survivor path) can re-queue them.
+            self.pending_inodes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            taken
         };
         let mut dirs: HashSet<PathBuf> = HashSet::new();
         dirs.insert(self.root.clone());
@@ -444,8 +574,13 @@ impl ContentStore {
             }
         }
         if !retry.is_empty() {
+            let inodes: Vec<u64> = retry.iter().filter_map(|p| fd_inode(&p.file)).collect();
             let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             g.extend(retry);
+            self.pending_inodes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(inodes);
         }
         match first_err {
             Some(e) => Err(e),
@@ -596,6 +731,12 @@ impl ContentStore {
             puts_new: c.puts_new.load(Ordering::Relaxed),
             puts_existing_repaired: c.puts_existing_repaired.load(Ordering::Relaxed),
             puts_existing_verified: c.puts_existing_verified.load(Ordering::Relaxed),
+            puts_deferred_existing_repaired: c
+                .puts_deferred_existing_repaired
+                .load(Ordering::Relaxed),
+            puts_deferred_existing_requeued: c
+                .puts_deferred_existing_requeued
+                .load(Ordering::Relaxed),
             flush_calls: c.flush_calls.load(Ordering::Relaxed),
         })
     }
@@ -613,6 +754,26 @@ impl ContentStore {
         // 2-char fan-out keeps directories small, git-style.
         self.root.join("objects").join(&hash[..2]).join(&hash[2..])
     }
+}
+
+/// Stream-hash an open object file and compare against the expected `hash`
+/// and length. Constant memory (64 KiB buffer): objects can be large. The
+/// file must be freshly opened (read position at 0).
+fn file_content_matches(f: &fs::File, hash: &str, len: u64) -> std::io::Result<bool> {
+    if f.metadata()?.len() != len {
+        return Ok(false);
+    }
+    let mut file = f;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hasher = Sha256::new();
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()) == hash)
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -803,6 +964,128 @@ mod tests {
             .unwrap();
         assert_eq!(store.flush().unwrap(), 1);
         assert!(store.has(&h2));
+    }
+
+    #[test]
+    fn put_repairs_same_length_corruption() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-put-hashfix-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let store = ContentStore::open(&dir).unwrap();
+        let data = b"original snapshot payload".to_vec();
+        let h = store.put(&data).unwrap();
+        let path = store.object_path(&h);
+        // Same-length garbage: presence + length checks alone would pass.
+        let garbage = b"original snapshXX payload".to_vec();
+        assert_eq!(garbage.len(), data.len());
+        fs::write(&path, &garbage).unwrap();
+        // Verify-on-read flags the corruption.
+        assert!(store.get(&h).is_err());
+        // put() must not trust length alone: it detects the hash mismatch
+        // and repairs through the durable path.
+        assert_eq!(store.put(&data).unwrap(), h);
+        assert_eq!(fs::read(&path).unwrap(), data);
+        assert_eq!(store.get(&h).unwrap().unwrap(), data);
+        assert_eq!(store.stats().unwrap().puts_existing_repaired, 1);
+    }
+
+    #[test]
+    fn put_deferred_repairs_corrupt_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-deferred-hashfix-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let store = ContentStore::open(&dir).unwrap();
+        let data = b"deferred repair target".to_vec();
+        let h = content_hash(&data);
+        let path = store.object_path(&h);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Zero-length survivor (e.g. torn external state).
+        fs::write(&path, b"").unwrap();
+        assert_eq!(store.put_deferred(&data).unwrap(), h);
+        assert_eq!(store.get(&h).unwrap().unwrap(), data);
+        // Same-length garbage survivor: presence alone must not pass.
+        let garbage = b"deferred repair tXXXXX".to_vec();
+        assert_eq!(garbage.len(), data.len());
+        fs::write(&path, &garbage).unwrap();
+        assert_eq!(store.put_deferred(&data).unwrap(), h);
+        assert_eq!(store.get(&h).unwrap().unwrap(), data);
+        assert_eq!(store.stats().unwrap().puts_deferred_existing_repaired, 2);
+    }
+
+    #[test]
+    fn put_deferred_requeues_existing_survivor() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-deferred-survivor-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let store = ContentStore::open(&dir).unwrap();
+        let data = b"survived an unflushed previous run".to_vec();
+        let h = content_hash(&data);
+        let path = store.object_path(&h);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Simulate a survivor from a crashed previous process: bytes linked
+        // at the object path but never fsynced (the pending list died with
+        // that process). put_deferred must re-queue the survivor so the
+        // caller's flush actually makes it durable (1 = one handle synced).
+        fs::write(&path, &data).unwrap();
+        assert_eq!(store.put_deferred(&data).unwrap(), h);
+        assert_eq!(store.flush().unwrap(), 1);
+        // After the flush the queue is empty again; a new duplicate call
+        // re-queues the object for its own flush (syncing a durable inode
+        // twice is cheap, missing the survivor once is not).
+        assert_eq!(store.put_deferred(&data).unwrap(), h);
+        assert_eq!(store.flush().unwrap(), 1);
+        // Same-process idempotence: duplicates while a handle for the inode
+        // is still pending add no second handle.
+        store.put_deferred(&data).unwrap();
+        store.put_deferred(&data).unwrap();
+        assert_eq!(store.pending.lock().unwrap().len(), 1);
+        assert_eq!(store.flush().unwrap(), 1);
+        assert_eq!(store.get(&h).unwrap().unwrap(), data);
+    }
+
+    #[test]
+    fn flush_serialized_under_concurrent_puts() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-flush-storm-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let store = Arc::new(ContentStore::open(&dir).unwrap());
+        type WrittenLog = Vec<(Hash, Vec<u8>)>;
+        let all: Arc<Mutex<WrittenLog>> = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let st = Arc::clone(&store);
+            let all = Arc::clone(&all);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    let data = format!("storm-t{t}-i{i}-{}", unique_suffix()).into_bytes();
+                    let h = st.put_deferred(&data).unwrap();
+                    // The flush that begins after this put_deferred returned
+                    // must cover the object — serialized flushes guarantee
+                    // the sync completed before this returns.
+                    st.flush().unwrap();
+                    assert_eq!(st.get(&h).unwrap().unwrap(), data);
+                    all.lock().unwrap().push((h, data));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Nothing left pending, nothing lost: every object written by every
+        // thread is present and correct.
+        assert_eq!(store.flush().unwrap(), 0);
+        assert_eq!(store.pending.lock().unwrap().len(), 0);
+        for (h, data) in all.lock().unwrap().iter() {
+            assert_eq!(store.get(h).unwrap().unwrap(), *data);
+        }
     }
 
     #[test]
