@@ -24,6 +24,7 @@ use crate::migration::MigrationRegistry;
 use crate::proc_cell::ProcCellManager;
 use crate::relay::RelayService;
 use crate::replication::ReplicationLedger;
+use crate::timer_service::TimerService;
 use crate::wasm_cell::WasmCellManager;
 use sieveplate_cells::builtin_registry;
 use sieveplate_core::{
@@ -139,6 +140,8 @@ pub struct Host {
     pub relay: Arc<RelayService>,
     /// Durable two-phase-commit coordinator ledger.
     pub transactions: Arc<Mutex<TransactionCoordinator>>,
+    /// Durable timer firing service over the persisted TimerQueue.
+    pub timer_service: Arc<TimerService>,
     drain_on_shutdown: bool,
     vats: Vec<(String, VatHandle)>,
 }
@@ -244,6 +247,18 @@ impl Host {
             });
         }
 
+        // Durable timer firing: the queue survived on disk; this re-arms
+        // it (timers scheduled before a restart fire after it) and fires
+        // due deadlines at-least-once.
+        let timer_service = TimerService::new(
+            cfg.host.clone(),
+            Arc::clone(&timers),
+            Arc::new(fabric.clone()),
+            Arc::clone(&log),
+            Arc::clone(&metrics),
+        );
+        timer_service.go();
+
         // Retry loop for everything recovered above plus anything a vat
         // hands over mid-run (dead peer, host down). Its handle is kept in
         // the service so shutdown can stop it and release the event log.
@@ -262,6 +277,7 @@ impl Host {
             migrations: MigrationRegistry::default(),
             replication,
             transactions,
+            timer_service,
             relay,
             drain_on_shutdown: cfg.drain_on_shutdown,
             vats,
@@ -288,6 +304,35 @@ impl Host {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .due(now_ms)
+    }
+
+    /// Convenience wrapper: schedule a durable timer `delay_ms` from now.
+    /// `target` is a port path ("host/vat/cell" or shorter with defaults).
+    pub fn schedule_timer_after(
+        &self,
+        idempotency_key: impl Into<String>,
+        delay_ms: u128,
+        target: impl Into<String>,
+        kind: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Result<DurableTimer, CellError> {
+        let timer = DurableTimer {
+            id: format!(
+                "tm-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ),
+            deadline_ms: sieveplate_core::now_ms() + delay_ms,
+            target: target.into(),
+            kind: kind.into(),
+            payload,
+            idempotency_key: idempotency_key.into(),
+            firing_epoch: 0,
+        };
+        self.schedule_timer(timer.clone())?;
+        Ok(timer)
     }
 
     pub fn cancel_timer(&self, id: &str) -> Result<bool, CellError> {
@@ -729,6 +774,7 @@ impl Host {
         // Stop the relay first: its task pins the event log flock, and no
         // delivery may race the durability drain below. Aborting mid-tick
         // is safe (at-least-once; the boot scan re-queues unmarked sends).
+        self.timer_service.shutdown().await;
         self.relay.shutdown().await;
         // Best-effort durability drain before vats stop: any deferred
         // snapshot not yet fsynced would be lost on exit. Failures are

@@ -13,9 +13,24 @@ pub struct DurableTimer {
     pub id: String,
     pub deadline_ms: u128,
     pub target: String,
+    /// Message kind delivered to the target cell when the timer fires
+    /// (`__timer` unless overridden). Serde default keeps existing timer
+    /// queue files parseable.
+    #[serde(default)]
+    pub kind: String,
     pub payload: Vec<u8>,
     pub idempotency_key: String,
     pub firing_epoch: u64,
+}
+
+impl DurableTimer {
+    pub fn effective_kind(&self) -> &str {
+        if self.kind.is_empty() {
+            "__timer"
+        } else {
+            &self.kind
+        }
+    }
 }
 
 pub struct TimerQueue {
@@ -48,7 +63,14 @@ impl TimerQueue {
             .values()
             .find(|item| item.idempotency_key == timer.idempotency_key)
         {
-            if existing == &timer {
+            // Compare semantic content, not the generated id: a resubmitted
+            // schedule (same intent, freshly generated id) is a no-op, a
+            // conflicting one is an error.
+            if existing.deadline_ms == timer.deadline_ms
+                && existing.target == timer.target
+                && existing.kind == timer.kind
+                && existing.payload == timer.payload
+            {
                 return Ok(());
             }
             return Err(CellError::Other(
@@ -140,6 +162,7 @@ mod tests {
             id: "timer-1".into(),
             deadline_ms: 100,
             target: "host/core/cell".into(),
+            kind: String::new(),
             payload: vec![1, 2, 3],
             idempotency_key: "renew-contract-1".into(),
             firing_epoch: 0,
