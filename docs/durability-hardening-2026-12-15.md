@@ -32,8 +32,17 @@ runners.
   incremental modifications (73.1% fewer stored bytes vs full snapshots;
   final state materializes byte-identical).
 
-## What CI proved on runners (all green at `ab897ae`)
+## What CI proved on runners (all green at `ab897ae`; re-verified green at `719f1ab`)
 
+- **Round-2 re-verification at `719f1ab`** (the content-hash + flush
+  serialization fixes): `ci.yml` #39, `durability.yml` #11 (SIGKILL
+  matrix + dm-flakey) and `validation-benches.yml` #11 all **success**.
+  `heavy-benchmarks.yml` #7: `bench (all + linux suites)`,
+  `solar fleet destructive test` and the `deathstarbench attempt` job
+  **success**; the `savina attempt` job fails on a pre-existing external
+  cause — Maven 3.8+ blocks plain-HTTP repositories and Savina's POM
+  resolves `habanero-java-lib` from HTTP-only repos
+  (`maven-default-http-blocker`) — unrelated to this repo's code.
 - `durability.yml`: SIGKILL crash-recovery (8 iterations) on loop-mounted
   ext4, xfs and btrfs; dm-flakey `drop_writes` power-loss simulation on
   ext4 (10 s write windows / 3 s drop windows, writer killed mid-window,
