@@ -21,9 +21,13 @@
 //!    (scale-to-zero: snapshot → store → drop from memory).
 //!
 //! Zero-poll discipline: the hot path is purely async (mpsc + fabric);
-//! the only timer is a control-plane sweep for idle eviction.
+//! the only timer is a control-plane deadline for idle eviction. Live
+//! cells with a sleep policy sit in a min-heap keyed by their idle
+//! deadline; the vat sleeps until the earliest deadline (or indefinitely
+//! when there is none), so sleeping cells (stubs) cost nothing per tick.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -99,6 +103,54 @@ struct CellEntry {
     last_snapshot: Option<[u8; 32]>,
     last_activity: Instant,
     fail_count: u32,
+    /// The idle deadline this cell currently has queued in the vat's
+    /// deadline heap (`None` = not queued). A heap entry whose instant does
+    /// not match this value is stale and is discarded when popped (lazy
+    /// invalidation), so each live cell owns at most one live heap entry
+    /// and a turn never touches the heap if the cell is already queued.
+    sched: Option<Instant>,
+}
+
+/// Upper bound on envelopes processed (and group-committed) together when
+/// several are already queued in the mailbox.
+const MAX_TURN_BATCH: usize = 64;
+/// Upper bound on cells evicted by one sweep (one store flush).
+const MAX_EVICT_BATCH: usize = 4096;
+/// Bounds for re-trying an eviction whose snapshot could not be made
+/// durable (the cell stays live and is re-queued).
+/// Idle deadlines this close together are evicted in the same batch.
+const EVICT_COALESCE: Duration = Duration::from_millis(5);
+const EVICT_RETRY_MIN: Duration = Duration::from_millis(50);
+const EVICT_RETRY_MAX: Duration = Duration::from_secs(1);
+
+/// A persist_on_turn turn whose handler succeeded and whose snapshot and
+/// outbox objects are staged (deferred CAS writes) but NOT yet durable.
+/// Nothing of it is visible until the group commit flushes the store, appends
+/// and flushes its `turn.ok` record.
+struct PendingTurn {
+    cname: String,
+    env: Envelope,
+    rollback_point: Result<Vec<u8>, CellError>,
+    durable: Vec<Envelope>,
+    snap: Hash,
+    oseq: u64,
+    attrs: Vec<(String, String)>,
+    elapsed_us: u64,
+}
+
+/// (snapshot hash, outbox seq, `turn.ok` attributes) of a staged turn.
+type StagedTurn = (Hash, u64, Vec<(String, String)>);
+
+#[derive(Default)]
+struct TurnBatch {
+    pending: Vec<PendingTurn>,
+    /// Cells that ran a turn in this batch (supervisor + idle bookkeeping
+    /// runs once the batch is committed).
+    touched: Vec<String>,
+    /// Dedup keys staged in this batch but not yet marked seen.
+    dedup: HashSet<String>,
+    /// A non-durable turn.ok audit record was appended; flush once at the end.
+    audit_dirty: bool,
 }
 
 /// Control commands into a vat.
@@ -276,6 +328,9 @@ struct Vat {
     boot_nonce: u64,
     /// Shutdown ack, sent only after the vat (and its log handle) is dropped.
     shutdown_ack: Option<oneshot::Sender<()>>,
+    /// Idle-deadline index: (deadline, cell) for live cells with a sleep
+    /// policy. Lazily invalidated (see `CellEntry::sched`).
+    deadlines: BinaryHeap<Reverse<(Instant, String)>>,
 }
 
 /// Spawn a vat as a tokio task; returns its handle.
@@ -303,6 +358,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
             ^ ((std::process::id() as u64) << 40),
         shutdown_ack: None,
         tx_stash: HashMap::new(),
+        deadlines: BinaryHeap::new(),
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));
     VatHandle {
@@ -335,24 +391,119 @@ impl Vat {
         let entry = self.rebuild_from_stub(&stub)?;
         self.entries
             .insert(cname.to_string(), VatEntry::Live(entry));
+        self.schedule(cname);
         Ok(WakeOutcome::Woke)
+    }
+
+    /// Queue a live cell's idle deadline unless one is already queued.
+    /// O(log n) on the heap, and a no-op on the hot path for a cell that is
+    /// already queued (its later activity is picked up lazily on pop).
+    fn schedule(&mut self, cname: &str) {
+        if let Some(VatEntry::Live(e)) = self.entries.get_mut(cname) {
+            if e.sched.is_some() {
+                return;
+            }
+            if let Some(ms) = e.policy.after_idle_ms {
+                let d = e.last_activity + Duration::from_millis(ms);
+                e.sched = Some(d);
+                self.deadlines.push(Reverse((d, cname.to_string())));
+            }
+        }
+    }
+
+    /// Re-queue a cell whose eviction failed at a fixed instant (the same
+    /// instant for every cell of a failed batch, so they retry together).
+    fn schedule_retry(&mut self, cname: &str, at: Instant) {
+        if let Some(VatEntry::Live(e)) = self.entries.get_mut(cname) {
+            if e.policy.after_idle_ms.is_none() {
+                e.sched = None;
+                return;
+            }
+            e.sched = Some(at);
+            self.deadlines.push(Reverse((at, cname.to_string())));
+        }
+    }
+
+    fn retry_delay(policy: &SleepPolicy) -> Duration {
+        Duration::from_millis(policy.after_idle_ms.unwrap_or(0))
+            .clamp(EVICT_RETRY_MIN, EVICT_RETRY_MAX)
+    }
+
+    /// Store flush used by the batched commit points (test hook aware).
+    fn store_flush(&self) -> Result<usize, CellError> {
+        #[cfg(test)]
+        {
+            let key = Arc::as_ptr(&self.store) as usize;
+            let fail = test_hooks::with(key, |h| {
+                h.store_flushes += 1;
+                h.fail_store_flush
+            });
+            if fail {
+                return Err(CellError::Store("injected store flush failure".into()));
+            }
+        }
+        self.store.flush().map_err(CellError::from)
+    }
+
+    /// The group-commit log flush (test hook records how many turns it
+    /// covers and how many deliveries had left the vat before it).
+    fn group_log_flush(&self, turns: usize) -> Result<(), CellError> {
+        #[cfg(test)]
+        {
+            let key = Arc::as_ptr(&self.store) as usize;
+            let delivered = self.metrics.counter("outbox_delivered");
+            test_hooks::with(key, |h| h.group_flushes.push((turns, delivered)));
+        }
+        let _ = turns;
+        self.log.flush().map_err(CellError::from)
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<VatInput>) {
         loop {
-            // Control-plane sweep for idle eviction. The message hot path
-            // never polls; this only advances scale-to-zero for idle cells.
-            let sweep = tokio::time::sleep(Duration::from_millis(50));
-            tokio::select! {
+            // Control-plane deadline for idle eviction: sleep until the
+            // earliest queued idle deadline, or forever when no live cell
+            // has one. The message hot path never polls, and sleeping
+            // cells are not in the index at all.
+            let next = self.deadlines.peek().map(|Reverse((t, _))| *t);
+            let input = tokio::select! {
                 biased;
-                input = rx.recv() => match input {
-                    None => break,
-                    Some(VatInput::Ctrl(c)) => {
-                        if self.handle_ctrl(c).await { break; }
+                input = rx.recv() => input,
+                _ = sleep_until_opt(next) => {
+                    self.sweep().await;
+                    continue;
+                }
+            };
+            match input {
+                None => break,
+                Some(VatInput::Ctrl(c)) => {
+                    if self.handle_ctrl(c).await {
+                        break;
                     }
-                    Some(VatInput::Env(env)) => self.turn(env).await,
-                },
-                _ = sweep => self.sweep().await,
+                }
+                Some(VatInput::Env(env)) => {
+                    // Drain whatever is already queued (bounded) so the
+                    // persist_on_turn turns of the batch share ONE store
+                    // flush and ONE log flush (group commit). A control
+                    // command ends the batch and runs after it, in order.
+                    let mut batch = vec![env];
+                    let mut ctrl = None;
+                    while batch.len() < MAX_TURN_BATCH {
+                        match rx.try_recv() {
+                            Ok(VatInput::Env(e)) => batch.push(e),
+                            Ok(VatInput::Ctrl(c)) => {
+                                ctrl = Some(c);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    self.process_batch(batch).await;
+                    if let Some(c) = ctrl {
+                        if self.handle_ctrl(c).await {
+                            break;
+                        }
+                    }
+                }
             }
         }
         tracing::debug!(vat = %self.name, "vat loop exited");
@@ -368,7 +519,57 @@ impl Vat {
     // -----------------------------------------------------------------
     // The transactional turn
     // -----------------------------------------------------------------
-    async fn turn(&mut self, env: Envelope) {
+    /// Run a batch of envelopes. Handler turns run one after another as
+    /// before; persist_on_turn turns are staged and group-committed: one
+    /// store flush + one `turn.ok` log flush for all of them, and only then
+    /// are their replies / outbox sends released and their dedup keys
+    /// marked seen. Protocol envelopes (ping, tx, replica, control) first
+    /// commit everything staged so far, then run unchanged.
+    async fn process_batch(&mut self, batch: Vec<Envelope>) {
+        let mut tb = TurnBatch::default();
+        for env in batch {
+            let special = env.kind == Envelope::KIND_REPLY
+                || env.kind == Envelope::KIND_FAULT
+                || env.kind == Envelope::KIND_PING
+                || env.kind == Envelope::KIND_REPLICA_PUT
+                || env.kind.starts_with(Envelope::KIND_TX_PREFIX);
+            if special {
+                self.commit_group(&mut tb).await;
+                self.special_turn(env).await;
+            } else {
+                self.run_turn(env, &mut tb).await;
+            }
+        }
+        self.commit_group(&mut tb).await;
+        if tb.audit_dirty {
+            // Audit-only records of persist_on_turn = false turns (already
+            // delivered by policy): one flush for the whole batch.
+            if let Err(e) = self.log.flush() {
+                self.metrics.count("log_flush_failed");
+                tracing::error!(
+                    error = %e,
+                    "turn.ok flush failed (audit record may not be durable; turns already delivered, state not persisted by policy)"
+                );
+            }
+        }
+        let mut seen_cells: HashSet<String> = HashSet::new();
+        for cname in std::mem::take(&mut tb.touched) {
+            if !seen_cells.insert(cname.clone()) {
+                continue;
+            }
+            // Supervisor: exponential backoff restart on repeated failures.
+            let restart = entry_restart(&mut self.entries, &cname);
+            if restart.exceeded {
+                self.metrics.count("supervisor_restarts");
+                let _ = self.respawn(&cname).await;
+            }
+            self.schedule(&cname);
+            // Scale-to-zero if idle past policy.
+            self.maybe_evict(&cname).await;
+        }
+    }
+
+    async fn special_turn(&mut self, env: Envelope) {
         // Fabric-level control envelopes never reach cells — they are
         // resolved by the router on receipt. Dropping them here breaks any
         // fault-feedback loop by construction.
@@ -389,12 +590,12 @@ impl Vat {
         }
         // Two-phase-commit participant protocol: the vat — not the cell —
         // holds rollback points and applies the coordinator's decision.
-        if env.kind.starts_with(Envelope::KIND_TX_PREFIX) {
-            self.handle_tx(env).await;
-            return;
-        }
+        self.handle_tx(env).await;
+    }
+
+    async fn run_turn(&mut self, env: Envelope, tb: &mut TurnBatch) {
         if let Some(k) = &env.dedup {
-            if self.seen.contains(k) {
+            if self.seen.contains(k) || tb.dedup.contains(k) {
                 // Second delivery of a send we already applied (relay
                 // redelivery after a crash between apply and delivery mark).
                 self.metrics.count("duplicate_delivery_dropped");
@@ -428,6 +629,7 @@ impl Vat {
                 return;
             }
         }
+        tb.touched.push(cname.clone());
 
         // Snapshot = rollback point.
         let rollback_point = {
@@ -458,73 +660,66 @@ impl Vat {
             AssertUnwindSafe(fut).catch_unwind().await
         };
 
-        let entry = match self.entries.get_mut(&cname) {
-            Some(VatEntry::Live(e)) => e,
+        let persist_on_turn = match self.entries.get(&cname) {
+            Some(VatEntry::Live(e)) => e.policy.persist_on_turn,
             _ => unreachable!("live entry invariant"),
         };
         let elapsed_us = started.elapsed().as_micros() as u64;
 
-        let committed = match outcome {
+        match outcome {
             Ok(Ok(())) => {
-                let persist_on_turn = entry.policy.persist_on_turn;
+                // Build the delivery set: the auto-reply plus every outbox
+                // send, sender stamped.
+                let mut durable: Vec<Envelope> = Vec::new();
+                if let Some(pid) = env.reply_to {
+                    durable.push(Envelope {
+                        id: pid,
+                        from: Some(self_port.clone()),
+                        to: env
+                            .from
+                            .clone()
+                            .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
+                        reply_to: None,
+                        depends_on: None,
+                        kind: Envelope::KIND_REPLY.into(),
+                        payload: reply.clone().unwrap_or_default(),
+                        ttl: crate::MAX_HOPS,
+                        dedup: None,
+                    });
+                }
+                for mut o in outbox.drain(..) {
+                    if o.from.is_none() {
+                        o.from = Some(self_port.clone());
+                    }
+                    if persist_on_turn && o.dedup.is_none() {
+                        o.dedup = Some(self.mint_dedup_key());
+                    }
+                    durable.push(o);
+                }
                 if persist_on_turn {
                     // COMMIT BOUNDARY (the fix for ack-before-durability):
-                    // everything durable happens here, BEFORE any delivery.
+                    // everything durable happens BEFORE any delivery.
                     // Ordering: cell snapshot → CAS put_deferred → outbox
-                    // object (reply + sends, same flush) → store.flush()
-                    // (fsync snapshot bytes) → event-log append("turn.ok",
-                    // carrying the outbox hash) + log.flush() — and only
-                    // then do the reply / outbox messages leave the vat. A
-                    // caller that has seen a reply therefore knows the turn
-                    // is durable, and a crash between commit and delivery
-                    // loses nothing: the relay redelivers from the log.
-                    //
-                    // Build the durable delivery set first: the auto-reply
-                    // plus every outbox send, sender stamped. If the commit
-                    // fails, none of these were ever visible.
+                    // object (reply + sends) → [group] store.flush() (fsync
+                    // snapshot bytes) → event-log append("turn.ok", carrying
+                    // the outbox hash) + log.flush() — and only then do the
+                    // reply / outbox messages leave the vat. A caller that
+                    // has seen a reply therefore knows the turn is durable,
+                    // and a crash between commit and delivery loses
+                    // nothing: the relay redelivers from the log.
                     //
                     // Failure semantics (deliberate choice): any error in
-                    // this block fails the turn as *failed-but-durable-
+                    // the commit fails the turn as *failed-but-durable-
                     // state-persisted*. Memory rolls back to the pre-turn
-                    // snapshot, the delivery step below never runs (no
-                    // reply, no outbox message), and the caller's promise
-                    // fails, so no effect of the turn escapes and a retry
-                    // re-runs the handler exactly-once. If the CAS snapshot
-                    // was already flushed when a later step (typically the
-                    // log flush) failed, `last_snapshot` is deliberately
-                    // NOT advanced: the flushed object is an unreferenced
-                    // orphan that GC reaps, and no restore path (stub /
-                    // respawn / wake) can ever observe it. Rolling back
-                    // memory is therefore safe precisely because the
-                    // durable state was never published.
-                    let self_port = Port::new(&self.host, &self.name, &cname);
-                    let mut durable: Vec<Envelope> = Vec::new();
-                    if let Some(pid) = env.reply_to {
-                        durable.push(Envelope {
-                            id: pid,
-                            from: Some(self_port.clone()),
-                            to: env
-                                .from
-                                .clone()
-                                .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
-                            reply_to: None,
-                            depends_on: None,
-                            kind: Envelope::KIND_REPLY.into(),
-                            payload: reply.clone().unwrap_or_default(),
-                            ttl: crate::MAX_HOPS,
-                            dedup: None,
-                        });
-                    }
-                    for mut o in outbox.drain(..) {
-                        if o.from.is_none() {
-                            o.from = Some(self_port.clone());
-                        }
-                        if o.dedup.is_none() {
-                            o.dedup = Some(self.mint_dedup_key());
-                        }
-                        durable.push(o);
-                    }
-                    match self.commit_turn(
+                    // snapshot, no reply / outbox message is ever sent, and
+                    // the caller's promise fails, so no effect of the turn
+                    // escapes and a retry re-runs the handler exactly-once.
+                    // If the CAS snapshot was already flushed when a later
+                    // step (typically the log flush) failed, `last_snapshot`
+                    // is deliberately NOT advanced: the flushed object is an
+                    // unreferenced orphan that GC reaps, and no restore path
+                    // (stub / respawn / wake) can ever observe it.
+                    match self.stage_turn(
                         &cname,
                         env.kind.clone(),
                         elapsed_us,
@@ -541,54 +736,30 @@ impl Vat {
                                 elapsed_us,
                             )
                             .await;
-                            false
                         }
-                        Ok((h, oseq)) => {
+                        Ok((snap, oseq, attrs)) => {
                             if let Some(k) = &env.dedup {
-                                self.mark_seen(k);
+                                tb.dedup.insert(k.clone());
                             }
-                            self.publish_and_deliver(
-                                &cname,
+                            tb.pending.push(PendingTurn {
+                                cname,
+                                env,
+                                rollback_point,
                                 durable,
-                                Some(oseq),
-                                Some(h),
+                                snap,
+                                oseq,
+                                attrs,
                                 elapsed_us,
-                            )
-                            .await;
-                            true
+                            });
                         }
                     }
                 } else {
                     // No per-turn durability claim was made for this cell's
                     // state (persist_on_turn = false is an explicit opt-out,
                     // including from the per-turn fsync). Deliver first;
-                    // the audit record afterwards is fire-and-forget. The
-                    // delivery set is built the same way but is NOT durable:
-                    // a failed delivery is dropped (at-most-once boundary).
-                    let self_port = Port::new(&self.host, &self.name, &cname);
-                    let mut durable: Vec<Envelope> = Vec::new();
-                    if let Some(pid) = env.reply_to {
-                        durable.push(Envelope {
-                            id: pid,
-                            from: Some(self_port.clone()),
-                            to: env
-                                .from
-                                .clone()
-                                .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
-                            reply_to: None,
-                            depends_on: None,
-                            kind: Envelope::KIND_REPLY.into(),
-                            payload: reply.clone().unwrap_or_default(),
-                            ttl: crate::MAX_HOPS,
-                            dedup: None,
-                        });
-                    }
-                    for mut o in outbox.drain(..) {
-                        if o.from.is_none() {
-                            o.from = Some(self_port.clone());
-                        }
-                        durable.push(o);
-                    }
+                    // the audit record afterwards is fire-and-forget (its
+                    // flush is batched). A failed delivery is dropped
+                    // (at-most-once boundary).
                     self.publish_and_deliver(&cname, durable, None, None, elapsed_us)
                         .await;
                     // Deliveries have already escaped, so a failed audit
@@ -608,62 +779,39 @@ impl Vat {
                             error = %e,
                             "turn.ok append failed (audit record lost; turn already delivered, state not persisted by policy)"
                         );
-                    } else if let Err(e) = self.log.flush() {
-                        self.metrics.count("log_flush_failed");
-                        tracing::error!(
-                            cell = %cname,
-                            error = %e,
-                            "turn.ok flush failed (audit record may not be durable; turn already delivered, state not persisted by policy)"
-                        );
+                    } else {
+                        tb.audit_dirty = true;
                     }
                     if let Some(k) = &env.dedup {
                         self.mark_seen(k);
                     }
-                    true
                 }
             }
             Ok(Err(e)) => {
                 self.rollback(&cname, &env, &rollback_point, e.to_string(), elapsed_us)
                     .await;
-                false
             }
             Err(panic) => {
                 let msg = panic_message(panic);
                 self.rollback(&cname, &env, &rollback_point, msg, elapsed_us)
                     .await;
-                false
-            }
-        };
-
-        // Supervisor: exponential backoff restart on repeated failures.
-        if !committed {
-            let restart = entry_restart(&mut self.entries, &cname);
-            if restart.exceeded {
-                self.metrics.count("supervisor_restarts");
-                let _ = self.respawn(&cname).await;
             }
         }
-
-        // Scale-to-zero if idle past policy.
-        self.maybe_evict(&cname).await;
     }
 
-    /// The durable commit step for `persist_on_turn` cells: snapshot the
-    /// cell, write it into the CAS (deferred), write the turn's durable
-    /// delivery set (auto-reply + sends) as a second CAS object in the same
-    /// flush, fsync both, then append the `turn.ok` audit record — carrying
-    /// the outbox hash and the per-vat sequence — and fsync the event log.
-    /// The log flush is the commit point: before it neither the turn nor
-    /// its outbox exists; after it both are durable and the relay can
-    /// complete any delivery a crash interrupted.
-    fn commit_turn(
+    /// Stage a persist_on_turn turn: snapshot the cell and write it into the
+    /// CAS (deferred), and write the turn's durable delivery set (auto-reply
+    /// plus sends) as a second deferred CAS object. Returns the `turn.ok`
+    /// attributes — carrying the outbox hash and the per-vat sequence — for
+    /// the group commit. Nothing here is durable or visible yet.
+    fn stage_turn(
         &mut self,
         cname: &str,
         kind: String,
         elapsed_us: u64,
         durable: &[Envelope],
         dedup_key: Option<&str>,
-    ) -> Result<(Hash, u64), CellError> {
+    ) -> Result<StagedTurn, CellError> {
         let bytes = {
             let e = self
                 .live_entry(cname)
@@ -685,14 +833,13 @@ impl Vat {
             self.outbox_seq += 1;
             outbox_attr = Some((oh, self.outbox_seq, durable.len()));
         }
-        self.store.flush().map_err(CellError::from)?;
         let mut attrs = vec![
             ("cell".into(), cname.to_string()),
             ("msg".into(), kind),
             ("us".into(), elapsed_us.to_string()),
             ("vat".into(), self.name.clone()),
             // Recovery pointer: the snapshot this turn committed. It is
-            // durable (store.flush above) BEFORE this record is appended.
+            // durable (group store flush) BEFORE this record is appended.
             ("snap".into(), h.clone()),
         ];
         if let Some(k) = dedup_key {
@@ -703,10 +850,66 @@ impl Vat {
             attrs.push(("oseq".into(), oseq.to_string()));
             attrs.push(("n".into(), n.to_string()));
         }
-        self.log.append("turn.ok", attrs).map_err(CellError::from)?;
-        self.log.flush().map_err(CellError::from)?;
         let oseq = outbox_attr.map(|(_, s, _)| s).unwrap_or(0);
-        Ok((h, oseq))
+        Ok((h, oseq, attrs))
+    }
+
+    /// Group commit of every staged turn: ONE store flush (fsync all staged
+    /// snapshot + outbox objects), append every `turn.ok`, ONE log flush —
+    /// the commit point. Only after it succeeds are dedup keys marked seen
+    /// and replies / outbox sends released. On any failure every staged
+    /// turn fails: memory rolls back (in reverse, so each cell ends at the
+    /// rollback point of its earliest staged turn), promises fail, nothing
+    /// is delivered.
+    async fn commit_group(&mut self, tb: &mut TurnBatch) {
+        if tb.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut tb.pending);
+        tb.dedup.clear();
+        let res = (|| -> Result<(), CellError> {
+            self.store_flush()?;
+            for p in &pending {
+                self.log
+                    .append("turn.ok", p.attrs.clone())
+                    .map_err(CellError::from)?;
+            }
+            self.group_log_flush(pending.len())
+        })();
+        match res {
+            Err(e) => {
+                self.metrics
+                    .bump("turn_commit_failed", pending.len() as u64);
+                for p in pending.into_iter().rev() {
+                    self.rollback(
+                        &p.cname,
+                        &p.env,
+                        &p.rollback_point,
+                        format!("durable persistence failed: {e}"),
+                        p.elapsed_us,
+                    )
+                    .await;
+                }
+            }
+            Ok(()) => {
+                self.metrics.count("group_commits");
+                self.metrics
+                    .bump("group_commit_turns", pending.len() as u64);
+                for p in pending {
+                    if let Some(k) = &p.env.dedup {
+                        self.mark_seen(k);
+                    }
+                    self.publish_and_deliver(
+                        &p.cname,
+                        p.durable,
+                        Some(p.oseq),
+                        Some(p.snap),
+                        p.elapsed_us,
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     /// Publish a committed turn: advance the cell's bookkeeping (including
@@ -850,121 +1053,186 @@ impl Vat {
     // Sleeping actors: evict / wake
     // -----------------------------------------------------------------
     async fn maybe_evict(&mut self, cname: &str) {
-        let idle = match self.live_entry(cname) {
-            Some(e) => e.last_activity.elapsed(),
+        let due = match self.live_entry(cname) {
+            Some(e) => match e.policy.after_idle_ms {
+                Some(ms) => e.last_activity.elapsed() >= Duration::from_millis(ms),
+                None => false,
+            },
             None => return,
         };
-        let after = self
-            .live_entry(cname)
-            .and_then(|e| e.policy.after_idle_ms)
-            .map(Duration::from_millis);
-        if let Some(after) = after {
-            if idle >= after {
-                // Failure is already logged inside evict(); the cell simply
-                // stays live and the sweep retries after the next idle
-                // window.
-                let _ = self.evict(cname).await;
-            }
+        if due {
+            // Failure is already logged inside evict_batch(); the cell
+            // simply stays live and is re-queued for a retry.
+            let _ = self.evict(cname).await;
         }
     }
 
+    /// Pop every due idle deadline (bounded), validate it lazily against the
+    /// cell's current activity, and evict all truly idle cells as ONE batch.
+    /// Cost is proportional to the deadlines that came due — never to the
+    /// number of cells, and sleeping stubs are not in the index at all.
     async fn sweep(&mut self) {
-        let names: Vec<String> = self
-            .entries
-            .iter()
-            .filter_map(|(n, e)| match e {
-                VatEntry::Live(_) => Some(n.clone()),
-                VatEntry::Stub(_) => None,
-            })
-            .collect();
-        for n in names {
-            self.maybe_evict(&n).await;
+        // Deadlines falling due within the coalescing window are evicted
+        // with this batch (a few ms early) so they share its flush.
+        let now = Instant::now() + EVICT_COALESCE;
+        let mut due: Vec<String> = Vec::new();
+        let mut visited: u64 = 0;
+        while let Some(Reverse((t, _))) = self.deadlines.peek() {
+            if *t > now || due.len() >= MAX_EVICT_BATCH {
+                break;
+            }
+            let Some(Reverse((t, name))) = self.deadlines.pop() else {
+                break;
+            };
+            visited += 1;
+            let Some(VatEntry::Live(e)) = self.entries.get_mut(&name) else {
+                continue; // stale: evicted / destroyed since it was queued
+            };
+            if e.sched != Some(t) {
+                continue; // stale: superseded by a newer queued deadline
+            }
+            let Some(ms) = e.policy.after_idle_ms else {
+                e.sched = None;
+                continue;
+            };
+            let real = e.last_activity + Duration::from_millis(ms);
+            if real > now {
+                // Activity since it was queued: push the real deadline.
+                e.sched = Some(real);
+                self.deadlines.push(Reverse((real, name)));
+            } else {
+                e.sched = None;
+                due.push(name);
+            }
+        }
+        if visited > 0 {
+            self.metrics.bump("sweep_visits", visited);
+        }
+        if !due.is_empty() {
+            let _ = self.evict_batch(&due).await;
         }
     }
 
-    /// Evict (scale to zero): snapshot → store → drop, leaving a stub.
-    ///
-    /// The commit point is `store.flush()`: the stub (and the hash returned
-    /// to the caller — an implicit durability claim) is only published after
-    /// the snapshot bytes are fsynced. Any earlier failure keeps the cell
-    /// live in memory and returns `Err` instead of a hash.
+    /// Evict (scale to zero) one cell: a batch of one.
     async fn evict(&mut self, cname: &str) -> Result<Hash, CellError> {
-        let removed = self
-            .entries
-            .remove(cname)
-            .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
-        let mut entry = match removed {
-            VatEntry::Live(e) => e,
-            other => {
-                // Already asleep: nothing to evict. Put the stub back.
-                self.entries.insert(cname.to_string(), other);
-                return Err(CellError::NotFound(cname.to_string()));
+        self.evict_batch(&[cname.to_string()])
+            .await
+            .pop()
+            .unwrap_or_else(|| Err(CellError::NotFound(cname.to_string())))
+    }
+
+    /// Evict a batch of cells: snapshot → deferred CAS put for each, then
+    /// ONE `store.flush()` — the commit point for all of them — then publish
+    /// every stub, append the `cell.evict` audit records and ONE log flush.
+    ///
+    /// Durability contract (unchanged from the per-cell path): a stub (and
+    /// the hash returned to the caller — an implicit durability claim) is
+    /// only published after its snapshot bytes are fsynced. A cell whose
+    /// snapshot / put fails stays live and gets `Err`; if the shared flush
+    /// fails, EVERY staged cell stays live and gets `Err`. Cells kept live
+    /// are re-queued for a retry. Results are in input order.
+    async fn evict_batch(&mut self, names: &[String]) -> Vec<Result<Hash, CellError>> {
+        let mut results: Vec<Option<Result<Hash, CellError>>> =
+            (0..names.len()).map(|_| None).collect();
+        let retry_at = Instant::now();
+        let mut failed_live: Vec<(String, Duration)> = Vec::new();
+        // (index, name, entry, hash, decoded hash)
+        let mut staged: Vec<(usize, String, CellEntry, Hash, [u8; 32])> = Vec::new();
+        for (i, cname) in names.iter().enumerate() {
+            let Some(removed) = self.entries.remove(cname) else {
+                results[i] = Some(Err(CellError::NotFound(cname.clone())));
+                continue;
+            };
+            let entry = match removed {
+                VatEntry::Live(e) => e,
+                other => {
+                    // Already asleep: nothing to evict. Put the stub back.
+                    self.entries.insert(cname.clone(), other);
+                    results[i] = Some(Err(CellError::NotFound(cname.clone())));
+                    continue;
+                }
+            };
+            let staged_hash = entry
+                .cell
+                .snapshot()
+                .and_then(|bytes| {
+                    sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
+                        .map_err(CellError::from)
+                })
+                .and_then(|h| match hex_to_bytes32(&h) {
+                    Some(b) => Ok((h, b)),
+                    None => Err(CellError::Store("invalid snapshot hash".into())),
+                });
+            match staged_hash {
+                Ok((h, b)) => staged.push((i, cname.clone(), entry, h, b)),
+                Err(e) => {
+                    tracing::warn!(cell = %cname, error = %e, "snapshot persist failed before eviction");
+                    failed_live.push((cname.clone(), Self::retry_delay(&entry.policy)));
+                    self.entries.insert(cname.clone(), VatEntry::Live(entry));
+                    results[i] = Some(Err(e));
+                }
             }
-        };
-        let bytes = match entry.cell.snapshot() {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                tracing::warn!(cell = %cname, error = %e, "snapshot failed before eviction");
-                self.entries
-                    .insert(cname.to_string(), VatEntry::Live(entry));
-                return Err(e);
-            }
-        };
-        let h = match sieveplate_store::put_snapshot_deferred(&self.store, &bytes) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!(cell = %cname, error = %e, "snapshot persist failed before eviction");
-                self.entries
-                    .insert(cname.to_string(), VatEntry::Live(entry));
-                return Err(e.into());
-            }
-        };
-        if let Err(e) = self.store.flush() {
-            tracing::warn!(cell = %cname, error = %e, "snapshot flush failed before eviction");
-            self.entries
-                .insert(cname.to_string(), VatEntry::Live(entry));
-            return Err(e.into());
         }
-        let Some(snap) = hex_to_bytes32(&h) else {
-            tracing::warn!(cell = %cname, hash = %h, "invalid snapshot hash before eviction");
-            self.entries
-                .insert(cname.to_string(), VatEntry::Live(entry));
-            return Err(CellError::Store("invalid snapshot hash".into()));
-        };
-        entry.last_snapshot = Some(snap);
-        self.entries.insert(
-            cname.to_string(),
-            VatEntry::Stub(CellStub {
-                template: entry.template,
-                caps: entry.caps,
-                policy: entry.policy,
-                snapshot: snap,
-                last_activity: entry.last_activity,
-            }),
-        );
-        self.metrics.count("evictions");
-        let _ = self.log.append(
-            "cell.evict",
-            vec![
-                ("cell".into(), cname.to_string()),
-                ("vat".into(), self.name.clone()),
-                ("snap".into(), h.clone()),
-            ],
-        );
-        // The eviction itself is already durable (store.flush() above) and
-        // the stub — the commit pointer — is published, so the eviction
-        // stands; the `cell.evict` record is audit-only. A failed flush is
-        // still surfaced deliberately instead of being silently ignored.
-        if let Err(e) = self.log.flush() {
-            self.metrics.count("log_flush_failed");
-            tracing::error!(
-                cell = %cname,
-                error = %e,
-                "cell.evict log flush failed (audit record may not be durable; eviction itself is durable)"
-            );
+        if !staged.is_empty() {
+            match self.store_flush() {
+                Err(e) => {
+                    let msg = e.to_string();
+                    tracing::warn!(cells = staged.len(), error = %msg, "snapshot flush failed before eviction; all cells of the batch stay live");
+                    for (i, cname, entry, _, _) in staged {
+                        failed_live.push((cname.clone(), Self::retry_delay(&entry.policy)));
+                        self.entries.insert(cname, VatEntry::Live(entry));
+                        results[i] = Some(Err(CellError::Store(format!(
+                            "snapshot flush failed before eviction: {msg}"
+                        ))));
+                    }
+                }
+                Ok(_) => {
+                    let n = staged.len() as u64;
+                    for (i, cname, entry, h, snap) in staged {
+                        self.entries.insert(
+                            cname.clone(),
+                            VatEntry::Stub(CellStub {
+                                template: entry.template,
+                                caps: entry.caps,
+                                policy: entry.policy,
+                                snapshot: snap,
+                                last_activity: entry.last_activity,
+                            }),
+                        );
+                        let _ = self.log.append(
+                            "cell.evict",
+                            vec![
+                                ("cell".into(), cname.clone()),
+                                ("vat".into(), self.name.clone()),
+                                ("snap".into(), h.clone()),
+                            ],
+                        );
+                        tracing::debug!(cell = %cname, hash = %h, "cell evicted to store");
+                        results[i] = Some(Ok(h));
+                    }
+                    self.metrics.bump("evictions", n);
+                    self.metrics.count("evict_batches");
+                    // The evictions are already durable (store flush above)
+                    // and the stubs — the commit pointers — are published,
+                    // so they stand; the `cell.evict` records are audit-only.
+                    // A failed flush is still surfaced deliberately.
+                    if let Err(e) = self.log.flush() {
+                        self.metrics.count("log_flush_failed");
+                        tracing::error!(
+                            error = %e,
+                            "cell.evict log flush failed (audit records may not be durable; evictions themselves are durable)"
+                        );
+                    }
+                }
+            }
         }
-        tracing::debug!(cell = %cname, hash = %h, "cell evicted to store");
-        Ok(h)
+        for (cname, delay) in failed_live {
+            self.schedule_retry(&cname, retry_at + delay);
+        }
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(CellError::Store("evict: no result".into()))))
+            .collect()
     }
 
     fn rebuild_from_stub(&self, stub: &CellStub) -> Result<CellEntry, CellError> {
@@ -981,6 +1249,7 @@ impl Vat {
             last_snapshot: Some(stub.snapshot),
             last_activity: Instant::now(),
             fail_count: 0,
+            sched: None,
         })
     }
 
@@ -1047,8 +1316,10 @@ impl Vat {
                         last_snapshot: None,
                         last_activity: Instant::now(),
                         fail_count: 0,
+                        sched: None,
                     }),
                 );
+                self.schedule(&name);
                 if !existed {
                     let _ = self
                         .log
@@ -1606,6 +1877,37 @@ fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Sleep until `t`, or forever when there is no deadline.
+async fn sleep_until_opt(t: Option<Instant>) {
+    match t {
+        Some(t) => tokio::time::sleep_until(tokio::time::Instant::from_std(t)).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    //! Per-store fault injection / observation for the vat unit tests,
+    //! keyed by the `ContentStore` Arc address of the vat under test.
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub struct Hooks {
+        pub fail_store_flush: bool,
+        pub store_flushes: u64,
+        /// (turns covered, deliveries already released) per group flush.
+        pub group_flushes: Vec<(usize, u64)>,
+    }
+
+    static HOOKS: Mutex<Option<HashMap<usize, Hooks>>> = Mutex::new(None);
+
+    pub fn with<R>(key: usize, f: impl FnOnce(&mut Hooks) -> R) -> R {
+        let mut g = HOOKS.lock().unwrap_or_else(|p| p.into_inner());
+        f(g.get_or_insert_with(HashMap::new).entry(key).or_default())
+    }
+}
+
 /// AssertUnwindSafe re-export (keeps the vat import list tidy).
 use std::panic::AssertUnwindSafe;
 
@@ -1765,6 +2067,7 @@ mod tests {
         log: Arc<EventLog>,
         mirror: Arc<AtomicU64>,
         relay: Arc<RecordingRelay>,
+        metrics: Arc<Metrics>,
         /// Deleting this directory breaks every future CAS write
         /// (put_deferred cannot create its temp file) while reads of
         /// already-flushed objects still work.
@@ -1812,12 +2115,14 @@ mod tests {
             });
             let vat_relay: Option<Arc<dyn OutboxRelay>> =
                 Some(Arc::clone(&relay) as Arc<dyn OutboxRelay>);
+            let metrics = Arc::new(Metrics::new());
+            test_hooks::with(Arc::as_ptr(&store) as usize, |h| *h = Default::default());
             let handle = spawn(VatDeps {
                 host: "h".into(),
                 name: "v".into(),
                 store: Arc::clone(&store),
                 log: Arc::clone(&log),
-                metrics: Arc::new(Metrics::new()),
+                metrics: Arc::clone(&metrics),
                 fabric: Arc::clone(&route) as Arc<dyn Route>,
                 registry,
                 promises: Arc::new(promises.clone()),
@@ -1835,6 +2140,7 @@ mod tests {
                 log,
                 mirror,
                 relay,
+                metrics,
                 store_root,
                 dir,
             }
@@ -1869,6 +2175,48 @@ mod tests {
                 .await
                 .unwrap();
             rx.await.unwrap().unwrap();
+        }
+
+        fn hook_key(&self) -> usize {
+            Arc::as_ptr(&self.store) as usize
+        }
+
+        /// Queue an Inject for `name` without awaiting the ack.
+        async fn inject_named(
+            &self,
+            name: &str,
+            after_idle_ms: Option<u64>,
+        ) -> tokio::sync::oneshot::Receiver<Result<(), CellError>> {
+            let cell: BoxedCell = Box::new(MirrorCell {
+                n: 0,
+                mirror: Arc::clone(&self.mirror),
+            });
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.handle
+                .ctrl(VatCtrl::Inject {
+                    name: name.into(),
+                    template: "test:mirror".into(),
+                    cell,
+                    caps: CapTable::default(),
+                    policy: SleepPolicy {
+                        after_idle_ms,
+                        persist_on_turn: true,
+                    },
+                    restart: RestartPolicy::default(),
+                    reply: tx,
+                })
+                .await
+                .unwrap();
+            rx
+        }
+
+        async fn status(&self) -> VatStatus {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.handle
+                .ctrl(VatCtrl::Status { reply: tx })
+                .await
+                .unwrap();
+            rx.await.unwrap()
         }
 
         /// Send one message to `ctr`; the vat resolves `pid` with the reply
@@ -2232,5 +2580,160 @@ mod tests {
             .map(|(_, v)| v.clone())
             .unwrap();
         assert_eq!(oseq, "8", "the watermark must be respected, not reset");
+    }
+
+    /// Idle cost is independent of the number of sleeping cells: with 100k
+    /// stubs and one live cell on an idle deadline, the sweep visits only
+    /// the deadline index (the live cell), never a stub.
+    #[tokio::test]
+    async fn sweep_cost_is_independent_of_stub_count() {
+        let tv = TestVat::new();
+        let snap = content_hash(&0u64.to_le_bytes());
+        let mut acks = Vec::new();
+        for i in 0..100_000 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tv.handle
+                .ctrl(VatCtrl::RecoverStub {
+                    name: format!("s{i}"),
+                    template: "test:mirror".into(),
+                    caps: CapTable::default(),
+                    policy: SleepPolicy {
+                        after_idle_ms: Some(10),
+                        persist_on_turn: true,
+                    },
+                    snapshot: snap.clone(),
+                    reply: tx,
+                })
+                .await
+                .unwrap();
+            acks.push(rx);
+        }
+        for a in acks {
+            a.await.unwrap().unwrap();
+        }
+        tv.inject_named("live", Some(20))
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let st = tv.status().await;
+        assert!(
+            st.sleeping.contains(&"live".to_string()),
+            "live cell must be evicted on its deadline"
+        );
+        assert_eq!(st.sleeping.len(), 100_001);
+        let visits = tv.metrics.counter("sweep_visits");
+        assert!(
+            (1..=3).contains(&visits),
+            "sweep must touch only due deadlines, not the 100k stubs (visited {visits})"
+        );
+        // Nothing queued any more: the vat now waits with no timer at all.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(tv.metrics.counter("sweep_visits"), visits);
+    }
+
+    /// Batched eviction is all-or-nothing on the shared store flush: while
+    /// the flush fails, none of the due cells becomes a stub (all stay live
+    /// and are retried); once it works, all of them are evicted together in
+    /// ONE store flush.
+    #[tokio::test]
+    async fn batched_evict_is_all_or_nothing_on_broken_store() {
+        let tv = TestVat::new();
+        let key = tv.hook_key();
+        test_hooks::with(key, |h| h.fail_store_flush = true);
+        let mut acks = Vec::new();
+        for i in 0..5 {
+            acks.push(tv.inject_named(&format!("c{i}"), Some(10)).await);
+        }
+        for a in acks {
+            a.await.unwrap().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let st = tv.status().await;
+        assert_eq!(
+            st.active.len(),
+            5,
+            "a failed batch flush must keep every cell live"
+        );
+        assert!(
+            st.sleeping.is_empty(),
+            "no stub may be published without its fsync"
+        );
+        let attempts = test_hooks::with(key, |h| h.store_flushes);
+        assert!(
+            attempts >= 2,
+            "eviction must be retried after a failed flush ({attempts})"
+        );
+        assert_eq!(tv.metrics.counter("evictions"), 0);
+
+        let before = test_hooks::with(key, |h| {
+            h.fail_store_flush = false;
+            h.store_flushes
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let st = tv.status().await;
+        assert_eq!(st.sleeping.len(), 5, "all cells evict once the store works");
+        let after = test_hooks::with(key, |h| h.store_flushes);
+        assert_eq!(after - before, 1, "the batch must share ONE store flush");
+        assert_eq!(tv.metrics.counter("evictions"), 5);
+        assert_eq!(tv.metrics.counter("evict_batches"), 1);
+        assert_eq!(
+            tv.store.flush().unwrap(),
+            0,
+            "stubs only after their bytes are fsynced"
+        );
+    }
+
+    /// Group commit: a queued burst of persist_on_turn turns is committed
+    /// by ONE log flush, and no reply leaves the vat before that flush.
+    #[tokio::test]
+    async fn group_commit_releases_nothing_before_flush() {
+        let tv = TestVat::new();
+        tv.inject().await;
+        let key = tv.hook_key();
+        // Queue 10 envelopes without yielding (current-thread runtime): the
+        // vat finds them all in its mailbox at once.
+        let mut pids = Vec::new();
+        for _ in 0..10 {
+            let pid = tv.promises.mint();
+            tv.send("inc", pid).await;
+            pids.push(pid);
+        }
+        for (i, pid) in pids.iter().enumerate() {
+            let r = tv.promises.waiter(*pid).await.unwrap().unwrap();
+            assert_eq!(r, (i as u64 + 1).to_le_bytes().to_vec());
+        }
+        let flushes = test_hooks::with(key, |h| h.group_flushes.clone());
+        assert_eq!(
+            flushes,
+            vec![(10, 0)],
+            "one flush for 10 turns, 0 deliveries before it"
+        );
+        let recs = tv.log.records().unwrap();
+        assert_eq!(recs.iter().filter(|r| r.kind == "turn.ok").count(), 10);
+        assert_eq!(tv.store.flush().unwrap(), 0);
+
+        // A failing group flush fails every turn of the burst and releases
+        // nothing.
+        test_hooks::with(key, |h| h.fail_store_flush = true);
+        let mut pids = Vec::new();
+        for _ in 0..5 {
+            let pid = tv.promises.mint();
+            tv.send("inc_and_bcast", pid).await;
+            pids.push(pid);
+        }
+        for pid in &pids {
+            let r = tv.promises.waiter(*pid).await.unwrap();
+            assert!(r.unwrap_err().contains("durable persistence failed"));
+        }
+        let delivered = tv.route.delivered();
+        assert!(!delivered.iter().any(|e| e.kind == "sink-notify"));
+        assert!(!delivered.iter().any(|e| pids.contains(&e.id)));
+        assert_eq!(
+            tv.mirror.load(Ordering::SeqCst),
+            10,
+            "memory rolled back to last commit"
+        );
     }
 }
