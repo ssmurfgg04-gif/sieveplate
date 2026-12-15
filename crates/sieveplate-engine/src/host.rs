@@ -538,7 +538,16 @@ impl Host {
     /// with `drain_on_shutdown = false` vats are aborted mid-turn — the
     /// crash semantics the adversarial tests rely on.
     pub async fn shutdown(&self) {
-        let _ = self.store.flush();
+        // Best-effort durability drain before vats stop: any deferred
+        // snapshot not yet fsynced would be lost on exit. Failures are
+        // surfaced (the process may be going away regardless, but the
+        // operator must know what did not reach disk).
+        if let Err(e) = self.store.flush() {
+            tracing::warn!(
+                error = %e,
+                "store flush during shutdown failed; unflushed deferred objects may be lost"
+            );
+        }
         for (_, h) in &self.vats {
             if !self.drain_on_shutdown {
                 h.abort();

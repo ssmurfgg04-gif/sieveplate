@@ -403,30 +403,65 @@ impl ProcCellManager {
                         }
                     }
                     WorkerToParent::Persist { state } => {
-                        if let Ok(h) = store.put_deferred(&state) {
-                            match store.flush() {
+                        // Commit-pointer discipline: state_hash advances only
+                        // after the bytes are fsynced, so a respawn always
+                        // restores the last DURABLE state. Failures keep the
+                        // previous hash and are surfaced, never swallowed.
+                        match store.put_deferred(&state) {
+                            Ok(h) => match store.flush() {
                                 Ok(_) => {
-                                    *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
-                                        Some(h);
+                                    *cell
+                                        .state_hash
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner()) = Some(h);
                                 }
                                 Err(e) => tracing::warn!(
                                     cell = %cell.full_name(),
                                     error = %e,
-                                    "process-cell persistence flush failed"
+                                    "process-cell persistence flush failed; keeping last durable hash"
                                 ),
-                            }
+                            },
+                            Err(e) => tracing::warn!(
+                                cell = %cell.full_name(),
+                                error = %e,
+                                "process-cell persistence failed; keeping last durable hash"
+                            ),
                         }
                     }
                     WorkerToParent::Snapshot { req_id, state } => {
-                        let h = store.put_deferred(&state).ok();
-                        *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = h;
-                        if let Some(tx) = cell
+                        // Durability before ack: the snapshot is fsynced
+                        // (put_deferred + flush) BEFORE the waiter resolves
+                        // and BEFORE the published state_hash advances — the
+                        // returned/stored hash is a durability claim. On
+                        // failure the LAST DURABLE hash is kept (wiping it
+                        // would make the next respawn start stateless — a
+                        // data-loss bug) and the requester gets an error.
+                        let waiter = cell
                             .snapshot_waiters
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .remove(&req_id)
+                            .remove(&req_id);
+                        match store
+                            .put_deferred(&state)
+                            .and_then(|h| store.flush().map(|_| h))
                         {
-                            let _ = tx.send(Ok(state));
+                            Ok(h) => {
+                                *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(h);
+                                if let Some(tx) = waiter {
+                                    let _ = tx.send(Ok(state));
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    cell = %cell.full_name(),
+                                    error = %e,
+                                    "process-cell snapshot persist failed; keeping last durable hash"
+                                );
+                                if let Some(tx) = waiter {
+                                    let _ = tx.send(Err(e.to_string()));
+                                }
+                            }
                         }
                     }
                     WorkerToParent::Fault { reason } => {
@@ -469,7 +504,11 @@ impl ProcCellManager {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or_else(|| CellError::Store("snapshot hash missing".into()))?;
-        self.store.flush().map_err(CellError::from)?;
+        // Durability is guaranteed by the pump: it fsyncs the snapshot
+        // (put_deferred + flush) before resolving the waiter and before
+        // advancing state_hash, so this hash is durable by the time we read
+        // it. A failed persist keeps the previous hash and fails the waiter
+        // instead — never a hash whose bytes are only deferred-and-unflushed.
         Ok(h)
     }
 

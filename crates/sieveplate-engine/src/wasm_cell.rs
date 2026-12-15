@@ -218,9 +218,39 @@ impl WasmCellManager {
                     }
                     continue;
                 }
-                match manager.run_turn(&fabric2, &cell2, env) {
-                    Ok(messages) => apply_messages(&fabric2, &cell2, messages),
+                match manager.run_turn(&fabric2, &cell2, &env) {
+                    Ok(messages) => {
+                        // Guest reported an error? Its state changes were
+                        // ignored (no harvest); fail the caller's promise
+                        // unless the guest also produced the matching
+                        // reply — pipelined calls never hang.
+                        let errored =
+                            messages.iter().any(|m| matches!(m, GuestMessage::Error(_)));
+                        if errored {
+                            if let Some(pid) = env.reply_to {
+                                let replied = messages.iter().any(|m| {
+                                    matches!(m, GuestMessage::Reply { id, .. } if *id == pid)
+                                });
+                                if !replied {
+                                    fabric2.promises().resolve_fail(
+                                        pid,
+                                        "wasm turn failed: guest error".into(),
+                                    );
+                                }
+                            }
+                        }
+                        apply_messages(&fabric2, &cell2, messages);
+                    }
                     Err(reason) => {
+                        // The turn was suppressed (never committed, no guest
+                        // message delivered): fail the caller's promise so
+                        // the error surfaces immediately instead of as a
+                        // timeout.
+                        if let Some(pid) = env.reply_to {
+                            fabric2
+                                .promises()
+                                .resolve_fail(pid, format!("wasm turn failed: {reason}"));
+                        }
                         tracing::warn!(cell = %cell2.full_name(), %reason, "wasm turn failed");
                     }
                 }
@@ -234,12 +264,15 @@ impl WasmCellManager {
         Ok(cell)
     }
 
-    /// Execute one turn synchronously (runs on the blocking pool).
+    /// Execute one turn synchronously (runs on the blocking pool). Returns
+    /// the guest's messages for delivery ONLY if the turn fully committed —
+    /// including the fsync of the new snapshot (see the commit boundary
+    /// below); otherwise `Err` and the pump fails the caller's promise.
     fn run_turn(
         &self,
         fabric: &sieveplate_fabric::Fabric,
         cell: &Arc<WasmCell>,
-        env: Envelope,
+        env: &Envelope,
     ) -> Result<Vec<GuestMessage>, String> {
         let turn_started = std::time::Instant::now();
         self.metrics.count("messages_in");
@@ -256,7 +289,7 @@ impl WasmCellManager {
                 .map_err(|e| format!("state materialize: {e}"))?;
         }
 
-        let stdin_line = turn_json(&env)?;
+        let stdin_line = turn_json(env)?;
         let stdin = MemoryInputPipe::new(stdin_line);
         let stdout = MemoryOutputPipe::new(1 << 20);
 
@@ -298,12 +331,40 @@ impl WasmCellManager {
 
         self.metrics
             .record_us("turn_us", turn_started.elapsed().as_micros() as u64);
-        // Harvest state (unless the guest reported an error this turn).
+        // COMMIT BOUNDARY for the wasm turn — the exact analogue of the
+        // vat's persist_on_turn commit (crates/sieveplate-core/src/vat.rs):
+        // the new snapshot must be fsynced (put_deferred + flush) BEFORE any
+        // guest message is delivered, because a delivered reply is a
+        // durability claim. On failure the turn is *failed-but-durable-
+        // state-persisted*: state_hash keeps the LAST DURABLE hash (the next
+        // turn re-materializes from it — the wasm equivalent of a memory
+        // rollback), no guest message escapes, and the pump fails the
+        // caller's promise. A snapshot object fsynced before a later-step
+        // failure is an unreferenced orphan GC will reap (last_snapshot is
+        // never advanced to it).
         let errored = messages.iter().any(|m| matches!(m, GuestMessage::Error(_)));
-        if !errored {
-            if let Ok(state) = std::fs::read(cell.state_file()) {
-                if let Ok(h) = cell.store.put_deferred(&state) {
+        if !errored && cell.state_file().exists() {
+            let committed = std::fs::read(cell.state_file())
+                .map_err(|e| format!("state harvest: {e}"))
+                .and_then(|state| {
+                    cell.store
+                        .put_deferred(&state)
+                        .map_err(|e| format!("snapshot persist: {e}"))
+                        .and_then(|h| {
+                            cell.store
+                                .flush()
+                                .map(|_| h)
+                                .map_err(|e| format!("snapshot flush: {e}"))
+                        })
+                });
+            match committed {
+                Ok(h) => {
                     *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
+                }
+                Err(reason) => {
+                    return Err(format!(
+                        "turn not committed (durable persist failed): {reason}"
+                    ));
                 }
             }
         }
@@ -546,4 +607,124 @@ fn unb64(s: &str) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD
         .decode(s)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use sieveplate_core::Promises;
+    use sieveplate_fabric::Fabric;
+
+    /// The committed fixture module (same one the ctl integration tests
+    /// use): a real Rust counter compiled to wasm32-wasip1.
+    fn wasm_module() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/cells/counter.wasm");
+        format!("wasm:{}", path.canonicalize().unwrap().display())
+    }
+
+    /// The wasm analogue of the vat's persist-failure regression test: after
+    /// a successful turn, make the CAS unwritable (read-only tmp dir →
+    /// put_deferred hits EACCES) and assert the next turn's reply is
+    /// suppressed (the caller's promise FAILS) and the cell's durable state
+    /// stays at the last flushed snapshot.
+    #[tokio::test]
+    async fn wasm_persist_failure_suppresses_reply_and_keeps_last_durable_state() {
+        let root = std::env::temp_dir().join(format!(
+            "sp-wasm-cell-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Host::start uses ContentStore::open(root/"objects"); mirror that
+        // layout so the tmp dir we chmod is exactly the store's staging dir.
+        let store = Arc::new(ContentStore::open(root.join("objects")).unwrap());
+        let store_tmp = root.join("objects").join("tmp");
+        let manager = Arc::new(WasmCellManager::new(
+            Arc::clone(&store),
+            &root,
+            Arc::new(Metrics::new()),
+        ));
+        let fabric = Fabric::new("test-host", Promises::new());
+
+        manager
+            .create(&fabric, "wctr".into(), "core".into(), wasm_module(), vec![], None)
+            .await
+            .unwrap();
+        let port = Port::new("test-host", "core", "wctr");
+
+        // Turn 1: add 5 — commits, replies, and its snapshot is fsynced
+        // BEFORE the reply is delivered.
+        let r1 = fabric
+            .call(
+                port.clone(),
+                "add",
+                5u64.to_le_bytes().to_vec(),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+        let _ = r1;
+        assert_eq!(
+            store.flush().unwrap(),
+            0,
+            "wasm turn must flush the deferred snapshot before delivering the reply"
+        );
+
+        // Snapshot of the last durable state, for the rollback comparison.
+        let h1 = manager.snapshot("core", "wctr").unwrap();
+
+        // Inject failure: the store's staging dir becomes read-only, so the
+        // next put_deferred fails with EACCES (the CAS object area is
+        // untouched — reads still work).
+        std::fs::set_permissions(&store_tmp, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Turn 2: the guest runs (its live state file now says 7), but the
+        // commit cannot be made durable — the turn must FAIL and the caller
+        // must see an error, never a reply.
+        let r2 = fabric
+            .call(
+                port.clone(),
+                "add",
+                2u64.to_le_bytes().to_vec(),
+                Duration::from_secs(30),
+            )
+            .await;
+        let err = r2.unwrap_err();
+        assert!(
+            err.to_string().contains("durable persist failed"),
+            "caller must see the durability failure, got: {err}"
+        );
+
+        // Restore the store, then prove the cell rolled back to the last
+        // DURABLE state: the next turn re-materializes from the CAS hash
+        // that was current before the failure (5, not the uncommitted 7).
+        std::fs::set_permissions(&store_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let n = fabric
+            .call(port.clone(), "get", vec![], Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(n[..8].try_into().unwrap()),
+            5,
+            "state must be the last durable snapshot, not the uncommitted turn's value"
+        );
+
+        // And the published hash still points at the durable snapshot.
+        let h2 = manager.snapshot("core", "wctr").unwrap();
+        assert_eq!(
+            h2, h1,
+            "state_hash must not advance past the last durable snapshot"
+        );
+        assert_eq!(store.get(&h2).unwrap().unwrap(), b"5");
+
+        manager.destroy(&fabric, "core", "wctr").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

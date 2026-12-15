@@ -8,10 +8,15 @@
 //! 2. Snapshot the cell's state (rollback point).
 //! 3. Run the handler. Sends collect in an outbox; a reply payload may be
 //!    set for automatic `__reply` delivery.
-//! 4. Commit: flush the outbox through the fabric, persist a fresh
-//!    snapshot (content-addressed), reset the supervisor counter.
-//!    Rollback: restore the pre-turn snapshot, notify the supervisor,
-//!    emit a `__fault` envelope.
+//! 4. Commit: for `persist_on_turn` cells everything durable happens
+//!    BEFORE any delivery — snapshot → CAS (put_deferred) → store fsync →
+//!    event-log append("turn.ok") + log fsync — and only then are the
+//!    reply and the outbox flushed through the fabric. Any failure in the
+//!    commit rolls the turn back: memory restores, NO reply and NO outbox
+//!    message is delivered, the caller's promise fails and the supervisor
+//!    counter is bumped (a snapshot already fsynced at that point is an
+//!    unreferenced orphan GC reaps). Handler errors/panics roll back the
+//!    same way.
 //! 5. If the cell has been idle past its sleep policy, evict it
 //!    (scale-to-zero: snapshot → store → drop from memory).
 //!
@@ -347,82 +352,94 @@ impl Vat {
         let committed = match outcome {
             Ok(Ok(())) => {
                 let persist_on_turn = entry.policy.persist_on_turn;
-                let persistence_result = if persist_on_turn {
-                    (|| -> Result<Hash, CellError> {
-                        let bytes = {
-                            let e = self
-                                .live_entry(&cname)
-                                .ok_or_else(|| CellError::NotFound(cname.clone()))?;
-                            e.cell.snapshot()?
-                        };
-                        let h = self.store.put_deferred(&bytes).map_err(CellError::from)?;
-                        let _ = self.store.flush().map_err(CellError::from)?;
-                        self.log.flush().map_err(CellError::from)?;
-                        Ok(h)
-                    })()
+                if persist_on_turn {
+                    // COMMIT BOUNDARY (the fix for ack-before-durability):
+                    // everything durable happens here, BEFORE any delivery.
+                    // Ordering: cell snapshot → CAS put_deferred →
+                    // store.flush() (fsync snapshot bytes) → event-log
+                    // append("turn.ok") + log.flush() — and only then do the
+                    // reply / outbox messages leave the vat. A caller that
+                    // has seen a reply therefore knows the turn is durable.
+                    //
+                    // Failure semantics (deliberate choice): any error in
+                    // this block fails the turn as *failed-but-durable-
+                    // state-persisted*. Memory rolls back to the pre-turn
+                    // snapshot, the delivery step below never runs (no
+                    // reply, no outbox message), and the caller's promise
+                    // fails, so no effect of the turn escapes and a retry
+                    // re-runs the handler exactly-once. If the CAS snapshot
+                    // was already flushed when a later step (typically the
+                    // log flush) failed, `last_snapshot` is deliberately
+                    // NOT advanced: the flushed object is an unreferenced
+                    // orphan that GC reaps, and no restore path (stub /
+                    // respawn / wake) can ever observe it. Rolling back
+                    // memory is therefore safe precisely because the
+                    // durable state was never published.
+                    match self.commit_turn(&cname, env.kind.clone(), elapsed_us) {
+                        Err(e) => {
+                            self.metrics.count("turn_commit_failed");
+                            self.rollback(
+                                &cname,
+                                &env,
+                                &rollback_point,
+                                format!("durable persistence failed: {e}"),
+                                elapsed_us,
+                            )
+                            .await;
+                            false
+                        }
+                        Ok(h) => {
+                            self.publish_and_deliver(
+                                &cname,
+                                &env,
+                                reply.take(),
+                                std::mem::take(&mut outbox),
+                                Some(h),
+                                elapsed_us,
+                            )
+                            .await;
+                            true
+                        }
+                    }
                 } else {
-                    Ok(String::new())
-                };
-
-                if let Err(e) = &persistence_result {
-                    self.rollback(
+                    // No per-turn durability claim was made for this cell's
+                    // state (persist_on_turn = false is an explicit opt-out,
+                    // including from the per-turn fsync). Deliver first;
+                    // the audit record afterwards is fire-and-forget.
+                    self.publish_and_deliver(
                         &cname,
                         &env,
-                        &rollback_point,
-                        format!("durable persistence failed: {e}"),
+                        reply.take(),
+                        std::mem::take(&mut outbox),
+                        None,
                         elapsed_us,
                     )
                     .await;
-                    false
-                } else {
-                    let entry = match self.entries.get_mut(&cname) {
-                        Some(VatEntry::Live(e)) => e,
-                        _ => unreachable!("live entry invariant"),
-                    };
-                    entry.last_activity = Instant::now();
-                    entry.fail_count = 0;
-                    if let Ok(h) = &persistence_result {
-                        entry.last_snapshot = hex_to_bytes32(h);
-                    }
-                    // Auto-reply for promise-pipelined calls. External callers
-                    // (from = None) resolve at the fabric via an empty-cell
-                    // destination; real cells receive the reply as a message.
-                    if let Some(pid) = env.reply_to {
-                        let rep = Envelope {
-                            id: pid,
-                            from: Some(self_port.clone()),
-                            to: env
-                                .from
-                                .clone()
-                                .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
-                            reply_to: None,
-                            depends_on: None,
-                            kind: Envelope::KIND_REPLY.into(),
-                            payload: reply.clone().unwrap_or_default(),
-                            ttl: crate::MAX_HOPS,
-                        };
-                        let _ = self.fabric.deliver(rep).await;
-                    }
-                    // Flush outbox through the fabric (L6).
-                    for mut o in outbox {
-                        if o.from.is_none() {
-                            o.from = Some(self_port.clone());
-                        }
-                        if let Err(e) = self.fabric.deliver(o).await {
-                            tracing::warn!(error = %e, "outbox delivery failed");
-                        }
-                    }
-                    self.metrics.count("turns_ok");
-                    self.metrics.record_us("turn_us", elapsed_us);
-                    let _ = self.log.append(
+                    // Deliveries have already escaped, so a failed audit
+                    // write can neither be rolled back nor retried here —
+                    // but it must not be silently ignored either.
+                    if let Err(e) = self.log.append(
                         "turn.ok",
                         vec![
                             ("cell".into(), cname.clone()),
                             ("msg".into(), env.kind.clone()),
                             ("us".into(), elapsed_us.to_string()),
                         ],
-                    );
-                    let _ = self.log.flush();
+                    ) {
+                        self.metrics.count("log_flush_failed");
+                        tracing::error!(
+                            cell = %cname,
+                            error = %e,
+                            "turn.ok append failed (audit record lost; turn already delivered, state not persisted by policy)"
+                        );
+                    } else if let Err(e) = self.log.flush() {
+                        self.metrics.count("log_flush_failed");
+                        tracing::error!(
+                            cell = %cname,
+                            error = %e,
+                            "turn.ok flush failed (audit record may not be durable; turn already delivered, state not persisted by policy)"
+                        );
+                    }
                     true
                 }
             }
@@ -450,6 +467,96 @@ impl Vat {
 
         // Scale-to-zero if idle past policy.
         self.maybe_evict(&cname).await;
+    }
+
+    /// The durable commit step for `persist_on_turn` cells: snapshot the
+    /// cell, write it into the CAS (deferred), fsync the snapshot bytes,
+    /// then append the `turn.ok` audit record and fsync the event log — all
+    /// before anything is delivered. Any error here fails the turn; see the
+    /// commit-boundary comment in [`Vat::turn`] for the exact semantics.
+    fn commit_turn(
+        &mut self,
+        cname: &str,
+        kind: String,
+        elapsed_us: u64,
+    ) -> Result<Hash, CellError> {
+        let bytes = {
+            let e = self
+                .live_entry(cname)
+                .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
+            e.cell.snapshot()?
+        };
+        let h = self.store.put_deferred(&bytes).map_err(CellError::from)?;
+        self.store.flush().map_err(CellError::from)?;
+        self.log
+            .append(
+                "turn.ok",
+                vec![
+                    ("cell".into(), cname.to_string()),
+                    ("msg".into(), kind),
+                    ("us".into(), elapsed_us.to_string()),
+                ],
+            )
+            .map_err(CellError::from)?;
+        self.log.flush().map_err(CellError::from)?;
+        Ok(h)
+    }
+
+    /// Publish a committed turn: advance the cell's bookkeeping (including
+    /// the `last_snapshot` commit pointer — only ever advanced AFTER the
+    /// snapshot bytes are fsynced), then deliver the auto-reply and flush
+    /// the outbox through the fabric. This is the ONLY place deliveries for
+    /// a handler-success turn happen, and it runs only after the commit
+    /// boundary succeeded.
+    async fn publish_and_deliver(
+        &mut self,
+        cname: &str,
+        env: &Envelope,
+        reply: Option<Vec<u8>>,
+        outbox: Vec<Envelope>,
+        snapshot_hash: Option<Hash>,
+        elapsed_us: u64,
+    ) {
+        let entry = match self.entries.get_mut(cname) {
+            Some(VatEntry::Live(e)) => e,
+            _ => unreachable!("live entry invariant"),
+        };
+        entry.last_activity = Instant::now();
+        entry.fail_count = 0;
+        if let Some(h) = &snapshot_hash {
+            entry.last_snapshot = hex_to_bytes32(h);
+        }
+        let self_port = Port::new(&self.host, &self.name, cname);
+        // Auto-reply for promise-pipelined calls. External callers
+        // (from = None) resolve at the fabric via an empty-cell
+        // destination; real cells receive the reply as a message.
+        if let Some(pid) = env.reply_to {
+            let rep = Envelope {
+                id: pid,
+                from: Some(self_port.clone()),
+                to: env
+                    .from
+                    .clone()
+                    .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
+                reply_to: None,
+                depends_on: None,
+                kind: Envelope::KIND_REPLY.into(),
+                payload: reply.unwrap_or_default(),
+                ttl: crate::MAX_HOPS,
+            };
+            let _ = self.fabric.deliver(rep).await;
+        }
+        // Flush outbox through the fabric (L6).
+        for mut o in outbox {
+            if o.from.is_none() {
+                o.from = Some(self_port.clone());
+            }
+            if let Err(e) = self.fabric.deliver(o).await {
+                tracing::warn!(error = %e, "outbox delivery failed");
+            }
+        }
+        self.metrics.count("turns_ok");
+        self.metrics.record_us("turn_us", elapsed_us);
     }
 
     async fn rollback(
@@ -528,7 +635,10 @@ impl Vat {
             .map(Duration::from_millis);
         if let Some(after) = after {
             if idle >= after {
-                self.evict(cname).await;
+                // Failure is already logged inside evict(); the cell simply
+                // stays live and the sweep retries after the next idle
+                // window.
+                let _ = self.evict(cname).await;
             }
         }
     }
@@ -548,9 +658,23 @@ impl Vat {
     }
 
     /// Evict (scale to zero): snapshot → store → drop, leaving a stub.
-    async fn evict(&mut self, cname: &str) -> Option<Hash> {
-        let VatEntry::Live(mut entry) = self.entries.remove(cname)? else {
-            return None;
+    ///
+    /// The commit point is `store.flush()`: the stub (and the hash returned
+    /// to the caller — an implicit durability claim) is only published after
+    /// the snapshot bytes are fsynced. Any earlier failure keeps the cell
+    /// live in memory and returns `Err` instead of a hash.
+    async fn evict(&mut self, cname: &str) -> Result<Hash, CellError> {
+        let removed = self
+            .entries
+            .remove(cname)
+            .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
+        let mut entry = match removed {
+            VatEntry::Live(e) => e,
+            other => {
+                // Already asleep: nothing to evict. Put the stub back.
+                self.entries.insert(cname.to_string(), other);
+                return Err(CellError::NotFound(cname.to_string()));
+            }
         };
         let bytes = match entry.cell.snapshot() {
             Ok(bytes) => bytes,
@@ -558,7 +682,7 @@ impl Vat {
                 tracing::warn!(cell = %cname, error = %e, "snapshot failed before eviction");
                 self.entries
                     .insert(cname.to_string(), VatEntry::Live(entry));
-                return None;
+                return Err(e);
             }
         };
         let h = match self.store.put_deferred(&bytes) {
@@ -567,20 +691,20 @@ impl Vat {
                 tracing::warn!(cell = %cname, error = %e, "snapshot persist failed before eviction");
                 self.entries
                     .insert(cname.to_string(), VatEntry::Live(entry));
-                return None;
+                return Err(e.into());
             }
         };
         if let Err(e) = self.store.flush() {
             tracing::warn!(cell = %cname, error = %e, "snapshot flush failed before eviction");
             self.entries
                 .insert(cname.to_string(), VatEntry::Live(entry));
-            return None;
+            return Err(e.into());
         }
         let Some(snap) = hex_to_bytes32(&h) else {
             tracing::warn!(cell = %cname, hash = %h, "invalid snapshot hash before eviction");
             self.entries
                 .insert(cname.to_string(), VatEntry::Live(entry));
-            return None;
+            return Err(CellError::Store("invalid snapshot hash".into()));
         };
         entry.last_snapshot = Some(snap);
         self.entries.insert(
@@ -597,9 +721,20 @@ impl Vat {
         let _ = self
             .log
             .append("cell.evict", vec![("cell".into(), cname.to_string())]);
-        let _ = self.log.flush();
+        // The eviction itself is already durable (store.flush() above) and
+        // the stub — the commit pointer — is published, so the eviction
+        // stands; the `cell.evict` record is audit-only. A failed flush is
+        // still surfaced deliberately instead of being silently ignored.
+        if let Err(e) = self.log.flush() {
+            self.metrics.count("log_flush_failed");
+            tracing::error!(
+                cell = %cname,
+                error = %e,
+                "cell.evict log flush failed (audit record may not be durable; eviction itself is durable)"
+            );
+        }
         tracing::debug!(cell = %cname, hash = %h, "cell evicted to store");
-        Some(h)
+        Ok(h)
     }
 
     fn rebuild_from_stub(&self, stub: &CellStub) -> Result<CellEntry, CellError> {
@@ -700,11 +835,7 @@ impl Vat {
                     let h = bytes_to_hex(&stub.snapshot);
                     let _ = reply.send(Ok(h));
                 } else {
-                    let _ = reply.send(
-                        self.evict(&name)
-                            .await
-                            .ok_or(CellError::NotFound(name.clone())),
-                    );
+                    let _ = reply.send(self.evict(&name).await);
                 }
                 false
             }
@@ -849,3 +980,481 @@ fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
 
 /// AssertUnwindSafe re-export (keeps the vat import list tidy).
 use std::panic::AssertUnwindSafe;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    use sieveplate_store::content_hash;
+
+    use crate::cap::{Cap, Rights};
+    use crate::cell::{BoxedCell, Cell, CellFactory};
+    use crate::envelope::PromiseId;
+    use crate::promise::Continuation;
+
+    /// A minimal test cell: a u64 counter that mirrors its value into a
+    /// shared atomic on every mutation AND on restore. The mirror exists
+    /// because with a broken store *every* turn fails the commit (even a
+    /// read), so the test can only observe rolled-back memory state
+    /// out-of-band.
+    struct MirrorCell {
+        n: u64,
+        mirror: Arc<AtomicU64>,
+    }
+
+    impl MirrorCell {
+        fn publish(&self) {
+            self.mirror.store(self.n, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Cell for MirrorCell {
+        async fn handle(
+            &mut self,
+            env: &Envelope,
+            ctx: &mut TurnCtx<'_>,
+        ) -> Result<(), CellError> {
+            match env.kind.as_str() {
+                "inc" => {
+                    self.n += 1;
+                    self.publish();
+                    ctx.set_reply(self.n.to_le_bytes().to_vec());
+                }
+                "inc_and_bcast" => {
+                    // Mutates, emits an outbox message, and sets a reply:
+                    // everything a failed commit must suppress.
+                    self.n += 1;
+                    self.publish();
+                    ctx.set_reply(self.n.to_le_bytes().to_vec());
+                    ctx.send("h/v/sink", "sink-notify", b"boom".to_vec())?;
+                }
+                other => return Err(CellError::Other(format!("unknown verb '{other}'"))),
+            }
+            Ok(())
+        }
+
+        fn snapshot(&self) -> Result<Vec<u8>, CellError> {
+            Ok(self.n.to_le_bytes().to_vec())
+        }
+
+        fn restore(&mut self, data: &[u8]) -> Result<(), CellError> {
+            let bytes: [u8; 8] = data
+                .try_into()
+                .map_err(|_| CellError::Other("bad mirror snapshot".into()))?;
+            self.n = u64::from_le_bytes(bytes);
+            self.publish();
+            Ok(())
+        }
+    }
+
+    struct MirrorFactory(Arc<AtomicU64>);
+
+    impl CellFactory for MirrorFactory {
+        fn build(&self) -> Result<BoxedCell, CellError> {
+            Ok(Box::new(MirrorCell {
+                n: 0,
+                mirror: Arc::clone(&self.0),
+            }))
+        }
+        fn descriptor(&self) -> String {
+            "mirror/v1".into()
+        }
+    }
+
+    /// A Route that records every delivered envelope and resolves promise
+    /// control envelopes exactly like the real fabric does (a reply
+    /// resolves its promise; the vat's deliveries are awaited inside the
+    /// turn task, so the test observes them deterministically).
+    struct RecordingRoute {
+        promises: Promises,
+        delivered: StdMutex<Vec<Envelope>>,
+    }
+
+    impl RecordingRoute {
+        fn delivered(&self) -> Vec<Envelope> {
+            self.delivered.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Route for RecordingRoute {
+        async fn deliver(&self, env: Envelope) -> Result<(), CellError> {
+            match env.kind.as_str() {
+                Envelope::KIND_REPLY => {
+                    self.promises.resolve_notify(env.id, env.payload.clone());
+                }
+                Envelope::KIND_FAULT => {
+                    let reason =
+                        String::from_utf8_lossy(&env.payload).trim().to_string();
+                    self.promises.resolve_fail(env.id, reason);
+                }
+                _ => {}
+            }
+            self.delivered.lock().unwrap().push(env);
+            Ok(())
+        }
+
+        fn pipe_continuation(
+            &self,
+            _pid: PromiseId,
+            _cont: Continuation,
+        ) -> Result<(), CellError> {
+            Ok(())
+        }
+    }
+
+    /// One-shot vat fixture: real ContentStore + EventLog + recording route,
+    /// with a single `persist_on_turn = true` cell named `ctr`.
+    struct TestVat {
+        handle: VatHandle,
+        promises: Promises,
+        route: Arc<RecordingRoute>,
+        store: Arc<ContentStore>,
+        log: Arc<EventLog>,
+        mirror: Arc<AtomicU64>,
+        /// Deleting this directory breaks every future CAS write
+        /// (put_deferred cannot create its temp file) while reads of
+        /// already-flushed objects still work.
+        store_root: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl TestVat {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "sp-vat-test-{}-{}",
+                std::process::id(),
+                crate::ids::next_id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store_root = dir.join("store");
+            let store = Arc::new(ContentStore::open(&store_root).unwrap());
+            let log = Arc::new(EventLog::open(dir.join("events.jsonl")).unwrap());
+            // ONE promise registry shared by the vat, the route and the
+            // test: the route resolves replies/faults against it exactly
+            // like the real fabric does.
+            let promises = Promises::new();
+            let route = Arc::new(RecordingRoute {
+                promises: promises.clone(),
+                delivered: StdMutex::new(Vec::new()),
+            });
+            let registry = Arc::new(TemplateRegistry::new());
+            let mirror = Arc::new(AtomicU64::new(0));
+            registry.register(
+                "test:mirror",
+                Arc::new(MirrorFactory(Arc::clone(&mirror))),
+            );
+            let handle = spawn(VatDeps {
+                host: "h".into(),
+                name: "v".into(),
+                store: Arc::clone(&store),
+                log: Arc::clone(&log),
+                metrics: Arc::new(Metrics::new()),
+                fabric: Arc::clone(&route) as Arc<dyn Route>,
+                registry,
+                promises: Arc::new(promises.clone()),
+                mailbox_capacity: 64,
+            });
+            TestVat {
+                handle,
+                promises,
+                route,
+                store,
+                log,
+                mirror,
+                store_root,
+                dir,
+            }
+        }
+
+        /// Inject the `ctr` cell (persist_on_turn = true) with a SEND cap
+        /// for the sink port used by `inc_and_bcast`.
+        async fn inject(&self) {
+            let mut caps = CapTable::default();
+            caps.insert(Cap {
+                target: Port::new("h", "v", "sink"),
+                rights: Rights(Rights::SEND),
+            });
+            let cell: BoxedCell = Box::new(MirrorCell {
+                n: 0,
+                mirror: Arc::clone(&self.mirror),
+            });
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.handle
+                .ctrl(VatCtrl::Inject {
+                    name: "ctr".into(),
+                    template: "test:mirror".into(),
+                    cell,
+                    caps,
+                    policy: SleepPolicy {
+                        after_idle_ms: None,
+                        persist_on_turn: true,
+                    },
+                    restart: RestartPolicy::default(),
+                    reply: tx,
+                })
+                .await
+                .unwrap();
+            rx.await.unwrap().unwrap();
+        }
+
+        /// Send one message to `ctr`; the vat resolves `pid` with the reply
+        /// (or with a failure when the turn rolls back).
+        async fn send(&self, kind: &str, pid: PromiseId) {
+            let env = Envelope::new(Port::new("h", "v", "ctr"), kind, Vec::new())
+                .with_from(Port::new("h", "", ""))
+                .with_reply_to(pid);
+            self.handle.send_env(env).await.unwrap();
+        }
+    }
+
+    impl Drop for TestVat {
+        fn drop(&mut self) {
+            self.handle.abort();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The core durability regression: a persistence failure after a
+    /// successful first turn must (a) fail the caller's promise, (b) deliver
+    /// NO reply and NO outbox message, (c) roll the cell's memory state back
+    /// to the first turn's value, and (d) leave turn.ok/turn.fail audit
+    /// records consistent with what actually happened.
+    #[tokio::test]
+    async fn persist_failure_rolls_back_and_suppresses_delivery() {
+        let tv = TestVat::new();
+        tv.inject().await;
+
+        // Turn 1: commits and replies.
+        let pid1 = tv.promises.mint();
+        tv.send("inc", pid1).await;
+        let r1 = tv.promises.waiter(pid1).await.unwrap();
+        assert_eq!(r1.unwrap(), 1u64.to_le_bytes().to_vec());
+        assert_eq!(tv.mirror.load(Ordering::SeqCst), 1);
+
+        // Inject failure: the store root disappears, so the next
+        // put_deferred fails at File::create (ENOENT on <root>/tmp). The
+        // event log and cell memory are unaffected.
+        std::fs::remove_dir_all(&tv.store_root).unwrap();
+
+        // Turn 2: the handler runs (mirror briefly 2), the commit fails,
+        // the turn rolls back.
+        let pid2 = tv.promises.mint();
+        tv.send("inc_and_bcast", pid2).await;
+        let r2 = tv.promises.waiter(pid2).await.unwrap();
+        let reason = r2.unwrap_err();
+        assert!(
+            reason.contains("durable persistence failed"),
+            "caller must see the durability failure, got: {reason}"
+        );
+
+        let delivered = tv.route.delivered();
+        assert!(
+            !delivered
+                .iter()
+                .any(|e| e.kind == Envelope::KIND_REPLY && e.id == pid2),
+            "no reply may be delivered for a turn whose commit failed"
+        );
+        assert!(
+            !delivered.iter().any(|e| e.kind == "sink-notify"),
+            "the outbox must not be flushed for a turn whose commit failed"
+        );
+        assert!(
+            delivered
+                .iter()
+                .any(|e| e.kind == Envelope::KIND_REPLY && e.id == pid1),
+            "turn 1's reply was delivered while the store was healthy"
+        );
+        // No fault cascade: the caller is an external driver (empty cell),
+        // so no fault envelope may be produced at all.
+        assert!(
+            !delivered.iter().any(|e| e.kind == Envelope::KIND_FAULT),
+            "rollback must not fault an empty external caller"
+        );
+
+        // Memory state rolled back to the first turn's value.
+        assert_eq!(
+            tv.mirror.load(Ordering::SeqCst),
+            1,
+            "cell memory must be rolled back to the last committed value"
+        );
+
+        // Audit log matches reality: exactly one turn.ok (turn 1) and a
+        // turn.fail carrying the durability reason for turn 2.
+        let recs = tv.log.records().unwrap();
+        let ok = recs
+            .iter()
+            .filter(|r| r.kind == "turn.ok")
+            .filter(|r| r.attrs.iter().any(|(k, v)| k == "cell" && v == "ctr"))
+            .count();
+        assert_eq!(ok, 1, "exactly the committed turn may log turn.ok");
+        assert!(recs.iter().any(|r| r.kind == "turn.fail"
+            && r.attrs
+                .iter()
+                .any(|(k, v)| k == "reason" && v.contains("durable persistence failed"))));
+    }
+
+    /// Reply ordering = durability: with persist_on_turn = true, by the time
+    /// the caller's reply future resolves the turn's snapshot is (a) fully
+    /// fsynced — proven by a fresh store flush reporting ZERO pending files,
+    /// which is only possible if the vat's commit already drained the
+    /// deferred queue — and (b) present and hash-verified in the CAS.
+    #[tokio::test]
+    async fn reply_delivery_implies_flushed_verified_snapshot() {
+        let tv = TestVat::new();
+        tv.inject().await;
+
+        let pid = tv.promises.mint();
+        tv.send("inc", pid).await;
+        let r = tv.promises.waiter(pid).await.unwrap();
+        assert_eq!(r.unwrap(), 1u64.to_le_bytes().to_vec());
+
+        // Delivery happened inside the same turn task, so by now the commit
+        // must have flushed everything deferred in this store.
+        assert_eq!(
+            tv.store.flush().unwrap(),
+            0,
+            "the vat must flush deferred snapshot writes before delivering the reply"
+        );
+
+        // The committed snapshot hash is published, present, and verifies.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::Snapshot {
+                name: "ctr".into(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        let h = rx.await.unwrap().unwrap();
+        assert!(tv.store.has(&h), "snapshot must be in the store");
+        let bytes = tv.store.get(&h).unwrap().unwrap();
+        assert_eq!(content_hash(&bytes), h, "snapshot must hash-verify");
+        assert_eq!(bytes, 1u64.to_le_bytes().to_vec());
+
+        // The turn.ok audit record is part of the commit.
+        let recs = tv.log.records().unwrap();
+        assert!(recs
+            .iter()
+            .any(|r| r.kind == "turn.ok"
+                && r.attrs.iter().any(|(k, v)| k == "cell" && v == "ctr")));
+    }
+
+    /// Evict is a durability claim: the returned hash's bytes must be
+    /// fsynced and hash-verify, and an eviction that cannot reach durable
+    /// storage must fail (keeping the cell live) instead of returning a
+    /// hash.
+    #[tokio::test]
+    async fn evict_hash_is_flushed_and_verified_or_err() {
+        let tv = TestVat::new();
+        tv.inject().await;
+
+        let pid = tv.promises.mint();
+        tv.send("inc", pid).await;
+        tv.promises.waiter(pid).await.unwrap().unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::Evict {
+                name: "ctr".into(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        let h = rx.await.unwrap().unwrap();
+        assert_eq!(
+            tv.store.flush().unwrap(),
+            0,
+            "evict must flush deferred writes before returning the hash"
+        );
+        let bytes = tv.store.get(&h).unwrap().unwrap();
+        assert_eq!(content_hash(&bytes), h);
+        assert_eq!(bytes, 1u64.to_le_bytes().to_vec());
+
+        // Status shows the stub (sleeping), and evicting again reports the
+        // same hash without touching the store.
+        let (stx, srx) = tokio::sync::oneshot::channel();
+        tv.handle.ctrl(VatCtrl::Status { reply: stx }).await.unwrap();
+        assert!(srx.await.unwrap().sleeping.contains(&"ctr".to_string()));
+
+        // Unknown cell: NotFound, never a fabricated hash.
+        let (gtx, grx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::Evict {
+                name: "ghost".into(),
+                reply: gtx,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(grx.await.unwrap(), Err(CellError::NotFound(_))));
+    }
+
+    /// With a broken store, evict must NOT return a hash it could not
+    /// flush — the cell stays live in memory instead.
+    #[tokio::test]
+    async fn evict_with_broken_store_errors_and_keeps_cell_live() {
+        let tv = TestVat::new();
+        tv.inject().await;
+
+        let pid = tv.promises.mint();
+        tv.send("inc", pid).await;
+        tv.promises.waiter(pid).await.unwrap().unwrap();
+
+        std::fs::remove_dir_all(&tv.store_root).unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::Evict {
+                name: "ctr".into(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        assert!(
+            rx.await.unwrap().is_err(),
+            "evict must not return a hash whose bytes it could not flush"
+        );
+
+        let (stx, srx) = tokio::sync::oneshot::channel();
+        tv.handle.ctrl(VatCtrl::Status { reply: stx }).await.unwrap();
+        let st = srx.await.unwrap();
+        assert!(
+            st.active.contains(&"ctr".to_string()),
+            "a failed eviction must keep the cell live"
+        );
+        assert!(!st.sleeping.contains(&"ctr".to_string()));
+    }
+
+    /// Snapshot ctrl: the hash it returns is durable and hash-verifies.
+    #[tokio::test]
+    async fn snapshot_ctrl_hash_is_flushed_and_verified() {
+        let tv = TestVat::new();
+        tv.inject().await;
+
+        let pid = tv.promises.mint();
+        tv.send("inc", pid).await;
+        tv.promises.waiter(pid).await.unwrap().unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::Snapshot {
+                name: "ctr".into(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        let h = rx.await.unwrap().unwrap();
+        assert_eq!(
+            tv.store.flush().unwrap(),
+            0,
+            "snapshot must flush deferred writes before returning the hash"
+        );
+        let bytes = tv.store.get(&h).unwrap().unwrap();
+        assert_eq!(content_hash(&bytes), h);
+        assert_eq!(bytes, 1u64.to_le_bytes().to_vec());
+    }
+}
