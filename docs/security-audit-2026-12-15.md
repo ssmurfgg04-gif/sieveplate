@@ -1,0 +1,203 @@
+# Sieveplate security audit — 2026-12-15
+
+Branch `security-audit`. Scope: fabric ingress, capability enforcement,
+jail/sandbox, wasm cells, store/CLI backup paths, every `unsafe` block.
+Method: manual reading of the code, plus the new `security` workflow
+(`.github/workflows/security.yml`: cargo-audit, cargo-deny with `deny.toml`,
+unsafe inventory with a budget, clippy security lints).
+
+**Threat model used.** (1) A *cell* is untrusted code: in-vat Rust cells
+are trusted-ish, but wasm and jailed process cells are fully hostile.
+(2) An *unauthenticated network client* can reach the fabric TCP port.
+(3) An *authenticated peer* has passed the SIEVE1 handshake (pinned or
+TOFU key). (4) A *local unprivileged user* on the same machine.
+
+## Summary
+
+| Severity | Found | Fixed | Open |
+|---|---|---|---|
+| Critical | 2 | 2 | 0 |
+| High | 4 | 4 | 0 |
+| Medium | 6 | 2 | 4 |
+| Low | 5 | 2 | 3 |
+| **Total** | **17** | **10** | **7** |
+
+## Findings
+
+### SA-01 — Critical — `TurnCtx::pipe` had no capability check (FIXED)
+`crates/sieveplate-core/src/cell.rs:160` (`pipe`). `send` and `call` checked
+the CapTable; `pipe` did not. A cell holding a single promise (even one to
+itself) could pipe a continuation to **any** port on any host, so the cap
+model could be bypassed entirely.
+**Exploit:** `let p = ctx.call("self", "x", ..)?; ctx.pipe(p, "h/vault/secret", "drain")`.
+**Fix:** `pipe` now needs CALL on the target (like `call`). Process cells
+were already checked by `continuation_authorized` in the parent.
+**Test:** reserved/cap tests in `proc_cell.rs`; in-vat path covered by the
+same check as `call`.
+
+### SA-02 — Critical — cells could emit runtime control kinds (FIXED)
+`crates/sieveplate-core/src/vat.rs:371-395` (`turn`) dispatches
+`__replica_put`, `__tx_prepare/commit/abort/inquire`, `__ping`, `__reply`,
+`__fault` to kernel paths **before** any handler or sender check. Any cell
+with a plain SEND cap on a port (in-vat via `TurnCtx::send`, wasm via a
+guest `send` line, jailed worker via a stamped envelope) could:
+- send `__tx_abort` / `__tx_commit` with a guessed tx id to roll back or
+  force-commit another cell's held state;
+- send `__replica_put` to make the target host store arbitrary bytes in its
+  CAS and log a forged `replica.receive` audit record;
+- send `__reply`/`__fault` with a chosen id to resolve or fail any pending
+  promise on the host.
+**Fix:** `Envelope::is_reserved_kind` (any `__` prefix) is rejected in
+`TurnCtx::send/call/pipe` (`cell.rs:104`), in the wasm guest `send` path
+(`wasm_cell.rs`), and in `envelope_authorized` / `continuation_authorized`
+for jailed workers (`proc_cell.rs:42`). Worker replies (`__reply`, from=None)
+stay allowed — see SA-11.
+**Test:** `proc_cell::tests::reserved_control_kinds_denied_even_with_caps`.
+
+### SA-03 — High — no pre-auth handshake timeout (FIXED)
+`crates/sieveplate-fabric/src/net.rs:236` (`inbound`). The responder waited
+forever for a handshake frame. An unauthenticated client could open
+thousands of idle sockets, each pinning a task and an fd (classic
+slowloris; reaches fd exhaustion and kills new links, including legit
+peers).
+**Fix:** TCP inbound handshakes are bounded by `HANDSHAKE_TIMEOUT` = 10 s
+(`net.rs:35`). The GitHub-issue bus transport (minutes of latency by
+design) passes `None`.
+**Test:** `net::sa_tests::silent_client_hits_handshake_timeout`.
+
+### SA-04 — High — path traversal via vat/cell names (FIXED)
+`crates/sieveplate-engine/src/wasm_cell.rs` (`create`):
+`root.join("wasm-state").join(&vat).join(&name)` then `create_dir_all` +
+writes of the guest's state file, which is then preopened **read-write** as
+`/state` for the guest. Names came unchecked from specs, `restore_cell`,
+and `import_cell` (migration/replication from a peer). A name like
+`../../../home/u/.ssh` makes the wasm guest's `/state` an arbitrary
+host directory.
+**Fix:** `sieveplate_core::validate_name` (`port.rs:50`) rejects empty,
+`.`, `..`, `/`, `\`, control chars and names > 128 bytes. Applied in
+`Host::start` (vat names), `create_cell`, `restore_cell`, `import_cell`, and
+`WasmCellManager::create`.
+**Tests:** `port::name_tests::traversal_names_rejected`,
+`wasm_cell::tests::traversal_cell_name_rejected`.
+
+### SA-05 — High — wasm cells had no CPU or memory limits (FIXED)
+`crates/sieveplate-engine/src/wasm_cell.rs` (`compile`, `run_turn`).
+`Engine::default()`, no fuel, no epoch, no `StoreLimits`. A guest with
+`loop br 0` pinned a blocking-pool thread forever (and with it the cell,
+since turns are serial); `memory.grow` could take up to 4 GiB per instance.
+**Fix:** fuel metering on; every turn gets `WASM_TURN_FUEL` = 10^10
+instructions (`wasm_cell.rs:67`); `StoreLimits` caps linear memory at
+512 MiB (same as the process jail rlimit) and 1 instance.
+**Tests:** `infinite_loop_guest_exhausts_fuel`, `memory_grow_past_cap_denied`.
+
+### SA-06 — High — host private keys written world-readable (FIXED)
+`crates/sieveplate-fabric/src/identity.rs:94` (`load_or_create`) and the
+rotation path wrote `identity.json` (Ed25519 seed + ML-DSA secret key) with
+`fs::write`, i.e. 0644 under the usual umask. Any local user could copy the
+host identity and impersonate the host to every peer that pins it.
+**Fix:** `write_private` (`identity.rs:532`) creates the file `O_EXCL`,
+mode 0600, fsynced. Existing 0644 files are tightened to 0600 on load.
+**Test:** `identity::tests::identity_file_is_owner_only`.
+
+### SA-07 — Medium — `__hello` lets an authenticated peer claim any fabric name (OPEN)
+`net.rs:189`. After the handshake, the first `__hello` names the peer's
+fabric host and the link is re-keyed to that name without checking it
+against the authenticated identity (`channel.peer.host`). A pinned peer
+`mallory` can announce `__hello: alpha` and receive traffic meant for
+`alpha`. Route announcements (`mesh.rs` `learn`) have the same property:
+any peer can announce a short path to any host.
+**Why open:** fabric names and identity names legitimately differ in the
+current deployments (aliases, bus transport). Fix direction: bind fabric
+name to identity in `known_peers.json` and reject mismatching hello /
+announcements.
+
+### SA-08 — Medium — predictable temp files in microVM launch (FIXED)
+`crates/sieveplate-microvm/src/lib.rs` wrote
+`/tmp/sieveplate-fc-<pid>.json` with `fs::write`, which follows a symlink a
+local user planted (pid is guessable), overwriting any file the (often
+root) launcher can write.
+**Fix:** `write_exclusive` (`lib.rs:90`): remove stale entry, then
+`O_CREAT|O_EXCL`, 0600 — a raced symlink makes the create fail.
+**Test:** `write_exclusive_does_not_follow_symlinks`.
+
+### SA-09 — Medium — authenticated peers are fully trusted (OPEN, by design)
+`crates/sieveplate-fabric/src/router.rs:586` (`deliver`). Envelopes from a
+peer are delivered with whatever `from`, `kind`, `dedup` and `reply_to`
+the peer chose. A peer can therefore send `__tx_inquire` (harmless: reads a
+verdict), `__tx_abort`/`__replica_put` to any vat, spoof `from` ports, and
+pre-seed `Envelope.dedup` keys so a later legit send with that key is
+dropped as a duplicate (`vat.rs:396`). Cells do not have a per-peer
+CapTable. This matches the documented trust model (pinned peer = same
+administrative domain), but it means one compromised host compromises
+the fabric.
+**Fix direction:** per-peer allowlist of control kinds; check `from.host`
+equals the link's peer name for non-forwarded traffic; namespace dedup keys
+by origin host and verify on receipt.
+
+### SA-10 — Medium — migrated/replicated capability tables are trusted (OPEN)
+`crates/sieveplate-engine/src/host.rs:1098` (`import_cell`). The caps of an
+imported cell are bincode-decoded from the export and installed as is. A
+malicious source host (or a forged `__replica_put` bundle — now blocked for
+cells by SA-02, still possible for peers per SA-09) can mint any capability
+on the destination. The snapshot hash check is integrity, not authority.
+**Fix direction:** intersect imported caps with a destination-side policy,
+or require the destination operator to re-grant.
+
+### SA-11 — Medium — wasm/process cells can resolve any promise id (OPEN)
+`wasm_cell.rs` (`GuestMessage::Reply`) and `proc_cell.rs:43`: a guest
+`reply` with an arbitrary `id` becomes a `__reply` that resolves that
+promise host-wide. Ids come from a counter, so they are guessable. A hostile
+guest can answer calls that other cells made to third parties.
+**Fix direction:** only allow a reply id that equals the `reply_to` of an
+envelope delivered to that cell and not yet answered.
+
+### SA-12 — Medium — 64 MiB sealed frame allocation per authenticated frame (OPEN, accepted)
+`net.rs:30,166`. An authenticated peer can make the receiver allocate
+64 MiB per frame before the AEAD check. Bounded by link count; inner
+bincode decoding is bounded by the frame length (bincode 1 limits
+preallocation), so no amplification. Pre-auth handshake frames are capped
+at 1 MiB (`secure.rs:53`). Accepted; lower the cap if snapshots allow.
+
+### SA-13 — Low — backup copy briefly world-readable, setuid bits kept (FIXED)
+`crates/sieveplate-store/src/backup.rs:122` (`copy_hashed`) created the copy
+with default mode and only then copied the source mode, so `identity.json`
+was 0644 for the copy duration; setuid/setgid bits were preserved.
+**Fix:** create 0600, then apply `mode & 0o777`.
+Backup restore itself is safe: it walks the real backup tree, refuses
+symlinks (`walk`), never uses manifest names as paths, refuses an existing
+destination and stages into `<dest>.partial`.
+
+### SA-14 — Low — `unsafe` without justification (FIXED)
+18 `unsafe` sites remain (was 21): eventlog `flock` (2), jail
+setrlimit/prctl/socket/close (4), senses eBPF syscall/socket/recvfrom/close
++ geteuid helper (5), OS init waitpid/mount/sethostname/reboot (7). Each now
+has a `// SAFETY:` comment; three were removed (`__errno_location` derefs
+replaced with `io::Error::last_os_error()`, duplicate `geteuid` folded into
+one helper). The `security` workflow denies
+`clippy::undocumented_unsafe_blocks` and fails if the count grows past 18.
+
+### SA-15 — Low — seccomp has no argument filtering; no namespaces (OPEN)
+`crates/sieveplate-jail/src/sandbox.rs:99`. The allowlist is default-deny
+and blocks open/socket/clone/execve, which is the important part. But
+`mmap/mprotect` allow PROT_EXEC, `fcntl` is unrestricted, and the worker
+shares PID/net/mount namespaces with the host (it simply cannot call the
+syscalls that would use them). Landlock is best-effort and reported
+honestly. Acceptable for a syscall-allowlist jail.
+
+### SA-16 — Low — `wasm:<path>` templates read any host file (OPEN, operator surface)
+`wasm_cell.rs:166` (`module_bytes`). Whoever can create a cell chooses the
+module path. Only the operator (spec / CLI) can create cells, so this is
+not a cell-reachable surface, but a future remote spawn API must restrict
+it to `cas:` hashes.
+
+### SA-17 — Low — panics on malformed identity file (OPEN)
+`identity.rs` `ed_signing` / `pq_signing` use `expect` on decoded key
+material; a corrupt `identity.json` panics the host instead of returning
+an error. Local-only, the file is owner-only now.
+
+## Supply chain
+`deny.toml` allows only permissive/weak-copyleft licenses, crates.io as the
+only source, no git deps, bans `openssl-sys`, and fails on RustSec
+vulnerabilities, unsound and yanked crates. `cargo audit --deny warnings`
+runs in the same workflow (weekly schedule too). Runner results for the
+final commit are listed in the PR / branch report.

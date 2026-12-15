@@ -36,10 +36,6 @@ impl std::fmt::Display for Port {
     }
 }
 
-/// Parse a port path. Accepted forms:
-/// - `host/vat/cell`
-/// - `vat/cell` (host defaults to `default_host`)
-/// - `cell` (host and vat default to `default_host` / `default_vat`)
 /// Maximum length of a host, vat or cell name.
 pub const MAX_NAME_LEN: usize = 128;
 
@@ -63,6 +59,10 @@ pub fn validate_name(kind: &str, name: &str) -> Result<(), crate::error::CellErr
     Ok(())
 }
 
+/// Parse a port path. Accepted forms:
+/// - `host/vat/cell`
+/// - `vat/cell` (host defaults to `default_host`)
+/// - `cell` (host and vat default to `default_host` / `default_vat`)
 pub fn parse_port(
     s: &str,
     default_host: &str,

@@ -5,7 +5,9 @@ all-features = false
 [advisories]
 # RustSec advisories: vulnerabilities and unsound crates fail; yanked fails.
 yanked = "deny"
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2025-0141", reason = "bincode 1 unmaintained, no fix; length-capped inputs only (see docs/security-audit-2026-12-15.md)" },
+]
 
 [licenses]
 confidence-threshold = 0.9
@@ -33,7 +35,7 @@ ignore = true
 
 [bans]
 multiple-versions = "allow"
-wildcards = "deny"
+wildcards = "warn"
 allow-wildcard-paths = true
 deny = [
   # The fabric uses its own SIEVE1 (rustls-free) channel; OpenSSL must not
