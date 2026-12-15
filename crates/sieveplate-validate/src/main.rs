@@ -5,8 +5,14 @@
 #[cfg(feature = "cells")]
 mod cells;
 mod crash;
+#[cfg(feature = "cells")]
+mod gaps;
 mod gcrace;
+#[cfg(feature = "cells")]
+mod savina;
 mod storebench;
+#[cfg(feature = "cells")]
+mod ycsb;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -23,8 +29,14 @@ fn main() -> anyhow::Result<()> {
         "gc-race" => gcrace::run(rest),
         #[cfg(feature = "cells")]
         "cells" => cells::run(rest),
+        #[cfg(feature = "cells")]
+        "savina" => savina::run(rest),
+        #[cfg(feature = "cells")]
+        "ycsb" => ycsb::run(rest),
+        #[cfg(feature = "cells")]
+        "gaps" => gaps::run(rest),
         _ => {
-            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells> [args]");
+            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|savina|ycsb|gaps> [args]");
             Ok(())
         }
     }

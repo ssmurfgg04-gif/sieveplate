@@ -1,0 +1,243 @@
+# Standard, comparable benchmark suites (docs/benchmarks-standard-2026-12-15.md):
+#   - Savina actor benchmarks: Sieveplate cells vs Akka vs Erlang/OTP,
+#     all in ONE job so every implementation runs on the same machine
+#   - YCSB-style A/B/C/F against builtin:kv (persist_on_turn true/false)
+#   - gap rows: durable turn, vats x senders, 500 B wake, `sieve bench` p99
+# Results: artifact `standard-benches` (results.json, summary.md, raw logs)
+# and the job summary.
+
+name: standard-benches
+
+on:
+  push:
+    branches: ["bench-suites"]
+  workflow_dispatch:
+    inputs:
+      iters:
+        description: measured iterations per Savina benchmark
+        default: "5"
+      warmup:
+        description: warmup iterations per Savina benchmark
+        default: "1"
+
+env:
+  CARGO_TERM_COLOR: always
+  ITERS: ${{ github.event.inputs.iters || '5' }}
+  WARMUP: ${{ github.event.inputs.warmup || '1' }}
+
+jobs:
+  standard:
+    name: savina — sieveplate / akka / erlang on one runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+          cache-dependency-path: bench/savina-akka/pom.xml
+      - name: install erlang
+        run: sudo apt-get update -q && sudo apt-get install -y -q erlang-nox
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: preflight stamp
+        run: |
+          mkdir -p out
+          lscpu | tee out/lscpu.txt
+          bench/standard/preflight.sh out/preflight.json
+          { java -version 2>&1 | head -1; erl -noshell -eval 'io:format("otp ~s~n",[erlang:system_info(otp_release)]),halt().'; rustc -V; } | tee out/toolchains.txt
+      - name: build (release)
+        run: |
+          cargo build --release -p sieveplate-validate --features cells
+          cargo build --release -p sieveplate-ctl
+          (cd bench/savina-akka && mvn -q -B package dependency:copy-dependencies -DoutputDirectory=target/lib)
+      # Sieveplate turns cost ~0.1-0.3 ms each today (every turn appends +
+      # fdatasyncs the event log), so Savina-default Big (4.8M messages per
+      # iteration) does not fit a 6 h job. Full Savina parameters for the
+      # other five; Big and the one-vat-per-core run at --scale 0.1
+      # (message counts x0.1, actor counts unchanged), with Akka also run
+      # at x0.1 so every Sieveplate row has a same-parameter Akka row.
+      - name: savina — sieveplate, 1 vat, Savina defaults
+        run: ./target/release/sieveplate-validate savina /tmp/sv --vats 1 --iters $ITERS --warmup $WARMUP --only pingpong,threadring,counting,fjthrput,chameneos 2>out/savina-sieve-1.err | tee out/savina-sieve-1.log
+      - name: savina — sieveplate x0.1 (1 vat and one vat per core)
+        run: |
+          ./target/release/sieveplate-validate savina /tmp/sv --vats 1 --scale 0.1 --iters $ITERS --warmup $WARMUP 2>out/savina-sieve-1s.err | tee out/savina-sieve-1s.log
+          ./target/release/sieveplate-validate savina /tmp/sv --vats $(nproc) --scale 0.1 --iters $ITERS --warmup $WARMUP 2>out/savina-sieve-n.err | tee out/savina-sieve-n.log
+      - name: savina — akka 2.6.21 (JVM defaults), x1 and x0.1
+        run: |
+          cd bench/savina-akka
+          java -cp "target/classes:target/lib/*" bench.SavinaAkka --iters $ITERS --warmup $WARMUP 2>../../out/savina-akka.err | tee ../../out/savina-akka.log
+          java -cp "target/classes:target/lib/*" bench.SavinaAkka --scale 0.1 --iters $ITERS --warmup $WARMUP 2>../../out/savina-akka-s.err | tee ../../out/savina-akka-s.log
+      - name: savina — erlang/otp (BEAM defaults)
+        run: escript bench/savina-erlang/savina.escript $ITERS $WARMUP | tee out/savina-erlang.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: standard-raw
+          path: out/
+
+  kv:
+    # YCSB, gap rows, `sieve bench` and the workerd counter: one runner, so
+    # the Sieveplate counter and the workerd counter share the machine.
+    name: ycsb + gap rows + sieve bench + workerd counter, same runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+          cache-dependency-path: bench/savina-akka/pom.xml
+      - name: install erlang
+        run: sudo apt-get update -q && sudo apt-get install -y -q erlang-nox
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: preflight stamp
+        run: |
+          mkdir -p out
+          lscpu | tee out/lscpu.txt
+          bench/standard/preflight.sh out/preflight.json
+          { java -version 2>&1 | head -1; erl -noshell -eval 'io:format("otp ~s~n",[erlang:system_info(otp_release)]),halt().'; rustc -V; } | tee out/toolchains.txt
+      - name: build (release)
+        run: |
+          cargo build --release -p sieveplate-validate --features cells
+          cargo build --release -p sieveplate-ctl
+      # Sieveplate turns cost ~0.1-0.3 ms each today (every turn appends +
+      # fdatasyncs the event log), so Savina-default Big (4.8M messages per
+      # iteration) does not fit a 6 h job. Full Savina parameters for the
+      # other five; Big and the one-vat-per-core run at --scale 0.1
+      # (message counts x0.1, actor counts unchanged), with Akka also run
+      # at x0.1 so every Sieveplate row has a same-parameter Akka row.
+      - name: ycsb A/B/C/F (5 runs)
+        run: for i in 1 2 3 4 5; do ./target/release/sieveplate-validate ycsb /tmp/sv --durable-ops 1000 2>>out/ycsb.err | tee out/ycsb.run$i.log; done
+      - name: gap rows (5 runs)
+        run: for i in 1 2 3 4 5; do ./target/release/sieveplate-validate gaps /tmp/sv 2>>out/gaps.err | tee out/gaps.run$i.log; done
+      - name: workerd counter (5 runs, same runner)
+        continue-on-error: true
+        run: |
+          mkdir -p /tmp/wd && cd /tmp/wd && npm init -y >/dev/null && npm install --no-audit --no-fund workerd@1.20241106.1 >/dev/null
+          npx workerd --version | tee $GITHUB_WORKSPACE/out/workerd-version.txt
+          cd $GITHUB_WORKSPACE/bench/workerd
+          for i in 1 2 3 4 5; do
+            rm -rf /tmp/wd-do && mkdir -p /tmp/wd-do
+            /tmp/wd/node_modules/.bin/workerd serve config.capnp --experimental > ../../out/workerd-serve.log 2>&1 &
+            WP=$!
+            for t in $(seq 1 50); do curl -sf "http://127.0.0.1:8787/add?mode=mem" >/dev/null && break; sleep 0.2; done
+            node bench.mjs | tee ../../out/workerd.run$i.log
+            kill $WP; wait $WP || true
+          done
+      - name: sieve bench (p99)
+        run: ./target/release/sieve bench --suite all --json out/ctl-bench.json | tee out/ctl-bench.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kv-raw
+          path: out/
+
+  thp:
+    # Memory per sleeping cell at 100k cells, transparent huge pages
+    # never vs always (sprint baseline: 2,253 B/cell). Separate runner:
+    # it flips a kernel knob.
+    name: sleeping-cell memory, THP never vs always (100k cells, 5 runs each)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sieveplate-validate --features cells
+      - run: |
+          mkdir -p out
+          for mode in never always; do
+            echo $mode | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+            bench/standard/preflight.sh out/preflight-thp-$mode.json
+            for i in 1 2 3 4 5; do
+              ./target/release/sieveplate-validate cells /tmp/thp 100000 2>/dev/null \
+                | grep cells_create_evict | sed "s/^RESULT {/RESULT {\"thp\":\"$mode\",/" | tee out/thp-$mode.run$i.log
+              rm -rf /tmp/thp
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: thp-raw
+          path: out/
+
+  publish:
+    # Aggregates every job, writes the job summary, uploads results, and
+    # commits bench-results/<sha>.csv + .md to the branch ([skip ci]).
+    name: summarize + commit per-commit results CSV
+    needs: [standard, kv, thp]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: raw
+      - name: summarize
+        run: |
+          mkdir -p out
+          cp raw/kv-raw/ctl-bench.json out/ 2>/dev/null || true
+          python3 bench/standard/summarize.py out raw/standard-raw/preflight.json raw/*/*.log > /dev/null
+          cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standard-benches
+          path: |
+            out/
+            raw/
+      - name: commit per-commit results
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p bench-results
+          cp out/results.csv bench-results/${GITHUB_SHA}.csv
+          cp out/summary.md bench-results/${GITHUB_SHA}.md
+          git config user.name "standard-benches"
+          git config user.email "actions@users.noreply.github.com"
+          git add bench-results
+          git commit -m "bench-results: ${GITHUB_SHA::10} [skip ci]"
+          for t in 1 2 3; do git pull --rebase -q origin ${GITHUB_REF_NAME} && git push origin HEAD:${GITHUB_REF_NAME} && break; sleep 5; done
+
+  savina-upstream:
+    # Best effort: the upstream shamsimam/savina build depends on artifacts
+    # from long-dead HTTP Maven repositories (scala-tools.org, rice.edu
+    # hjlib). If it builds, its own Akka PingPong/ThreadRing run as a
+    # cross-check of the port above; if not, the log records why.
+    name: upstream shamsimam/savina (best effort)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+      - run: git clone --depth 1 https://github.com/shamsimam/savina
+      - name: build
+        run: |
+          mkdir -p out
+          cd savina && mvn -B -q -DskipTests package 2>&1 | tail -40 | tee ../out/build.log
+      - name: run akka pingpong + threadring
+        run: |
+          J=$(ls savina/target/*with-dependencies*.jar | head -1)
+          for b in pingpong.PingPongAkkaActorBenchmark threadring.ThreadRingAkkaActorBenchmark; do
+            java -cp "$J" edu.rice.habanero.benchmarks.$b -iter 9 | tee -a out/upstream.log
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: savina-upstream
+          path: out/

@@ -18,22 +18,24 @@ struct Row {
     n: u64,
     p50_us: f64,
     p95_us: f64,
+    p99_us: f64,
     per_sec: Option<f64>,
 }
 
 fn print_table(title: &str, rows: &[Row]) {
     println!("\n{title}");
     println!(
-        "  {:<42} {:>8} {:>12} {:>12} {:>12}",
-        "benchmark", "n", "p50", "p95", "ops/sec"
+        "  {:<42} {:>8} {:>12} {:>12} {:>12} {:>12}",
+        "benchmark", "n", "p50", "p95", "p99", "ops/sec"
     );
     for r in rows {
         println!(
-            "  {:<42} {:>8} {:>10.1}µs {:>10.1}µs {:>12}",
+            "  {:<42} {:>8} {:>10.2}µs {:>10.2}µs {:>10.2}µs {:>12}",
             r.label,
             r.n,
             r.p50_us,
             r.p95_us,
+            r.p99_us,
             r.per_sec
                 .map(|v| format!("{v:.0}"))
                 .unwrap_or_else(|| "—".into())
@@ -145,7 +147,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                     Duration::from_secs(5),
                 )
                 .await?;
-            samples.push(s.elapsed().as_micros() as u64);
+            samples.push(s.elapsed().as_nanos() as u64);
         }
         let total = t0.elapsed();
         rows.push(summarize(
@@ -174,7 +176,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
             host.scale_to_zero("core", "sleeper").await?;
             let s = Instant::now();
             host.wake("core", "sleeper").await?;
-            samples.push(s.elapsed().as_micros() as u64);
+            samples.push(s.elapsed().as_nanos() as u64);
         }
         rows.push(summarize("wake: scale-to-zero → wake cycle", samples, None));
     }
@@ -187,22 +189,22 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
         for _ in 0..n {
             let s = Instant::now();
             let h = host.store.put(&data)?;
-            put_samples.push(s.elapsed().as_micros() as u64);
+            put_samples.push(s.elapsed().as_nanos() as u64);
             let s = Instant::now();
             assert!(host.store.get(&h)?.is_some());
-            get_samples.push(s.elapsed().as_micros() as u64);
+            get_samples.push(s.elapsed().as_nanos() as u64);
         }
         let put_total: u64 = put_samples.iter().sum();
         let get_total: u64 = get_samples.iter().sum();
         rows.push(summarize(
             "store: put 4 KiB (content-addressed)",
             put_samples,
-            Some(n as f64 * 1_000_000.0 / put_total.max(1) as f64),
+            Some(n as f64 * 1_000_000_000.0 / put_total.max(1) as f64),
         ));
         rows.push(summarize(
             "store: get+verify 4 KiB",
             get_samples,
-            Some(n as f64 * 1_000_000.0 / get_total.max(1) as f64),
+            Some(n as f64 * 1_000_000_000.0 / get_total.max(1) as f64),
         ));
     }
 
@@ -224,10 +226,10 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
             };
             let s = Instant::now();
             host.create_cell(&cell).await?;
-            create_samples.push(s.elapsed().as_micros() as u64);
+            create_samples.push(s.elapsed().as_nanos() as u64);
             let s = Instant::now();
             host.scale_to_zero("core", &format!("bulk-{i}")).await?;
-            evict_samples.push(s.elapsed().as_micros() as u64);
+            evict_samples.push(s.elapsed().as_nanos() as u64);
         }
         rows.push(summarize(
             "cells: create (template instantiation)",
@@ -281,7 +283,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                     )
                     .await?;
                 assert!(String::from_utf8_lossy(&out).contains("scan:0999"));
-                samples.push(s.elapsed().as_micros() as u64);
+                samples.push(s.elapsed().as_nanos() as u64);
             }
             rows.push(summarize("kv: scan 1000 entries (prefix)", samples, None));
             let _ = host.destroy_cell("core", "scanbench").await;
@@ -327,7 +329,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                 };
                 let t = Instant::now();
                 jhost.create_cell(&cell).await?;
-                spawn_samples.push(t.elapsed().as_micros() as u64);
+                spawn_samples.push(t.elapsed().as_nanos() as u64);
                 let t = Instant::now();
                 let _ = jhost
                     .fabric
@@ -338,7 +340,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                         Duration::from_secs(30),
                     )
                     .await?;
-                turn_samples.push(t.elapsed().as_micros() as u64);
+                turn_samples.push(t.elapsed().as_nanos() as u64);
             }
             rows.push(summarize(
                 "jail: process cell spawn (fork+exec+seccomp+init)",
@@ -378,7 +380,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
             );
             ri?;
             rr?;
-            samples.push(t.elapsed().as_micros() as u64);
+            samples.push(t.elapsed().as_nanos() as u64);
             let _ = std::fs::remove_dir_all(&dir);
         }
         rows.push(summarize(
@@ -423,6 +425,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                 "n": r.n,
                 "p50_us": r.p50_us,
                 "p95_us": r.p95_us,
+                "p99_us": r.p99_us,
                 "ops_per_sec": r.per_sec,
             })).collect::<Vec<_>>(),
         });
@@ -438,6 +441,7 @@ fn whoami() -> String {
         .unwrap_or_else(|_| "unknown".into())
 }
 
+/// `samples` are nanoseconds.
 fn summarize(label: &str, mut samples: Vec<u64>, per_sec: Option<f64>) -> Row {
     samples.sort_unstable();
     let n = samples.len() as u64;
@@ -448,13 +452,15 @@ fn summarize(label: &str, mut samples: Vec<u64>, per_sec: Option<f64>) -> Row {
         let idx = (((samples.len() as f64) * p).ceil() as usize)
             .saturating_sub(1)
             .min(samples.len() - 1);
-        samples[idx] as f64
+        // samples are nanoseconds; rows report microseconds
+        samples[idx] as f64 / 1000.0
     };
     Row {
         label: label.into(),
         n,
         p50_us: pick(0.50),
         p95_us: pick(0.95),
+        p99_us: pick(0.99),
         per_sec,
     }
 }
@@ -495,7 +501,7 @@ async fn linux_suite(rows: &mut Vec<Row>) -> Result<()> {
         a_wr.write_all(&payload).await?;
         let mut buf = [0u8; BENCH_PAYLOAD];
         a_rd.read_exact(&mut buf).await?;
-        samples.push(s.elapsed().as_micros() as u64);
+        samples.push(s.elapsed().as_nanos() as u64);
     }
     let total = t0.elapsed();
     rows.push(summarize(
@@ -531,7 +537,7 @@ async fn linux_suite(rows: &mut Vec<Row>) -> Result<()> {
         c_wr.write_all(&payload).await?;
         let mut buf = [0u8; BENCH_PAYLOAD];
         c_rd.read_exact(&mut buf).await?;
-        samples.push(s.elapsed().as_micros() as u64);
+        samples.push(s.elapsed().as_nanos() as u64);
     }
     let total = t0.elapsed();
     rows.push(summarize(
@@ -558,7 +564,7 @@ async fn linux_suite(rows: &mut Vec<Row>) -> Result<()> {
         wr.write_all(&payload)?;
         let mut buf = [0u8; BENCH_PAYLOAD];
         rd2.read_exact(&mut buf)?;
-        samples.push(s.elapsed().as_micros() as u64);
+        samples.push(s.elapsed().as_nanos() as u64);
         drop(t.join());
     }
     rows.push(summarize(
@@ -574,7 +580,7 @@ async fn linux_suite(rows: &mut Vec<Row>) -> Result<()> {
         let s = Instant::now();
         let st = std::process::Command::new("/bin/true").status()?;
         debug_assert!(st.success());
-        samples.push(s.elapsed().as_micros() as u64);
+        samples.push(s.elapsed().as_nanos() as u64);
     }
     rows.push(summarize(
         "linux: fork+exec /bin/true (wait)",
@@ -653,7 +659,7 @@ async fn linux_suite(rows: &mut Vec<Row>) -> Result<()> {
     for _ in 0..n {
         let s = Instant::now();
         rt_once(&mut tx, &mut rx, &mut a_wr2, &mut a_rd2, &payload).await?;
-        samples.push(s.elapsed().as_micros() as u64);
+        samples.push(s.elapsed().as_nanos() as u64);
     }
     let total = t0.elapsed();
     rows.push(summarize(
