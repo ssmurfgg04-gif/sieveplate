@@ -100,6 +100,18 @@ these are the numbers from the latest green run, quoted verbatim:
 - **eBPF sense path.** Loading and packet delivery are functional-tested
   (as root in CI), not benchmarked here.
 
+### Deferred CAS flush batches
+
+Run `cargo run -p sieveplate-store --release --example flush_batches` to
+measure complete 4 KiB unique-object batches at 10, 50, 100, 500 and 1,000
+objects, followed by 1,000-object batches with 1, 2, 4, 8, 16 and 32
+concurrent writers. Each sample includes `put_deferred()` calls and the
+following `flush()` (file syncs plus directory syncs); the example reports
+p50/p95/p99 over 10 repetitions and aggregate object throughput. Results
+depend on the filesystem, device, kernel, cache policy and available CPU.
+This is a local diagnostic, not a cross-filesystem comparison or power-loss
+test.
+
 ## Against the original spec's targets
 
 The spec set millisecond-class cell lifecycle and scale-to-zero < 10 ms.

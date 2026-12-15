@@ -166,17 +166,18 @@ governor unless stated, and the `ubuntu-latest` CI runner in
 | Process cell spawn (seccomp jail) | 1.51 ms (`bench --suite jail`) | ~3.4× the bare fork+exec floor on this machine |
 | Hybrid-PQ handshake (SIEVE1 full) | 4.9 ms | sealed round-trip 24 µs vs raw UDS 12 µs (×2 here) |
 
-Million-cell probe (measured at 100k minimal counter cells on this machine,
-extrapolated linearly): create 5.3 µs/cell (~5 s per million, single vat),
-awake RSS ≈341 B/cell (~340 MB per million; within-capacity marginal ≈96 B/cell,
-the rest is hash-table capacity), asleep RSS ≈352 B/cell after the single-map
-refactor (~350 MB per million; was ≈766 B/cell with the old dual maps — asleep
-now ≈ awake), not the event log — the log is the 468 B/cell DISK term at
-100k: ~234 B per create/evict record, while CAS snapshots of identical state
-deduplicate to ~16 B total. Wake-all at
-100k: p50 18 µs current-thread / 29 µs multi-thread (p99 47/86 µs); the
-cross-vat ceiling is the global event-log writer at ~70–83k records/s
-(writer-thread batching + fire-and-forget appends in tree).
+Million-cell probe (minimal cells; see [BENCHMARKS.md](BENCHMARKS.md) for
+methodology): awake RSS was 341 B/cell at 100k cells; asleep RSS after the
+single-map live/stub redesign was 352 B/cell (about 352 MB per million).
+These exclude application state, populated queues, capabilities and other
+production workload data. The separate one-million-cell destructive cycle
+measured create at 27.9 µs/cell, scale-to-zero at 31.1 µs/cell and cold
+restore in about 63 seconds; verification was sampled, not exhaustive.
+The event log used 468 B/cell for create/evict records; identical snapshots
+deduplicated in the CAS. Wake-all at 100k measured p50 18 µs
+current-thread / 29 µs multi-thread (p99 47/86 µs). Eight-vat throughput
+was about 2.7× sequential: the dedicated event-log writer is still a
+cross-vat serialization ceiling, not a global event-log mutex.
 Per-object costs scale with each cell's own state size; the floor above is
 the governed-environment overhead itself.
 
@@ -189,11 +190,14 @@ What that buys, structurally:
   merge or discard. In-process snapshot/restore is proven (demo Phase-1);
   OS-level persistence across reboot via the virtio-blk CAS disk is asserted
   in `os.yml` (`CELL-CREATED` → reboot → `CELL-RESTORED`).
-- **Crash-consistency by construction.** The CAS write path is
-  temp-file → fsync → atomic rename, verify-on-read by re-hashing; the boot
-  manifest is written atomically last. A crash leaves the last completed
-  transaction — no journal replay, no fsck, no startup repair on the data
-  path.
+- **Durable vat commits now wait for CAS and event-log flushes.** Persisted
+  vat turns use `put_deferred`, `ContentStore::flush`, and `EventLog::flush`
+  before reporting a successful turn; persistence failure rolls the turn back.
+  `put_deferred` is still explicitly not durable until a subsequent flush,
+  and process-kill recovery tests do not yet prove every power-loss window.
+  Immediate `put` also syncs the temporary, shard, object and root directories.
+  GC is serialized against CAS writes and flushes. See
+  [BENCHMARKS.md](BENCHMARKS.md) for the measured scope.
 - **Serverless economics without cold starts.** A sleeping cell costs no
   CPU and wakes in tens of microseconds, so one cell per user, device,
   document, or conversation is affordable at idle. The object *is* the
@@ -219,9 +223,11 @@ What that buys, structurally:
   path is the same one the scale-to-zero benchmarks measure.
 
 Known costs, honestly: process-isolated (jail) cells pay real fork+exec +
-seccomp + Landlock + handshake (~1.5 ms here — isolation is paid for where
-it is used, and the in-process path remains microseconds); CAS hashing on
-CPUs without SHA-NI uses the AVX2 path; sleeping stubs cost ≈352 B/cell asleep after the single-map refactor (≈ awake at 341 B/cell; was 766 B/cell with dual maps); completed calls retain only a bounded 4,096-entry settled-promise tombstone cache (the earlier unbounded promise-slot leak is fixed); the event log is disk-dominant (234 B/record) and its append path is the cross-vat ceiling at ~70–83k records/s (writer-thread batching + fire-and-forget appends in tree). Benchmark methodology and further numbers:
+seccomp + Landlock (~1 ms to spawn in the latest runner measurement);
+CAS hashing on CPUs without SHA-NI can be slower; sleeping cells measured
+352 B/cell at 100k minimal cells, excluding application state; and the
+event log is disk-dominant (about 234 B/record) with a single writer that
+serializes cross-vat appends. Benchmark methodology and further numbers:
 [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Workspace

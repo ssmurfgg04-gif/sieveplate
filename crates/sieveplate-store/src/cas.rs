@@ -67,6 +67,7 @@ type SyncOutcome = (
 pub struct ContentStore {
     root: PathBuf,
     pending: Arc<Mutex<Vec<PendingFile>>>,
+    maintenance: Arc<Mutex<()>>,
 }
 
 impl ContentStore {
@@ -78,6 +79,7 @@ impl ContentStore {
         Ok(Self {
             root,
             pending: Arc::new(Mutex::new(Vec::new())),
+            maintenance: Arc::new(Mutex::new(())),
         })
     }
 
@@ -86,6 +88,7 @@ impl ContentStore {
     ///
     /// Durable on return: the temp file is `sync_all`ed before the rename.
     pub fn put(&self, data: &[u8]) -> Result<Hash, StoreError> {
+        let _maintenance = self.maintenance.lock().unwrap_or_else(|p| p.into_inner());
         let hash = content_hash(data);
         let obj_path = self.object_path(&hash);
         if obj_path.exists() {
@@ -108,6 +111,12 @@ impl ContentStore {
             }
         }
         fs::rename(&tmp, &obj_path)?;
+        // Sync the shard directory and the object-root directory before
+        // reporting this object durable. The file itself was synced first.
+        sync_dir(obj_path.parent().unwrap_or(&self.root))?;
+        sync_dir(&self.root.join("objects"))?;
+        sync_dir(&self.root.join("tmp"))?;
+        sync_dir(&self.root)?;
         Ok(hash)
     }
 
@@ -124,6 +133,7 @@ impl ContentStore {
     /// references this hash (e.g. a manifest). Idempotent like `put`: if the
     /// object already exists, nothing is queued.
     pub fn put_deferred(&self, data: &[u8]) -> Result<Hash, StoreError> {
+        let _maintenance = self.maintenance.lock().unwrap_or_else(|p| p.into_inner());
         let hash = content_hash(data);
         let obj_path = self.object_path(&hash);
         if obj_path.exists() {
@@ -174,6 +184,7 @@ impl ContentStore {
     /// flush. On error, files that failed to sync are re-queued and the
     /// first error is returned; files that did sync stay durable.
     pub fn flush(&self) -> Result<usize, StoreError> {
+        let _maintenance = self.maintenance.lock().unwrap_or_else(|p| p.into_inner());
         let pending: Vec<PendingFile> = {
             let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::take(&mut *g)
@@ -317,20 +328,11 @@ impl ContentStore {
     /// (the set a checkpoint/manifest actually has at hand) and reports
     /// freed bytes too. Call site updated: `crates/sieveplate-ctl/src/store_cmd.rs`.
     ///
-    /// Quiescent writers are still recommended: a `put`/`put_deferred`
-    /// that starts (or renames into place) after the pending snapshot
-    /// below may still race collection. Two hazards are now guarded
-    /// against even without quiescence:
-    ///
-    /// - Objects that are pending (deferred puts not yet flushed) at gc
-    ///   start are never deleted, reachable or not.
-    /// - Temp files younger than 3600s are left alone — they may belong
-    ///   to a racing put; only older temps are treated as stale
-    ///   (crash mid-put debris). Pending handles for deleted objects are
-    ///   dropped from the pending list.
+    /// GC is serialized with `put`, `put_deferred`, and `flush` by a shared
+    /// maintenance lock. It also snapshots deferred pending final paths and
+    /// leaves recent temp files intact for crash/restart safety.
     pub fn gc(&self, reachable: &HashSet<Hash>) -> Result<(usize, u64), StoreError> {
-        // Snapshot pending final paths up front: anything a deferred put
-        // has renamed into place but not yet flushed must survive gc.
+        let _maintenance = self.maintenance.lock().unwrap_or_else(|p| p.into_inner());
         let pending_paths: HashSet<PathBuf> = {
             let g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             g.iter().map(|p| p.final_path.clone()).collect()
@@ -338,6 +340,7 @@ impl ContentStore {
         let mut deleted = 0usize;
         let mut freed = 0u64;
         let mut deleted_paths: HashSet<PathBuf> = HashSet::new();
+        let mut deleted_dirs: HashSet<PathBuf> = HashSet::new();
         for (full, path) in walk_objects(&self.root.join("objects"))? {
             if pending_paths.contains(&path) {
                 continue;
@@ -347,6 +350,7 @@ impl ContentStore {
                 if fs::remove_file(&path).is_ok() {
                     deleted += 1;
                     freed += len;
+                    deleted_dirs.insert(path.parent().unwrap_or(&self.root).to_path_buf());
                     deleted_paths.insert(path);
                 }
             }
@@ -380,6 +384,12 @@ impl ContentStore {
             let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             g.retain(|p| !deleted_paths.contains(&p.final_path));
         }
+        for dir in deleted_dirs {
+            sync_dir(&dir)?;
+        }
+        sync_dir(&self.root.join("objects"))?;
+        sync_dir(&self.root.join("tmp"))?;
+        sync_dir(&self.root)?;
         Ok((deleted, freed))
     }
 
@@ -569,5 +579,22 @@ mod tests {
             .unwrap();
         assert_eq!(store.flush().unwrap(), 1);
         assert!(store.has(&h2));
+    }
+
+    #[test]
+    fn gc_does_not_race_a_put() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-gc-race-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let store = ContentStore::open(&dir).unwrap();
+        let store2 = store.clone();
+        let writer = std::thread::spawn(move || store2.put(b"durable new object").unwrap());
+
+        let hash = writer.join().unwrap();
+        let reachable = HashSet::from([hash.clone()]);
+        let (_removed, _freed) = store.gc(&reachable).unwrap();
+        assert!(store.has(&hash));
     }
 }

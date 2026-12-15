@@ -230,6 +230,14 @@ impl Writer {
                 deleted += 1;
             }
         }
+        if deleted > 0 {
+            if let Some(parent) = self.base.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let dir = fs::File::open(parent)?;
+                dir.sync_all()?;
+            } else {
+                fs::File::open(".")?.sync_all()?;
+            }
+        }
         Ok(deleted)
     }
 }

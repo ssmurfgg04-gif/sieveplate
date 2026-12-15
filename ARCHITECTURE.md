@@ -131,10 +131,11 @@ error** rather than faking events; CI runs the load test as root.
   hardware virtualization **only where KVM and a hypervisor actually
   exist** — `sieveplate-microvm` refuses to launch otherwise and says
   exactly what is missing. The seL4 port target completes the ladder.
-- **WASI components are not yet a cell template kind.** The `cas:`
-  template prefix is reserved for content-addressed templates; a
-  Wasmtime factory is the next template kind on the list (tracked, not
-  built).
+- **WASI cells are implemented** using Wasmtime and WASI Preview 1: one
+  instance runs each turn, state is rematerialized from the CAS, and
+  outgoing messages are capability-checked. See ADR-0008 and
+  `crates/sieveplate-ctl/tests/wasm.rs`. Component-model/WASI Preview 2
+  support is not claimed.
 - **"No compile times" is only partly true, stated exactly.** Templates
   are content-addressed factories, so *deployed systems* change by
   substitution, not recompilation. But Nix substitution only helps for
@@ -143,14 +144,15 @@ error** rather than faking events; CI runs the load test as root.
   Datalog: it is a C++ code generator, which conflicts with live,
   interactive log queries — the in-process naive-fixpoint engine is the
   honest tradeoff (swap for semi-naive when programs grow).
-- **Post-quantum signatures: hybrid KEM now, ML-DSA identity rotation
-  designed but the identity file format is not frozen.** Link traffic is
-  harvest-now-decrypt-later safe (ADR-0004); at-rest encryption is an
-  operator layer.
+- **Hybrid post-quantum identity rotation is implemented** with the v1
+  identity format and generation checks (ADR-0007). At-rest encryption
+  remains an operator-layer gap.
 - **The eBPF sense needs root** on modern kernels; the loader reports
   the privilege boundary as an error, and CI proves the path as root.
-- **Multi-host routing is link-local.** No mesh routing/multi-hop relay
-  across peers yet; envelopes travel one hop per configured link.
+- **Multi-host mesh routing is implemented**, including multi-hop relay
+  and route withdrawal (ADR-0006, `crates/sieveplate-ctl/tests/mesh.rs`).
+  Replication, consensus, persistent ownership and partition recovery are
+  not implemented; mesh delivery is not distributed consistency.
 
 ## Platform matrix
 

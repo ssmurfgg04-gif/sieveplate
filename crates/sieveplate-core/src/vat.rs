@@ -346,56 +346,88 @@ impl Vat {
 
         let committed = match outcome {
             Ok(Ok(())) => {
-                // Auto-reply for promise-pipelined calls. External callers
-                // (from = None) resolve at the fabric via an empty-cell
-                // destination; real cells receive the reply as a message.
-                if let Some(pid) = env.reply_to {
-                    let rep = Envelope {
-                        id: pid,
-                        from: Some(self_port.clone()),
-                        to: env
-                            .from
-                            .clone()
-                            .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
-                        reply_to: None,
-                        depends_on: None,
-                        kind: Envelope::KIND_REPLY.into(),
-                        payload: reply.clone().unwrap_or_default(),
-                        ttl: crate::MAX_HOPS,
+                let persist_on_turn = entry.policy.persist_on_turn;
+                let persistence_result = if persist_on_turn {
+                    match (|| -> Result<Hash, CellError> {
+                        let bytes = {
+                            let e = self
+                                .live_entry(&cname)
+                                .ok_or_else(|| CellError::NotFound(cname.clone()))?;
+                            e.cell.snapshot()?
+                        };
+                        let h = self.store.put_deferred(&bytes).map_err(CellError::from)?;
+                        let _ = self.store.flush().map_err(CellError::from)?;
+                        self.log.flush().map_err(CellError::from)?;
+                        Ok(h)
+                    })() {
+                        Ok(h) => Ok(h),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(String::new())
+                };
+
+                if let Err(e) = &persistence_result {
+                    self.rollback(
+                        &cname,
+                        &env,
+                        &rollback_point,
+                        format!("durable persistence failed: {e}"),
+                        elapsed_us,
+                    )
+                    .await;
+                    false
+                } else {
+                    let entry = match self.entries.get_mut(&cname) {
+                        Some(VatEntry::Live(e)) => e,
+                        _ => unreachable!("live entry invariant"),
                     };
-                    let _ = self.fabric.deliver(rep).await;
-                }
-                // Flush outbox through the fabric (L6).
-                for mut o in outbox {
-                    if o.from.is_none() {
-                        o.from = Some(self_port.clone());
+                    entry.last_activity = Instant::now();
+                    entry.fail_count = 0;
+                    if let Ok(h) = &persistence_result {
+                        entry.last_snapshot = hex_to_bytes32(h);
                     }
-                    if let Err(e) = self.fabric.deliver(o).await {
-                        tracing::warn!(error = %e, "outbox delivery failed");
+                    // Auto-reply for promise-pipelined calls. External callers
+                    // (from = None) resolve at the fabric via an empty-cell
+                    // destination; real cells receive the reply as a message.
+                    if let Some(pid) = env.reply_to {
+                        let rep = Envelope {
+                            id: pid,
+                            from: Some(self_port.clone()),
+                            to: env
+                                .from
+                                .clone()
+                                .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
+                            reply_to: None,
+                            depends_on: None,
+                            kind: Envelope::KIND_REPLY.into(),
+                            payload: reply.clone().unwrap_or_default(),
+                            ttl: crate::MAX_HOPS,
+                        };
+                        let _ = self.fabric.deliver(rep).await;
                     }
-                }
-                entry.last_activity = Instant::now();
-                entry.fail_count = 0;
-                // Persist (content-addressed snapshot → L3 store).
-                if entry.policy.persist_on_turn {
-                    if let Ok(bytes) = entry.cell.snapshot() {
-                        match self.store.put_deferred(&bytes) {
-                            Ok(h) => entry.last_snapshot = hex_to_bytes32(&h),
-                            Err(e) => tracing::warn!(error = %e, "snapshot persist failed"),
+                    // Flush outbox through the fabric (L6).
+                    for mut o in outbox {
+                        if o.from.is_none() {
+                            o.from = Some(self_port.clone());
+                        }
+                        if let Err(e) = self.fabric.deliver(o).await {
+                            tracing::warn!(error = %e, "outbox delivery failed");
                         }
                     }
+                    self.metrics.count("turns_ok");
+                    self.metrics.record_us("turn_us", elapsed_us);
+                    let _ = self.log.append(
+                        "turn.ok",
+                        vec![
+                            ("cell".into(), cname.clone()),
+                            ("msg".into(), env.kind.clone()),
+                            ("us".into(), elapsed_us.to_string()),
+                        ],
+                    );
+                    let _ = self.log.flush();
+                    true
                 }
-                self.metrics.count("turns_ok");
-                self.metrics.record_us("turn_us", elapsed_us);
-                let _ = self.log.append(
-                    "turn.ok",
-                    vec![
-                        ("cell".into(), cname.clone()),
-                        ("msg".into(), env.kind.clone()),
-                        ("us".into(), elapsed_us.to_string()),
-                    ],
-                );
-                true
             }
             Ok(Err(e)) => {
                 self.rollback(&cname, &env, &rollback_point, e.to_string(), elapsed_us)
@@ -523,10 +555,36 @@ impl Vat {
         let VatEntry::Live(mut entry) = self.entries.remove(cname)? else {
             return None;
         };
-        let bytes = entry.cell.snapshot().ok()?;
-        let h = self.store.put_deferred(&bytes).ok()?;
-        self.store.flush().ok()?;
-        let snap = hex_to_bytes32(&h)?;
+        let bytes = match entry.cell.snapshot() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(cell = %cname, error = %e, "snapshot failed before eviction");
+                self.entries
+                    .insert(cname.to_string(), VatEntry::Live(entry));
+                return None;
+            }
+        };
+        let h = match self.store.put_deferred(&bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(cell = %cname, error = %e, "snapshot persist failed before eviction");
+                self.entries
+                    .insert(cname.to_string(), VatEntry::Live(entry));
+                return None;
+            }
+        };
+        if let Err(e) = self.store.flush() {
+            tracing::warn!(cell = %cname, error = %e, "snapshot flush failed before eviction");
+            self.entries
+                .insert(cname.to_string(), VatEntry::Live(entry));
+            return None;
+        }
+        let Some(snap) = hex_to_bytes32(&h) else {
+            tracing::warn!(cell = %cname, hash = %h, "invalid snapshot hash before eviction");
+            self.entries
+                .insert(cname.to_string(), VatEntry::Live(entry));
+            return None;
+        };
         entry.last_snapshot = Some(snap);
         self.entries.insert(
             cname.to_string(),
@@ -542,6 +600,7 @@ impl Vat {
         let _ = self
             .log
             .append("cell.evict", vec![("cell".into(), cname.to_string())]);
+        let _ = self.log.flush();
         tracing::debug!(cell = %cname, hash = %h, "cell evicted to store");
         Some(h)
     }

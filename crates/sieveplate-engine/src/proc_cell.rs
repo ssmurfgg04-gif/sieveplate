@@ -404,7 +404,17 @@ impl ProcCellManager {
                     }
                     WorkerToParent::Persist { state } => {
                         if let Ok(h) = store.put_deferred(&state) {
-                            *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
+                            match store.flush() {
+                                Ok(_) => {
+                                    *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(h);
+                                }
+                                Err(e) => tracing::warn!(
+                                    cell = %cell.full_name(),
+                                    error = %e,
+                                    "process-cell persistence flush failed"
+                                ),
+                            }
                         }
                     }
                     WorkerToParent::Snapshot { req_id, state } => {
