@@ -207,10 +207,6 @@ fn capture(e: &io::Error) -> CapturedErr {
     }
 }
 
-fn fresh_err(c: &CapturedErr) -> StoreError {
-    StoreError::Io(io::Error::new(c.kind, c.msg.clone()))
-}
-
 fn writer_stopped() -> StoreError {
     StoreError::Io(io::Error::new(
         ErrorKind::BrokenPipe,

@@ -217,7 +217,7 @@ mod tests {
         fs::set_permissions(&p, perm).unwrap();
         fs::write(&p, &bytes).unwrap();
 
-        let targets = vec![good.clone(), bad.clone(), "a".repeat(64)];
+        let targets = [good.clone(), bad.clone(), "a".repeat(64)];
         let rep = scrub(&store, targets.iter(), &ScrubOptions::default(), None);
         assert_eq!(rep.corrupt, vec![bad.clone()]);
         assert_eq!(rep.missing.len(), 1);
