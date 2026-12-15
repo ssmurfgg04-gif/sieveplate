@@ -230,6 +230,17 @@ event log is disk-dominant (about 234 B/record) with a single writer that
 serializes cross-vat appends. Benchmark methodology and further numbers:
 [BENCHMARKS.md](BENCHMARKS.md).
 
+Additional operational primitives:
+
+- `sieve store backup --root ./runtime --destination ./runtime-backup`
+- `sieve store restore --backup ./runtime-backup --destination ./restored`
+- `sieve bench --suite million` for the 100k/1M heterogeneous lifecycle probe
+- Durable transaction, timer, migration and replication ledgers are exported
+  by the core/engine crates.
+- Opt-in at-rest encryption uses XChaCha20-Poly1305 and is exposed as
+  `sieveplate_store::AtRestKey`; key storage and rotation remain application
+  policy.
+
 ## Workspace
 
 | crate | layer | role |

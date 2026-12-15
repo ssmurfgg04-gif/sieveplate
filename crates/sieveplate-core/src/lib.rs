@@ -23,6 +23,8 @@ pub mod metrics;
 pub mod port;
 pub mod promise;
 pub mod route;
+pub mod timer;
+pub mod transaction;
 pub mod vat;
 
 pub use cap::{Cap, CapTable, Rights};
@@ -35,4 +37,8 @@ pub use metrics::Metrics;
 pub use port::{parse_port, Port};
 pub use promise::{Continuation, Promises};
 pub use route::Route;
+pub use timer::{now_ms, DurableTimer, TimerQueue};
+pub use transaction::{
+    Transaction, TransactionCoordinator, TransactionParticipant, TransactionPhase,
+};
 pub use vat::{spawn as spawn_vat, CellStub, VatCtrl, VatDeps, VatHandle, VatInput, VatStatus};

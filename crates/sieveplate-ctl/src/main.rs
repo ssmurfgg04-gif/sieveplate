@@ -283,6 +283,20 @@ enum StoreCmd {
         #[arg(long, default_value = "./runtime")]
         root: String,
     },
+    /// Create a copy of a stopped runtime root
+    Backup {
+        #[arg(long, default_value = "./runtime")]
+        root: String,
+        #[arg(long)]
+        destination: String,
+    },
+    /// Restore a backup into a new, absent runtime root
+    Restore {
+        #[arg(long)]
+        backup: String,
+        #[arg(long)]
+        destination: String,
+    },
 }
 
 fn init_logging(quiet: bool) {
@@ -453,6 +467,11 @@ async fn cli_main() -> anyhow::Result<()> {
                 StoreCmd::Gc { root } => store_cmd::gc(&root),
                 StoreCmd::Verify { root } => store_cmd::verify(&root),
                 StoreCmd::Query { goal, rules, root } => store_cmd::query(&goal, &rules, &root),
+                StoreCmd::Backup { root, destination } => store_cmd::backup(&root, &destination),
+                StoreCmd::Restore {
+                    backup,
+                    destination,
+                } => store_cmd::restore(&backup, &destination),
             }
         }
         Cmd::Top {

@@ -58,6 +58,55 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
 
     let mut rows: Vec<Row> = Vec::new();
 
+    if suite == "million" {
+        for n in [100_000u64, 1_000_000u64] {
+            let mut create_samples = Vec::with_capacity(100);
+            let mut wake_samples = Vec::with_capacity(100);
+            let started = Instant::now();
+            for i in 0..n {
+                let cell = CellSpec {
+                    name: format!("hetero-{i}"),
+                    vat: "core".into(),
+                    template: "builtin:kv".into(),
+                    caps: vec![],
+                    sleep_after_ms: None,
+                    persist_on_turn: false,
+                    max_restarts: 0,
+                    isolation: sieveplate_engine::Isolation::Thread,
+                    sandbox: Default::default(),
+                };
+                let t = Instant::now();
+                host.create_cell(&cell).await?;
+                if i < 100 {
+                    create_samples.push(t.elapsed().as_micros() as u64);
+                }
+            }
+            let create_elapsed = started.elapsed();
+
+            let started = Instant::now();
+            for i in (0..n).step_by((n / 100).max(1) as usize).take(100) {
+                let t = Instant::now();
+                let name = format!("hetero-{i}");
+                let _ = host.scale_to_zero("core", &name).await?;
+                host.wake("core", &format!("hetero-{i}")).await?;
+                wake_samples.push(t.elapsed().as_micros() as u64);
+            }
+            let wake_elapsed = started.elapsed();
+
+            println!(
+                "million probe n={n}: create_samples={create_samples:?} wake_samples={wake_samples:?}"
+            );
+            println!(
+                "million probe n={n}: create_total={:?} wake_total={:?}",
+                create_elapsed, wake_elapsed
+            );
+            for i in 0..n {
+                let _ = host.destroy_cell("core", &format!("hetero-{i}")).await;
+            }
+        }
+        return Ok(());
+    }
+
     if suite == "all" || suite == "turns" {
         let cell = CellSpec {
             name: "counter".into(),

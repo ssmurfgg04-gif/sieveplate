@@ -348,7 +348,7 @@ impl Vat {
             Ok(Ok(())) => {
                 let persist_on_turn = entry.policy.persist_on_turn;
                 let persistence_result = if persist_on_turn {
-                    match (|| -> Result<Hash, CellError> {
+                    (|| -> Result<Hash, CellError> {
                         let bytes = {
                             let e = self
                                 .live_entry(&cname)
@@ -359,10 +359,7 @@ impl Vat {
                         let _ = self.store.flush().map_err(CellError::from)?;
                         self.log.flush().map_err(CellError::from)?;
                         Ok(h)
-                    })() {
-                        Ok(h) => Ok(h),
-                        Err(e) => Err(e),
-                    }
+                    })()
                 } else {
                     Ok(String::new())
                 };

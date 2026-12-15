@@ -131,6 +131,20 @@ Remaining gaps (still open, not closed by the above):
 - Side channels and denial of service between hosts remain out of
   scope (§6).
 
+## 9. Newly implemented local primitives
+
+- Opt-in at-rest XChaCha20-Poly1305 envelopes are available through
+  `sieveplate_store::AtRestKey`. AAD binds plaintext to a caller-defined
+  identity such as a cell port. Key storage, backup and rotation policy
+  remain operator responsibilities.
+- Durable multi-cell prepare/commit/abort coordination is available through
+  `sieveplate_core::TransactionCoordinator`, with idempotency keys and a
+  recoverable JSON ledger.
+- Durable timers, state migrations and replication ownership/quorum ledgers
+  are available from `sieveplate-core` and `sieveplate-engine`.
+- Runtime backup/restore commands copy a stopped runtime root into a new
+  runtime root and verify a backup-v1 manifest.
+
 Distributed scope, for the avoidance of doubt: the mesh and three-host
 demo prove routing and invocation across hosts. There is no state
 replication, consensus, or live migration — cells are single-homed

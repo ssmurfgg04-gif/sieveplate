@@ -4,6 +4,9 @@ use anyhow::{anyhow, Result};
 
 use sieveplate_store::{datalog_query, parse_program, ContentStore, EventLog};
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 fn store(root: &str) -> Result<ContentStore> {
     Ok(ContentStore::open(format!("{root}/objects"))?)
 }
@@ -86,4 +89,110 @@ pub fn query(goal: &str, rules: &[String], root: &str) -> Result<()> {
     }
     println!("\n({} solutions over {} facts)", sols.len(), facts.len());
     Ok(())
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<u64> {
+    if !src.exists() {
+        return Ok(0);
+    }
+    if src.is_file() {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src, dst)?;
+        return Ok(fs::metadata(dst)?.len());
+    }
+    fs::create_dir_all(dst)?;
+    let mut bytes = 0u64;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        bytes += copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+    }
+    fs::File::open(dst)?.sync_all()?;
+    Ok(bytes)
+}
+
+/// Create a consistent backup of the runtime root.
+/// The caller must stop writers before invoking this backup boundary.
+pub fn backup(root: &str, destination: &str) -> Result<()> {
+    let src = Path::new(root);
+    let dst = PathBuf::from(destination);
+    if dst.exists() {
+        return Err(anyhow!(
+            "backup destination already exists: {}",
+            dst.display()
+        ));
+    }
+    fs::create_dir_all(&dst)?;
+    let bytes = copy_tree(src, &dst)?;
+    fs::write(
+        dst.join("BACKUP-MANIFEST.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "format": "sieveplate-backup-v1",
+            "source_root": src.canonicalize()?.display().to_string(),
+            "bytes": bytes,
+        }))?,
+    )?;
+    fs::File::open(&dst)?.sync_all()?;
+    println!("backup complete: {} bytes -> {}", bytes, dst.display());
+    Ok(())
+}
+
+/// Restore a runtime root only after verifying the backup manifest.
+pub fn restore(backup: &str, destination: &str) -> Result<()> {
+    let src = Path::new(backup);
+    let dst = PathBuf::from(destination);
+    let manifest = src.join("BACKUP-MANIFEST.json");
+    if !manifest.is_file() {
+        return Err(anyhow!("invalid backup: missing BACKUP-MANIFEST.json"));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    if value["format"] != "sieveplate-backup-v1" {
+        return Err(anyhow!("invalid backup format"));
+    }
+    if dst.exists() {
+        return Err(anyhow!(
+            "restore destination already exists: {}",
+            dst.display()
+        ));
+    }
+    fs::create_dir_all(&dst)?;
+    let mut bytes = 0u64;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "BACKUP-MANIFEST.json" {
+            continue;
+        }
+        bytes += copy_tree(&entry.path(), &dst.join(name))?;
+    }
+    fs::File::open(&dst)?.sync_all()?;
+    println!("restore complete: {} bytes -> {}", bytes, dst.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_restore_round_trip() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("sp-backup-{unique}"));
+        let root = base.join("runtime");
+        let backup_dir = base.join("backup");
+        let restored = base.join("restored");
+        fs::create_dir_all(root.join("objects")).unwrap();
+        fs::write(root.join("manifest.json"), b"{\"ok\":true}").unwrap();
+
+        backup(root.to_str().unwrap(), backup_dir.to_str().unwrap()).unwrap();
+        restore(backup_dir.to_str().unwrap(), restored.to_str().unwrap()).unwrap();
+        assert_eq!(
+            fs::read(restored.join("manifest.json")).unwrap(),
+            b"{\"ok\":true}"
+        );
+    }
 }

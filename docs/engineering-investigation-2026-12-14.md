@@ -176,6 +176,22 @@ handshake 166/214 ms. The debug storage result was 59/63 µs for a mostly
 already-existing 4 KiB object. These debug numbers are recorded for
 environment context only; use the repo's release CI run for release claims.
 
+## Implemented since the initial investigation
+
+- Persistent transaction coordinator for prepare, commit, abort, recovery and
+  idempotency keys.
+- Persistent timer queue for reboot-safe deadlines and duplicate-firing keys.
+- Cell migration registry for explicit version-to-version state transforms.
+- Durable replication ownership/quorum ledger.
+- Opt-in at-rest XChaCha20-Poly1305 envelope primitives.
+- Runtime backup/restore CLI commands with a backup-v1 manifest.
+- A `sieve bench --suite million` heterogeneous lifecycle probe.
+- GC maintenance locking, directory fsync, and CAS pending-object protection.
+
+These are code primitives and local tests, not proof of distributed consensus,
+power-loss correctness, independent security assurance, a real customer
+deployment or official benchmark equivalence.
+
 ## Run record and recommended next gate
 
 The latest main-branch CI run and manual heavy-benchmark workflow at

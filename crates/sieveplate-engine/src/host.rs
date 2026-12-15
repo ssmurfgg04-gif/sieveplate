@@ -14,18 +14,20 @@
 //! sub-millisecond range in-process; scale-to-zero < 10 ms.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+use crate::migration::MigrationRegistry;
 use crate::proc_cell::ProcCellManager;
+use crate::replication::ReplicationLedger;
 use crate::wasm_cell::WasmCellManager;
 use sieveplate_cells::builtin_registry;
 use sieveplate_core::{
-    spawn_vat, Cap, CapTable, CellError, Metrics, Port, Promises, Rights, VatCtrl, VatDeps,
-    VatHandle, VatStatus,
+    spawn_vat, Cap, CapTable, CellError, DurableTimer, Metrics, Port, Promises, Rights, TimerQueue,
+    VatCtrl, VatDeps, VatHandle, VatStatus,
 };
 use sieveplate_fabric::Fabric;
 use sieveplate_jail::SandboxPolicy;
@@ -127,6 +129,9 @@ pub struct Host {
     pub procs: Arc<ProcCellManager>,
     /// WASM-cell backing store (empty unless wasm cells exist).
     pub wasms: Arc<WasmCellManager>,
+    pub timers: Arc<Mutex<TimerQueue>>,
+    pub migrations: MigrationRegistry,
+    pub replication: Arc<Mutex<ReplicationLedger>>,
     drain_on_shutdown: bool,
     vats: Vec<(String, VatHandle)>,
 }
@@ -177,6 +182,10 @@ impl Host {
             &root,
             Arc::clone(&metrics),
         ));
+        let timers = Arc::new(Mutex::new(TimerQueue::open(root.join("timers.json"))?));
+        let replication = Arc::new(Mutex::new(ReplicationLedger::open(
+            root.join("replication.json"),
+        )?));
 
         Ok(Host {
             host: cfg.host,
@@ -187,6 +196,9 @@ impl Host {
             registry,
             procs,
             wasms,
+            timers,
+            migrations: MigrationRegistry::default(),
+            replication,
             drain_on_shutdown: cfg.drain_on_shutdown,
             vats,
         })
@@ -198,6 +210,34 @@ impl Host {
             .find(|(n, _)| n == vat)
             .map(|(_, h)| h)
             .ok_or_else(|| CellError::NotFound(format!("vat '{vat}'")))
+    }
+
+    pub fn schedule_timer(&self, timer: DurableTimer) -> Result<(), CellError> {
+        self.timers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .schedule(timer)
+    }
+
+    pub fn due_timers(&self, now_ms: u128) -> Vec<DurableTimer> {
+        self.timers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .due(now_ms)
+    }
+
+    pub fn cancel_timer(&self, id: &str) -> Result<bool, CellError> {
+        self.timers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .cancel(id)
+    }
+
+    pub fn remove_fired_timer(&self, id: &str) -> Result<(), CellError> {
+        self.timers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove_fired(id)
     }
 
     /// Create a cell from a template, with capability grants.

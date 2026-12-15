@@ -32,6 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Waiters for outstanding SnapshotReq calls.
 type SnapshotWaiters = HashMap<u64, oneshot::Sender<Result<Vec<u8>, String>>>;
+type PooledWorkerMap = HashMap<String, VecDeque<(JailProc, mpsc::Receiver<WorkerToParent>)>>;
 
 /// Parent-side authorization for envelopes emitted by a jailed worker.
 /// The worker is the untrusted side: its self-port stamp is verified AND
@@ -121,7 +122,7 @@ pub struct ProcCellManager {
     /// Init, keyed by serialized SandboxPolicy. Checkout skips the
     /// exec+sandbox segment of spawn latency; the worker is still
     /// single-use (discarded after its cell dies, never reused).
-    pool: Mutex<HashMap<String, VecDeque<(JailProc, mpsc::Receiver<WorkerToParent>)>>>,
+    pool: Mutex<PooledWorkerMap>,
     refilling: AtomicBool,
 }
 
@@ -182,12 +183,11 @@ impl ProcCellManager {
             g.get_mut(&key).and_then(|q| q.pop_front())
         };
         if let Some((jp, rx)) = pooled {
-            match init_worker(jp, rx, template, restore_state.clone(), caps.clone()).await {
-                Ok(pair) => {
-                    self.kick_refill(key, policy.clone());
-                    return Ok(pair);
-                }
-                Err(_) => {} // dead pooled worker: fall through to fresh spawn
+            if let Ok(pair) =
+                init_worker(jp, rx, template, restore_state.clone(), caps.clone()).await
+            {
+                self.kick_refill(key, policy.clone());
+                return Ok(pair);
             }
         }
         let pair = spawn_worker(&self.exe, template, restore_state, caps, policy).await;

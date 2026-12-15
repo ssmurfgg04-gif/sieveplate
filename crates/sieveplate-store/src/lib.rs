@@ -11,10 +11,12 @@
 
 pub mod cas;
 pub mod datalog;
+pub mod encrypted;
 pub mod error;
 pub mod eventlog;
 
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
 pub use datalog::{parse_program, query as datalog_query, Fact, Rule, Term};
+pub use encrypted::{AtRestKey, EncryptedEnvelope, ENCRYPTED_OBJECT_VERSION};
 pub use error::StoreError;
 pub use eventlog::{EventLog, EventRecord, SEGMENT_ROTATE_BYTES};
