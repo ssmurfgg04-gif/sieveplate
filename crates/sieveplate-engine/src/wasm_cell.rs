@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use sieveplate_core::{Cap, CapTable, CellError, Envelope, Metrics, Port, Rights, Route};
 use sieveplate_store::{ContentStore, Hash};
 use tokio::sync::mpsc;
-use wasmtime::{Engine, Linker, Module, Store};
+use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::WasiCtxBuilder;
@@ -58,7 +58,21 @@ pub struct WasmCell {
 pub struct WasmRuntime {
     pub engine: Engine,
     pub module: Module,
-    pub linker: Linker<WasiP1Ctx>,
+    pub linker: Linker<TurnData>,
+}
+
+/// Per-turn instruction budget (wasmtime fuel). An infinite-looping guest
+/// traps with "all fuel consumed" instead of pinning a blocking-pool
+/// thread forever (security audit SA-05).
+pub const WASM_TURN_FUEL: u64 = 10_000_000_000;
+/// Linear-memory cap per guest instance (matches the process jail's
+/// default 512 MiB address-space rlimit).
+pub const WASM_MAX_MEMORY: usize = 512 * 1024 * 1024;
+
+/// Store data for one turn: WASI context plus resource limiter.
+pub struct TurnData {
+    wasi: WasiP1Ctx,
+    limits: StoreLimits,
 }
 
 impl WasmCell {
@@ -195,6 +209,8 @@ impl WasmCellManager {
         caps: Vec<Cap>,
         restore_state: Option<Vec<u8>>,
     ) -> Result<Arc<WasmCell>, CellError> {
+        sieveplate_core::validate_name("vat", &vat)?;
+        sieveplate_core::validate_name("cell", &name)?;
         let bytes = self.module_bytes(&template)?;
         let state_dir = self.root.join("wasm-state").join(&vat).join(&name);
         std::fs::create_dir_all(&state_dir)
@@ -331,7 +347,7 @@ impl WasmCellManager {
             .map_err(|e| e.to_string())?;
         let wasi = builder.build_p1();
 
-        let mut store = Store::new(&runtime.engine, wasi);
+        let mut store = turn_store(&runtime.engine, wasi, WASM_TURN_FUEL)?;
         let instance = runtime
             .linker
             .instantiate(&mut store, &runtime.module)
@@ -494,13 +510,33 @@ impl WasmCellManager {
     }
 }
 
+/// A store for one turn with the resource limits applied: linear memory
+/// capped at [`WASM_MAX_MEMORY`], one instance, `fuel` instructions.
+fn turn_store(engine: &Engine, wasi: WasiP1Ctx, fuel: u64) -> Result<Store<TurnData>, String> {
+    let mut store = Store::new(
+        engine,
+        TurnData {
+            wasi,
+            limits: StoreLimitsBuilder::new()
+                .memory_size(WASM_MAX_MEMORY)
+                .instances(1)
+                .build(),
+        },
+    );
+    store.limiter(|d| &mut d.limits);
+    store.set_fuel(fuel).map_err(|e| format!("fuel: {e}"))?;
+    Ok(store)
+}
+
 /// One compiled module (cached per cell).
 fn compile(bytes: &[u8]) -> Result<WasmRuntime, CellError> {
-    let engine = Engine::default();
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    let engine = Engine::new(&config).map_err(|e| CellError::Other(format!("wasm engine: {e}")))?;
     let module = Module::from_binary(&engine, bytes)
         .map_err(|e| CellError::Other(format!("bad wasm module: {e}")))?;
-    let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
-    p1::add_to_linker_sync(&mut linker, |t| t)
+    let mut linker: Linker<TurnData> = Linker::new(&engine);
+    p1::add_to_linker_sync(&mut linker, |t| &mut t.wasi)
         .map_err(|e| CellError::Other(format!("linker: {e}")))?;
     Ok(WasmRuntime {
         engine,
@@ -616,7 +652,7 @@ fn apply_messages(
                 } else {
                     Rights::SEND
                 };
-                if !cell.caps.grants(&env.to, bit) {
+                if Envelope::is_reserved_kind(&env.kind) || !cell.caps.grants(&env.to, bit) {
                     tracing::warn!(
                         cell = %cell.full_name(),
                         to = %env.to.to_path(),
@@ -776,5 +812,77 @@ mod tests {
 
         manager.destroy(&fabric, "core", "wctr").unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn sa_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "sp-wasm-sa-{tag}-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// SA-04 regression: a cell or vat name that would escape
+    /// `wasm-state/` is rejected before any directory is created.
+    #[tokio::test]
+    async fn traversal_cell_name_rejected() {
+        let root = sa_root("trav");
+        let store = Arc::new(ContentStore::open(root.join("objects")).unwrap());
+        let manager = Arc::new(WasmCellManager::new(store, &root, Arc::new(Metrics::new())));
+        let fabric = Fabric::new("test-host", Promises::new());
+        for (vat, name) in [("core", "../../escape"), ("..", "x"), ("core", "a/b")] {
+            let r = manager
+                .create(
+                    &fabric,
+                    name.into(),
+                    vat.into(),
+                    wasm_module(),
+                    vec![],
+                    None,
+                )
+                .await;
+            assert!(r.is_err(), "{vat}/{name} accepted");
+        }
+        assert!(!root.join("escape").exists());
+        assert!(!root.parent().unwrap().join("escape").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn hostile(wat: &str) -> (Store<TurnData>, wasmtime::Instance) {
+        let bytes = wat::parse_str(wat).unwrap();
+        let rt = compile(&bytes).unwrap();
+        let mut store =
+            turn_store(&rt.engine, WasiCtxBuilder::new().build_p1(), 1_000_000).unwrap();
+        let inst = rt.linker.instantiate(&mut store, &rt.module).unwrap();
+        (store, inst)
+    }
+
+    /// SA-05 regression: an infinite-looping guest runs out of fuel and
+    /// traps instead of pinning a blocking thread forever.
+    #[test]
+    fn infinite_loop_guest_exhausts_fuel() {
+        let (mut store, inst) = hostile(
+            r#"(module (memory (export "memory") 1) (func (export "_start") (loop br 0)))"#,
+        );
+        let f = inst.get_typed_func::<(), ()>(&mut store, "_start").unwrap();
+        assert!(f.call(&mut store, ()).is_err(), "looping guest returned");
+    }
+
+    /// SA-05 regression: memory.grow past the cap returns -1.
+    #[test]
+    fn memory_grow_past_cap_denied() {
+        let (mut store, inst) = hostile(
+            r#"(module (memory (export "memory") 1)
+                 (func (export "grow") (param i32) (result i32)
+                   (memory.grow (local.get 0))))"#,
+        );
+        let f = inst.get_typed_func::<i32, i32>(&mut store, "grow").unwrap();
+        // 1 GiB (16384 pages) exceeds the 512 MiB cap.
+        assert_eq!(f.call(&mut store, 16384).unwrap(), -1);
+        // A modest growth is still allowed.
+        assert_eq!(f.call(&mut store, 16).unwrap(), 1);
     }
 }

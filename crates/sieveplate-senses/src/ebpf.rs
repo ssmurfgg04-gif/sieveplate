@@ -149,6 +149,9 @@ const BPF_PROG_LOAD: i64 = 5;
 const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
 
 fn bpf_syscall(cmd: i64, attr: &BpfAttrProgLoad) -> Result<i64, EbpfError> {
+    // SAFETY: `attr` is a live, correctly sized #[repr(C)] bpf_attr; the
+    // pointers inside it (insns, license, log_buf) are owned by the caller
+    // and outlive this synchronous syscall.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_bpf,
@@ -168,17 +171,19 @@ fn bpf_syscall(cmd: i64, attr: &BpfAttrProgLoad) -> Result<i64, EbpfError> {
 
 /// Are we root (or otherwise likely able to load programs)?
 pub fn have_privileges() -> bool {
-    unsafe { libc::geteuid() == 0 }
+    euid() == 0
+}
+
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 /// Load a socket filter; returns the program fd (caller closes).
 pub fn load_socket_filter(prog: &[bpf_insn]) -> Result<i32, EbpfError> {
     program_sanity(prog).map_err(EbpfError::Other)?;
     if !have_privileges() {
-        return Err(EbpfError::PrivilegesUnavailable(format!(
-            "euid={}",
-            unsafe { libc::geteuid() }
-        )));
+        return Err(EbpfError::PrivilegesUnavailable(format!("euid={}", euid())));
     }
     let license = b"GPL\0";
     let mut log = vec![0u8; 4096];
@@ -213,6 +218,10 @@ pub fn load_socket_filter(prog: &[bpf_insn]) -> Result<i32, EbpfError> {
 /// Attach a loaded program to a raw packet socket; returns (sock, old?) —
 /// the socket fd is the event source: each `read` yields one packet.
 pub fn attach_packet_socket(prog_fd: i32, iface_index: Option<u32>) -> Result<i32, EbpfError> {
+    // SAFETY: plain socket/setsockopt/bind FFI. Every pointer passed
+    // (&prog_fd, &addr) is a live stack value with the length given; the
+    // zeroed sockaddr_ll is a valid all-zero POD; `sock` is closed on
+    // every error path and otherwise ownership passes to the caller.
     unsafe {
         let sock = libc::socket(
             libc::AF_PACKET,
@@ -284,6 +293,8 @@ pub fn spawn_netmon(
         // Run on a blocking thread: recvfrom until stopped.
         let mut buf = [0u8; 65536];
         loop {
+            // SAFETY: `buf` is a live 64 KiB stack buffer and its exact
+            // length is passed; null src_addr/addrlen are allowed.
             let n = unsafe {
                 libc::recvfrom(
                     sock,
@@ -305,6 +316,7 @@ pub fn spawn_netmon(
                 break;
             }
         }
+        // SAFETY: both fds are owned by this closure and closed exactly once.
         unsafe {
             close(sock);
             close(prog_fd);

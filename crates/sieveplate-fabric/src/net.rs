@@ -29,6 +29,11 @@ use sieveplate_core::{Envelope, Port, Route};
 
 const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
+/// Upper bound on the pre-authentication SIEVE1 handshake for TCP links.
+/// Without it an unauthenticated client can open sockets and never speak,
+/// pinning a task + fd each forever (security audit SA-03).
+pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Link security configuration: who we are, who we trust, and (after a
 /// key rotation) the rotation statement we present to stale peers.
 #[derive(Clone)]
@@ -236,7 +241,7 @@ async fn inbound(
     peer_addr: String,
 ) -> Result<(), FabricError> {
     let (rd, wr) = stream.into_split();
-    establish_inbound(fabric, rd, wr, link, peer_addr).await
+    establish_inbound(fabric, rd, wr, link, peer_addr, Some(HANDSHAKE_TIMEOUT)).await
 }
 
 /// Transport-agnostic inbound link: SIEVE1 responder over ANY duplex byte
@@ -249,19 +254,25 @@ pub(crate) async fn establish_inbound<R, W>(
     mut wr: W,
     link: LinkConfig,
     peer_label: String,
+    hs_timeout: Option<std::time::Duration>,
 ) -> Result<(), FabricError>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let channel = secure::responder(
+    let hs = secure::responder(
         &mut rd,
         &mut wr,
         &link.identity,
         &link.peers,
         link.rotation.as_ref(),
-    )
-    .await?;
+    );
+    let channel = match hs_timeout {
+        Some(d) => tokio::time::timeout(d, hs)
+            .await
+            .map_err(|_| FabricError::Handshake(format!("timed out after {d:?}")))??,
+        None => hs.await?,
+    };
     let id_host = channel.peer.host.clone(); // authenticator name (pinning)
     let (tx, rx) = mpsc::channel::<Vec<u8>>(1024);
     let writer_task = spawn_writer(wr, rx, channel.tx);
@@ -373,4 +384,53 @@ where
             }
         }
     })
+}
+
+#[cfg(test)]
+mod sa_tests {
+    use super::*;
+    use crate::identity::HostIdentity;
+    use sieveplate_core::Promises;
+
+    /// SA-03 regression: a client that connects and never speaks is cut
+    /// off by the handshake timeout instead of holding the task forever.
+    #[tokio::test]
+    async fn silent_client_hits_handshake_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "spx-net-sa-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = LinkConfig::new(
+            HostIdentity::generate("beta").unwrap(),
+            Arc::new(KnownPeers::open(dir.join("peers.json")).unwrap()),
+        );
+        let fabric = Fabric::new("beta", Promises::new());
+        let (_client, server) = tokio::io::duplex(1 << 16);
+        let (rd, wr) = tokio::io::split(server);
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            establish_inbound(
+                fabric,
+                rd,
+                wr,
+                link,
+                "silent".into(),
+                Some(std::time::Duration::from_millis(100)),
+            ),
+        )
+        .await
+        .expect("handshake timeout did not fire");
+        assert!(matches!(r, Err(FabricError::Handshake(_))), "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Oversized plaintext frame headers are rejected without allocating.
+    #[test]
+    fn oversized_inner_frame_rejected() {
+        let mut buf = (MAX_FRAME + 1).to_be_bytes().to_vec();
+        buf.extend_from_slice(&[0u8; 16]);
+        assert!(unframe(&buf).is_err());
+    }
 }

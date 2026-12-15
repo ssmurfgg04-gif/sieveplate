@@ -37,13 +37,12 @@ pub fn main() -> Result<()> {
     );
 
     // Zombie reaping thread: PID 1 must never leak children.
-    std::thread::spawn(|| unsafe {
-        loop {
-            let mut status: libc::c_int = 0;
-            let pid = libc::waitpid(-1, &mut status, libc::WNOHANG);
-            if pid <= 0 {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
+    std::thread::spawn(|| loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid writes only to the live `status` local.
+        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if pid <= 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
 
@@ -137,6 +136,8 @@ pub fn main() -> Result<()> {
     // ---- 6. clean poweroff -------------------------------------------------
     println!("MILESTONE-ALL-COMPLETE");
     println!("SHUTDOWN-CLEAN");
+    // SAFETY: sync/reboot take no pointers; as PID 1 this is the
+    // intended poweroff.
     unsafe {
         libc::sync();
         libc::reboot(libc::RB_POWER_OFF);
@@ -150,6 +151,8 @@ pub fn main() -> Result<()> {
 fn mount(target: &str, fstype: &str, label: &str) {
     let c_target = std::ffi::CString::new(target).unwrap();
     let c_fs = std::ffi::CString::new(fstype).unwrap();
+    // SAFETY: all pointers are NUL-terminated CStrings alive for the call;
+    // data is NULL (allowed).
     let rc = unsafe {
         libc::mount(
             c_fs.as_ptr(),
@@ -163,13 +166,14 @@ fn mount(target: &str, fstype: &str, label: &str) {
         // /dev might already be mounted by the kernel for initramfs
         println!(
             "mount-warn target={target} fs={label} rc={rc} errno={}",
-            unsafe { *libc::__errno_location() }
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
         );
     }
 }
 
 fn set_hostname(name: &str) {
     let c = std::ffi::CString::new(name).unwrap();
+    // SAFETY: `c` is a live NUL-terminated buffer of at least name.len() bytes.
     unsafe {
         libc::sethostname(c.as_ptr(), name.len());
     }
@@ -497,6 +501,7 @@ fn mount_cas_disk() -> (PathBuf, bool) {
         let c_src = std::ffi::CString::new("/dev/vda").unwrap();
         let c_tgt = std::ffi::CString::new("/var/cas").unwrap();
         let c_fs = std::ffi::CString::new("ext4").unwrap();
+        // SAFETY: NUL-terminated CStrings alive for the call; data NULL.
         let rc = unsafe {
             libc::mount(
                 c_src.as_ptr(),
@@ -512,7 +517,7 @@ fn mount_cas_disk() -> (PathBuf, bool) {
         }
         println!(
             "CAS-WARN mount /dev/vda ext4 failed rc={rc} errno={} — volatile CAS",
-            unsafe { *libc::__errno_location() }
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
         );
     } else {
         println!("CAS-WARN no /dev/vda (virtio-blk disk not attached) — volatile CAS");
@@ -678,6 +683,7 @@ async fn cas_boot(root: &Path, persistent: bool, demo: bool) -> Option<sieveplat
     }
     if demo && persistent {
         println!("DEMO-REBOOT rebooting now; next boot must restore root");
+        // SAFETY: sync/reboot take no pointers; operator-requested reboot.
         unsafe {
             libc::sync();
             libc::reboot(libc::RB_AUTOBOOT);
@@ -749,6 +755,7 @@ fn repl(rt: &tokio::runtime::Runtime, host: &sieveplate_engine::Host, root: &Pat
             }
             "reboot" => {
                 println!("REBOOTING");
+                // SAFETY: sync/reboot take no pointers; operator-requested.
                 unsafe {
                     libc::sync();
                     libc::reboot(libc::RB_AUTOBOOT);

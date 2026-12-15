@@ -161,6 +161,9 @@ impl Host {
     /// Boot a host: store + log + registry + fabric + vats.
     pub fn start(cfg: HostConfig, root: impl AsRef<Path>) -> Result<Self, CellError> {
         let root = root.as_ref().to_path_buf();
+        for v in &cfg.vats {
+            sieveplate_core::validate_name("vat", v)?;
+        }
         let store = Arc::new(ContentStore::open(root.join("objects"))?);
         let log = Arc::new(EventLog::open(root.join("events.jsonl"))?);
         let metrics = Arc::new(Metrics::new());
@@ -510,6 +513,10 @@ impl Host {
     /// `isolation = Wasm` instantiates a Wasmtime WASI module (template
     /// must be `wasm:<path>` or `cas:<hash>`, ADR-0008).
     pub async fn create_cell(&self, spec: &CellSpec) -> Result<(), CellError> {
+        // Names become path components (wasm-state/<vat>/<cell>, proc
+        // state): reject traversal before anything touches disk (SA-04).
+        sieveplate_core::validate_name("vat", &spec.vat)?;
+        sieveplate_core::validate_name("cell", &spec.name)?;
         if spec.isolation == Isolation::Wasm {
             let caps = spec
                 .caps
@@ -1075,6 +1082,8 @@ impl Host {
     /// arrival. Routing does NOT move automatically: the fabric learns the
     /// new owner when the source host destroys its copy and peers refresh.
     pub async fn import_cell(&self, export: CellExport) -> Result<Hash, CellError> {
+        sieveplate_core::validate_name("vat", &export.vat)?;
+        sieveplate_core::validate_name("cell", &export.cell.name)?;
         // Same chunking rule as the source, so the snapshot hash (manifest
         // hash for large states) is reproducible and doubles as the check.
         let h = sieveplate_store::put_snapshot(&self.store, &export.bytes)?;
@@ -1226,6 +1235,8 @@ impl Host {
         hash: &Hash,
         persist_on_turn: bool,
     ) -> Result<(), CellError> {
+        sieveplate_core::validate_name("vat", vat)?;
+        sieveplate_core::validate_name("cell", name)?;
         let bytes = sieveplate_store::get_snapshot(&self.store, hash)?
             .ok_or_else(|| CellError::Store(format!("snapshot {hash} missing")))?;
         let mut cell = self.registry.build(template)?;

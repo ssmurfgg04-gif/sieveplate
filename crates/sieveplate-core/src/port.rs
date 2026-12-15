@@ -40,6 +40,29 @@ impl std::fmt::Display for Port {
 /// - `host/vat/cell`
 /// - `vat/cell` (host defaults to `default_host`)
 /// - `cell` (host and vat default to `default_host` / `default_vat`)
+/// Maximum length of a host, vat or cell name.
+pub const MAX_NAME_LEN: usize = 128;
+
+/// Validate a vat or cell name that may become a filesystem path
+/// component (wasm state dirs, proc state, store paths). Rejects empty
+/// names, `.`/`..`, path separators, NUL/control characters and overlong
+/// names (security audit 2026-12-15, SA-04: path traversal).
+pub fn validate_name(kind: &str, name: &str) -> Result<(), crate::error::CellError> {
+    let bad = name.is_empty()
+        || name.len() > MAX_NAME_LEN
+        || name == "."
+        || name == ".."
+        || name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control());
+    if bad {
+        return Err(crate::error::CellError::Other(format!(
+            "invalid {kind} name {name:?}: must be 1..={MAX_NAME_LEN} chars, not '.'/'..', no '/', '\\\\' or control chars"
+        )));
+    }
+    Ok(())
+}
+
 pub fn parse_port(
     s: &str,
     default_host: &str,
@@ -53,5 +76,21 @@ pub fn parse_port(
         _ => Err(crate::error::CellError::Other(format!(
             "cannot parse port '{s}' (expected host/vat/cell, vat/cell or cell)"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::validate_name;
+
+    #[test]
+    fn traversal_names_rejected() {
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b", "x\0y", "\n"] {
+            assert!(validate_name("cell", bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(validate_name("cell", &"a".repeat(129)).is_err());
+        for good in ["counter", "core", "a.b-c_d", "w1", "..x"] {
+            assert!(validate_name("cell", good).is_ok(), "{good:?} rejected");
+        }
     }
 }

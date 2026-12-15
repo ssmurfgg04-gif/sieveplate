@@ -13,7 +13,7 @@ name: validation-probes
 
 on:
   push:
-    branches: ["validation-*"]
+    branches: ["validation-*", "security-*"]
   workflow_dispatch:
     inputs:
       cells:

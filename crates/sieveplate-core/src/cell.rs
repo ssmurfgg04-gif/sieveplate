@@ -100,9 +100,20 @@ pub struct TurnCtx<'a> {
     pub(crate) self_port: Port,
 }
 
+/// Cells may not emit runtime-reserved (`__`) kinds (SA-02).
+fn reject_reserved(kind: &str) -> Result<(), CellError> {
+    if Envelope::is_reserved_kind(kind) {
+        return Err(CellError::Other(format!(
+            "kind '{kind}' is reserved for the runtime"
+        )));
+    }
+    Ok(())
+}
+
 impl<'a> TurnCtx<'a> {
     /// Capability-checked async send (fire-and-forget).
     pub fn send(&mut self, to: &str, kind: &str, payload: Vec<u8>) -> Result<(), CellError> {
+        reject_reserved(kind)?;
         let target = crate::port::parse_port(to, &self.self_port.host, &self.self_port.vat)?;
         // Implicit self-authority; otherwise a SEND capability is required.
         if target != self.self_port && !self.caps.grants(&target, crate::cap::Rights::SEND) {
@@ -126,6 +137,7 @@ impl<'a> TurnCtx<'a> {
         kind: &str,
         payload: Vec<u8>,
     ) -> Result<crate::envelope::PromiseId, CellError> {
+        reject_reserved(kind)?;
         let target = crate::port::parse_port(to, &self.self_port.host, &self.self_port.vat)?;
         if target != self.self_port && !self.caps.grants(&target, crate::cap::Rights::CALL) {
             return Err(CellError::NoCap {
@@ -151,7 +163,16 @@ impl<'a> TurnCtx<'a> {
         to: &str,
         kind: &str,
     ) -> Result<crate::envelope::PromiseId, CellError> {
+        reject_reserved(kind)?;
         let target = crate::port::parse_port(to, &self.self_port.host, &self.self_port.vat)?;
+        // A fired continuation is a CALL to `target` (its reply resolves
+        // `next`): it needs the same authority as `call` (SA-01).
+        if target != self.self_port && !self.caps.grants(&target, crate::cap::Rights::CALL) {
+            return Err(CellError::NoCap {
+                needed: "call".into(),
+                target: target.to_path(),
+            });
+        }
         let next = self.promises.mint();
         let cont = Continuation {
             to: target.clone(),
