@@ -123,6 +123,34 @@ fn default_mailbox() -> usize {
     1024
 }
 
+/// Background scrubber settings (off unless [`Host::start_scrubber`] is
+/// called, e.g. from a spec's `[scrub]` table).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScrubConfig {
+    /// Seconds between the end of one pass and the start of the next.
+    #[serde(default = "default_scrub_interval")]
+    pub interval_s: u64,
+    /// Byte-rate limit for re-hashing (0 = unthrottled).
+    #[serde(default = "default_scrub_rate")]
+    pub bytes_per_sec: u64,
+    /// Move corrupt objects to `objects/quarantine/`.
+    #[serde(default)]
+    pub quarantine: bool,
+}
+
+fn default_scrub_interval() -> u64 {
+    3600
+}
+
+fn default_scrub_rate() -> u64 {
+    8 << 20
+}
+
+type ScrubberHandle = (
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+);
+
 /// Status of one cell slot (active or sleeping).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CellStatus {
@@ -155,6 +183,7 @@ pub struct Host {
     pub timer_service: Arc<TimerService>,
     drain_on_shutdown: bool,
     vats: Vec<(String, VatHandle)>,
+    scrubber: Mutex<Option<ScrubberHandle>>,
 }
 
 impl Host {
@@ -219,7 +248,7 @@ impl Host {
                 relay: Some(Arc::clone(&relay) as Arc<dyn OutboxRelay>),
                 outbox_seq_start: outbox_seq.get(name).copied().unwrap_or(0),
                 tx_oracle: Some(Arc::clone(&oracle)),
-                dedup_seed: dedup_seed(&log, name),
+                dedup_seed: dedup_seed(&log, &store, name),
             });
             fabric.attach_local_vat(name, handle.sender());
             vats.push((name.clone(), handle));
@@ -316,6 +345,7 @@ impl Host {
             relay,
             drain_on_shutdown: cfg.drain_on_shutdown,
             vats,
+            scrubber: Mutex::new(None),
         })
     }
 
@@ -738,6 +768,107 @@ impl Host {
         )?;
         self.log.flush()?;
         Ok(h)
+    }
+
+    /// Runtime root (parent of the object store directory).
+    fn runtime_root(&self) -> PathBuf {
+        self.store
+            .root_dir()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// One scrub pass now: re-hash every object reachable from the log,
+    /// sidecars, the current cell table and their closure.
+    pub fn scrub_now(
+        &self,
+        opts: &sieveplate_store::scrub::ScrubOptions,
+    ) -> Result<sieveplate_store::scrub::ScrubReport, CellError> {
+        scrub_pass(&self.runtime_root(), &self.store, &self.metrics, opts, None)
+    }
+
+    /// Start the rate-limited background scrubber (off by default). It
+    /// reads the log read-only (no handle pinned) and stops on shutdown.
+    pub fn start_scrubber(&self, cfg: ScrubConfig) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        self.stop_scrubber();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (store, metrics, root) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.metrics),
+            self.runtime_root(),
+        );
+        let flag = Arc::clone(&stop);
+        let opts = sieveplate_store::scrub::ScrubOptions {
+            quarantine: cfg.quarantine,
+            bytes_per_sec: (cfg.bytes_per_sec > 0).then_some(cfg.bytes_per_sec),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("store-scrubber".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    match scrub_pass(&root, &store, &metrics, &opts, Some(&flag)) {
+                        Ok(r) if !r.is_clean() => tracing::error!(
+                            corrupt = r.corrupt.len(),
+                            unreadable = r.unreadable.len(),
+                            quarantined = r.quarantined.len(),
+                            "scrub found damaged objects"
+                        ),
+                        Ok(r) => tracing::debug!(
+                            checked = r.checked,
+                            bytes = r.bytes,
+                            "scrub pass clean"
+                        ),
+                        Err(e) => tracing::warn!(error = %e, "scrub pass failed"),
+                    }
+                    let until = Instant::now() + Duration::from_secs(cfg.interval_s);
+                    while Instant::now() < until && !flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            });
+        match spawned {
+            Ok(h) => {
+                *self.scrubber.lock().unwrap_or_else(|p| p.into_inner()) = Some((stop, h));
+            }
+            Err(e) => tracing::warn!(error = %e, "could not start scrubber"),
+        }
+    }
+
+    /// Stop the background scrubber, if running, and wait for it.
+    pub fn stop_scrubber(&self) {
+        let taken = self
+            .scrubber
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some((stop, h)) = taken {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
+
+    /// Safe log compaction: checkpoint the cell table, carry outbox
+    /// watermarks and receiver dedup keys forward, then compact with
+    /// `keep_from_seq` clamped to `min(requested, latest checkpoint, oldest
+    /// unacked relay send, oldest open tx.prepared)`. The report says which
+    /// bound applied. See [`crate::compaction`].
+    pub fn compact_log(
+        &self,
+        requested: u64,
+    ) -> Result<crate::compaction::CompactionReport, CellError> {
+        let pending = self.relay.pending_outboxes();
+        let report =
+            crate::compaction::compact_safely(&self.log, &self.store, requested, &pending)?;
+        tracing::info!(
+            requested,
+            keep_from_seq = report.plan.keep_from_seq,
+            deleted = report.segments_deleted,
+            reason = %report.plan.reason(),
+            "event log compacted"
+        );
+        Ok(report)
     }
 
     /// Rebuild a process or wasm cell from its logged `CellSpec`, seeding it
@@ -1380,6 +1511,7 @@ impl Host {
     /// with `drain_on_shutdown = false` vats are aborted mid-turn — the
     /// crash semantics the adversarial tests rely on.
     pub async fn shutdown(&self) {
+        self.stop_scrubber();
         // Stop the relay first: its task pins the event log flock, and no
         // delivery may race the durability drain below. Aborting mid-tick
         // is safe (at-least-once; the boot scan re-queues unmarked sends).
@@ -1479,22 +1611,28 @@ async fn try_resolve(fabric: &sieveplate_fabric::Fabric, me: &str, item: &InDoub
 
 /// Idempotency keys this vat applied in earlier runs (`turn.ok` `dk`
 /// attributes), oldest first, newest 100k only.
-fn dedup_seed(log: &EventLog, vat: &str) -> Vec<String> {
-    let mut keys: Vec<String> = log
-        .records()
-        .unwrap_or_default()
-        .iter()
-        .filter(|r| r.kind == "turn.ok")
-        .filter(|r| r.attrs.iter().any(|(k, v)| k == "vat" && v == vat))
-        .filter_map(|r| {
-            r.attrs
-                .iter()
-                .find(|(k, _)| k == "dk")
-                .map(|(_, v)| v.clone())
-        })
-        .collect();
-    if keys.len() > 100_000 {
-        keys.drain(..keys.len() - 100_000);
+fn scrub_pass(
+    root: &Path,
+    store: &ContentStore,
+    metrics: &Metrics,
+    opts: &sieveplate_store::scrub::ScrubOptions,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<sieveplate_store::scrub::ScrubReport, CellError> {
+    let records = sieveplate_store::gcroots::read_log(root)?;
+    let mut extra: Vec<String> = Vec::new();
+    if let Ok(t) = crate::recovery::table_from_records(&records, store) {
+        extra.extend(t.cells.values().filter_map(|e| e.snap.clone()));
+        extra.extend(t.prepared.values().cloned());
     }
-    keys
+    let r = sieveplate_store::scrub::scrub_root(root, store, &extra, false, opts, stop)?;
+    metrics.count("scrub_pass");
+    for _ in &r.corrupt {
+        metrics.count("scrub_corrupt");
+    }
+    Ok(r)
+}
+
+fn dedup_seed(log: &EventLog, store: &ContentStore, vat: &str) -> Vec<String> {
+    let records = log.records().unwrap_or_default();
+    crate::compaction::dedup_keys(&records, store, vat)
 }

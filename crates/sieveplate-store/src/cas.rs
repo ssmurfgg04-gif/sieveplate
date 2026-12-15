@@ -850,6 +850,19 @@ impl ContentStore {
             .collect())
     }
 
+    /// Directory this store was opened at.
+    pub fn root_dir(&self) -> &Path {
+        &self.root
+    }
+
+    /// On-disk path of object `hash` (validated; the file may not exist).
+    pub fn object_file(&self, hash: &str) -> Result<PathBuf, StoreError> {
+        if !is_valid_hash(hash) {
+            return Err(StoreError::MalformedHash(hash.to_string()));
+        }
+        Ok(self.object_path(hash))
+    }
+
     fn object_path(&self, hash: &str) -> PathBuf {
         // 2-char fan-out keeps directories small, git-style.
         self.root.join("objects").join(&hash[..2]).join(&hash[2..])

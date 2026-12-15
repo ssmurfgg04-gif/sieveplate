@@ -33,6 +33,9 @@ that run in CI on GitHub runners.
 
 - Not done: sharded event log, distributed consensus, full security audit,
   standard benchmark suites.
-- Log compaction must keep `keep_from_seq` at or below the latest
-  `cells.checkpoint`; the relay also scans `turn.ok` outbox records, so compact
-  only after confirming the relay has no pending sends.
+- (Resolved) Log compaction safety is now enforced: `Host::compact_log` /
+  `sieve store compact` checkpoint first, carry outbox watermarks and dedup
+  keys forward, and clamp `keep_from_seq` to the latest checkpoint, the
+  oldest unacked relay send and the oldest open `tx.prepared` (see
+  `crates/sieveplate-engine/src/compaction.rs`). Raw `EventLog::compact`
+  remains an unchecked primitive.

@@ -1,0 +1,41 @@
+# Event-log append throughput, before (08e0cb4) vs this commit, same runner,
+# same bench source (examples/evlog_ab.rs copied into the base checkout).
+name: eventlog-ab
+
+on:
+  push:
+    branches: ["fix-eventlog-compaction-scrub"]
+  workflow_dispatch:
+
+jobs:
+  ab:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build after
+        run: cargo build --release -p sieveplate-store --example evlog_ab --example storage_bench
+      - name: build before (08e0cb4)
+        run: |
+          git worktree add /tmp/base 08e0cb4
+          cp crates/sieveplate-store/examples/evlog_ab.rs /tmp/base/crates/sieveplate-store/examples/
+          cd /tmp/base && CARGO_TARGET_DIR=/tmp/base-target cargo build --release -p sieveplate-store --example evlog_ab --example storage_bench
+      - name: run (interleaved before/after, twice)
+        run: |
+          for round in 1 2; do
+            /tmp/base-target/release/examples/evlog_ab /tmp/ab before | tee -a ab.jsonl
+            ./target/release/examples/evlog_ab /tmp/ab after | tee -a ab.jsonl
+          done
+      - name: storage_bench event-log rows (before / after)
+        run: |
+          /tmp/base-target/release/examples/storage_bench /tmp/sb-before 2>&1 | grep -i "event-log" | sed 's/^/[before] /' | tee sb.txt
+          ./target/release/examples/storage_bench /tmp/sb-after 2>&1 | grep -i "event-log" | sed 's/^/[after] /' | tee -a sb.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eventlog-ab
+          path: |
+            ab.jsonl
+            sb.txt

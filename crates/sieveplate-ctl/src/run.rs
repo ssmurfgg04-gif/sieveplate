@@ -131,6 +131,14 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         root,
     )?;
 
+    if let Some(sc) = &spec.scrub {
+        host.start_scrubber(sieveplate_engine::ScrubConfig {
+            interval_s: sc.interval_s,
+            bytes_per_sec: sc.bytes_per_sec,
+            quarantine: sc.quarantine,
+        });
+    }
+
     // Restart recovery: cells committed by a previous run come back at
     // their last durable snapshot. A missing snapshot is fatal — silently
     // recreating the cell empty would lose state without telling anyone.
