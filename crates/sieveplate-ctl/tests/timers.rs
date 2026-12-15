@@ -69,23 +69,22 @@ async fn durable_timer_fires_and_is_removed() {
     let host = mk_host("node-a", &root);
     host.create_cell(&counter_spec()).await.unwrap();
 
-    host.schedule_timer_after(
-        "renew-1",
-        2000,
-        "node-a/core/ctr",
-        "add",
-        7u64.to_le_bytes().to_vec(),
-    )
-    .unwrap();
-    // Same key, same payload: idempotent no-op.
-    host.schedule_timer_after(
-        "renew-1",
-        2000,
-        "node-a/core/ctr",
-        "add",
-        7u64.to_le_bytes().to_vec(),
-    )
-    .unwrap();
+    // One deadline computed once: two schedule calls milliseconds apart
+    // must still count as the same intent (the semantic comparison
+    // ignores the generated id), and a shared deadline keeps the test
+    // free of now_ms() straddling between the calls.
+    let deadline = sieveplate_core::now_ms() + 2000;
+    let mk = |id: &str| sieveplate_core::DurableTimer {
+        id: id.to_string(),
+        deadline_ms: deadline,
+        target: "node-a/core/ctr".into(),
+        kind: "add".into(),
+        payload: 7u64.to_le_bytes().to_vec(),
+        idempotency_key: "renew-1".into(),
+        firing_epoch: 0,
+    };
+    host.schedule_timer(mk("tm-a")).unwrap();
+    host.schedule_timer(mk("tm-b")).unwrap();
     assert_eq!(host.timer_service.pending(), 1);
 
     wait_count(&host, 7).await;
