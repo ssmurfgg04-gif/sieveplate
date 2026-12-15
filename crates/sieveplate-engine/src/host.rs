@@ -181,6 +181,26 @@ impl Host {
         );
         let outbox_seq = relay.recover()?;
 
+        let transactions = Arc::new(Mutex::new(TransactionCoordinator::open(
+            root.join("transactions.json"),
+        )?));
+        let oracle: Arc<dyn Fn(&str) -> sieveplate_core::TxVerdict + Send + Sync> = {
+            let coord = Arc::clone(&transactions);
+            Arc::new(move |id: &str| {
+                use sieveplate_core::{TransactionPhase as P, TxVerdict as V};
+                match coord
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(id)
+                    .map(|t| t.phase)
+                {
+                    Some(P::Committed) => V::Committed,
+                    Some(P::Aborted) => V::Aborted,
+                    Some(P::Preparing) | Some(P::Prepared) => V::Pending,
+                    None => V::Unknown,
+                }
+            })
+        };
         let mut vats = Vec::new();
         for name in &cfg.vats {
             let handle = spawn_vat(VatDeps {
@@ -195,6 +215,7 @@ impl Host {
                 mailbox_capacity: cfg.mailbox_capacity,
                 relay: Some(Arc::clone(&relay) as Arc<dyn OutboxRelay>),
                 outbox_seq_start: outbox_seq.get(name).copied().unwrap_or(0),
+                tx_oracle: Some(Arc::clone(&oracle)),
             });
             fabric.attach_local_vat(name, handle.sender());
             vats.push((name.clone(), handle));
@@ -223,9 +244,6 @@ impl Host {
         let timers = Arc::new(Mutex::new(TimerQueue::open(root.join("timers.json"))?));
         let replication = Arc::new(Mutex::new(ReplicationLedger::open(
             root.join("replication.json"),
-        )?));
-        let transactions = Arc::new(Mutex::new(TransactionCoordinator::open(
-            root.join("transactions.json"),
         )?));
 
         // Coordinator recovery: in-doubt transactions (Preparing/Prepared)
@@ -796,8 +814,10 @@ impl Host {
     async fn recover_prepared(
         &self,
         prepared: &std::collections::BTreeMap<String, String>,
+        coords: &std::collections::BTreeMap<String, String>,
         rep: &mut crate::recovery::RecoveryReport,
     ) {
+        let mut undecided: Vec<InDoubt> = Vec::new();
         for (k, rollback) in prepared {
             // k = "vat/cell/tx"; cell names may not contain '/', tx ids are
             // the last segment.
@@ -840,7 +860,22 @@ impl Host {
                         .await;
                     match sent {
                         Ok(()) => match rrx.await {
-                            Ok(Ok(())) => rep.tx_in_doubt.push(k.clone()),
+                            Ok(Ok(())) => {
+                                let item = InDoubt {
+                                    vat: vat.to_string(),
+                                    cell: cell.to_string(),
+                                    tx: tx.to_string(),
+                                    coord: coords.get(k).cloned().unwrap_or_default(),
+                                };
+                                // Ask the coordinator's host. Resolved now,
+                                // or left armed and retried in the background.
+                                if try_resolve(&self.fabric, &self.host, &item).await {
+                                    rep.tx_resolved_by_inquiry.push(k.clone());
+                                } else {
+                                    rep.tx_in_doubt.push(k.clone());
+                                    undecided.push(item);
+                                }
+                            }
                             _ => rep.failed.push((k.clone(), "stash restore failed".into())),
                         },
                         Err(e) => rep.failed.push((k.clone(), e.to_string())),
@@ -876,6 +911,24 @@ impl Host {
                     }
                 }
             }
+        }
+        if !undecided.is_empty() {
+            let fabric = self.fabric.clone();
+            let me = self.host.clone();
+            tokio::spawn(async move {
+                // Retry until every coordinator has answered (or the host
+                // shuts down and the runtime drops this task).
+                while !undecided.is_empty() {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let mut still = Vec::new();
+                    for item in undecided {
+                        if !try_resolve(&fabric, &me, &item).await {
+                            still.push(item);
+                        }
+                    }
+                    undecided = still;
+                }
+            });
         }
     }
 
@@ -977,7 +1030,8 @@ impl Host {
                 }
             }
         }
-        self.recover_prepared(&table.prepared, &mut rep).await;
+        self.recover_prepared(&table.prepared, &table.prepared_coord, &mut rep)
+            .await;
         tracing::info!(
             recovered = rep.recovered.len(),
             fresh = rep.fresh.len(),
@@ -1360,4 +1414,52 @@ impl Host {
 enum RecoverOov {
     MissingSnapshot,
     Failed(String),
+}
+
+/// A prepared participant whose coordinator is on another host.
+struct InDoubt {
+    vat: String,
+    cell: String,
+    tx: String,
+    coord: String,
+}
+
+/// Ask the coordinator host how `item` ended and apply the answer locally.
+/// `true` = resolved (journal retired by the participant's own commit/abort
+/// path); `false` = no answer yet (coordinator unreachable or still deciding).
+///
+/// Unknown to the coordinator means presumed abort: a coordinator records
+/// COMMIT only after every participant acked prepare, so a transaction it has
+/// no record of can never have committed.
+async fn try_resolve(fabric: &sieveplate_fabric::Fabric, me: &str, item: &InDoubt) -> bool {
+    use sieveplate_core::TxVerdict;
+    if item.coord.is_empty() || item.coord == me {
+        return false;
+    }
+    let answer = fabric
+        .call(
+            Port::new(&item.coord, &item.vat, "__coord"),
+            Envelope::KIND_TX_INQUIRE,
+            item.tx.as_bytes().to_vec(),
+            Duration::from_secs(3),
+        )
+        .await;
+    let Ok(bytes) = answer else { return false };
+    let Some(verdict) = TxVerdict::parse(&String::from_utf8_lossy(&bytes)) else {
+        return false;
+    };
+    let kind = match verdict {
+        TxVerdict::Committed => Envelope::KIND_TX_COMMIT,
+        TxVerdict::Aborted | TxVerdict::Unknown => Envelope::KIND_TX_ABORT,
+        TxVerdict::Pending => return false,
+    };
+    fabric
+        .call(
+            Port::new(me, &item.vat, &item.cell),
+            kind,
+            item.tx.as_bytes().to_vec(),
+            Duration::from_secs(10),
+        )
+        .await
+        .is_ok()
 }

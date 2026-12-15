@@ -241,6 +241,8 @@ pub struct VatDeps {
     /// Durable per-vat outbox sequence to resume from (the relay's boot
     /// scan reports the highest `oseq` each vat has already committed).
     pub outbox_seq_start: u64,
+    /// Coordinator verdicts for `__tx_inquire` (this host as coordinator).
+    pub tx_oracle: Option<Arc<dyn Fn(&str) -> crate::TxVerdict + Send + Sync>>,
 }
 
 struct Vat {
@@ -261,6 +263,7 @@ struct Vat {
     /// acknowledged, and `tx.done`/`tx.abort` retires it, so a participant
     /// crash is recoverable (`VatCtrl::RestoreStash` from the log replay).
     tx_stash: HashMap<(String, String), String>,
+    tx_oracle: Option<Arc<dyn Fn(&str) -> crate::TxVerdict + Send + Sync>>,
 }
 
 /// Spawn a vat as a tokio task; returns its handle.
@@ -278,6 +281,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         promises: deps.promises,
         relay: deps.relay,
         outbox_seq: deps.outbox_seq_start,
+        tx_oracle: deps.tx_oracle,
         tx_stash: HashMap::new(),
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));
@@ -1217,6 +1221,17 @@ impl Vat {
                 .await;
             return;
         }
+        // Coordinator-side inquiry: answered by the host's ledger, no cell.
+        if env.kind == Envelope::KIND_TX_INQUIRE {
+            let verdict = self
+                .tx_oracle
+                .as_ref()
+                .map(|f| f(&tx_id))
+                .unwrap_or(crate::TxVerdict::Unknown);
+            let reply = self.tx_reply_env(&env, cname, verdict.as_str().as_bytes());
+            let _ = self.fabric.deliver(reply).await;
+            return;
+        }
         // The target cell must exist (woken if sleeping) for every verb.
         match self.wake_if_sleeping(&cname) {
             Ok(WakeOutcome::Woke) => {
@@ -1276,6 +1291,13 @@ impl Vat {
                             ("vat".into(), self.name.clone()),
                             ("tx".into(), tx_id.clone()),
                             ("rollback".into(), rollback_hash.clone()),
+                            (
+                                "coord".into(),
+                                env.from
+                                    .as_ref()
+                                    .map(|p| p.host.clone())
+                                    .unwrap_or_default(),
+                            ),
                         ],
                     )
                     .and_then(|_| self.log.flush());
@@ -1721,6 +1743,7 @@ mod tests {
                 mailbox_capacity: 64,
                 relay: vat_relay,
                 outbox_seq_start,
+                tx_oracle: None,
             });
             TestVat {
                 handle,

@@ -41,7 +41,7 @@ pub use relay::{OutboxItem, OutboxRelay};
 pub use route::Route;
 pub use timer::{now_ms, DurableTimer, TimerQueue};
 pub use transaction::{
-    Transaction, TransactionCoordinator, TransactionParticipant, TransactionPhase,
+    Transaction, TransactionCoordinator, TransactionParticipant, TransactionPhase, TxVerdict,
 };
 pub use vat::{
     spawn as spawn_vat, CellStub, VatCellExport, VatCtrl, VatDeps, VatHandle, VatInput, VatStatus,

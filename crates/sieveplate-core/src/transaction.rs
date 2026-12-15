@@ -21,6 +21,37 @@ pub enum TransactionPhase {
     Aborted,
 }
 
+/// A coordinator's answer to a participant asking how a transaction ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxVerdict {
+    Committed,
+    Aborted,
+    /// Still deciding (Preparing/Prepared): ask again later.
+    Pending,
+    /// No record. Under presumed abort the participant may undo.
+    Unknown,
+}
+
+impl TxVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TxVerdict::Committed => "committed",
+            TxVerdict::Aborted => "aborted",
+            TxVerdict::Pending => "pending",
+            TxVerdict::Unknown => "unknown",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "committed" => TxVerdict::Committed,
+            "aborted" => TxVerdict::Aborted,
+            "pending" => TxVerdict::Pending,
+            "unknown" => TxVerdict::Unknown,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionParticipant {
     pub port: String,

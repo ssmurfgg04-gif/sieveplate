@@ -76,6 +76,9 @@ impl Envelope {
     pub const KIND_TX_PREPARE: &'static str = "__tx_prepare";
     pub const KIND_TX_COMMIT: &'static str = "__tx_commit";
     pub const KIND_TX_ABORT: &'static str = "__tx_abort";
+    /// A participant asks the coordinator's host how a transaction ended.
+    /// Payload: `tx_id`. Reply: committed | aborted | pending | unknown.
+    pub const KIND_TX_INQUIRE: &'static str = "__tx_inquire";
     pub const KIND_TX_PREFIX: &'static str = "__tx_";
     /// Cross-host replication shipping: the vat durably stores an opaque
     /// snapshot bundle and acks with the bundle's content hash. Payload is

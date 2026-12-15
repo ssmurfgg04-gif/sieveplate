@@ -71,6 +71,10 @@ pub struct CellTable {
     /// transactions prepared here and not yet committed or aborted.
     #[serde(default)]
     pub prepared: BTreeMap<String, String>,
+    /// Same keys: the host that coordinated the transaction (from the
+    /// prepare envelope), for in-doubt inquiry. Empty = unknown.
+    #[serde(default)]
+    pub prepared_coord: BTreeMap<String, String>,
 }
 
 pub fn key(vat: &str, cell: &str) -> String {
@@ -119,11 +123,16 @@ impl CellTable {
                 "tx.prepared" => {
                     if let (Some(tx), Some(rb)) = (attr(r, "tx"), attr(r, "rollback")) {
                         self.prepared.insert(format!("{k}/{tx}"), rb.to_string());
+                        self.prepared_coord.insert(
+                            format!("{k}/{tx}"),
+                            attr(r, "coord").unwrap_or("").to_string(),
+                        );
                     }
                 }
                 "tx.done" | "tx.abort" => {
                     if let Some(tx) = attr(r, "tx") {
                         self.prepared.remove(&format!("{k}/{tx}"));
+                        self.prepared_coord.remove(&format!("{k}/{tx}"));
                     }
                 }
                 _ => {}
@@ -187,6 +196,8 @@ pub struct RecoveryReport {
     /// Prepared here but the coordinator ledger has no record (remote
     /// coordinator): the rollback point stays armed for its decision.
     pub tx_in_doubt: Vec<String>,
+    /// Prepared participants of a remote coordinator, resolved by asking it.
+    pub tx_resolved_by_inquiry: Vec<String>,
 }
 
 impl RecoveryReport {
