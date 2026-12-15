@@ -39,9 +39,15 @@
 //! logs keep the exact historical layout). The chain continues across
 //! segments: the first record of a new segment is a `log.rotate` record
 //! whose `prev` is the last hash of the previous segment. `open()` replays
-//! segments in order; only the LAST segment gets torn-tail truncation
-//! (a sealed segment is immutable, so damage there is fatal corruption,
-//! never silently truncated).
+//! segments in order; the LAST segment gets torn-tail truncation. Damage in
+//! a SEALED segment is power-loss-repairable, not fatal: a lying device
+//! (real power loss) can drop fdatasynced blocks while the segment's
+//! directory entry survives, so `open()` rolls the log back to its last
+//! consistent prefix — the damaged segment is truncated at its last valid
+//! record and every later segment is discarded (they chain from a lost
+//! head). This is standard write-ahead-log recovery: acknowledged records
+//! may be lost, never silently corrupted. Deliberate tampering that leaves
+//! complete well-formed records (hash or chain mismatch) remains fatal.
 //!
 //! Compaction: [`EventLog::compact`] deletes whole segments whose records
 //! are all before `keep_from_seq` (segment-granular — the active segment is
@@ -537,27 +543,40 @@ fn segment_max_seq(path: &Path) -> Result<Option<u64>, StoreError> {
     Ok(max)
 }
 
+/// Replay outcome for one segment.
+enum ReplayOutcome {
+    /// Every byte parsed into a valid, chain-linked record.
+    Clean,
+    /// Torn tail of the LAST (active) segment: truncate at this offset.
+    Torn(usize),
+    /// Structural damage (unterminated tail or unparseable record) in a
+    /// SEALED segment at this offset — the first byte that is not part of
+    /// a valid, chain-linked record. Power-loss repair truncates here and
+    /// discards every later segment (their chain anchor is gone).
+    SealedDamage(usize),
+}
+
 /// Replay one segment's bytes into `(seq, head)`, verifying each record's
-/// hash and (once a head exists) its chain link. When `allow_torn` (last
-/// segment only), an unterminated or unparseable tail with nothing but
-/// whitespace after it yields `Some(offset)` = truncation point instead of
-/// an error. Hash/chain violations are always fatal.
+/// hash and (once a head exists) its chain link. With `allow_torn` (last
+/// segment only) an unterminated or unparseable tail yields
+/// [`ReplayOutcome::Torn`]. In a sealed segment the same structural damage
+/// yields [`ReplayOutcome::SealedDamage`] (power-loss repair); hash/chain
+/// violations on complete, well-formed records are always fatal errors —
+/// that is tampering, not crash damage.
 fn replay_segment(
     bytes: &[u8],
     seq: &mut u64,
     head: &mut Option<String>,
     allow_torn: bool,
-) -> Result<Option<usize>, StoreError> {
+) -> Result<ReplayOutcome, StoreError> {
     let mut pos = 0usize;
     while pos < bytes.len() {
         let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
+            // no newline before EOF: the tail record never completed
             if allow_torn {
-                return Ok(Some(pos));
+                return Ok(ReplayOutcome::Torn(pos));
             }
-            return Err(StoreError::Corrupt {
-                seq: *seq + 1,
-                why: "unterminated record in sealed segment".into(),
-            });
+            return Ok(ReplayOutcome::SealedDamage(pos));
         };
         let line_end = pos + rel_end;
         let next_pos = line_end + 1;
@@ -587,14 +606,22 @@ fn replay_segment(
                 pos = next_pos;
             }
             Err(e) => {
-                if allow_torn && bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
-                    return Ok(Some(pos));
+                if allow_torn {
+                    if bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
+                        return Ok(ReplayOutcome::Torn(pos));
+                    }
+                    // garbage AFTER a bad line in the active segment is not
+                    // a torn tail: keep the strict (fatal) behavior
+                    return Err(e.into());
                 }
-                return Err(e.into());
+                // unparseable record in a sealed segment: crash/garbage
+                // damage (tampering produces well-formed records, caught by
+                // the hash check above) — power-loss repair handles it
+                return Ok(ReplayOutcome::SealedDamage(pos));
             }
         }
     }
-    Ok(None)
+    Ok(ReplayOutcome::Clean)
 }
 
 /// Read every record from disk (segments in order). The last segment may
@@ -715,24 +742,60 @@ impl EventLog {
             (0u64, f)
         } else {
             let n = segs.len();
-            for (i, (_, segpath)) in segs.iter().enumerate() {
-                // Crash-tolerant open: a SIGKILL mid-append can tear the
-                // final line of the LAST segment. Only newline-terminated,
-                // hash-verified records count as committed; a parse failure
-                // on the last line truncates the torn tail and replays to
-                // the last good record. Sealed segments are strict.
+            // Power-loss repair horizon: when a SEALED segment is structurally
+            // damaged (unterminated or unparseable record — fdatasynced blocks
+            // a lying device dropped, while its directory entry survived), the
+            // log rolls back to its last consistent prefix: truncate the
+            // damaged segment at its last valid record, discard every later
+            // segment (they chain from a lost head) and restart the active
+            // segment there. Acknowledged records may be lost; the chain never
+            // lies. Hash/chain mismatches on complete records stay fatal.
+            let mut repaired_at: Option<u64> = None;
+            for (pos, (idx, segpath)) in segs.iter().enumerate() {
                 let bytes = fs::read(segpath)?;
-                if let Some(at) = replay_segment(&bytes, &mut seq, &mut head, i + 1 == n)? {
-                    let f = OpenOptions::new().write(true).open(segpath)?;
-                    f.set_len(at as u64)?;
-                    f.sync_all()?;
-                    eprintln!(
-                        "eventlog: truncated torn tail at offset {at} in {} (crash mid-append); replayed to seq {seq}",
-                        segpath.display()
-                    );
+                match replay_segment(&bytes, &mut seq, &mut head, pos + 1 == n)? {
+                    ReplayOutcome::Clean => {}
+                    ReplayOutcome::Torn(at) => {
+                        let f = OpenOptions::new().write(true).open(segpath)?;
+                        f.set_len(at as u64)?;
+                        f.sync_all()?;
+                        eprintln!(
+                            "eventlog: truncated torn tail at offset {at} in {} (crash mid-append); replayed to seq {seq}",
+                            segpath.display()
+                        );
+                    }
+                    ReplayOutcome::SealedDamage(at) => {
+                        if at > 0 {
+                            let f = OpenOptions::new().write(true).open(segpath)?;
+                            f.set_len(at as u64)?;
+                            f.sync_all()?;
+                        } else if *idx == 0 {
+                            // base file (segment 0) is never unlinked — the
+                            // flock fd lives on it; truncate to empty instead
+                            let f = OpenOptions::new().write(true).open(segpath)?;
+                            f.set_len(0)?;
+                            f.sync_all()?;
+                        } else {
+                            fs::remove_file(segpath)?;
+                        }
+                        // discard later segments: their first `prev` points
+                        // into the lost tail/head of segment idx
+                        for (_, later) in segs.iter().skip(pos + 1) {
+                            fs::remove_file(later)?;
+                        }
+                        fsync_dir(&segment_parent_dir(&path))?;
+                        eprintln!(
+                            "eventlog: power-loss repair: segment {} damaged at offset {at}; \
+                             truncated to seq {seq}, discarded {} later segment(s)",
+                            segpath.display(),
+                            n - pos - 1
+                        );
+                        repaired_at = Some(*idx);
+                        break;
+                    }
                 }
             }
-            let last_idx = segs.last().unwrap().0;
+            let last_idx = repaired_at.unwrap_or_else(|| segs.last().unwrap().0);
             let last_path = segment_path(&path, last_idx);
             let f = OpenOptions::new()
                 .create(true)
@@ -1214,6 +1277,140 @@ mod tests {
             "reopening an existing log must not dir-sync"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Simulated power loss: a lying device dropped every block of one
+    /// sealed segment while its directory entry survived. `open()` must
+    /// roll the log back to its last consistent prefix (records kept are
+    /// contiguous from seq 1; the chain verifies) instead of refusing to
+    /// open — the standard WAL recovery contract.
+    #[test]
+    fn power_loss_zeroed_sealed_segment_recovers_to_consistent_prefix() {
+        let dir = std::env::temp_dir().join(format!("sp-plzero-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("e.jsonl");
+        // total records on disk before the simulated loss (appends plus
+        // the log.rotate records each rotation adds)
+        let total_before;
+        {
+            let log = EventLog::open_with_threshold(path.clone(), 2048).unwrap();
+            for i in 0..80 {
+                log.append(
+                    "cell.create",
+                    vec![
+                        ("cell".into(), format!("c{i}")),
+                        ("pad".into(), "x".repeat(120)),
+                    ],
+                )
+                .unwrap();
+            }
+            log.flush().unwrap();
+            total_before = log.records().unwrap().len();
+        }
+        // zero out a sealed (non-active) segment: every data block dropped
+        let segs = discover_segments(&path);
+        let (_, damaged) = &segs[segs.len() - 2];
+        fs::write(damaged, vec![0u8; 64 * 1024]).unwrap();
+        let log = EventLog::open_with_threshold(path.clone(), 2048)
+            .expect("zeroed sealed segment must power-loss-repair, not fail open");
+        log.verify().expect("repaired log must verify");
+        let recs = log.records().expect("records readable after repair");
+        assert!(!recs.is_empty(), "prefix records survive");
+        for (w, r) in recs.iter().enumerate() {
+            assert_eq!(r.seq, (w + 1) as u64, "records contiguous from seq 1");
+        }
+        assert!(
+            recs.len() < total_before,
+            "repair must stop at the damaged segment (kept {}, had {total_before})",
+            recs.len()
+        );
+        // the repaired log accepts and replays new appends
+        log.append("post.repair", vec![("ok".into(), "1".into())])
+            .unwrap();
+        log.flush().unwrap();
+        log.verify().unwrap();
+    }
+
+    /// Simulated power loss: the last partially-written record of a sealed
+    /// segment was dropped mid-line. Same recovery contract as zeroing.
+    #[test]
+    fn power_loss_torn_sealed_tail_recovers_to_consistent_prefix() {
+        let dir = std::env::temp_dir().join(format!("sp-pltorn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("e.jsonl");
+        let total_before;
+        {
+            let log = EventLog::open_with_threshold(path.clone(), 2048).unwrap();
+            for i in 0..80 {
+                log.append(
+                    "cell.create",
+                    vec![
+                        ("cell".into(), format!("c{i}")),
+                        ("pad".into(), "x".repeat(120)),
+                    ],
+                )
+                .unwrap();
+            }
+            log.flush().unwrap();
+            total_before = log.records().unwrap().len();
+        }
+        // cut a sealed segment mid-record (drop its last 64 bytes)
+        let segs = discover_segments(&path);
+        let (_, damaged) = &segs[segs.len() - 2];
+        let mut bytes = fs::read(damaged).unwrap();
+        let cut = bytes.len().saturating_sub(64);
+        bytes.truncate(cut);
+        fs::write(damaged, &bytes).unwrap();
+        let log = EventLog::open_with_threshold(path.clone(), 2048)
+            .expect("torn sealed tail must power-loss-repair, not fail open");
+        log.verify().expect("repaired log must verify");
+        let recs = log.records().unwrap();
+        for (w, r) in recs.iter().enumerate() {
+            assert_eq!(r.seq, (w + 1) as u64);
+        }
+        assert!(recs.len() < total_before);
+    }
+
+    /// Deliberate tampering (a complete, well-formed record with a wrong
+    /// hash) must remain FATAL: power-loss repair never papers over a
+    /// valid-looking record that fails verification.
+    #[test]
+    fn tampered_complete_record_in_sealed_segment_stays_fatal() {
+        let dir = std::env::temp_dir().join(format!("sp-pltamper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("e.jsonl");
+        {
+            let log = EventLog::open_with_threshold(path.clone(), 2048).unwrap();
+            for i in 0..80 {
+                log.append(
+                    "cell.create",
+                    vec![
+                        ("cell".into(), format!("c{i}")),
+                        ("pad".into(), "x".repeat(120)),
+                    ],
+                )
+                .unwrap();
+            }
+            log.flush().unwrap();
+        }
+        let segs = discover_segments(&path);
+        let (_, damaged) = &segs[segs.len() - 2];
+        let mut bytes = fs::read(damaged).unwrap();
+        // rewrite the head hex of the FIRST record's hash field: still
+        // well-formed JSON, but the hash no longer matches
+        let mark = b"\"hash\":\"";
+        let hp = bytes
+            .windows(mark.len())
+            .position(|w| w == mark)
+            .expect("hash field present");
+        let start = hp + mark.len();
+        bytes[start] = b'0';
+        bytes[start + 1] = b'0';
+        fs::write(damaged, &bytes).unwrap();
+        assert!(
+            EventLog::open_with_threshold(path.clone(), 2048).is_err(),
+            "hash-mismatched complete record must stay fatal"
+        );
     }
 
     #[test]
