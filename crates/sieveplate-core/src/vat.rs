@@ -993,24 +993,24 @@ impl Vat {
                 snapshot,
                 reply,
             } => {
-                let res = if self.entries.contains_key(&name) {
-                    Err(CellError::Store(format!("cell {name} already present")))
-                } else if let Some(snap) = hex_to_bytes32(&snapshot) {
-                    self.entries.insert(
-                        name,
-                        VatEntry::Stub(CellStub {
-                            template,
-                            caps,
-                            policy,
-                            snapshot: snap,
-                            last_activity: Instant::now(),
-                        }),
-                    );
-                    Ok(())
-                } else {
-                    Err(CellError::Store(format!(
+                let res = match (self.entries.contains_key(&name), hex_to_bytes32(&snapshot)) {
+                    (true, _) => Err(CellError::Store(format!("cell {name} already present"))),
+                    (false, None) => Err(CellError::Store(format!(
                         "invalid snapshot hash {snapshot}"
-                    )))
+                    ))),
+                    (false, Some(snap)) => {
+                        self.entries.insert(
+                            name,
+                            VatEntry::Stub(CellStub {
+                                template,
+                                caps,
+                                policy,
+                                snapshot: snap,
+                                last_activity: Instant::now(),
+                            }),
+                        );
+                        Ok(())
+                    }
                 };
                 let _ = reply.send(res);
                 false
