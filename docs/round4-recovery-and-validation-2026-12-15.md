@@ -13,17 +13,26 @@ that run in CI on GitHub runners.
 | Replication | `replicate_cell_remote`: bundle shipped over the fabric (`__replica_put`), replica vat stores durably + journals `replica.receive`, acks with content hash; leader records only verified acks. | `ctl/tests/replication_remote.rs` |
 | Store tooling | `store verify/query` read-only; `gc/backup/restore` take the log lock barrier; verified/atomic backups. | `store_cmd` tests, `store/backup.rs` |
 
-## Known limits (not fixed here)
+## Round 5 additions (all four former limits closed)
 
-- Duplicate delivery: the relay is at-least-once and receivers do not
-  deduplicate. Envelope ids are process-local counters (reset on restart), so
-  safe dedup needs a durable `(sender, vat, oseq)` key carried on the wire:
-  a protocol change across fabric hosts. Handlers must stay idempotent.
-- `store gc` retains everything (no reachability roots); chunk closure helper
-  `snapshot_closure` exists for when it gets them.
-- Process and wasm cells are not recovered by `recover_cells` (own state files).
-- Remote 2PC participants whose coordinator is on another host stay armed
-  (`tx_in_doubt`) until that coordinator decides; no inquiry protocol yet.
+- **Duplicate delivery**: outbox sends carry an idempotency key
+  (`Envelope.dedup`, `host/vat/bootnonce/id`), recorded as `dk` in `turn.ok`.
+  Receivers drop repeats; the seen-set is rebuilt from the log at boot.
+  Limits: window of 100k keys; non-persisting cells keep it in memory only;
+  the envelope gained a trailing field, so hosts must be upgraded together;
+  call/reply and unkeyed envelopes are not deduplicated.
+- **`store gc`** now computes reachability (log attrs, sidecars, chunk closure;
+  `--keep-snapshots N`, `--dry-run`, refuses without a verified log unless
+  `--force`). Test: gc never breaks recovery.
+- **Process and wasm cells** are recovered from `cell.spec` / `cell.pstate`.
+- **Remote coordinator in-doubt**: participants send `__tx_inquire`; unknown
+  verdict means presumed abort; pending or unreachable keeps retrying.
+  Assumes participant and coordinator share the vat name.
+
+## Known limits (still open)
+
+- Not done: sharded event log, distributed consensus, full security audit,
+  standard benchmark suites.
 - Log compaction must keep `keep_from_seq` at or below the latest
   `cells.checkpoint`; the relay also scans `turn.ok` outbox records, so compact
   only after confirming the relay has no pending sends.
