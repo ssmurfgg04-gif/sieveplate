@@ -75,7 +75,7 @@ jobs:
       - name: Create flakey volume (10 s writes pass, 3 s writes dropped)
         run: |
           sudo modprobe dm_flakey || true
-          sudo truncate -s 512M /tmp/pl.img
+          sudo truncate -s 2G /tmp/pl.img
           sudo losetup /dev/loop8 /tmp/pl.img
           SECTORS=$(sudo blockdev --getsize /dev/loop8)
           # flakey: up 10 s (normal), down 3 s with drop_writes (power cut)
@@ -86,7 +86,7 @@ jobs:
           sudo chown $(id -u):$(id -g) /mnt/pl
       - name: Write acknowledged data across two drop windows
         run: |
-          ./target/release/examples/powerloss_ci write /mnt/pl/store /mnt/pl/journal.log 28
+          ./target/release/examples/powerloss_ci write /mnt/pl/store /mnt/pl/journal.log 28 1610612736
           sync || true   # best effort only: sync does NOT defeat drop_writes
       - name: Cut power (kill writer, detach device)
         run: |

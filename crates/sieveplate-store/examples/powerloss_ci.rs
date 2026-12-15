@@ -40,6 +40,11 @@ fn xorshift(state: &mut u64) -> u64 {
     *state
 }
 
+/// SHA-256 hex hash shape check (64 lowercase hex chars).
+fn is_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// One journal line per acknowledged durable operation:
 /// `P <hash>` = put() acked; `D <hash>` = deferred batch flushed (acked); `E <seq>` = log flushed.
 /// The journal itself is fsynced after every append: its last fsynced line
@@ -60,6 +65,14 @@ fn main() {
     match mode {
         "write" => {
             let seconds: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(20);
+            // Byte budget: on fast volumes (runner NVMe, ~15k fsyncs/s) the
+            // time deadline alone can fill a small volume and turn the run
+            // into an ENOSPC panic instead of a power-loss test. Stop at the
+            // cap OR the deadline, whichever comes first.
+            let max_bytes: u64 = args
+                .get(5)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(256 << 20);
             let deadline = Instant::now() + Duration::from_secs(seconds);
             std::fs::create_dir_all(&root).unwrap();
             let store = ContentStore::open(&root).unwrap();
@@ -71,7 +84,8 @@ fn main() {
                 .unwrap();
             let mut seq: u64 = xorshift(&mut (now_secs() | 1)) % 1000 + 1;
             let mut i: u64 = 0;
-            while Instant::now() < deadline {
+            let mut written: u64 = 0;
+            while Instant::now() < deadline && written < max_bytes {
                 // unique 4 KiB object, durably put
                 let mut data = Vec::with_capacity(4096);
                 data.extend_from_slice(format!("pl:{i}").as_bytes());
@@ -80,9 +94,18 @@ fn main() {
                     x = xorshift(&mut x);
                     data.extend_from_slice(&x.to_le_bytes());
                 }
-                let h = store.put(&data).unwrap();
+                let h = match store.put(&data) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        // graceful stop (e.g. volume full): a clean shutdown
+                        // is not a power loss, so just stop and record it
+                        eprintln!("write stopped early at obj {i}: {e}");
+                        break;
+                    }
+                };
                 assert_eq!(h, content_hash(&data));
                 journal_append(&mut j, &format!("P {h}"));
+                written += 4096;
                 // event-log appends with a flush every 100
                 for k in 0..10u64 {
                     log.append("probe", vec![("i".into(), (i * 10 + k).to_string())])
@@ -96,8 +119,10 @@ fn main() {
                 i += 1;
             }
             store.flush().unwrap();
-            journal_append(&mut j, &format!("P final-flush {i}"));
-            eprintln!("wrote {i} acked objects; journal synced");
+            // flush marker uses a distinct prefix so verify never mistakes
+            // it for an object hash
+            journal_append(&mut j, &format!("F {i}"));
+            eprintln!("wrote {i} acked objects ({written} B), journal synced");
         }
         "verify" => {
             let jf = File::open(&journal_path).unwrap();
@@ -110,7 +135,13 @@ fn main() {
                 }
                 let mut it = line.split_whitespace();
                 match (it.next(), it.next()) {
-                    (Some("P"), Some(h)) => acked_puts.push(h.to_string()),
+                    (Some("P"), Some(h)) if is_hash(h) => acked_puts.push(h.to_string()),
+                    (Some("P"), Some(h)) => {
+                        // malformed P line: journal is our format, so this
+                        // means a torn/garbled tail - it was never acked
+                        eprintln!("skipping malformed journal line: P {h}");
+                    }
+                    (Some("F"), Some(_)) => {} // flush marker, not an object
                     (Some("E"), Some(s)) => last_flush_seq = s.parse().unwrap_or(last_flush_seq),
                     _ => {} // torn final line: tolerated, it was never acked
                 }
