@@ -91,4 +91,49 @@ handoff path, so the lease guarantees one owner; the old host answers
 
 ## Measured (GitHub runner, `objstore-fencing` workflow)
 
-MEASUREMENTS_PLACEHOLDER
+Run 49613508355 (commit 2166398), ubuntu-latest, MinIO single node in docker
+(`pgsty/minio`, the community rebuild — official images were withdrawn), fs
+bucket on the runner's ext4 disk. Raw `RESULT` lines are in the workflow
+artifact `objstore-fencing`.
+
+### Checkpoint ack latency and throughput per tier
+
+One kv cell with 4 KiB state, 300 iterations of (write a key, checkpoint).
+"Ack" = time for `ObjectTier::checkpoint_cell` to return (export + encode +
+ack point of the tier). `ack/s` counts the whole loop (write turn + ack);
+`durable/s` additionally waits for every upload to finish.
+
+| Backend | Tier | ack p50 | ack p95 | ack/s | durable/s |
+|---|---|---|---|---|---|
+| fs | off | 0.08 µs | 0.20 µs | 679 | n/a (nothing shipped) |
+| fs | async | 300 µs | 724 µs | 603 | 602 |
+| fs | durable | 1.44 ms | 1.74 ms | 441 | 441 |
+| MinIO | off | 0.06 µs | 0.15 µs | 837 | n/a (nothing shipped) |
+| MinIO | async | 401 µs | 883 µs | 573 | 200 |
+| MinIO | durable | 4.86 ms | 5.50 ms | 165 | 165 |
+
+Reading: `async` hides bucket latency from the ack (MinIO ack p50 401 µs vs
+4.86 ms durable) but the upload thread still caps sustained durable
+throughput at ~200/s on MinIO; everything acked above that rate is exposed to
+host loss until drained. `durable` on fs is fsync-bound (~1.4 ms).
+
+### Takeover time (holder SIGKILLed → standby serving the cell)
+
+Two processes on localhost, 20 trials per row, kill at a pseudo-random point
+in the holder's renew cycle (renew every ttl/4). Stop-watch ends when the
+standby has claimed the lease, fenced, imported from the bucket and answered a
+read with the acknowledged value (all 100 trials: zero loss).
+
+| Backend | lease TTL | loss hold | p50 | p95 | min | max |
+|---|---|---|---|---|---|---|
+| fs | 1000 ms | 10000 ms (default) | 10.84 s | 10.98 s | 10.76 s | 10.98 s |
+| fs | 1000 ms | 1000 ms | 1.84 s | 1.98 s | 1.76 s | 1.98 s |
+| fs | 500 ms | 250 ms | 698 ms | 740 ms | 630 ms | 740 ms |
+| fs | 250 ms | 100 ms | 319 ms | 367 ms | 293 ms | 367 ms |
+| MinIO | 1000 ms | 1000 ms | 1.84 s | 1.98 s | 1.76 s | 1.98 s |
+
+Takeover ≈ (remaining TTL at kill, 0.75–1.0 × TTL) + loss hold + ~50 ms of
+claim/fence/import. The hold dominates at the default; it is the price of not
+taking over from a holder that is merely slow. Lowering TTL below a few
+hundred ms makes renew traffic and GC/pause sensitivity the risk instead.
+With 20 trials, p95 is the 19th sample — treat it as indicative.
