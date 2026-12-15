@@ -39,6 +39,7 @@ use crate::error::CellError;
 use crate::metrics::Metrics;
 use crate::port::Port;
 use crate::promise::Promises;
+use crate::relay::{OutboxItem, OutboxRelay};
 use crate::route::Route;
 
 /// A cell stub left behind when a cell is evicted (scaled to zero).
@@ -187,6 +188,13 @@ pub struct VatDeps {
     pub registry: Arc<TemplateRegistry>,
     pub promises: Arc<Promises>,
     pub mailbox_capacity: usize,
+    /// Optional relay for committed-but-undelivered outbox items. When
+    /// absent, a failed delivery is dropped (logged), as before the relay
+    /// existed — documented at-most-once boundary for that configuration.
+    pub relay: Option<Arc<dyn OutboxRelay>>,
+    /// Durable per-vat outbox sequence to resume from (the relay's boot
+    /// scan reports the highest `oseq` each vat has already committed).
+    pub outbox_seq_start: u64,
 }
 
 struct Vat {
@@ -199,6 +207,8 @@ struct Vat {
     fabric: Arc<dyn Route>,
     registry: Arc<TemplateRegistry>,
     promises: Arc<Promises>,
+    relay: Option<Arc<dyn OutboxRelay>>,
+    outbox_seq: u64,
 }
 
 /// Spawn a vat as a tokio task; returns its handle.
@@ -214,6 +224,8 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         fabric: deps.fabric,
         registry: deps.registry,
         promises: deps.promises,
+        relay: deps.relay,
+        outbox_seq: deps.outbox_seq_start,
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));
     VatHandle {
@@ -355,11 +367,18 @@ impl Vat {
                 if persist_on_turn {
                     // COMMIT BOUNDARY (the fix for ack-before-durability):
                     // everything durable happens here, BEFORE any delivery.
-                    // Ordering: cell snapshot → CAS put_deferred →
-                    // store.flush() (fsync snapshot bytes) → event-log
-                    // append("turn.ok") + log.flush() — and only then do the
-                    // reply / outbox messages leave the vat. A caller that
-                    // has seen a reply therefore knows the turn is durable.
+                    // Ordering: cell snapshot → CAS put_deferred → outbox
+                    // object (reply + sends, same flush) → store.flush()
+                    // (fsync snapshot bytes) → event-log append("turn.ok",
+                    // carrying the outbox hash) + log.flush() — and only
+                    // then do the reply / outbox messages leave the vat. A
+                    // caller that has seen a reply therefore knows the turn
+                    // is durable, and a crash between commit and delivery
+                    // loses nothing: the relay redelivers from the log.
+                    //
+                    // Build the durable delivery set first: the auto-reply
+                    // plus every outbox send, sender stamped. If the commit
+                    // fails, none of these were ever visible.
                     //
                     // Failure semantics (deliberate choice): any error in
                     // this block fails the turn as *failed-but-durable-
@@ -375,7 +394,30 @@ impl Vat {
                     // respawn / wake) can ever observe it. Rolling back
                     // memory is therefore safe precisely because the
                     // durable state was never published.
-                    match self.commit_turn(&cname, env.kind.clone(), elapsed_us) {
+                    let self_port = Port::new(&self.host, &self.name, &cname);
+                    let mut durable: Vec<Envelope> = Vec::new();
+                    if let Some(pid) = env.reply_to {
+                        durable.push(Envelope {
+                            id: pid,
+                            from: Some(self_port.clone()),
+                            to: env
+                                .from
+                                .clone()
+                                .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
+                            reply_to: None,
+                            depends_on: None,
+                            kind: Envelope::KIND_REPLY.into(),
+                            payload: reply.clone().unwrap_or_default(),
+                            ttl: crate::MAX_HOPS,
+                        });
+                    }
+                    for mut o in outbox.drain(..) {
+                        if o.from.is_none() {
+                            o.from = Some(self_port.clone());
+                        }
+                        durable.push(o);
+                    }
+                    match self.commit_turn(&cname, env.kind.clone(), elapsed_us, &durable) {
                         Err(e) => {
                             self.metrics.count("turn_commit_failed");
                             self.rollback(
@@ -388,12 +430,11 @@ impl Vat {
                             .await;
                             false
                         }
-                        Ok(h) => {
+                        Ok((h, oseq)) => {
                             self.publish_and_deliver(
                                 &cname,
-                                &env,
-                                reply.take(),
-                                std::mem::take(&mut outbox),
+                                durable,
+                                Some(oseq),
                                 Some(h),
                                 elapsed_us,
                             )
@@ -405,16 +446,34 @@ impl Vat {
                     // No per-turn durability claim was made for this cell's
                     // state (persist_on_turn = false is an explicit opt-out,
                     // including from the per-turn fsync). Deliver first;
-                    // the audit record afterwards is fire-and-forget.
-                    self.publish_and_deliver(
-                        &cname,
-                        &env,
-                        reply.take(),
-                        std::mem::take(&mut outbox),
-                        None,
-                        elapsed_us,
-                    )
-                    .await;
+                    // the audit record afterwards is fire-and-forget. The
+                    // delivery set is built the same way but is NOT durable:
+                    // a failed delivery is dropped (at-most-once boundary).
+                    let self_port = Port::new(&self.host, &self.name, &cname);
+                    let mut durable: Vec<Envelope> = Vec::new();
+                    if let Some(pid) = env.reply_to {
+                        durable.push(Envelope {
+                            id: pid,
+                            from: Some(self_port.clone()),
+                            to: env
+                                .from
+                                .clone()
+                                .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
+                            reply_to: None,
+                            depends_on: None,
+                            kind: Envelope::KIND_REPLY.into(),
+                            payload: reply.clone().unwrap_or_default(),
+                            ttl: crate::MAX_HOPS,
+                        });
+                    }
+                    for mut o in outbox.drain(..) {
+                        if o.from.is_none() {
+                            o.from = Some(self_port.clone());
+                        }
+                        durable.push(o);
+                    }
+                    self.publish_and_deliver(&cname, durable, None, None, elapsed_us)
+                        .await;
                     // Deliveries have already escaped, so a failed audit
                     // write can neither be rolled back nor retried here —
                     // but it must not be silently ignored either.
@@ -470,16 +529,20 @@ impl Vat {
     }
 
     /// The durable commit step for `persist_on_turn` cells: snapshot the
-    /// cell, write it into the CAS (deferred), fsync the snapshot bytes,
-    /// then append the `turn.ok` audit record and fsync the event log — all
-    /// before anything is delivered. Any error here fails the turn; see the
-    /// commit-boundary comment in [`Vat::turn`] for the exact semantics.
+    /// cell, write it into the CAS (deferred), write the turn's durable
+    /// delivery set (auto-reply + sends) as a second CAS object in the same
+    /// flush, fsync both, then append the `turn.ok` audit record — carrying
+    /// the outbox hash and the per-vat sequence — and fsync the event log.
+    /// The log flush is the commit point: before it neither the turn nor
+    /// its outbox exists; after it both are durable and the relay can
+    /// complete any delivery a crash interrupted.
     fn commit_turn(
         &mut self,
         cname: &str,
         kind: String,
         elapsed_us: u64,
-    ) -> Result<Hash, CellError> {
+        durable: &[Envelope],
+    ) -> Result<(Hash, u64), CellError> {
         let bytes = {
             let e = self
                 .live_entry(cname)
@@ -487,33 +550,55 @@ impl Vat {
             e.cell.snapshot()?
         };
         let h = self.store.put_deferred(&bytes).map_err(CellError::from)?;
+        // Transactional outbox: serialize the delivery set into its own
+        // content-addressed object so the snapshot and the outgoing
+        // messages reach disk in ONE store flush (one fsync batch), and the
+        // `turn.ok` record pins the outbox by hash. Empty turns skip the
+        // object entirely — the no-send hot path pays nothing.
+        let mut outbox_attr: Option<(String, u64, usize)> = None;
+        if !durable.is_empty() {
+            let payload = bincode::serialize(durable)
+                .map_err(|e| CellError::Store(format!("outbox encode failed: {e}")))?;
+            let oh = self.store.put_deferred(&payload).map_err(CellError::from)?;
+            self.outbox_seq += 1;
+            outbox_attr = Some((oh, self.outbox_seq, durable.len()));
+        }
         self.store.flush().map_err(CellError::from)?;
-        self.log
-            .append(
-                "turn.ok",
-                vec![
-                    ("cell".into(), cname.to_string()),
-                    ("msg".into(), kind),
-                    ("us".into(), elapsed_us.to_string()),
-                ],
-            )
-            .map_err(CellError::from)?;
+        let mut attrs = vec![
+            ("cell".into(), cname.to_string()),
+            ("msg".into(), kind),
+            ("us".into(), elapsed_us.to_string()),
+            ("vat".into(), self.name.clone()),
+        ];
+        if let Some((oh, oseq, n)) = &outbox_attr {
+            attrs.push(("outbox".into(), oh.clone()));
+            attrs.push(("oseq".into(), oseq.to_string()));
+            attrs.push(("n".into(), n.to_string()));
+        }
+        self.log.append("turn.ok", attrs).map_err(CellError::from)?;
         self.log.flush().map_err(CellError::from)?;
-        Ok(h)
+        let oseq = outbox_attr.map(|(_, s, _)| s).unwrap_or(0);
+        Ok((h, oseq))
     }
 
     /// Publish a committed turn: advance the cell's bookkeeping (including
     /// the `last_snapshot` commit pointer — only ever advanced AFTER the
-    /// snapshot bytes are fsynced), then deliver the auto-reply and flush
-    /// the outbox through the fabric. This is the ONLY place deliveries for
-    /// a handler-success turn happen, and it runs only after the commit
-    /// boundary succeeded.
+    /// snapshot bytes are fsynced), then deliver the turn's durable set
+    /// (auto-reply first, then sends) through the fabric. This is the ONLY
+    /// place deliveries for a handler-success turn happen, and it runs only
+    /// after the commit boundary succeeded.
+    ///
+    /// With `committed_oseq = Some`, every delivered item gets an
+    /// `outbox.del` mark (best-effort: losing it to a crash costs one
+    /// redelivery after restart, never a loss) and every rejected item is
+    /// handed to the relay, which owns retries. With `None` (the
+    /// `persist_on_turn = false` path, where nothing was durably committed)
+    /// a rejected item is dropped exactly as before the relay existed.
     async fn publish_and_deliver(
         &mut self,
         cname: &str,
-        env: &Envelope,
-        reply: Option<Vec<u8>>,
-        outbox: Vec<Envelope>,
+        durable: Vec<Envelope>,
+        committed_oseq: Option<u64>,
         snapshot_hash: Option<Hash>,
         elapsed_us: u64,
     ) {
@@ -526,33 +611,45 @@ impl Vat {
         if let Some(h) = &snapshot_hash {
             entry.last_snapshot = hex_to_bytes32(h);
         }
-        let self_port = Port::new(&self.host, &self.name, cname);
-        // Auto-reply for promise-pipelined calls. External callers
-        // (from = None) resolve at the fabric via an empty-cell
-        // destination; real cells receive the reply as a message.
-        if let Some(pid) = env.reply_to {
-            let rep = Envelope {
-                id: pid,
-                from: Some(self_port.clone()),
-                to: env
-                    .from
-                    .clone()
-                    .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
-                reply_to: None,
-                depends_on: None,
-                kind: Envelope::KIND_REPLY.into(),
-                payload: reply.unwrap_or_default(),
-                ttl: crate::MAX_HOPS,
-            };
-            let _ = self.fabric.deliver(rep).await;
-        }
-        // Flush outbox through the fabric (L6).
-        for mut o in outbox {
-            if o.from.is_none() {
-                o.from = Some(self_port.clone());
-            }
-            if let Err(e) = self.fabric.deliver(o).await {
-                tracing::warn!(error = %e, "outbox delivery failed");
+        for (idx, item) in durable.into_iter().enumerate() {
+            let idx = idx as u32;
+            match self.fabric.deliver(item.clone()).await {
+                Ok(()) => {
+                    self.metrics.count("outbox_delivered");
+                    if let Some(oseq) = committed_oseq {
+                        let _ = self.log.append(
+                            "outbox.del",
+                            vec![
+                                ("vat".into(), self.name.clone()),
+                                ("oseq".into(), oseq.to_string()),
+                                ("idx".into(), idx.to_string()),
+                            ],
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, idx, "outbox delivery failed");
+                    match (&self.relay, committed_oseq) {
+                        (Some(relay), Some(oseq)) => {
+                            // The turn IS committed; the relay owns this
+                            // envelope until the fabric accepts it.
+                            relay
+                                .submit(OutboxItem {
+                                    vat: self.name.clone(),
+                                    oseq,
+                                    idx,
+                                    envelope: item,
+                                })
+                                .await;
+                            self.metrics.count("outbox_relayed");
+                        }
+                        _ => {
+                            // Nothing durable to recover from — the message
+                            // is dropped (at-most-once boundary).
+                            self.metrics.count("outbox_dropped");
+                        }
+                    }
+                }
             }
         }
         self.metrics.count("turns_ok");
@@ -1064,10 +1161,12 @@ mod tests {
     /// A Route that records every delivered envelope and resolves promise
     /// control envelopes exactly like the real fabric does (a reply
     /// resolves its promise; the vat's deliveries are awaited inside the
-    /// turn task, so the test observes them deterministically).
+    /// turn task, so the test observes them deterministically). Kinds in
+    /// `fail_kinds` are rejected as an unreachable fabric would be.
     struct RecordingRoute {
         promises: Promises,
         delivered: StdMutex<Vec<Envelope>>,
+        fail_kinds: StdMutex<Vec<String>>,
     }
 
     impl RecordingRoute {
@@ -1079,6 +1178,15 @@ mod tests {
     #[async_trait::async_trait]
     impl Route for RecordingRoute {
         async fn deliver(&self, env: Envelope) -> Result<(), CellError> {
+            if self
+                .fail_kinds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|k| k == &env.kind)
+            {
+                return Err(CellError::Other(format!("route down: {}", env.kind)));
+            }
             match env.kind.as_str() {
                 Envelope::KIND_REPLY => {
                     self.promises.resolve_notify(env.id, env.payload.clone());
@@ -1098,6 +1206,24 @@ mod tests {
         }
     }
 
+    /// Relay double that records every handed-over outbox item.
+    struct RecordingRelay {
+        items: StdMutex<Vec<OutboxItem>>,
+    }
+
+    impl RecordingRelay {
+        fn items(&self) -> Vec<OutboxItem> {
+            self.items.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OutboxRelay for RecordingRelay {
+        async fn submit(&self, item: OutboxItem) {
+            self.items.lock().unwrap().push(item);
+        }
+    }
+
     /// One-shot vat fixture: real ContentStore + EventLog + recording route,
     /// with a single `persist_on_turn = true` cell named `ctr`.
     struct TestVat {
@@ -1107,6 +1233,7 @@ mod tests {
         store: Arc<ContentStore>,
         log: Arc<EventLog>,
         mirror: Arc<AtomicU64>,
+        relay: Arc<RecordingRelay>,
         /// Deleting this directory breaks every future CAS write
         /// (put_deferred cannot create its temp file) while reads of
         /// already-flushed objects still work.
@@ -1116,6 +1243,16 @@ mod tests {
 
     impl TestVat {
         fn new() -> Self {
+            Self::with_options(None, 0, Vec::new())
+        }
+
+        /// Variant with an injected relay handle, a durable outbox sequence
+        /// watermark and fabric-failure injection.
+        fn with_options(
+            relay: Option<Arc<RecordingRelay>>,
+            outbox_seq_start: u64,
+            fail_kinds: Vec<String>,
+        ) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "sp-vat-test-{}-{}",
                 std::process::id(),
@@ -1132,10 +1269,18 @@ mod tests {
             let route = Arc::new(RecordingRoute {
                 promises: promises.clone(),
                 delivered: StdMutex::new(Vec::new()),
+                fail_kinds: StdMutex::new(fail_kinds),
             });
             let registry = Arc::new(TemplateRegistry::new());
             let mirror = Arc::new(AtomicU64::new(0));
             registry.register("test:mirror", Arc::new(MirrorFactory(Arc::clone(&mirror))));
+            let relay = relay.unwrap_or_else(|| {
+                Arc::new(RecordingRelay {
+                    items: StdMutex::new(Vec::new()),
+                })
+            });
+            let vat_relay: Option<Arc<dyn OutboxRelay>> =
+                Some(Arc::clone(&relay) as Arc<dyn OutboxRelay>);
             let handle = spawn(VatDeps {
                 host: "h".into(),
                 name: "v".into(),
@@ -1146,6 +1291,8 @@ mod tests {
                 registry,
                 promises: Arc::new(promises.clone()),
                 mailbox_capacity: 64,
+                relay: vat_relay,
+                outbox_seq_start,
             });
             TestVat {
                 handle,
@@ -1154,6 +1301,7 @@ mod tests {
                 store,
                 log,
                 mirror,
+                relay,
                 store_root,
                 dir,
             }
@@ -1451,5 +1599,105 @@ mod tests {
         let bytes = tv.store.get(&h).unwrap().unwrap();
         assert_eq!(content_hash(&bytes), h);
         assert_eq!(bytes, 1u64.to_le_bytes().to_vec());
+    }
+
+    /// Transactional outbox: a committed turn's delivery set (reply +
+    /// sends) is durable — pinned by the `turn.ok` record — and anything
+    /// the fabric rejects is handed to the relay, while accepted items get
+    /// delivery marks. The turn itself still commits: a delivery failure
+    /// is a delivery problem, not a turn failure.
+    #[tokio::test]
+    async fn committed_outbox_is_durable_and_failed_delivery_goes_to_relay() {
+        let tv = TestVat::with_options(
+            Some(Arc::new(RecordingRelay {
+                items: StdMutex::new(Vec::new()),
+            })),
+            0,
+            vec!["sink-notify".to_string()],
+        );
+        tv.inject().await;
+
+        let pid = tv.promises.mint();
+        tv.send("inc_and_bcast", pid).await;
+        let r = tv.promises.waiter(pid).await.unwrap();
+        assert_eq!(r.unwrap(), 1u64.to_le_bytes().to_vec());
+
+        // The reply delivery resolves the waiter inside the turn task;
+        // give the rest of the publish loop (send failure → relay, mark
+        // append) a moment to finish before asserting on its side effects.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Exactly one relayed item: the sink-notify envelope, stamped.
+        let items = tv.relay.items();
+        assert_eq!(items.len(), 1, "the rejected send must reach the relay");
+        let item = &items[0];
+        assert_eq!(item.vat, "v");
+        assert_eq!(item.oseq, 1);
+        assert_eq!(item.idx, 1); // 0 = reply, 1 = send
+        assert_eq!(item.envelope.kind, "sink-notify");
+        assert_eq!(item.envelope.payload, b"boom".to_vec());
+
+        // The delivery set is durable and pinned by the turn.ok record.
+        let recs = tv.log.records().unwrap();
+        let rec = recs.iter().rev().find(|r| r.kind == "turn.ok").unwrap();
+        let attr = |k: &str| {
+            rec.attrs
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert_eq!(attr("vat"), "v");
+        assert_eq!(attr("oseq"), "1");
+        assert_eq!(attr("n"), "2");
+        let hash = attr("outbox");
+        let bytes = tv.store.get(&hash).unwrap().unwrap();
+        assert_eq!(content_hash(&bytes), hash, "outbox object must hash-verify");
+        let envelopes: Vec<Envelope> = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(envelopes.len(), 2);
+        assert_eq!(envelopes[0].kind, Envelope::KIND_REPLY);
+        assert_eq!(envelopes[0].id, pid);
+        assert_eq!(envelopes[1].kind, "sink-notify");
+        assert_eq!(
+            envelopes[1].from.as_ref().unwrap().cell,
+            "ctr",
+            "the vat stamps the sender on committed sends"
+        );
+
+        // The accepted delivery (the reply) got its mark.
+        assert!(
+            recs.iter().any(|r| r.kind == "outbox.del"
+                && r.attrs.iter().any(|(k, v)| k == "oseq" && v == "1")
+                && r.attrs.iter().any(|(k, v)| k == "idx" && v == "0")),
+            "delivered items must be marked in the audit log"
+        );
+
+        // Memory committed: the send failure is a delivery problem, not a
+        // turn failure.
+        assert_eq!(tv.mirror.load(Ordering::SeqCst), 1);
+    }
+
+    /// The relay's boot scan reports each vat's durable outbox sequence
+    /// watermark; a vat resumed from it never reuses an `oseq` after a
+    /// restart, keeping `(vat, oseq)` a stable recovery key.
+    #[tokio::test]
+    async fn outbox_oseq_resumes_from_injected_watermark() {
+        let tv = TestVat::with_options(None, 7, Vec::new());
+        tv.inject().await;
+
+        let pid = tv.promises.mint();
+        tv.send("inc_and_bcast", pid).await;
+        let r = tv.promises.waiter(pid).await.unwrap();
+        assert_eq!(r.unwrap(), 1u64.to_le_bytes().to_vec());
+
+        let recs = tv.log.records().unwrap();
+        let rec = recs.iter().rev().find(|r| r.kind == "turn.ok").unwrap();
+        let oseq = rec
+            .attrs
+            .iter()
+            .find(|(k, _)| k == "oseq")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert_eq!(oseq, "8", "the watermark must be respected, not reset");
     }
 }

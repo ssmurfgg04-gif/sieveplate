@@ -3,6 +3,7 @@
 pub mod host;
 pub mod migration;
 pub mod proc_cell;
+pub mod relay;
 pub mod replication;
 pub mod wasm_cell;
 

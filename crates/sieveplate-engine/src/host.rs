@@ -22,12 +22,13 @@ use tokio::sync::oneshot;
 
 use crate::migration::MigrationRegistry;
 use crate::proc_cell::ProcCellManager;
+use crate::relay::RelayService;
 use crate::replication::ReplicationLedger;
 use crate::wasm_cell::WasmCellManager;
 use sieveplate_cells::builtin_registry;
 use sieveplate_core::{
-    spawn_vat, Cap, CapTable, CellError, DurableTimer, Metrics, Port, Promises, Rights, TimerQueue,
-    VatCtrl, VatDeps, VatHandle, VatStatus,
+    spawn_vat, Cap, CapTable, CellError, DurableTimer, Metrics, OutboxRelay, Port, Promises,
+    Rights, TimerQueue, VatCtrl, VatDeps, VatHandle, VatStatus,
 };
 use sieveplate_fabric::Fabric;
 use sieveplate_jail::SandboxPolicy;
@@ -132,6 +133,9 @@ pub struct Host {
     pub timers: Arc<Mutex<TimerQueue>>,
     pub migrations: MigrationRegistry,
     pub replication: Arc<Mutex<ReplicationLedger>>,
+    /// Durable outbox relay: retries committed-but-undelivered envelopes
+    /// and recovers them from the event log on boot.
+    pub relay: Arc<RelayService>,
     drain_on_shutdown: bool,
     vats: Vec<(String, VatHandle)>,
 }
@@ -147,6 +151,19 @@ impl Host {
         let promises = Promises::new();
         let fabric = Fabric::new(cfg.host.clone(), promises);
 
+        // Durable outbox relay. Recovery runs BEFORE the vats spawn: it
+        // re-queues committed-but-undelivered envelopes from the previous
+        // run and reports each vat's durable outbox sequence watermark, so
+        // new commits never reuse an `oseq`.
+        let relay = RelayService::new(
+            cfg.host.clone(),
+            Arc::clone(&store),
+            Arc::clone(&log),
+            Arc::new(fabric.clone()),
+            Arc::clone(&metrics),
+        );
+        let outbox_seq = relay.recover()?;
+
         let mut vats = Vec::new();
         for name in &cfg.vats {
             let handle = spawn_vat(VatDeps {
@@ -159,6 +176,8 @@ impl Host {
                 registry: Arc::clone(&registry),
                 promises: Arc::new(fabric.promises().clone()),
                 mailbox_capacity: cfg.mailbox_capacity,
+                relay: Some(Arc::clone(&relay) as Arc<dyn OutboxRelay>),
+                outbox_seq_start: outbox_seq.get(name).copied().unwrap_or(0),
             });
             fabric.attach_local_vat(name, handle.sender());
             vats.push((name.clone(), handle));
@@ -187,6 +206,11 @@ impl Host {
             root.join("replication.json"),
         )?));
 
+        // Retry loop for everything recovered above plus anything a vat
+        // hands over mid-run (dead peer, host down). Its handle is kept in
+        // the service so shutdown can stop it and release the event log.
+        relay.go();
+
         Ok(Host {
             host: cfg.host,
             fabric,
@@ -199,6 +223,7 @@ impl Host {
             timers,
             migrations: MigrationRegistry::default(),
             replication,
+            relay,
             drain_on_shutdown: cfg.drain_on_shutdown,
             vats,
         })
@@ -538,6 +563,10 @@ impl Host {
     /// with `drain_on_shutdown = false` vats are aborted mid-turn — the
     /// crash semantics the adversarial tests rely on.
     pub async fn shutdown(&self) {
+        // Stop the relay first: its task pins the event log flock, and no
+        // delivery may race the durability drain below. Aborting mid-tick
+        // is safe (at-least-once; the boot scan re-queues unmarked sends).
+        self.relay.shutdown().await;
         // Best-effort durability drain before vats stop: any deferred
         // snapshot not yet fsynced would be lost on exit. Failures are
         // surfaced (the process may be going away regardless, but the

@@ -7,6 +7,8 @@
 //! - [`greeter::GreeterCell`] — the Phase-1 "greeter" from the spec
 //! - [`echo::EchoCell`] — round-trip payload, used for pipelining
 //! - [`kv::KvCell`] — a small key/value store with a larger state
+//! - [`sender::SenderCell`] — forwards a payload to a target port
+//!   (durable-outbox relay fixture)
 //!
 //! Each ships a [`CellFactory`](sieveplate_core::CellFactory) registered
 //! under `builtin:<name>`; template descriptors feed the L7 closure hash.
@@ -16,6 +18,7 @@ pub mod echo;
 pub mod greeter;
 pub mod kv;
 pub mod probe;
+pub mod sender;
 
 use std::sync::Arc;
 
@@ -31,6 +34,7 @@ pub fn register_all(registry: &TemplateRegistry) {
         "builtin:sandbox-probe",
         Arc::new(probe::SandboxProbeFactory),
     );
+    registry.register("builtin:sender", Arc::new(sender::SenderFactory));
 }
 
 /// A registry with all bundled cells pre-registered.
