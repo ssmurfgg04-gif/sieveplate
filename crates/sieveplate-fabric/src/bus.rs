@@ -547,7 +547,8 @@ pub fn serve_over_bus(
             let task_link = link.clone();
             let h = tokio::spawn(async move {
                 let (rd, wr) = tokio::io::split(user);
-                let _ = crate::net::establish_inbound(task_fabric, rd, wr, task_link, from).await;
+                let _ =
+                    crate::net::establish_inbound(task_fabric, rd, wr, task_link, from, None).await;
             });
             fabric.track_link(h);
         }

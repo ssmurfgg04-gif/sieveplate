@@ -93,6 +93,14 @@ impl Envelope {
     /// snapshot bundle and acks with the bundle's content hash. Payload is
     /// `leader\ncell\nsnapshot_hash\n` followed by the bundle bytes.
     pub const KIND_REPLICA_PUT: &'static str = "__replica_put";
+    /// True for any runtime-reserved kind (`__` prefix). Cells (in-vat,
+    /// wasm or jailed process) may never emit these: they drive kernel
+    /// paths — promise resolution, 2PC rollback, replica storage — that
+    /// bypass the target cell's handler (security audit 2026-12-15, SA-02).
+    pub fn is_reserved_kind(kind: &str) -> bool {
+        kind.starts_with("__")
+    }
+
     pub fn is_control(&self) -> bool {
         self.kind == Self::KIND_REPLY
             || self.kind == Self::KIND_FAULT

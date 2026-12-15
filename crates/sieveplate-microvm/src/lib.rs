@@ -83,6 +83,22 @@ fn find_binary(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Write a file in a shared temp dir without following a planted symlink:
+/// remove any stale entry, then O_CREAT|O_EXCL with mode 0600. If another
+/// user races a symlink in between, the create fails instead of writing
+/// through it (security audit SA-08).
+fn write_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(bytes)
+}
+
 fn kvm_available() -> bool {
     Path::new("/dev/kvm").exists()
 }
@@ -200,9 +216,10 @@ pub async fn spawn_vm(spec: &VmSpec) -> Result<VmHandle, MicroVmError> {
             let cfg = firecracker_config(spec, &sock);
             let cfg_path =
                 std::env::temp_dir().join(format!("sieveplate-fc-{}.json", std::process::id()));
-            std::fs::write(
+            write_exclusive(
                 &cfg_path,
-                serde_json::to_vec_pretty(&cfg).map_err(|e| MicroVmError::Launch(e.to_string()))?,
+                &serde_json::to_vec_pretty(&cfg)
+                    .map_err(|e| MicroVmError::Launch(e.to_string()))?,
             )
             .map_err(|e| MicroVmError::Launch(e.to_string()))?;
             let child = tokio::process::Command::new(&chosen.binary)
@@ -277,5 +294,20 @@ mod tests {
             }))
             .unwrap_err();
         assert!(matches!(err, MicroVmError::Unavailable(_)), "{err}");
+    }
+
+    #[test]
+    fn write_exclusive_does_not_follow_symlinks() {
+        let dir = std::env::temp_dir().join(format!("sp-mvm-sa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let link = dir.join("cfg.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        super::write_exclusive(&link, b"evil").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&link).unwrap(), b"evil");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

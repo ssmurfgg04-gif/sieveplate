@@ -752,6 +752,8 @@ impl EventLog {
             .create(true)
             .truncate(false)
             .open(&path)?;
+        // SAFETY: flock on a valid fd owned by `lock_file` (alive for the
+        // call); no memory is passed to the kernel.
         let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             return Err(StoreError::AlreadyOpen(path.display().to_string()));
@@ -990,6 +992,7 @@ impl EventLog {
             return Ok(LogGuard { _file: None });
         }
         let f = OpenOptions::new().read(true).write(true).open(path)?;
+        // SAFETY: flock on a valid fd owned by `f` (alive for the call).
         let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             return Err(StoreError::AlreadyOpen(path.display().to_string()));

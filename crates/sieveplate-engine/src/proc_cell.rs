@@ -48,6 +48,11 @@ fn envelope_authorized(caps: &CapTable, self_port: &Port, env: &Envelope) -> boo
     if env.from.as_ref() != Some(self_port) {
         return false;
     }
+    // Runtime-reserved kinds (2PC verbs, replica puts, pings, faults) are
+    // never a cell's to emit (security audit SA-02).
+    if Envelope::is_reserved_kind(&env.kind) {
+        return false;
+    }
     let bit = if env.reply_to.is_some() {
         Rights::CALL
     } else {
@@ -57,6 +62,9 @@ fn envelope_authorized(caps: &CapTable, self_port: &Port, env: &Envelope) -> boo
 }
 
 fn continuation_authorized(caps: &CapTable, cont: &sieveplate_core::Continuation) -> bool {
+    if Envelope::is_reserved_kind(&cont.kind) {
+        return false;
+    }
     let bit = if cont.next.is_some() {
         Rights::CALL
     } else {
@@ -697,6 +705,32 @@ mod cap_gate_tests {
             false,
         );
         assert!(envelope_authorized(&caps, &self_port, &reply));
+    }
+
+    #[test]
+    fn reserved_control_kinds_denied_even_with_caps() {
+        // SA-02 regression: a jailed worker holding SEND/CALL on a target
+        // must still not be able to emit runtime control kinds (2PC abort,
+        // replica put, ping, fault) at it.
+        let caps = caps();
+        let self_port = Port::new("h", "core", "worker");
+        for k in [
+            Envelope::KIND_TX_ABORT,
+            Envelope::KIND_TX_COMMIT,
+            Envelope::KIND_TX_INQUIRE,
+            Envelope::KIND_REPLICA_PUT,
+            Envelope::KIND_PING,
+            Envelope::KIND_FAULT,
+        ] {
+            let e = env(Some(self_port.clone()), "allowed", k, false);
+            assert!(!envelope_authorized(&caps, &self_port, &e), "{k} allowed");
+        }
+        let cont = sieveplate_core::Continuation {
+            to: Port::new("h", "core", "allowed"),
+            kind: Envelope::KIND_REPLICA_PUT.into(),
+            next: None,
+        };
+        assert!(!continuation_authorized(&caps, &cont));
     }
 
     #[test]

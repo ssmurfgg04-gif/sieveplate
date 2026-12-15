@@ -159,6 +159,7 @@ pub fn apply_self(policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError>
             rlim_cur: limit,
             rlim_max: limit,
         };
+        // SAFETY: `rl` is a live, initialized rlimit struct.
         let rc = unsafe { libc::setrlimit(libc::RLIMIT_AS, &rl) };
         if rc != 0 {
             return Err(SandboxError::Rlimit(
@@ -192,6 +193,7 @@ pub fn apply_self(policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError>
     }
 
     // 3. NO_NEW_PRIVS — required for unprivileged seccomp.
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes only integer arguments.
     let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     if rc != 0 {
         return Err(SandboxError::Prctl(
@@ -270,10 +272,12 @@ fn apply_seccomp() -> Result<(), SandboxError> {
 pub fn self_check_seccomp() -> bool {
     // socket() is forbidden for workers: must fail with EPERM when the
     // filter is live.
+    // SAFETY: socket() takes only integers; a returned fd is closed below.
     let rc = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     if rc == -1 {
         return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     }
+    // SAFETY: `rc` is the fd we just created and own.
     unsafe { libc::close(rc) };
     false
 }

@@ -1,0 +1,89 @@
+name: security
+
+on:
+  push:
+    branches: [main, "security-*", "validation-*"]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  advisories:
+    name: cargo-audit (RustSec)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: cargo audit
+        run: cargo audit --deny warnings
+
+  deny:
+    name: cargo-deny (licenses, bans, sources, advisories)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+
+  unsafe-inventory:
+    name: unsafe inventory
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Count unsafe blocks/fns/impls per crate (non-comment lines)
+        run: |
+          set -euo pipefail
+          printf '| crate | unsafe sites |\n|---|---|\n' | tee -a "$GITHUB_STEP_SUMMARY"
+          total=0
+          for d in crates/*/; do
+            c=$(basename "$d")
+            n=$(grep -rnE '\bunsafe\b' --include='*.rs' "$d" | grep -vE '^[^:]+:[0-9]+:\s*//' | grep -vE '"[^"]*\bunsafe\b[^"]*"' | wc -l || true)
+            total=$((total + n))
+            printf '| %s | %s |\n' "$c" "$n" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          printf '| **total** | **%s** |\n' "$total" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Budget: the audit (docs/security-audit-2026-12-15.md) justifies
+          # every current site. New unsafe must be reviewed and the budget
+          # raised deliberately.
+          budget=18
+          if [ "$total" -gt "$budget" ]; then
+            echo "::error::unsafe sites grew from $budget to $total — review and update the audit + budget"
+            exit 1
+          fi
+
+  clippy-security:
+    name: clippy security lints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Deny-level security lints (non-test code)
+        run: |
+          cargo clippy --workspace --lib --bins -- -D warnings \
+            -D clippy::undocumented_unsafe_blocks \
+            -D clippy::mem_forget \
+            -D clippy::transmute_ptr_to_ptr \
+            -D clippy::cast_ptr_alignment
+      - name: Report-only lints (unwrap/expect/panic/indexing in non-test code)
+        run: |
+          cargo clippy --workspace --lib --bins --message-format=short -- \
+            -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic \
+            -W clippy::indexing_slicing -W clippy::arithmetic_side_effects 2> clippy-report.txt || true
+          for l in unwrap_used expect_used panic indexing_slicing arithmetic_side_effects; do
+            printf '%s: %s\n' "$l" "$(grep -c "clippy::$l" clippy-report.txt || true)"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clippy-security-report
+          path: clippy-report.txt

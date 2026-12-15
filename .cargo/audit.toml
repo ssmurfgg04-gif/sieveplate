@@ -1,0 +1,6 @@
+[advisories]
+# bincode 1.x is unmaintained (no fix exists). Our use is bounded: every
+# decode is of a length-capped frame (fabric 64 MiB, handshake 1 MiB, jail
+# 32 MiB) or of local trusted files. Migration to bincode 2 / postcard is
+# tracked in docs/security-audit-2026-12-15.md.
+ignore = ["RUSTSEC-2025-0141"]

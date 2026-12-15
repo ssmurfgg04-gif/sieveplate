@@ -1,0 +1,49 @@
+# cargo-deny policy (security audit 2026-12-15). Run: cargo deny check
+[graph]
+all-features = false
+
+[advisories]
+# RustSec advisories: vulnerabilities and unsound crates fail; yanked fails.
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2025-0141", reason = "bincode 1 unmaintained, no fix; length-capped inputs only (see docs/security-audit-2026-12-15.md)" },
+]
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "MIT-0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "CC0-1.0",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Unlicense",
+  "BSL-1.0",
+  "MPL-2.0",
+  "CDLA-Permissive-2.0",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "warn"
+allow-wildcard-paths = true
+deny = [
+  # The fabric uses its own SIEVE1 (rustls-free) channel; OpenSSL must not
+  # sneak in through a transitive dependency.
+  { crate = "openssl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

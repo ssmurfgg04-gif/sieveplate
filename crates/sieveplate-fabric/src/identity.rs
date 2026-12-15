@@ -92,6 +92,14 @@ impl HostIdentity {
 
     /// Load from `dir/identity.json`, creating it if absent.
     pub fn load_or_create(dir: &std::path::Path, host: &str) -> Result<Self, FabricError> {
+        let path = dir.join("identity.json");
+        if path.exists() {
+            tighten_private(&path);
+        }
+        Self::load_or_create_inner(dir, host)
+    }
+
+    fn load_or_create_inner(dir: &std::path::Path, host: &str) -> Result<Self, FabricError> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("identity.json");
         if path.exists() {
@@ -103,7 +111,7 @@ impl HostIdentity {
             let bytes =
                 serde_json::to_vec_pretty(&id).map_err(|e| FabricError::Codec(e.to_string()))?;
             let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, bytes)?;
+            write_private(&tmp, &bytes)?;
             std::fs::rename(&tmp, &path)?;
             Ok(id)
         }
@@ -154,7 +162,7 @@ impl HostIdentity {
         let bytes =
             serde_json::to_vec_pretty(&next).map_err(|e| FabricError::Codec(e.to_string()))?;
         let tmp = dir.join("identity.json.tmp");
-        std::fs::write(&tmp, bytes)?;
+        write_private(&tmp, &bytes)?;
         std::fs::rename(&tmp, dir.join("identity.json"))?;
 
         let core = RotationCore {
@@ -519,6 +527,31 @@ fn getrandom_fill(buf: &mut [u8]) -> Result<(), FabricError> {
     getrandom::fill(buf).map_err(|e| FabricError::Crypto(format!("entropy unavailable: {e}")))
 }
 
+/// Write secret key material owner-only (0600) from the first byte —
+/// never world-readable, not even between create and chmod (SA-06).
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Repair identity files written by older builds with 0644.
+fn tighten_private(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(md) = std::fs::metadata(path) {
+        if md.permissions().mode() & 0o077 != 0 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +751,27 @@ mod tests {
         assert_eq!(id1.public().ed_public, id2.public().ed_public);
         assert_eq!(id1.public().pq_vk, id2.public().pq_vk);
         assert_eq!(fingerprint(&id1.public()), fingerprint(&id2.public()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identity_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "spx-id-perm-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        HostIdentity::load_or_create(&dir, "alpha").unwrap();
+        let p = dir.join("identity.json");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "identity.json mode {mode:o}");
+        // Legacy 0644 file is repaired on load.
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        HostIdentity::load_or_create(&dir, "alpha").unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

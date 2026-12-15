@@ -124,7 +124,16 @@ fn copy_hashed(src: &Path, dst: &Path) -> Result<(u64, String), StoreError> {
         fs::create_dir_all(parent)?;
     }
     let mut r = File::open(src)?;
-    let mut w = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    // Create owner-only; the source's mode is applied after the copy, so
+    // secret files (identity.json, 0600) are never briefly world-readable.
+    let mut w = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dst)?
+    };
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
@@ -139,7 +148,13 @@ fn copy_hashed(src: &Path, dst: &Path) -> Result<(u64, String), StoreError> {
     }
     w.sync_all()?;
     // keep the source's mode bits (identity material is 0600, etc.)
-    fs::set_permissions(dst, fs::metadata(src)?.permissions())?;
+    // (setuid/setgid/sticky bits are stripped: a restored runtime root
+    // never needs them.)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(src)?.permissions().mode() & 0o777;
+        fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
+    }
     Ok((total, hex::encode(h.finalize())))
 }
 
