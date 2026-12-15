@@ -23,7 +23,7 @@
 //! Zero-poll discipline: the hot path is purely async (mpsc + fabric);
 //! the only timer is a control-plane sweep for idle eviction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -246,6 +246,9 @@ pub struct VatDeps {
     pub outbox_seq_start: u64,
     /// Coordinator verdicts for `__tx_inquire` (this host as coordinator).
     pub tx_oracle: Option<TxOracle>,
+    /// Idempotency keys applied before this boot (from `turn.ok` `dk`
+    /// attributes), oldest first; seeds the duplicate-delivery filter.
+    pub dedup_seed: Vec<String>,
 }
 
 struct Vat {
@@ -267,6 +270,10 @@ struct Vat {
     /// crash is recoverable (`VatCtrl::RestoreStash` from the log replay).
     tx_stash: HashMap<(String, String), String>,
     tx_oracle: Option<TxOracle>,
+    /// Idempotency keys of relayed sends already applied (newest last).
+    seen: HashSet<String>,
+    seen_order: VecDeque<String>,
+    boot_nonce: u64,
 }
 
 /// Spawn a vat as a tokio task; returns its handle.
@@ -285,6 +292,13 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         relay: deps.relay,
         outbox_seq: deps.outbox_seq_start,
         tx_oracle: deps.tx_oracle,
+        seen: deps.dedup_seed.iter().cloned().collect(),
+        seen_order: deps.dedup_seed.into_iter().collect(),
+        boot_nonce: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ ((std::process::id() as u64) << 40),
         tx_stash: HashMap::new(),
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));
@@ -368,6 +382,14 @@ impl Vat {
         if env.kind.starts_with(Envelope::KIND_TX_PREFIX) {
             self.handle_tx(env).await;
             return;
+        }
+        if let Some(k) = &env.dedup {
+            if self.seen.contains(k) {
+                // Second delivery of a send we already applied (relay
+                // redelivery after a crash between apply and delivery mark).
+                self.metrics.count("duplicate_delivery_dropped");
+                return;
+            }
         }
         let started = Instant::now();
         let cname = env.to.cell.clone();
@@ -480,15 +502,25 @@ impl Vat {
                             kind: Envelope::KIND_REPLY.into(),
                             payload: reply.clone().unwrap_or_default(),
                             ttl: crate::MAX_HOPS,
+                            dedup: None,
                         });
                     }
                     for mut o in outbox.drain(..) {
                         if o.from.is_none() {
                             o.from = Some(self_port.clone());
                         }
+                        if o.dedup.is_none() {
+                            o.dedup = Some(self.mint_dedup_key());
+                        }
                         durable.push(o);
                     }
-                    match self.commit_turn(&cname, env.kind.clone(), elapsed_us, &durable) {
+                    match self.commit_turn(
+                        &cname,
+                        env.kind.clone(),
+                        elapsed_us,
+                        &durable,
+                        env.dedup.as_deref(),
+                    ) {
                         Err(e) => {
                             self.metrics.count("turn_commit_failed");
                             self.rollback(
@@ -502,6 +534,9 @@ impl Vat {
                             false
                         }
                         Ok((h, oseq)) => {
+                            if let Some(k) = &env.dedup {
+                                self.mark_seen(k);
+                            }
                             self.publish_and_deliver(
                                 &cname,
                                 durable,
@@ -535,6 +570,7 @@ impl Vat {
                             kind: Envelope::KIND_REPLY.into(),
                             payload: reply.clone().unwrap_or_default(),
                             ttl: crate::MAX_HOPS,
+                            dedup: None,
                         });
                     }
                     for mut o in outbox.drain(..) {
@@ -569,6 +605,9 @@ impl Vat {
                             error = %e,
                             "turn.ok flush failed (audit record may not be durable; turn already delivered, state not persisted by policy)"
                         );
+                    }
+                    if let Some(k) = &env.dedup {
+                        self.mark_seen(k);
                     }
                     true
                 }
@@ -613,6 +652,7 @@ impl Vat {
         kind: String,
         elapsed_us: u64,
         durable: &[Envelope],
+        dedup_key: Option<&str>,
     ) -> Result<(Hash, u64), CellError> {
         let bytes = {
             let e = self
@@ -645,6 +685,9 @@ impl Vat {
             // durable (store.flush above) BEFORE this record is appended.
             ("snap".into(), h.clone()),
         ];
+        if let Some(k) = dedup_key {
+            attrs.push(("dk".into(), k.to_string()));
+        }
         if let Some((oh, oseq, n)) = &outbox_attr {
             attrs.push(("outbox".into(), oh.clone()));
             attrs.push(("oseq".into(), oseq.to_string()));
@@ -1198,6 +1241,7 @@ impl Vat {
             kind: Envelope::KIND_REPLY.into(),
             payload: b"pong".to_vec(),
             ttl: crate::MAX_HOPS,
+            dedup: None,
         };
         let _ = self.fabric.deliver(reply).await;
     }
@@ -1485,6 +1529,29 @@ impl Vat {
         }
     }
 
+    fn mint_dedup_key(&self) -> String {
+        format!(
+            "{}/{}/{:x}/{}",
+            self.host,
+            self.name,
+            self.boot_nonce,
+            crate::ids::next_id()
+        )
+    }
+
+    /// Remember an applied key; bounded so memory does not grow forever.
+    fn mark_seen(&mut self, key: &str) {
+        const WINDOW: usize = 100_000;
+        if self.seen.insert(key.to_string()) {
+            self.seen_order.push_back(key.to_string());
+            while self.seen_order.len() > WINDOW {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            }
+        }
+    }
+
     fn tx_reply_env(&self, env: &Envelope, cname: String, payload: &[u8]) -> Envelope {
         Envelope {
             id: env.reply_to.unwrap_or_else(crate::ids::next_id),
@@ -1498,6 +1565,7 @@ impl Vat {
             kind: Envelope::KIND_REPLY.into(),
             payload: payload.to_vec(),
             ttl: crate::MAX_HOPS,
+            dedup: None,
         }
     }
 }
@@ -1747,6 +1815,7 @@ mod tests {
                 relay: vat_relay,
                 outbox_seq_start,
                 tx_oracle: None,
+                dedup_seed: Vec::new(),
             });
             TestVat {
                 handle,

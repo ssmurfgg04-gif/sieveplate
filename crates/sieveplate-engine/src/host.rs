@@ -216,6 +216,7 @@ impl Host {
                 relay: Some(Arc::clone(&relay) as Arc<dyn OutboxRelay>),
                 outbox_seq_start: outbox_seq.get(name).copied().unwrap_or(0),
                 tx_oracle: Some(Arc::clone(&oracle)),
+                dedup_seed: dedup_seed(&log, name),
             });
             fabric.attach_local_vat(name, handle.sender());
             vats.push((name.clone(), handle));
@@ -1462,4 +1463,26 @@ async fn try_resolve(fabric: &sieveplate_fabric::Fabric, me: &str, item: &InDoub
         )
         .await
         .is_ok()
+}
+
+/// Idempotency keys this vat applied in earlier runs (`turn.ok` `dk`
+/// attributes), oldest first, newest 100k only.
+fn dedup_seed(log: &EventLog, vat: &str) -> Vec<String> {
+    let mut keys: Vec<String> = log
+        .records()
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.kind == "turn.ok")
+        .filter(|r| r.attrs.iter().any(|(k, v)| k == "vat" && v == vat))
+        .filter_map(|r| {
+            r.attrs
+                .iter()
+                .find(|(k, _)| k == "dk")
+                .map(|(_, v)| v.clone())
+        })
+        .collect();
+    if keys.len() > 100_000 {
+        keys.drain(..keys.len() - 100_000);
+    }
+    keys
 }

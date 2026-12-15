@@ -34,6 +34,14 @@ pub struct Envelope {
     /// serialized envelopes valid.
     #[serde(default)]
     pub ttl: u8,
+    /// Idempotency key minted when a turn commits an outgoing send (before
+    /// the outbox object is written, so every redelivery of the same item
+    /// carries the same key). Receivers drop a second delivery of a key
+    /// they already applied. `None` for calls, replies and control kinds.
+    /// Wire note: like `ttl`, a trailing field — mixed-version hosts must
+    /// be upgraded together.
+    #[serde(default)]
+    pub dedup: Option<String>,
 }
 
 /// Maximum times a mesh may forward one envelope (ADR-0006).
@@ -50,6 +58,7 @@ impl Envelope {
             kind: kind.into(),
             payload,
             ttl: MAX_HOPS,
+            dedup: None,
         }
     }
 
