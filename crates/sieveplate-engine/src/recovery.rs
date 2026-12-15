@@ -75,6 +75,12 @@ pub struct CellTable {
     /// prepare envelope), for in-doubt inquiry. Empty = unknown.
     #[serde(default)]
     pub prepared_coord: BTreeMap<String, String>,
+    /// Explicit snapshot hash (`cell.snapshot` / `cell.evict` /
+    /// `cell.restore` / `cell.migrate_in`) → the encoded capability table
+    /// of the cell it was taken from. Survives `cell.destroy`, so a cell
+    /// restored from a snapshot hash gets its grants back.
+    #[serde(default)]
+    pub snap_caps: BTreeMap<String, String>,
 }
 
 pub fn key(vat: &str, cell: &str) -> String {
@@ -107,6 +113,9 @@ impl CellTable {
                 "turn.ok" | "cell.evict" => {
                     if let (Some(e), Some(h)) = (self.cells.get_mut(&k), attr(r, "snap")) {
                         e.snap = Some(h.to_string());
+                        if r.kind == "cell.evict" && !e.spec.caps.is_empty() {
+                            self.snap_caps.insert(h.to_string(), e.spec.caps.clone());
+                        }
                     }
                 }
                 "cell.snapshot" | "cell.restore" | "cell.migrate_in" | "cell.pstate" => {
@@ -114,6 +123,9 @@ impl CellTable {
                     if let (Some(e), Some(h)) = (self.cells.get_mut(&k), h) {
                         if !h.is_empty() {
                             e.snap = Some(h.to_string());
+                            if r.kind != "cell.pstate" && !e.spec.caps.is_empty() {
+                                self.snap_caps.insert(h.to_string(), e.spec.caps.clone());
+                            }
                         }
                     }
                 }

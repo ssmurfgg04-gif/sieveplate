@@ -24,7 +24,7 @@ pub use identity::{
 };
 pub use mesh::{RouteAnnounce, RouteTable, POISON};
 pub use net::{connect_peer, frame, serve, unframe, LinkConfig, Network};
-pub use router::{Fabric, KIND_ROUTES};
+pub use router::{Fabric, DEFAULT_MAX_BLOCKED_SENDERS, KIND_ROUTES};
 pub use secure::PROTOCOL;
 
 use sieveplate_core::{CellError, Port, PromiseId, Promises};

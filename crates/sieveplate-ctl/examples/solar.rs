@@ -110,6 +110,7 @@ fn host_cfg(worker_exe: Option<std::path::PathBuf>) -> HostConfig {
         mailbox_capacity: 1024,
         worker_exe,
         drain_on_shutdown: true,
+        max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
     }
 }
 

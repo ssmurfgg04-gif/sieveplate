@@ -40,6 +40,7 @@ async fn phase1_vertical_slice_success_criteria() {
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &root,
     )
@@ -154,6 +155,7 @@ async fn capabilities_are_enforced() {
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &root,
     )

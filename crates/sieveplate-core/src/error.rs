@@ -32,6 +32,12 @@ pub enum CellError {
     #[error("timeout after {0}ms")]
     Timeout(u64),
 
+    /// Admission control shed this send: the target vat already has its
+    /// maximum number of blocked senders waiting on a full mailbox.
+    /// Retryable — back off and resend.
+    #[error("vat overloaded: {vat} (blocked-sender limit reached)")]
+    Overloaded { vat: String },
+
     #[error("{0}")]
     Other(String),
 }

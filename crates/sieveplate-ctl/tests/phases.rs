@@ -39,6 +39,7 @@ async fn phase2_pipelined_cross_cell_chain() {
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &root,
     )
@@ -99,6 +100,7 @@ async fn phase3_sense_wakes_sleeping_cell() {
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &root,
     )
@@ -199,6 +201,7 @@ async fn phase4_multi_host_tcp_pipeline() {
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &root_a,
     )
@@ -210,6 +213,7 @@ async fn phase4_multi_host_tcp_pipeline() {
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &root_b,
     )
