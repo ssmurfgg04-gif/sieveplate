@@ -13,7 +13,7 @@ name: validation-probes
 
 on:
   push:
-    branches: ["validation-*"]
+    branches: ["fix-vat-idle-and-flush", "validation-*"]
   workflow_dispatch:
     inputs:
       cells:

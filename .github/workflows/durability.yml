@@ -17,7 +17,7 @@ name: durability
 
 on:
   push:
-    branches: [main, "durability-hardening", "validation-*"]
+    branches: ["fix-vat-idle-and-flush", main, "durability-hardening", "validation-*"]
   pull_request:
   workflow_dispatch:
 

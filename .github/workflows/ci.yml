@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, "validation-*"]
+    branches: ["fix-vat-idle-and-flush", main, "validation-*"]
   pull_request:
 
 env:
