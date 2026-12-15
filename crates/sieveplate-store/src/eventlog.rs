@@ -9,17 +9,21 @@
 //! `verify()` walks the chain and proves it intact.
 //!
 //! Concurrency: a dedicated writer thread owns the file(s), the sequence
-//! counter and the chain head. `append()` is fire-and-forget: it enqueues
-//! `(kind, attrs)` on a bounded `sync_channel` (8192) with no reply and
-//! returns a *provisional* record immediately (see [`EventLog::append`]).
-//! The writer batches every message already queued (try_recv drain) into
-//! ONE `write_all`. Real `seq`/`hash`/`prev` are assigned async by the
-//! writer and become visible after a barrier — `flush()`, `records()`,
-//! `verify()` or `len()` (all flush through a barrier message first).
-//! If the channel is full, `append()` first calls `flush()` (a barrier)
-//! and retries, falling back to a blocking send if still full. If a batch
-//! write fails, fire-and-forget records in it are lost (audit-only — the
-//! CAS/manifest path is the durability record) and the writer logs one
+//! counter and the chain head. `append()` is fire-and-forget: the SENDER
+//! serializes the record's `kind`/`attrs` fragment (parallel across
+//! senders), enqueues it on a bounded `sync_channel` (8192) and returns a
+//! *provisional* record (see [`EventLog::append`]). The writer drains every
+//! queued message (up to 4096, stopping at the first barrier) into ONE
+//! `write_all`, building each line in a single pass: splice seq/ts/prev
+//! around the fragment, one SHA-256, no re-serialization. The on-disk
+//! format and hash definition are byte-identical to the historical
+//! `serde_json(EventRecord)` encoding (pinned by golden tests). Real
+//! `seq`/`hash`/`prev` become visible after a barrier — `flush()`,
+//! `records()`, `verify()` or `len()`. When the queue is full `append()`
+//! blocks until the writer drains room (plain backpressure; no forced
+//! flush/fdatasync). If a batch write fails, its records are lost
+//! (audit-only — the CAS/manifest path is the durability record) and the
+//! writer logs one
 //! line per failed batch. There is no global mutex on the append path.
 //! Durability matches the original design (written to the OS, not fsynced
 //! per append); call [`EventLog::flush`] for an fdatasync, and the writer
@@ -105,22 +109,18 @@ impl EventRecord {
         probe.hash = String::new();
         content_hash(serde_json::to_string(&probe).unwrap_or_default().as_bytes())
     }
-
-    fn canonical_line(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
-    }
 }
 
 // ---------------------------------------------------------------------
 // Writer-thread plumbing
 
 enum Msg {
+    /// Fire-and-forget append. `frag` is the pre-serialized
+    /// `"kind":<json>,"attrs":<json>` middle of the record line, built by
+    /// the SENDER (in parallel, off the writer thread) with serde_json, so
+    /// the writer only splices seq/ts/prev around it and hashes once.
     Append {
-        kind: String,
-        attrs: Vec<(String, String)>,
-        /// `None` = fire-and-forget (the public `append()` path): no reply
-        /// is ever sent; a failed batch logs once instead.
-        reply: Option<mpsc::Sender<Result<EventRecord, StoreError>>>,
+        frag: String,
     },
     Barrier(mpsc::Sender<u64>),
     Flush(mpsc::Sender<Result<(), StoreError>>),
@@ -128,6 +128,62 @@ enum Msg {
         keep_from_seq: u64,
         reply: mpsc::Sender<Result<u64, StoreError>>,
     },
+}
+
+/// Serialize the `"kind":..,"attrs":..` fragment exactly as serde_json
+/// serializes those two fields inside an [`EventRecord`].
+fn record_fragment(kind: &str, attrs: &[(String, String)]) -> String {
+    let mut frag = String::with_capacity(32 + kind.len() + attrs.len() * 32);
+    frag.push_str("\"kind\":");
+    frag.push_str(&serde_json::to_string(kind).unwrap_or_default());
+    frag.push_str(",\"attrs\":");
+    frag.push_str(&serde_json::to_string(attrs).unwrap_or_default());
+    frag
+}
+
+/// Build one record line (with trailing newline) in a single pass:
+/// byte-identical to `serde_json::to_string(&EventRecord)` with the hash
+/// computed over the same record serialized with `hash: ""` (the historical
+/// [`EventRecord::compute_hash`] definition). Returns the hash.
+fn build_line(seq: u64, ts_ms: u128, frag: &str, prev: &str, out: &mut Vec<u8>) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut head = String::with_capacity(64 + frag.len() + prev.len());
+    let _ = write!(head, "{{\"seq\":{seq},\"ts_ms\":{ts_ms},{frag},\"prev\":");
+    head.push_str(&serde_json::to_string(prev).unwrap_or_default());
+    head.push_str(",\"hash\":\"");
+    let mut h = Sha256::new();
+    h.update(head.as_bytes());
+    h.update(b"\"}");
+    let hash = hex::encode(h.finalize());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(hash.as_bytes());
+    out.extend_from_slice(b"\"}\n");
+    hash
+}
+
+/// Length in bytes of the line [`build_line`] would produce (hash is 64 hex).
+fn line_len(seq: u64, ts_ms: u128, frag: &str, prev: &str) -> u64 {
+    // {"seq":N,"ts_ms":T,FRAG,"prev":"P","hash":"H"}\n
+    let digits = |mut v: u128| {
+        let mut n = 1u64;
+        while v >= 10 {
+            v /= 10;
+            n += 1;
+        }
+        n
+    };
+    7 + digits(seq as u128)
+        + 9
+        + digits(ts_ms)
+        + 1
+        + frag.len() as u64
+        + 9
+        + prev.len() as u64
+        + 2
+        + 8
+        + 64
+        + 3
 }
 
 enum Action {
@@ -250,28 +306,15 @@ struct Writer {
 }
 
 impl Writer {
-    fn make_record(&self, kind: &str, attrs: Vec<(String, String)>) -> EventRecord {
-        let mut rec = EventRecord {
-            seq: self.seq + 1,
-            ts_ms: now_ms(),
-            kind: kind.to_string(),
-            attrs,
-            prev: self.head.clone(),
-            hash: String::new(),
-        };
-        rec.hash = rec.compute_hash();
-        rec
-    }
-
-    /// Serialize `rec` into `buf` and advance seq/head/segment size.
-    fn push_record(&mut self, rec: EventRecord, buf: &mut Vec<u8>) -> EventRecord {
-        let mut line = rec.canonical_line().into_bytes();
-        line.push(b'\n');
-        self.seg_bytes += line.len() as u64;
-        buf.extend_from_slice(&line);
-        self.seq = rec.seq;
-        self.head = rec.hash.clone();
-        rec
+    /// Append one record line for `frag` to `buf` and advance
+    /// seq/head/segment size (single serialization, single hash).
+    fn push_frag(&mut self, frag: &str, buf: &mut Vec<u8>) {
+        let seq = self.seq + 1;
+        let before = buf.len();
+        let hash = build_line(seq, now_ms(), frag, &self.head, buf);
+        self.seg_bytes += (buf.len() - before) as u64;
+        self.seq = seq;
+        self.head = hash;
     }
 
     /// Flush `buf`, fdatasync + seal the active segment, open the next one
@@ -306,7 +349,7 @@ impl Writer {
             ("segment".into(), self.seg_idx.to_string()),
             ("prev_segment".into(), prev_seg.to_string()),
         ];
-        self.push_record(self.make_record("log.rotate", attrs), buf);
+        self.push_frag(&record_fragment("log.rotate", &attrs), buf);
         Ok(())
     }
 
@@ -337,18 +380,9 @@ impl Writer {
     }
 }
 
-type AppendReply = mpsc::Sender<Result<EventRecord, StoreError>>;
-
-struct AppendItem {
-    kind: String,
-    attrs: Vec<(String, String)>,
-    /// `None` for fire-and-forget appends (see `Msg::Append`).
-    reply: Option<AppendReply>,
-}
-
-fn classify(msg: Msg, appends: &mut Vec<AppendItem>, actions: &mut Vec<Action>) {
+fn classify(msg: Msg, appends: &mut Vec<String>, actions: &mut Vec<Action>) {
     match msg {
-        Msg::Append { kind, attrs, reply } => appends.push(AppendItem { kind, attrs, reply }),
+        Msg::Append { frag } => appends.push(frag),
         Msg::Barrier(tx) => actions.push(Action::Barrier(tx)),
         Msg::Flush(tx) => actions.push(Action::Flush(tx)),
         Msg::Compact {
@@ -361,22 +395,33 @@ fn classify(msg: Msg, appends: &mut Vec<AppendItem>, actions: &mut Vec<Action>) 
     }
 }
 
+/// Upper bound on appends coalesced into one write syscall, so a sustained
+/// flood cannot starve barriers/flushes queued behind it indefinitely.
+const MAX_BATCH: usize = 4096;
+
 fn run_writer(rx: mpsc::Receiver<Msg>, mut w: Writer) {
+    let mut appends: Vec<String> = Vec::new();
+    let mut actions: Vec<Action> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
     loop {
         let first = match rx.recv() {
             Ok(m) => m,
             Err(_) => break,
         };
-        let mut appends: Vec<AppendItem> = Vec::new();
-        let mut actions: Vec<Action> = Vec::new();
         classify(first, &mut appends, &mut actions);
-        while let Ok(m) = rx.try_recv() {
-            classify(m, &mut appends, &mut actions);
+        // Batch drain: everything already queued goes into ONE write_all.
+        // Stop early at the first non-append so a barrier/flush is answered
+        // only after exactly the appends enqueued before it are written.
+        while appends.len() < MAX_BATCH && actions.is_empty() {
+            match rx.try_recv() {
+                Ok(m) => classify(m, &mut appends, &mut actions),
+                Err(_) => break,
+            }
         }
         if !appends.is_empty() {
-            w.process_batch(appends);
+            w.process_batch(&mut appends, &mut buf);
         }
-        for a in actions {
+        for a in actions.drain(..) {
             match a {
                 Action::Barrier(tx) => {
                     let _ = tx.send(w.seq);
@@ -400,84 +445,42 @@ fn run_writer(rx: mpsc::Receiver<Msg>, mut w: Writer) {
 }
 
 impl Writer {
-    fn process_batch(&mut self, items: Vec<AppendItem>) {
-        // Senders are moved out of `items` (oneshot::Sender is not Clone).
-        // Replies (when present) are collected and only sent after the
-        // single write_all, preserving the guarantee that a replied record
-        // is in the file. Fire-and-forget items (`reply: None`) have no
-        // caller waiting, so on failure they are counted and reported in
-        // one log line per batch instead of a per-record reply.
-        let mut buf: Vec<u8> = Vec::new();
-        let mut done: Vec<(EventRecord, Option<AppendReply>)> = Vec::new();
-        let mut items = items.into_iter().enumerate();
+    /// Write a batch of fire-and-forget appends with one `write_all` (plus
+    /// one per rotation). On failure the batch's records are lost — they are
+    /// audit-only (CAS/manifest writes are the durability records) — and
+    /// one line per failed batch is logged.
+    fn process_batch(&mut self, frags: &mut Vec<String>, buf: &mut Vec<u8>) {
+        buf.clear();
+        let n = frags.len();
         let mut failure: Option<CapturedErr> = None;
-        let mut pending: Vec<(usize, Option<AppendReply>)> = Vec::new();
-        for (idx, item) in items.by_ref() {
-            let AppendItem { kind, attrs, reply } = item;
-            let peek_len = {
-                let r = self.make_record(&kind, attrs.clone());
-                r.canonical_line().len() as u64 + 1
-            };
-            if self.seg_bytes > 0 && self.seg_bytes + peek_len > self.threshold {
-                if let Err(e) = self.rotate(&mut buf) {
-                    failure = Some(e);
-                    pending.push((idx, reply));
-                    break;
+        for frag in frags.drain(..) {
+            // Rotation check uses the exact line length (computed without
+            // serializing or hashing) BEFORE the record is built, so each
+            // record is built exactly once against the correct `prev`.
+            if self.seg_bytes > 0 {
+                let len = line_len(self.seq + 1, now_ms(), &frag, &self.head);
+                if self.seg_bytes + len > self.threshold {
+                    if let Err(e) = self.rotate(buf) {
+                        failure = Some(e);
+                        break;
+                    }
                 }
             }
-            let rec = self.push_record(self.make_record(&kind, attrs), &mut buf);
-            done.push((rec, reply));
+            self.push_frag(&frag, buf);
         }
         if failure.is_none() && !buf.is_empty() {
-            if let Err(e) = self.file.write_all(&buf) {
+            if let Err(e) = self.file.write_all(buf) {
                 failure = Some(capture(&e));
             }
         }
-        match failure {
-            None => {
-                for (rec, reply) in done {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Ok(rec));
-                    }
-                }
-            }
-            Some(cap) => {
-                let mut lost_fire_and_forget = 0usize;
-                for (_, reply) in &done {
-                    match reply {
-                        Some(reply) => {
-                            let _ = reply.send(Err(fresh_err(&cap)));
-                        }
-                        None => lost_fire_and_forget += 1,
-                    }
-                }
-                for (_, reply) in &pending {
-                    match reply {
-                        Some(reply) => {
-                            let _ = reply.send(Err(fresh_err(&cap)));
-                        }
-                        None => lost_fire_and_forget += 1,
-                    }
-                }
-                for (_, item) in items {
-                    match item.reply {
-                        Some(reply) => {
-                            let _ = reply.send(Err(fresh_err(&cap)));
-                        }
-                        None => lost_fire_and_forget += 1,
-                    }
-                }
-                if lost_fire_and_forget > 0 {
-                    // Once per failed batch, not per record. These records
-                    // are audit-only; CAS/manifest writes are the durability
-                    // records and are not affected by this path.
-                    eprintln!(
-                        "eventlog: writer batch failed ({:?}: {}); \
-                         {lost_fire_and_forget} fire-and-forget record(s) lost",
-                        cap.kind, cap.msg
-                    );
-                }
-            }
+        buf.clear();
+        if let Some(cap) = failure {
+            frags.clear();
+            eprintln!(
+                "eventlog: writer batch failed ({:?}: {}); \
+                 up to {n} fire-and-forget record(s) lost",
+                cap.kind, cap.msg
+            );
         }
     }
 }
@@ -881,46 +884,26 @@ impl EventLog {
     /// after a barrier (`flush()`/`records()`/`verify()`/`len()`), all of
     /// which wait until every previously enqueued append has been written.
     ///
-    /// Backpressure: the writer queue is bounded (8192). `append()` first
-    /// `try_send`s; on `Full` it calls `flush()` (a barrier that lets the
-    /// writer drain) and retries once, then falls back to a blocking send
-    /// if the queue is still full.
+    /// Backpressure: the writer queue is bounded (8192). When it is full
+    /// the caller blocks in `send` until the writer has drained room — no
+    /// forced flush/fdatasync barrier on the hot path.
     pub fn append(
         &self,
         kind: &str,
         attrs: Vec<(String, String)>,
     ) -> Result<EventRecord, StoreError> {
-        let provisional = EventRecord {
+        let tx = self.tx.as_ref().ok_or_else(writer_stopped)?;
+        let frag = record_fragment(kind, &attrs);
+        tx.send(Msg::Append { frag })
+            .map_err(|_| writer_stopped())?;
+        Ok(EventRecord {
             seq: 0,
             ts_ms: now_ms(),
             kind: kind.to_string(),
-            attrs: attrs.clone(),
+            attrs,
             prev: String::new(),
             hash: String::new(),
-        };
-        let tx = self.tx.as_ref().ok_or_else(writer_stopped)?;
-        let msg = Msg::Append {
-            kind: kind.to_string(),
-            attrs,
-            reply: None,
-        };
-        match tx.try_send(msg) {
-            Ok(()) => Ok(provisional),
-            Err(mpsc::TrySendError::Full(msg)) => {
-                // Queue saturated: barrier-flush so the writer drains what
-                // is queued ahead of us, then retry without blocking.
-                self.flush()?;
-                match tx.try_send(msg) {
-                    Ok(()) => Ok(provisional),
-                    Err(mpsc::TrySendError::Full(msg)) => {
-                        tx.send(msg).map_err(|_| writer_stopped())?;
-                        Ok(provisional)
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => Err(writer_stopped()),
-                }
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => Err(writer_stopped()),
-        }
+        })
     }
 
     /// fdatasync the active segment (appends are otherwise only written to
@@ -1686,6 +1669,155 @@ mod tests {
         ));
         drop(g);
         assert!(EventLog::open(&path).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- single-pass builder == historical format ----------------------
+
+    /// The pre-optimization record construction (serde of the whole
+    /// record, hash over the record with `hash: ""`), kept verbatim as the
+    /// reference the single-pass builder must match byte for byte.
+    fn legacy_line(
+        seq: u64,
+        ts_ms: u128,
+        kind: &str,
+        attrs: Vec<(String, String)>,
+        prev: &str,
+    ) -> (String, String) {
+        let mut rec = EventRecord {
+            seq,
+            ts_ms,
+            kind: kind.to_string(),
+            attrs,
+            prev: prev.to_string(),
+            hash: String::new(),
+        };
+        rec.hash = rec.compute_hash();
+        (serde_json::to_string(&rec).unwrap() + "\n", rec.hash)
+    }
+
+    #[test]
+    fn single_pass_builder_is_byte_identical_to_legacy_format() {
+        let cases: Vec<(&str, Vec<(String, String)>)> = vec![
+            ("cell.create", vec![("cell".into(), "counter".into())]),
+            ("turn.ok", vec![]),
+            (
+                "we\"ird\\kind\n",
+                vec![
+                    ("ünï\u{1F600}".into(), "tab\tquote\"nl\nctl\u{1}".into()),
+                    ("".into(), "".into()),
+                ],
+            ),
+        ];
+        let mut prev = GENESIS.to_string();
+        for (i, (kind, attrs)) in cases.into_iter().enumerate() {
+            let seq = i as u64 + 1;
+            let ts = 1_700_000_000_000u128 + i as u128;
+            let (want, want_hash) = legacy_line(seq, ts, kind, attrs.clone(), &prev);
+            let mut got = Vec::new();
+            let hash = build_line(seq, ts, &record_fragment(kind, &attrs), &prev, &mut got);
+            assert_eq!(String::from_utf8(got).unwrap(), want);
+            assert_eq!(hash, want_hash);
+            assert_eq!(
+                line_len(seq, ts, &record_fragment(kind, &attrs), &prev),
+                want.len() as u64
+            );
+            prev = hash;
+        }
+        // Golden hash pins the on-disk format against accidental change.
+        let mut out = Vec::new();
+        let h = build_line(
+            1,
+            1_700_000_000_000,
+            &record_fragment("cell.create", &[("cell".into(), "counter".into())]),
+            GENESIS,
+            &mut out,
+        );
+        assert_eq!(
+            h,
+            legacy_line(
+                1,
+                1_700_000_000_000,
+                "cell.create",
+                vec![("cell".into(), "counter".into())],
+                GENESIS
+            )
+            .1
+        );
+        assert_eq!(h, GOLDEN_HASH);
+    }
+
+    const GOLDEN_HASH: &str = "9ddd208b843f1552da485fc01b6077c812346b956256a5003a23b6ddb9d89a33";
+
+    /// A log written by the OLD code path (legacy whole-record serde) opens,
+    /// verifies, and accepts new single-pass appends that chain onto it.
+    #[test]
+    fn legacy_written_log_verifies_and_extends() {
+        let dir = std::env::temp_dir().join(format!("sp-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("e.jsonl");
+        let mut prev = GENESIS.to_string();
+        let mut data = String::new();
+        for i in 1..=50u64 {
+            let (line, h) = legacy_line(
+                i,
+                1_600_000_000_000 + i as u128,
+                "turn.ok",
+                vec![
+                    ("cell".into(), format!("c{i}")),
+                    ("note".into(), "é\"\\".into()),
+                ],
+                &prev,
+            );
+            data.push_str(&line);
+            prev = h;
+        }
+        fs::write(&path, &data).unwrap();
+        assert_eq!(EventLog::verify_path(&path).unwrap(), 50);
+        let log = EventLog::open(&path).unwrap();
+        assert_eq!(log.len().unwrap(), 50);
+        for i in 0..10 {
+            log.append("cell.wake", vec![("cell".into(), format!("n{i}"))])
+                .unwrap();
+        }
+        log.verify().unwrap();
+        let recs = log.records().unwrap();
+        assert_eq!(recs.len(), 60);
+        assert_eq!(recs[50].prev, prev, "new record chains onto legacy head");
+        drop(log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_senders_full_queue_no_loss() {
+        let dir = std::env::temp_dir().join(format!("sp-conc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let log = std::sync::Arc::new(
+            EventLog::open_with_threshold(dir.join("e.jsonl"), 64 * 1024).unwrap(),
+        );
+        let mut hs = Vec::new();
+        for t in 0..4 {
+            let log = log.clone();
+            hs.push(std::thread::spawn(move || {
+                for i in 0..5000 {
+                    log.append(
+                        "x",
+                        vec![("t".into(), t.to_string()), ("i".into(), i.to_string())],
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        log.verify().unwrap();
+        let recs = log.records().unwrap();
+        assert_eq!(recs.iter().filter(|r| r.kind == "x").count(), 20_000);
+        for (w, r) in recs.iter().enumerate() {
+            assert_eq!(r.seq, w as u64 + 1);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

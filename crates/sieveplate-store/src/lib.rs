@@ -18,6 +18,7 @@ pub mod encrypted;
 pub mod error;
 pub mod eventlog;
 pub mod gcroots;
+pub mod scrub;
 
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
 pub use chunkdedup::{

@@ -278,6 +278,32 @@ enum StoreCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Compact the event log safely (refused while a host runs): writes a
+    /// checkpoint, then deletes segments below --keep-from clamped to the
+    /// latest checkpoint, the oldest unacked relay send and the oldest open
+    /// tx.prepared. Prints the effective boundary and why.
+    Compact {
+        #[arg(long, default_value = "./runtime")]
+        root: String,
+        /// Requested first seq to keep (default: as far as is safe).
+        #[arg(long)]
+        keep_from: Option<u64>,
+    },
+    /// Re-hash every reachable object (and with --all every object) to find
+    /// cold bitrot; exits nonzero when any object is corrupt.
+    Scrub {
+        #[arg(long, default_value = "./runtime")]
+        root: String,
+        /// Move corrupt objects to objects/quarantine/ (needs the host stopped).
+        #[arg(long)]
+        quarantine: bool,
+        /// Also scrub objects nothing references.
+        #[arg(long)]
+        all: bool,
+        /// Byte-rate limit (bytes/s; 0 = unthrottled).
+        #[arg(long, default_value_t = 0)]
+        rate: u64,
+    },
     /// Verify the hash-chained event log
     Verify {
         #[arg(long, default_value = "./runtime")]
@@ -488,6 +514,13 @@ async fn cli_main() -> anyhow::Result<()> {
                     force,
                 } => store_cmd::gc(&root, dry_run, keep_snapshots, force),
                 StoreCmd::Verify { root } => store_cmd::verify(&root),
+                StoreCmd::Compact { root, keep_from } => store_cmd::compact(&root, keep_from),
+                StoreCmd::Scrub {
+                    root,
+                    quarantine,
+                    all,
+                    rate,
+                } => store_cmd::scrub(&root, quarantine, all, rate),
                 StoreCmd::Query { goal, rules, root } => store_cmd::query(&goal, &rules, &root),
                 StoreCmd::Backup { root, destination } => store_cmd::backup(&root, &destination),
                 StoreCmd::BackupVerify { backup } => store_cmd::backup_verify(&backup),

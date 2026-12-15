@@ -47,6 +47,30 @@ pub struct SystemSpec {
     pub cells: Vec<CellCfg>,
     #[serde(default, rename = "route")]
     pub routes: Vec<RouteCfg>,
+    /// Optional background store scrubber (off when absent). Skipped when
+    /// absent so existing specs keep their closure hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub: Option<ScrubCfg>,
+}
+
+/// `[scrub]`: periodic re-hash of every reachable object (bitrot finder).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScrubCfg {
+    #[serde(default = "default_scrub_interval_s")]
+    pub interval_s: u64,
+    /// Byte-rate limit (0 = unthrottled).
+    #[serde(default = "default_scrub_bytes_per_sec")]
+    pub bytes_per_sec: u64,
+    #[serde(default)]
+    pub quarantine: bool,
+}
+
+fn default_scrub_interval_s() -> u64 {
+    3600
+}
+
+fn default_scrub_bytes_per_sec() -> u64 {
+    8 << 20
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

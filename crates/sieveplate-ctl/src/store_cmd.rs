@@ -108,6 +108,86 @@ pub fn gc(root: &str, dry_run: bool, keep_snapshots: Option<usize>, force: bool)
     Ok(())
 }
 
+pub fn compact(root: &str, keep_from: Option<u64>) -> Result<()> {
+    let log_path = format!("{root}/events.jsonl");
+    if !Path::new(&log_path).exists() {
+        return Err(anyhow!("no event log at {log_path}"));
+    }
+    // Opening the log takes its exclusive flock: refused while a host runs
+    // (a live host compacts through Host::compact_log instead).
+    let log = EventLog::open(&log_path).map_err(|e| {
+        anyhow!("refusing to compact: {e} (a host has this root open; stop it first)")
+    })?;
+    let s = store(root)?;
+    let r =
+        sieveplate_engine::compaction::compact_safely(&log, &s, keep_from.unwrap_or(u64::MAX), &[])
+            .map_err(|e| anyhow!("compaction failed: {e}"))?;
+    println!(
+        "compact: requested {}, keep_from_seq {} ({}); checkpoint seq {:?}; {} segment(s) deleted; records {} -> {}",
+        keep_from.map_or("max".to_string(), |k| k.to_string()),
+        r.plan.keep_from_seq,
+        r.plan.reason(),
+        r.plan.checkpoint_seq,
+        r.segments_deleted,
+        r.records_before,
+        r.records_after
+    );
+    for (seq, why) in &r.plan.clamps {
+        println!("  limit {seq}: {why}");
+    }
+    Ok(())
+}
+
+pub fn scrub(root: &str, quarantine: bool, all: bool, rate: u64) -> Result<()> {
+    // Read-only unless quarantining: moving objects needs the host stopped.
+    let log_path = format!("{root}/events.jsonl");
+    let _barrier = if quarantine {
+        Some(EventLog::lock_exclusive(&log_path).map_err(|e| {
+            anyhow!("refusing to quarantine: {e} (a host has this root open; stop it first)")
+        })?)
+    } else {
+        None
+    };
+    if !Path::new(root).is_dir() {
+        return Err(anyhow!("root {root} does not exist"));
+    }
+    let s = store(root)?;
+    let records = sieveplate_store::gcroots::read_log(Path::new(root))?;
+    let mut extra: Vec<String> = Vec::new();
+    if let Ok(t) = sieveplate_engine::recovery::table_from_records(&records, &s) {
+        extra.extend(t.cells.values().filter_map(|e| e.snap.clone()));
+        extra.extend(t.prepared.values().cloned());
+    }
+    let opts = sieveplate_store::scrub::ScrubOptions {
+        quarantine,
+        bytes_per_sec: (rate > 0).then_some(rate),
+    };
+    let r = sieveplate_store::scrub::scrub_root(Path::new(root), &s, &extra, all, &opts, None)?;
+    println!(
+        "scrub: {} objects re-hashed ({} bytes); {} corrupt, {} unreadable, {} referenced-but-missing, {} quarantined",
+        r.checked,
+        r.bytes,
+        r.corrupt.len(),
+        r.unreadable.len(),
+        r.missing.len(),
+        r.quarantined.len()
+    );
+    for h in &r.corrupt {
+        println!("  CORRUPT {h}");
+    }
+    for (h, e) in &r.unreadable {
+        println!("  UNREADABLE {h}: {e}");
+    }
+    if !r.is_clean() {
+        return Err(anyhow!(
+            "scrub found {} corrupt / {} unreadable object(s); restore them from a backup",
+            r.corrupt.len(),
+            r.unreadable.len()
+        ));
+    }
+    Ok(())
+}
+
 pub fn verify(root: &str) -> Result<()> {
     // Read-only: never takes the log lock, never repairs, never creates —
     // so it is safe beside a running host and cannot alter what it inspects.

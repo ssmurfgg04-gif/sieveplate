@@ -10,7 +10,7 @@ name: validation-benches
 
 on:
   push:
-    branches: [main, "durability-hardening", "validation-*"]
+    branches: [main, "durability-hardening", "validation-*", "fix-eventlog-compaction-scrub"]
   pull_request:
   workflow_dispatch:
 

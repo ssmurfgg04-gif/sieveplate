@@ -13,7 +13,7 @@ name: validation-probes
 
 on:
   push:
-    branches: ["validation-*"]
+    branches: ["validation-*", "fix-eventlog-compaction-scrub"]
   workflow_dispatch:
     inputs:
       cells:

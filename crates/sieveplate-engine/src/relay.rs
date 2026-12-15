@@ -111,7 +111,12 @@ impl RelayService {
                 _ => {}
             }
         }
-        let mut max_seq: HashMap<String, u64> = HashMap::new();
+        // Watermarks carried across compaction (`outbox.watermark`) plus
+        // every surviving `turn.ok`: never reuse an oseq whose history was
+        // compacted away.
+        let mut max_seq: HashMap<String, u64> = crate::compaction::outbox_watermarks(&records)
+            .into_iter()
+            .collect();
         let mut recovered = 0usize;
         for (vat, oseq, hash) in enqueued {
             let slot = max_seq.entry(vat.clone()).or_insert(0);
@@ -215,6 +220,20 @@ impl RelayService {
                 }
             }
         }
+    }
+
+    /// Distinct (vat, oseq) outboxes with at least one envelope still held.
+    pub fn pending_outboxes(&self) -> Vec<(String, u64)> {
+        let mut v: Vec<(String, u64)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .map(|(vat, oseq, _)| (vat.clone(), *oseq))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     pub fn pending_len(&self) -> usize {
