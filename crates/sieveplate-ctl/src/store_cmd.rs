@@ -65,7 +65,13 @@ pub fn verify(root: &str) -> Result<()> {
     // so it is safe beside a running host and cannot alter what it inspects.
     let path = format!("{root}/events.jsonl");
     if !Path::new(&path).exists() {
-        return Err(anyhow!("no event log at {path}"));
+        // A real root that has not logged anything yet (e.g. after only
+        // `apply`) is vacuously intact; a wrong root path is an error.
+        if !Path::new(root).is_dir() {
+            return Err(anyhow!("root {root} does not exist"));
+        }
+        println!("✓ no event log yet (0 records); nothing to verify");
+        return Ok(());
     }
     let n = EventLog::verify_path(&path)?;
     println!("✓ event log intact ({n} records, hash-chained)");
@@ -75,10 +81,15 @@ pub fn verify(root: &str) -> Result<()> {
 pub fn query(goal: &str, rules: &[String], root: &str) -> Result<()> {
     // Read-only (see `verify`).
     let path = format!("{root}/events.jsonl");
-    if !Path::new(&path).exists() {
-        return Err(anyhow!("no event log at {path}"));
+    if !Path::new(&path).exists() && !Path::new(root).is_dir() {
+        return Err(anyhow!("root {root} does not exist"));
     }
-    let facts = facts_from_records(&EventLog::read_records(&path)?);
+    let records = if Path::new(&path).exists() {
+        EventLog::read_records(&path)?
+    } else {
+        Vec::new()
+    };
+    let facts = facts_from_records(&records);
     let mut rule_src = String::new();
     for r in rules {
         rule_src.push_str(r.trim());
@@ -214,9 +225,16 @@ mod tests {
     fn verify_reports_missing_log_and_does_not_create_one() {
         let root = tmp_root("nolog");
         let r = root.to_str().unwrap();
-        assert!(verify(r).is_err());
-        assert!(query("turn_ok(S, C, M, U)?", &[], r).is_err());
+        // Existing root, no log yet: vacuously fine, and nothing is created.
+        fs::create_dir_all(&root).unwrap();
+        assert!(verify(r).is_ok());
+        assert!(query("turn_ok(S, C, M, U)?", &[], r).is_ok());
         assert!(!root.join("events.jsonl").exists());
+        // A root that does not exist is a mistake, not an empty log.
+        let bad = root.join("typo");
+        let b = bad.to_str().unwrap();
+        assert!(verify(b).is_err());
+        assert!(query("turn_ok(S, C, M, U)?", &[], b).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }
