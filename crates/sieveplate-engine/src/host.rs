@@ -1403,6 +1403,7 @@ impl Host {
         for (vat, name, _) in self.wasms.list() {
             let _ = self.wasms.destroy(&self.fabric, &vat, &name);
         }
+        self.wasms.wait_pumps(Duration::from_secs(5)).await;
         let _ = self.log.append("host.shutdown", vec![]);
     }
 

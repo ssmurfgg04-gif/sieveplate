@@ -47,7 +47,7 @@ pub struct WasmCell {
     pub caps: CapTable,
     pub store: Arc<ContentStore>,
     pub state_hash: Mutex<Option<Hash>>,
-    log: Option<Arc<sieveplate_store::EventLog>>,
+    log: Option<std::sync::Weak<sieveplate_store::EventLog>>,
     /// Host-side directory preopened at `/state` in the guest.
     state_dir: PathBuf,
     /// Cached compilation (engine + module + linker) — the expensive part.
@@ -84,16 +84,27 @@ impl WasmCell {
 pub struct WasmCellManager {
     pub store: Arc<ContentStore>,
     /// Where state-pointer records (`cell.pstate`) go, for restart recovery.
-    log: std::sync::OnceLock<Arc<sieveplate_store::EventLog>>,
+    log: std::sync::OnceLock<std::sync::Weak<sieveplate_store::EventLog>>,
     /// Runtime root: per-cell state dirs live under `wasm-state/`.
     root: PathBuf,
     /// Shared metrics (turn latencies/counters land in the same series as
     /// thread cells so the dashboard treats every isolation uniformly).
     metrics: Arc<Metrics>,
     cells: Mutex<HashMap<String, Arc<WasmCell>>>,
+    /// Inbound pumps still running (shutdown waits for these to exit so no
+    /// pump outlives the host holding the event log).
+    pumps: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl WasmCellManager {
+    /// Wait (bounded) until every inbound pump has exited.
+    pub async fn wait_pumps(&self, max: std::time::Duration) {
+        let t0 = std::time::Instant::now();
+        while self.pumps.load(std::sync::atomic::Ordering::SeqCst) > 0 && t0.elapsed() < max {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     pub fn new(store: Arc<ContentStore>, root: impl Into<PathBuf>, metrics: Arc<Metrics>) -> Self {
         WasmCellManager {
             store,
@@ -101,12 +112,13 @@ impl WasmCellManager {
             root: root.into(),
             metrics,
             cells: Mutex::new(HashMap::new()),
+            pumps: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
     /// Attach the event log (once, at host start).
     pub fn set_log(&self, log: Arc<sieveplate_store::EventLog>) {
-        let _ = self.log.set(log);
+        let _ = self.log.set(Arc::downgrade(&log));
     }
 
     pub fn get(&self, vat: &str, name: &str) -> Option<Arc<WasmCell>> {
@@ -214,7 +226,16 @@ impl WasmCellManager {
         let cell2 = Arc::clone(&cell);
         let fabric2 = fabric.clone();
         let manager = Arc::clone(self);
+        let pumps = Arc::clone(&self.pumps);
+        pumps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::task::spawn_blocking(move || {
+            struct Done(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _done = Done(pumps);
             while let Some(env) = in_rx.blocking_recv() {
                 if env.kind == Envelope::KIND_PING {
                     // Kernel-level wake probe: no handler runs; the cell
@@ -369,7 +390,7 @@ impl WasmCellManager {
                 Ok(h) => {
                     // Pointer for restart recovery; flushed before any guest
                     // message is delivered (same boundary as the snapshot).
-                    if let Some(l) = &cell.log {
+                    if let Some(l) = cell.log.as_ref().and_then(|w| w.upgrade()) {
                         let _ = l
                             .append(
                                 "cell.pstate",

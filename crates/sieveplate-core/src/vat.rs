@@ -274,6 +274,8 @@ struct Vat {
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
     boot_nonce: u64,
+    /// Shutdown ack, sent only after the vat (and its log handle) is dropped.
+    shutdown_ack: Option<oneshot::Sender<()>>,
 }
 
 /// Spawn a vat as a tokio task; returns its handle.
@@ -299,6 +301,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0)
             ^ ((std::process::id() as u64) << 40),
+        shutdown_ack: None,
         tx_stash: HashMap::new(),
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));
@@ -353,6 +356,13 @@ impl Vat {
             }
         }
         tracing::debug!(vat = %self.name, "vat loop exited");
+        // Ack only once every resource (event log flock included) is gone,
+        // so a host reopened right after shutdown never races us.
+        let ack = self.shutdown_ack.take();
+        drop(self);
+        if let Some(a) = ack {
+            let _ = a.send(());
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1177,7 +1187,7 @@ impl Vat {
                 false
             }
             VatCtrl::Shutdown { reply } => {
-                let _ = reply.send(());
+                self.shutdown_ack = Some(reply);
                 true
             }
         }
