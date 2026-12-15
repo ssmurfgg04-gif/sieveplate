@@ -1,0 +1,89 @@
+# Validation benches: the corrected benchmark programs + cell-density probes.
+#
+# Every artifact this workflow uploads states what it measures and on what
+# hardware (ubuntu-latest runner). The storage_bench build gives every
+# configuration a fresh store root and reports logical vs physical bytes and
+# real writes vs existence-check hits separately, so numbers cannot silently
+# count duplicate writes.
+
+name: validation-benches
+
+on:
+  push:
+    branches: [main, "durability-hardening"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  corrected-storage-bench:
+    name: durable writes, flush batches, event log (fresh store per config)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sieveplate-store --example storage_bench
+      - run: |
+          ./target/release/examples/storage_bench /tmp/storage-bench | tee storage_bench.json
+          ./target/release/examples/storage_bench /tmp/storage-bench 2>&1 | tee storage_bench.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: storage-bench
+          path: |
+            storage_bench.json
+            storage_bench.log
+
+  economics-bench:
+    name: storage economics (random / compressible / incremental workloads)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sieveplate-store --example economics_bench
+      - run: |
+          ./target/release/examples/economics_bench /tmp/econ | tee economics_bench.json
+          ./target/release/examples/economics_bench /tmp/econ 2>&1 | tee economics_bench.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: economics-bench
+          path: |
+            economics_bench.json
+            economics_bench.log
+
+  million-cells:
+    name: cell density probe (100k and 1M)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sieveplate-engine --example million_cells
+      - run: |
+          ./target/release/examples/million_cells 100000 | tee million_cells_100k.json
+          ./target/release/examples/million_cells 1000000 | tee million_cells_1m.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: million-cells
+          path: |
+            million_cells_100k.json
+            million_cells_1m.json
+
+  crash-harness-default:
+    name: SIGKILL harness on runner default fs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sieveplate-store --example crash_harness
+      - run: |
+          ./target/release/examples/crash_harness 10 | tee harness.log
+          grep -q "0 failed" harness.log || exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crash-harness-default
+          path: harness.log

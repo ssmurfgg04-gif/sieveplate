@@ -1,0 +1,121 @@
+# Durability CI: crash-consistency on real filesystems + power-loss simulation.
+#
+# What each job establishes (and what it does not):
+#  - crash-harness-fs-matrix: SIGKILL-based recovery of acknowledged operations
+#    on ext4 / xfs / btrfs loop-mounted volumes. SIGKILL approximates but does
+#    NOT equal power loss - page cache still survives.
+#  - power-loss-ext4: dm-flakey `drop_writes` windows simulate a power cut at
+#    the device layer (writes dropped while fsync reports success). The
+#    invariants asserted: the store must open and verify (never silently
+#    corrupt), and acknowledged writes may only vanish inside the drop window
+#    (reported, never asserted away). This is the closest a VM CI can get to
+#    true power-loss without hardware.
+#  - store-tests: fast release-mode store unit tests incl. GC concurrency,
+#    repair-on-put, rotation/compaction durability.
+
+name: durability
+
+on:
+  push:
+    branches: [main, "durability-hardening"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  crash-harness-fs-matrix:
+    name: SIGKILL recovery on ${{ matrix.fs }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs, btrfs]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install filesystem tools
+        run: sudo apt-get update && sudo apt-get install -y xfsprogs btrfs-progs
+      - name: Build crash harness
+        run: cargo build --release -p sieveplate-store --example crash_harness
+      - name: Prepare loop-mounted ${{ matrix.fs }} volume
+        run: |
+          sudo truncate -s 1G /tmp/vol.img
+          sudo losetup /dev/loop7 /tmp/vol.img
+          case "${{ matrix.fs }}" in
+            ext4)  sudo mkfs.ext4 -F /dev/loop7 ;;
+            xfs)   sudo mkfs.xfs -f /dev/loop7 ;;
+            btrfs) sudo mkfs.btrfs -f /dev/loop7 ;;
+          esac
+          sudo mkdir -p /mnt/plvol
+          sudo mount /dev/loop7 /mnt/plvol
+          sudo chown $(id -u):$(id -g) /mnt/plvol
+      - name: Run SIGKILL crash harness (8 iterations)
+        run: |
+          ./target/release/examples/crash_harness 8 /mnt/plvol | tee harness.log
+          grep -q "0 failed" harness.log || { echo "crash harness reported failures"; exit 1; }
+      - name: Upload harness log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-harness-${{ matrix.fs }}
+          path: harness.log
+
+  power-loss-ext4:
+    name: dm-flakey power-loss simulation (ext4)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build power-loss probe
+        run: cargo build --release -p sieveplate-store --example powerloss_ci
+      - name: Create flakey volume (10 s writes pass, 3 s writes dropped)
+        run: |
+          sudo modprobe dm_flakey || true
+          sudo truncate -s 512M /tmp/pl.img
+          sudo losetup /dev/loop8 /tmp/pl.img
+          SECTORS=$(sudo blockdev --getsize /dev/loop8)
+          # flakey: up 10 s (normal), down 3 s with drop_writes (power cut)
+          sudo dmsetup create pl0 --table "0 ${SECTORS} flakey /dev/loop8 0 10 3 1 drop_writes"
+          sudo mkfs.ext4 -F /dev/mapper/pl0
+          sudo mkdir -p /mnt/pl
+          sudo mount /dev/mapper/pl0 /mnt/pl
+          sudo chown $(id -u):$(id -g) /mnt/pl
+      - name: Write acknowledged data across two drop windows
+        run: |
+          ./target/release/examples/powerloss_ci write /mnt/pl/store /mnt/pl/journal.log 28
+          sync || true   # best effort only: sync does NOT defeat drop_writes
+      - name: Cut power (kill writer, detach device)
+        run: |
+          sudo pkill -9 -f powerloss_ci || true
+          sleep 1
+          sudo umount -f /mnt/pl || sudo umount -l /mnt/pl
+          sudo dmsetup remove pl0
+      - name: Power restored - fsck and remount fresh volume
+        run: |
+          sudo fsck.ext4 -y /dev/loop8 | tail -5
+          sudo mount /dev/loop8 /mnt/pl
+          sudo chown $(id -u):$(id -g) /mnt/pl
+      - name: Verify durability invariants after power loss
+        run: |
+          ./target/release/examples/powerloss_ci verify /mnt/pl/store /mnt/pl/journal.log | tee powerloss.log
+          grep -q "POWERLOSS_OK" powerloss.log || { echo "power-loss invariants violated"; exit 1; }
+      - name: Upload power-loss log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: powerloss-ext4
+          path: powerloss.log
+
+  store-tests:
+    name: store unit tests (release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release -p sieveplate-store
+      - run: cargo test --release -p sieveplate-core
