@@ -69,9 +69,18 @@ impl Envelope {
     /// Kernel-level wake probe: the vat wakes (restores) the target cell
     /// and replies without invoking the cell's handler.
     pub const KIND_PING: &'static str = "__ping";
+    /// Two-phase-commit participant protocol (see [`crate::transaction`]):
+    /// the coordinator asks the vat — not the cell — to hold a rollback
+    /// point, apply the decision, or undo. Payload is `tx_id` + `\n` +
+    /// `rollback_hash_hex` (prepare) or just `tx_id` (commit/abort).
+    pub const KIND_TX_PREPARE: &'static str = "__tx_prepare";
+    pub const KIND_TX_COMMIT: &'static str = "__tx_commit";
+    pub const KIND_TX_ABORT: &'static str = "__tx_abort";
+    pub const KIND_TX_PREFIX: &'static str = "__tx_";
     pub fn is_control(&self) -> bool {
         self.kind == Self::KIND_REPLY
             || self.kind == Self::KIND_FAULT
             || self.kind == Self::KIND_PING
+            || self.kind.starts_with(Self::KIND_TX_PREFIX)
     }
 }

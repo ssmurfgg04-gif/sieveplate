@@ -27,8 +27,9 @@ use crate::replication::ReplicationLedger;
 use crate::wasm_cell::WasmCellManager;
 use sieveplate_cells::builtin_registry;
 use sieveplate_core::{
-    spawn_vat, Cap, CapTable, CellError, DurableTimer, Metrics, OutboxRelay, Port, Promises,
-    Rights, TimerQueue, VatCtrl, VatDeps, VatHandle, VatStatus,
+    parse_port, spawn_vat, Cap, CapTable, CellError, DurableTimer, Envelope, Metrics, OutboxRelay,
+    Port, Promises, Rights, TimerQueue, Transaction, TransactionCoordinator,
+    TransactionParticipant, TransactionPhase, VatCtrl, VatDeps, VatHandle, VatStatus,
 };
 use sieveplate_fabric::Fabric;
 use sieveplate_jail::SandboxPolicy;
@@ -136,6 +137,8 @@ pub struct Host {
     /// Durable outbox relay: retries committed-but-undelivered envelopes
     /// and recovers them from the event log on boot.
     pub relay: Arc<RelayService>,
+    /// Durable two-phase-commit coordinator ledger.
+    pub transactions: Arc<Mutex<TransactionCoordinator>>,
     drain_on_shutdown: bool,
     vats: Vec<(String, VatHandle)>,
 }
@@ -205,6 +208,41 @@ impl Host {
         let replication = Arc::new(Mutex::new(ReplicationLedger::open(
             root.join("replication.json"),
         )?));
+        let transactions = Arc::new(Mutex::new(TransactionCoordinator::open(
+            root.join("transactions.json"),
+        )?));
+
+        // Coordinator recovery: in-doubt transactions (Preparing/Prepared)
+        // resolve to ABORT — safe by 2PC, because the commit decision is
+        // recorded in the ledger only after every participant acknowledged
+        // prepare. Undo messages are best-effort: participants without a
+        // stash treat them as no-ops.
+        {
+            let coord = Arc::clone(&transactions);
+            let fabric = fabric.clone();
+            tokio::spawn(async move {
+                let in_doubt = coord.lock().unwrap_or_else(|p| p.into_inner()).recover();
+                for tx in in_doubt {
+                    tracing::warn!(tx = %tx.id, "aborting in-doubt transaction from the previous run");
+                    let _ = coord
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .abort(&tx.id);
+                    for p in &tx.participants {
+                        if let Ok(port) = parse_port(&p.port, "", "") {
+                            let _ = fabric
+                                .call(
+                                    port,
+                                    Envelope::KIND_TX_ABORT,
+                                    tx.id.as_bytes().to_vec(),
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            });
+        }
 
         // Retry loop for everything recovered above plus anything a vat
         // hands over mid-run (dead peer, host down). Its handle is kept in
@@ -223,6 +261,7 @@ impl Host {
             timers,
             migrations: MigrationRegistry::default(),
             replication,
+            transactions,
             relay,
             drain_on_shutdown: cfg.drain_on_shutdown,
             vats,
@@ -263,6 +302,130 @@ impl Host {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove_fired(id)
+    }
+
+    /// Two-phase-commit coordinator: drive the participant protocol over
+    /// the fabric and record the decision durably in the ledger.
+    ///
+    /// The caller supplies, per participant, the rollback snapshot hash the
+    /// participant must be able to restore to (typically `snapshot_cell`
+    /// taken BEFORE the work turns). Work happens in ordinary committed
+    /// turns before `transact`; prepare holds the rollback point, commit
+    /// applies the decision, abort restores.
+    ///
+    /// Crash semantics: the ledger decision (abort while in-doubt; commit
+    /// only after every prepare ack) is fsynced BEFORE participants learn
+    /// of it, and boot recovery aborts anything left in-doubt — so a crash
+    /// at any point resolves to abort-or-commit, never both. Commit
+    /// messages are best-effort: a lost one only leaks the participant's
+    /// in-memory stash (the ledger stays authoritative).
+    pub async fn transact(
+        &self,
+        idempotency_key: impl Into<String>,
+        participants: Vec<TransactionParticipant>,
+        timeout: Duration,
+    ) -> Result<Transaction, CellError> {
+        let tx = {
+            let mut coord = self.transactions.lock().unwrap_or_else(|p| p.into_inner());
+            coord.begin(idempotency_key, participants)?
+        };
+        match tx.phase {
+            // Idempotent retry: this transaction already resolved.
+            TransactionPhase::Committed => return Ok(tx),
+            TransactionPhase::Aborted => {
+                return Err(CellError::Other(format!(
+                    "transaction {} was aborted",
+                    tx.id
+                )))
+            }
+            TransactionPhase::Preparing | TransactionPhase::Prepared => {}
+        }
+
+        // Prepare phase: hold the rollback point at every participant.
+        let mut acked: Vec<String> = Vec::new();
+        let mut refusal: Option<String> = None;
+        for p in &tx.participants {
+            let port = parse_port(&p.port, &self.host, "")?;
+            let payload = format!("{}\n{}", tx.id, p.rollback_hash).into_bytes();
+            match self
+                .fabric
+                .call(port, Envelope::KIND_TX_PREPARE, payload, timeout)
+                .await
+            {
+                Ok(reply) if reply == b"ok" => acked.push(p.port.clone()),
+                Ok(other) => {
+                    refusal = Some(format!(
+                        "participant {} replied non-ok ({} bytes)",
+                        p.port,
+                        other.len()
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    refusal = Some(format!("participant {} refused prepare: {e}", p.port));
+                    break;
+                }
+            }
+        }
+        if let Some(reason) = refusal {
+            {
+                let mut coord = self.transactions.lock().unwrap_or_else(|p| p.into_inner());
+                coord.abort(&tx.id)?;
+            }
+            for port in &acked {
+                if let Ok(port) = parse_port(port, &self.host, "") {
+                    let _ = self
+                        .fabric
+                        .call(
+                            port,
+                            Envelope::KIND_TX_ABORT,
+                            tx.id.as_bytes().to_vec(),
+                            timeout,
+                        )
+                        .await;
+                }
+            }
+            self.metrics.count("tx_aborted");
+            return Err(CellError::Other(format!(
+                "transaction {} aborted: {reason}",
+                tx.id
+            )));
+        }
+
+        // Decision: durable in the ledger before participants learn of it.
+        let committed = {
+            let mut coord = self.transactions.lock().unwrap_or_else(|p| p.into_inner());
+            coord.prepare(&tx.id)?;
+            let epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            coord.commit(&tx.id, epoch)?
+        };
+        // Apply the decision (best-effort; see the crash-semantics note).
+        for p in &committed.participants {
+            if let Ok(port) = parse_port(&p.port, &self.host, "") {
+                let _ = self
+                    .fabric
+                    .call(
+                        port,
+                        Envelope::KIND_TX_COMMIT,
+                        committed.id.as_bytes().to_vec(),
+                        timeout,
+                    )
+                    .await;
+            }
+        }
+        self.metrics.count("tx_committed");
+        Ok(committed)
+    }
+
+    /// Ledger lookup (tests and operators).
+    pub fn transaction(&self, id: &str) -> Option<Transaction> {
+        self.transactions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
     }
 
     /// Create a cell from a template, with capability grants.

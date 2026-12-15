@@ -209,6 +209,12 @@ struct Vat {
     promises: Arc<Promises>,
     relay: Option<Arc<dyn OutboxRelay>>,
     outbox_seq: u64,
+    /// Two-phase-commit participant state: (tx_id, cell) → rollback hash
+    /// (hex) held between `__tx_prepare` and the coordinator's decision.
+    /// In-memory by design: a participant crash loses its stash, which the
+    /// coordinator's abort path treats as "nothing to undo" (documented
+    /// limitation — a durable participant journal is future work).
+    tx_stash: HashMap<(String, String), String>,
 }
 
 /// Spawn a vat as a tokio task; returns its handle.
@@ -226,6 +232,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         promises: deps.promises,
         relay: deps.relay,
         outbox_seq: deps.outbox_seq_start,
+        tx_stash: HashMap::new(),
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));
     VatHandle {
@@ -296,6 +303,12 @@ impl Vat {
         // reply without invoking the handler.
         if env.kind == Envelope::KIND_PING {
             self.handle_ping(env).await;
+            return;
+        }
+        // Two-phase-commit participant protocol: the vat — not the cell —
+        // holds rollback points and applies the coordinator's decision.
+        if env.kind.starts_with(Envelope::KIND_TX_PREFIX) {
+            self.handle_tx(env).await;
             return;
         }
         let started = Instant::now();
@@ -1046,6 +1059,189 @@ impl Vat {
             ttl: crate::MAX_HOPS,
         };
         let _ = self.fabric.deliver(reply).await;
+    }
+}
+
+impl Vat {
+    /// Two-phase-commit participant protocol. The coordinator (a Host) asks
+    /// the vat — not the cell — to hold a rollback point for a cell
+    /// (`__tx_prepare`), apply the decision (`__tx_commit`), or undo to the
+    /// held point (`__tx_abort`). This runs outside the transactional-turn
+    /// machinery on purpose: the participant's WORK happened in ordinary
+    /// committed turns before prepare; prepare/commit are bookkeeping, while
+    /// abort is a restore whose result is itself persisted durably.
+    async fn handle_tx(&mut self, env: Envelope) {
+        let cname = env.to.cell.clone();
+        let payload = String::from_utf8_lossy(&env.payload);
+        let mut parts = payload.splitn(2, '\n');
+        let tx_id = parts.next().unwrap_or("").trim().to_string();
+        let rollback_hash = parts.next().map(str::trim).unwrap_or("").to_string();
+        if tx_id.is_empty() {
+            let _ = self
+                .fabric
+                .deliver(self.fault_env(&env, "tx payload missing tx_id".into()))
+                .await;
+            return;
+        }
+        // The target cell must exist (woken if sleeping) for every verb.
+        match self.wake_if_sleeping(&cname) {
+            Ok(WakeOutcome::Woke) => {
+                let _ = self.log.append(
+                    "cell.wake",
+                    vec![
+                        ("cell".into(), cname.clone()),
+                        ("us".into(), "0".to_string()),
+                    ],
+                );
+            }
+            Ok(WakeOutcome::AlreadyLive) => {}
+            Ok(WakeOutcome::Unknown) => {
+                let _ = self
+                    .fabric
+                    .deliver(self.fault_env(&env, format!("unknown cell '{cname}'")))
+                    .await;
+                return;
+            }
+            Err(e) => {
+                let _ = self
+                    .fabric
+                    .deliver(self.fault_env(&env, format!("wake failed: {e}")))
+                    .await;
+                return;
+            }
+        }
+        match env.kind.as_str() {
+            Envelope::KIND_TX_PREPARE => {
+                if rollback_hash.len() != 64 {
+                    let _ = self
+                        .fabric
+                        .deliver(
+                            self.fault_env(&env, format!("invalid rollback hash for tx {tx_id}")),
+                        )
+                        .await;
+                    return;
+                }
+                if !self.store.has(&rollback_hash) {
+                    let _ = self
+                        .fabric
+                        .deliver(self.fault_env(
+                            &env,
+                            format!("rollback object {rollback_hash} missing for tx {tx_id}"),
+                        ))
+                        .await;
+                    return;
+                }
+                self.tx_stash.insert((tx_id, cname.clone()), rollback_hash);
+                let reply = self.tx_reply_env(&env, cname, b"ok");
+                let _ = self.fabric.deliver(reply).await;
+            }
+            Envelope::KIND_TX_COMMIT => {
+                // Idempotent: a retried commit (lost reply) finds no stash.
+                self.tx_stash.remove(&(tx_id, cname.clone()));
+                let reply = self.tx_reply_env(&env, cname, b"ok");
+                let _ = self.fabric.deliver(reply).await;
+            }
+            Envelope::KIND_TX_ABORT => {
+                let undone = match self.tx_stash.remove(&(tx_id.clone(), cname.clone())) {
+                    // Idempotent: an aborted-after-commit or crashed participant
+                    // holds no stash and has nothing to undo.
+                    None => Ok(()),
+                    Some(hash) => self.tx_undo(&cname, &tx_id, &hash),
+                };
+                match undone {
+                    Ok(()) => {
+                        let reply = self.tx_reply_env(&env, cname, b"ok");
+                        let _ = self.fabric.deliver(reply).await;
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .fabric
+                            .deliver(self.fault_env(&env, format!("tx undo failed: {e}")))
+                            .await;
+                    }
+                }
+            }
+            other => {
+                let _ = self
+                    .fabric
+                    .deliver(self.fault_env(&env, format!("unknown tx verb '{other}'")))
+                    .await;
+            }
+        }
+    }
+
+    /// Restore a participant cell to its held rollback point and persist the
+    /// restored state durably — an abort that only rewound memory would be
+    /// silently undone by the next wake from the CAS.
+    fn tx_undo(&mut self, cname: &str, tx_id: &str, rollback_hash: &str) -> Result<(), CellError> {
+        let bytes = self
+            .store
+            .get(rollback_hash)
+            .map_err(CellError::from)?
+            .ok_or_else(|| CellError::NotFound(format!("rollback object {rollback_hash}")))?;
+        {
+            let e = self
+                .entries
+                .get_mut(cname)
+                .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
+            let VatEntry::Live(e) = e else {
+                return Err(CellError::NotFound(cname.to_string()));
+            };
+            e.cell.restore(&bytes)?;
+        }
+        let snap = {
+            let e = self
+                .entries
+                .get_mut(cname)
+                .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
+            let VatEntry::Live(e) = e else {
+                return Err(CellError::NotFound(cname.to_string()));
+            };
+            e.cell.snapshot()?
+        };
+        let h = self.store.put_deferred(&snap).map_err(CellError::from)?;
+        self.store.flush().map_err(CellError::from)?;
+        {
+            let e = self
+                .entries
+                .get_mut(cname)
+                .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
+            let VatEntry::Live(e) = e else {
+                return Err(CellError::NotFound(cname.to_string()));
+            };
+            e.last_snapshot = hex_to_bytes32(&h);
+        }
+        self.log
+            .append(
+                "tx.abort",
+                vec![
+                    ("cell".into(), cname.to_string()),
+                    ("tx".into(), tx_id.to_string()),
+                    ("hash".into(), h),
+                ],
+            )
+            .map_err(CellError::from)?;
+        self.log.flush().map_err(CellError::from)?;
+        Ok(())
+    }
+
+    /// Sync reply builder — the caller awaits the delivery itself, so no
+    /// shared `&Vat` borrow is ever held across an await point (the vat
+    /// task must stay `Send`, and `dyn Cell` is not `Sync`).
+    fn tx_reply_env(&self, env: &Envelope, cname: String, payload: &[u8]) -> Envelope {
+        Envelope {
+            id: env.reply_to.unwrap_or_else(crate::ids::next_id),
+            from: Some(Port::new(&self.host, &self.name, cname)),
+            to: env
+                .from
+                .clone()
+                .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
+            reply_to: None,
+            depends_on: None,
+            kind: Envelope::KIND_REPLY.into(),
+            payload: payload.to_vec(),
+            ttl: crate::MAX_HOPS,
+        }
     }
 }
 
