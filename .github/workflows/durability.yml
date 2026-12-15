@@ -94,11 +94,22 @@ jobs:
           sleep 1
           sudo umount -f /mnt/pl || sudo umount -l /mnt/pl
           sudo dmsetup remove pl0
-      - name: Power restored - fsck and remount fresh volume
+      - name: Power restored - forced fsck and remount fresh volume
         run: |
-          sudo fsck.ext4 -y /dev/loop8 | tail -5
+          # -f forces full check: a plain `fsck -y` takes the superblock
+          # fast path ("clean") and skips journal replay; with a lying
+          # device the journal itself can be torn and must be replayed /
+          # discarded by fsck BEFORE mount, or mount-time jbd2 recovery
+          # fails and ext4 aborts (all reads then return EIO).
+          sudo fsck.ext4 -y -f /dev/loop8 | tail -8
           sudo mount /dev/loop8 /mnt/pl
           sudo chown $(id -u):$(id -g) /mnt/pl
+      - name: Kernel + fs diagnostics (for the record)
+        if: always()
+        run: |
+          sudo dmesg | grep -iE "ext4|jbd2|dm-|loop" | tail -25 || true
+          mount | grep /mnt/pl || true
+          ls -la /mnt/pl/store 2>&1 | head -25 || true
       - name: Verify durability invariants after power loss
         run: |
           ./target/release/examples/powerloss_ci verify /mnt/pl/store /mnt/pl/journal.log | tee powerloss.log

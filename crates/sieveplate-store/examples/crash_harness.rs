@@ -65,10 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() >= 5 && args[1] == "--child" {
         return child(&args[2], &args[3], &args[4]);
     }
-    let iterations: usize = args
-        .get(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8);
+    let iterations: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8);
     parent(iterations, args.get(2).map(|s| s.as_str()))
 }
 
@@ -171,9 +168,7 @@ fn child(root: &str, log_path: &str, journal_path: &str) -> Result<(), Box<dyn s
     loop {
         // 1) durable put of a unique 4 KiB object
         let hash = store.put(&payload(i, 0))?;
-        journal.write_entry(&JournalEntry::Put {
-            hash: hash.clone(),
-        })?;
+        journal.write_entry(&JournalEntry::Put { hash: hash.clone() })?;
 
         // 2) deferred batch of 10, group-committed by one flush()
         let dhash = store.put_deferred(&payload(i, 1))?;
@@ -330,7 +325,10 @@ fn verify_iteration(
     })
 }
 
-fn parent(iterations: usize, base_override: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+fn parent(
+    iterations: usize,
+    base_override: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
     let base = match base_override {
         Some(b) => b.into(),
@@ -390,10 +388,7 @@ fn parent(iterations: usize, base_override: Option<&str>) -> Result<(), Box<dyn 
                     r.tmp_leftovers.len(),
                 );
                 if r.torn_journal_tail > 0 || !r.tmp_leftovers.is_empty() {
-                    println!(
-                        "           kill-window artifacts: {:?}",
-                        r.tmp_leftovers
-                    );
+                    println!("           kill-window artifacts: {:?}", r.tmp_leftovers);
                 }
             }
             Err(why) => {

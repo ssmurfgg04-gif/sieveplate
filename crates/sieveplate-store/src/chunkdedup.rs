@@ -100,12 +100,12 @@ pub fn put_chunks(
 pub fn materialize(store: &ContentStore, manifest: &ChunkManifest) -> Result<Vec<u8>, StoreError> {
     let mut out = Vec::with_capacity(manifest.total_len.min(usize::MAX as u64) as usize);
     for hash in &manifest.chunk_hashes {
-        let chunk = store
-            .get(hash)?
-            .ok_or_else(|| StoreError::Io(std::io::Error::new(
+        let chunk = store.get(hash)?.ok_or_else(|| {
+            StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("materialize: chunk {hash} missing from store"),
-            )))?;
+            ))
+        })?;
         let found = content_hash(&chunk);
         if found != *hash {
             return Err(StoreError::Integrity {
@@ -154,10 +154,7 @@ mod tests {
     /// object files directly in the tamper test.
     fn test_store() -> (ContentStore, PathBuf) {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "sp-chunkdedup-{}-{seq}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("sp-chunkdedup-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let store = ContentStore::open(&root).expect("open test store");
         (store, root)

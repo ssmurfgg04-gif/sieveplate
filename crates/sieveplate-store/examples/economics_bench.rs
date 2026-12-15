@@ -40,7 +40,11 @@ struct XorShift64Star {
 impl XorShift64Star {
     fn new(seed: u64) -> Self {
         Self {
-            state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
         }
     }
 
@@ -312,12 +316,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         b.logical_bytes as f64 / b.physical_bytes_compressed as f64
     );
     eprintln!();
-    eprintln!(
-        "c incremental-modify (100 B edits x {ITERATIONS}):"
-    );
+    eprintln!("c incremental-modify (100 B edits x {ITERATIONS}):");
     eprintln!(
         "  full snapshot     {:>13} B logical   {:>13} B physical  {:>10.0} B/rev",
-        c.full_snapshot_logical_bytes, c.full_snapshot_physical_bytes, c.full_avg_bytes_per_revision
+        c.full_snapshot_logical_bytes,
+        c.full_snapshot_physical_bytes,
+        c.full_avg_bytes_per_revision
     );
     eprintln!(
         "  chunked dedup     {:>13} B stored    ({} new / {} reused chunks)",
@@ -331,7 +335,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if c.final_state_verified { "yes" } else { "NO" }
     );
     eprintln!();
-    eprintln!("total elapsed: {total_ms} ms (a: {} ms, b: {} ms, c: {} ms)", a.elapsed_ms, b.elapsed_ms, c.elapsed_ms);
+    eprintln!(
+        "total elapsed: {total_ms} ms (a: {} ms, b: {} ms, c: {} ms)",
+        a.elapsed_ms, b.elapsed_ms, c.elapsed_ms
+    );
 
     Ok(())
 }

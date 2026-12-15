@@ -75,8 +75,7 @@ pub fn decompress(framed: &[u8]) -> Result<Vec<u8>, StoreError> {
     if framed[..MAGIC.len()] != MAGIC {
         return Err(bad("compress: bad magic, not a ZSP1 framed object"));
     }
-    let expected_len =
-        u32::from_le_bytes([framed[8], framed[9], framed[10], framed[11]]) as usize;
+    let expected_len = u32::from_le_bytes([framed[8], framed[9], framed[10], framed[11]]) as usize;
 
     // Decode through a window of expected_len + 1 bytes: a truncated frame
     // errors (unexpected EOF), a frame that decompresses longer than the
@@ -182,7 +181,10 @@ mod tests {
         assert_eq!(data.len(), 4096);
         let framed = compress(&data, DEFAULT_LEVEL);
         let ratio = 4096.0 / framed.len() as f64;
-        eprintln!("compressible 4KiB: framed {} bytes, ratio {ratio:.1}x", framed.len());
+        eprintln!(
+            "compressible 4KiB: framed {} bytes, ratio {ratio:.1}x",
+            framed.len()
+        );
         assert!(ratio > 5.0, "expected > 5x ratio, got {ratio:.2}x");
         assert_eq!(decompress(&framed).unwrap(), data);
     }

@@ -292,9 +292,7 @@ impl Writer {
             .append(true)
             .open(&path)
             .map_err(|e| capture(&e))?;
-        self.file
-            .sync_all()
-            .map_err(|e| capture(&e))?;
+        self.file.sync_all().map_err(|e| capture(&e))?;
         fsync_dir(&segment_parent_dir(&self.base)).map_err(|e| capture(&e))?;
         self.seg_bytes = 0;
         let prev_seg = self.seg_idx - 1;

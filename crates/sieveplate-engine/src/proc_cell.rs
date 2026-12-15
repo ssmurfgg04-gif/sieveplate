@@ -410,10 +410,8 @@ impl ProcCellManager {
                         match store.put_deferred(&state) {
                             Ok(h) => match store.flush() {
                                 Ok(_) => {
-                                    *cell
-                                        .state_hash
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner()) = Some(h);
+                                    *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(h);
                                 }
                                 Err(e) => tracing::warn!(
                                     cell = %cell.full_name(),

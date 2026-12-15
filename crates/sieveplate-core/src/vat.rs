@@ -1013,11 +1013,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Cell for MirrorCell {
-        async fn handle(
-            &mut self,
-            env: &Envelope,
-            ctx: &mut TurnCtx<'_>,
-        ) -> Result<(), CellError> {
+        async fn handle(&mut self, env: &Envelope, ctx: &mut TurnCtx<'_>) -> Result<(), CellError> {
             match env.kind.as_str() {
                 "inc" => {
                     self.n += 1;
@@ -1088,8 +1084,7 @@ mod tests {
                     self.promises.resolve_notify(env.id, env.payload.clone());
                 }
                 Envelope::KIND_FAULT => {
-                    let reason =
-                        String::from_utf8_lossy(&env.payload).trim().to_string();
+                    let reason = String::from_utf8_lossy(&env.payload).trim().to_string();
                     self.promises.resolve_fail(env.id, reason);
                 }
                 _ => {}
@@ -1098,11 +1093,7 @@ mod tests {
             Ok(())
         }
 
-        fn pipe_continuation(
-            &self,
-            _pid: PromiseId,
-            _cont: Continuation,
-        ) -> Result<(), CellError> {
+        fn pipe_continuation(&self, _pid: PromiseId, _cont: Continuation) -> Result<(), CellError> {
             Ok(())
         }
     }
@@ -1144,10 +1135,7 @@ mod tests {
             });
             let registry = Arc::new(TemplateRegistry::new());
             let mirror = Arc::new(AtomicU64::new(0));
-            registry.register(
-                "test:mirror",
-                Arc::new(MirrorFactory(Arc::clone(&mirror))),
-            );
+            registry.register("test:mirror", Arc::new(MirrorFactory(Arc::clone(&mirror))));
             let handle = spawn(VatDeps {
                 host: "h".into(),
                 name: "v".into(),
@@ -1338,10 +1326,11 @@ mod tests {
 
         // The turn.ok audit record is part of the commit.
         let recs = tv.log.records().unwrap();
-        assert!(recs
-            .iter()
-            .any(|r| r.kind == "turn.ok"
-                && r.attrs.iter().any(|(k, v)| k == "cell" && v == "ctr")));
+        assert!(
+            recs.iter()
+                .any(|r| r.kind == "turn.ok"
+                    && r.attrs.iter().any(|(k, v)| k == "cell" && v == "ctr"))
+        );
     }
 
     /// Evict is a durability claim: the returned hash's bytes must be
@@ -1378,7 +1367,10 @@ mod tests {
         // Status shows the stub (sleeping), and evicting again reports the
         // same hash without touching the store.
         let (stx, srx) = tokio::sync::oneshot::channel();
-        tv.handle.ctrl(VatCtrl::Status { reply: stx }).await.unwrap();
+        tv.handle
+            .ctrl(VatCtrl::Status { reply: stx })
+            .await
+            .unwrap();
         assert!(srx.await.unwrap().sleeping.contains(&"ctr".to_string()));
 
         // Unknown cell: NotFound, never a fabricated hash.
@@ -1420,7 +1412,10 @@ mod tests {
         );
 
         let (stx, srx) = tokio::sync::oneshot::channel();
-        tv.handle.ctrl(VatCtrl::Status { reply: stx }).await.unwrap();
+        tv.handle
+            .ctrl(VatCtrl::Status { reply: stx })
+            .await
+            .unwrap();
         let st = srx.await.unwrap();
         assert!(
             st.active.contains(&"ctr".to_string()),

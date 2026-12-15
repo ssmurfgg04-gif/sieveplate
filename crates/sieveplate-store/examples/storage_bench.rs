@@ -31,7 +31,13 @@ fn stats(samples: &mut [u64]) -> (u64, u64, u64, f64, f64) {
     samples.sort_unstable();
     let n = samples.len() as f64;
     let mean = samples.iter().sum::<u64>() as f64 / n.max(1.0);
-    (pct(samples, 0.50), pct(samples, 0.95), pct(samples, 0.99), mean, n)
+    (
+        pct(samples, 0.50),
+        pct(samples, 0.95),
+        pct(samples, 0.99),
+        mean,
+        n,
+    )
 }
 
 fn rss_kb() -> u64 {
@@ -336,7 +342,8 @@ fn main() {
         let iters = 20_000u64;
         let t0 = Instant::now();
         for i in 0..iters {
-            log.append("benchd", vec![("i".into(), i.to_string())]).unwrap();
+            log.append("benchd", vec![("i".into(), i.to_string())])
+                .unwrap();
             if i % 200 == 199 {
                 log.flush().unwrap();
             }
@@ -345,7 +352,10 @@ fn main() {
         let total = t0.elapsed();
         let ops = iters as f64 / total.as_secs_f64();
         eprintln!("event-log append+fdatasync/200 rec: {ops:9.0} rec/s");
-        results.insert("append_flush_every200".to_string(), serde_json::json!({"rec_s": ops}));
+        results.insert(
+            "append_flush_every200".to_string(),
+            serde_json::json!({"rec_s": ops}),
+        );
         // verify + compact
         log.verify().unwrap();
         let before = dir_size(&base) + dir_size(&log_path);
@@ -354,7 +364,10 @@ fn main() {
         let comp_s = t0.elapsed().as_secs_f64();
         let after = dir_size(&base);
         eprintln!("compact(keep>=80k): {deleted} segments deleted in {comp_s:.2}s; log dir {before} -> {after} bytes");
-        results.insert("compact".to_string(), serde_json::json!({"deleted": deleted, "s": comp_s, "log_bytes_after": after}));
+        results.insert(
+            "compact".to_string(),
+            serde_json::json!({"deleted": deleted, "s": comp_s, "log_bytes_after": after}),
+        );
         out["event_log"] = results.into();
     }
 

@@ -22,7 +22,7 @@
 //! Exit codes: 0 = all invariants hold; 1 = invariant violated (CI fails).
 
 use sieveplate_store::{content_hash, ContentStore, EventLog};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -42,7 +42,9 @@ fn xorshift(state: &mut u64) -> u64 {
 
 /// SHA-256 hex hash shape check (64 lowercase hex chars).
 fn is_hash(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// One journal line per acknowledged durable operation:
@@ -158,6 +160,30 @@ fn main() {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("FAIL: event log would not open: {e}");
+                    // localize the failing operation: metadata and a raw
+                    // first-read of every log file in the parent dir
+                    let base = format!("{root}/events.jsonl");
+                    match fs::metadata(&base) {
+                        Ok(m) => eprintln!("  base metadata ok: {} bytes", m.len()),
+                        Err(me) => eprintln!("  base metadata failed: {me}"),
+                    }
+                    match fs::read(&base) {
+                        Ok(b) => eprintln!("  base read ok: {} bytes", b.len()),
+                        Err(me) => eprintln!("  base read failed: {me}"),
+                    }
+                    if let Ok(entries) = fs::read_dir(&root) {
+                        for (n, ent) in entries.flatten().take(20).enumerate() {
+                            let p = ent.path();
+                            match fs::read(&p) {
+                                Ok(b) => {
+                                    eprintln!("  file[{n}] {} read ok: {} B", p.display(), b.len())
+                                }
+                                Err(me) => {
+                                    eprintln!("  file[{n}] {} read FAILED: {me}", p.display())
+                                }
+                            }
+                        }
+                    }
                     std::process::exit(1);
                 }
             };

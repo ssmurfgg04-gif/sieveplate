@@ -972,17 +972,10 @@ mod tests {
         // 2. it collects every never-declared (sacrificial) object.
         let all: HashSet<Hash> = recorded.lock().unwrap().clone();
         assert_eq!(all.len() + sacrificial.lock().unwrap().len(), 150);
-        let present_before: Vec<Hash> = all
-            .iter()
-            .filter(|h| store.has(h))
-            .cloned()
-            .collect();
+        let present_before: Vec<Hash> = all.iter().filter(|h| store.has(h)).cloned().collect();
         store.gc(&all).unwrap();
         for h in &present_before {
-            assert!(
-                store.has(h),
-                "reachable object {h} missing after final gc"
-            );
+            assert!(store.has(h), "reachable object {h} missing after final gc");
         }
         for h in sacrificial.lock().unwrap().iter() {
             assert!(

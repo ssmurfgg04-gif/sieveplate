@@ -224,18 +224,16 @@ impl WasmCellManager {
                         // ignored (no harvest); fail the caller's promise
                         // unless the guest also produced the matching
                         // reply — pipelined calls never hang.
-                        let errored =
-                            messages.iter().any(|m| matches!(m, GuestMessage::Error(_)));
+                        let errored = messages.iter().any(|m| matches!(m, GuestMessage::Error(_)));
                         if errored {
                             if let Some(pid) = env.reply_to {
-                                let replied = messages.iter().any(|m| {
-                                    matches!(m, GuestMessage::Reply { id, .. } if *id == pid)
-                                });
+                                let replied = messages.iter().any(
+                                    |m| matches!(m, GuestMessage::Reply { id, .. } if *id == pid),
+                                );
                                 if !replied {
-                                    fabric2.promises().resolve_fail(
-                                        pid,
-                                        "wasm turn failed: guest error".into(),
-                                    );
+                                    fabric2
+                                        .promises()
+                                        .resolve_fail(pid, "wasm turn failed: guest error".into());
                                 }
                             }
                         }
@@ -654,7 +652,14 @@ mod tests {
         let fabric = Fabric::new("test-host", Promises::new());
 
         manager
-            .create(&fabric, "wctr".into(), "core".into(), wasm_module(), vec![], None)
+            .create(
+                &fabric,
+                "wctr".into(),
+                "core".into(),
+                wasm_module(),
+                vec![],
+                None,
+            )
             .await
             .unwrap();
         let port = Port::new("test-host", "core", "wctr");
