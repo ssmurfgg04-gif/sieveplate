@@ -1,0 +1,20 @@
+[package]
+name = "sieveplate-validate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Validation harness: durability matrix, SIGKILL recovery, GC race, fsync-ordering audit, million-cell and wake-storm probes"
+publish = false
+
+[features]
+# The heterogeneous-cell / wake-storm probe needs the whole engine (wasmtime);
+# keep it opt-in so the store-level probes build in seconds.
+cells = ["dep:sieveplate-core", "dep:sieveplate-engine", "dep:tokio"]
+
+[dependencies]
+sieveplate-store.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+sieveplate-core = { workspace = true, optional = true }
+sieveplate-engine = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }

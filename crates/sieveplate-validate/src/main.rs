@@ -1,0 +1,64 @@
+//! sieveplate-validate — executable answers to the engineering backlog.
+//! Every subcommand prints machine-readable `RESULT ` lines (JSON) so a
+//! report can be generated from raw data.
+
+mod crash;
+mod gcrace;
+mod storebench;
+#[cfg(feature = "cells")]
+mod cells;
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("help");
+    let rest = &args[2.min(args.len())..];
+    match cmd {
+        "store-bench" => storebench::run(rest),
+        "evlog-bench" => storebench::evlog(rest),
+        "crash" => crash::parent(rest),
+        "crash-child" => crash::child(rest),
+        "evlog-multiopen" => crash::multiopen(rest),
+        "torn-object" => crash::torn_object(rest),
+        "audit-ops" => crash::audit_ops(rest),
+        "gc-race" => gcrace::run(rest),
+        #[cfg(feature = "cells")]
+        "cells" => cells::run(rest),
+        _ => {
+            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells> [args]");
+            Ok(())
+        }
+    }
+}
+
+pub fn pct(v: &mut [f64], p: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[(((v.len() as f64) * p) as usize).min(v.len() - 1)]
+}
+
+/// Deterministic pseudo-random bytes (incompressible, unique per seed).
+pub fn blob(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+pub fn rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0)
+}
