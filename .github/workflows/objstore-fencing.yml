@@ -29,13 +29,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Start MinIO
         run: |
-          # Docker Hub's minio/minio is gone; the official image lives on quay.io.
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-            quay.io/minio/minio:latest server /data
+          # The official minio/minio images were withdrawn from Docker Hub and
+          # quay.io; try the release binary first, then known mirrors.
+          export MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin
+          started=""
+          if curl -sfL -o /tmp/minio https://dl.min.io/server/minio/release/linux-amd64/minio; then
+            chmod +x /tmp/minio && /tmp/minio --version && mkdir -p /tmp/minio-data
+            nohup /tmp/minio server /tmp/minio-data --address :9000 > /tmp/minio.log 2>&1 &
+            started="binary dl.min.io"
+          else
+            for img in pgsty/minio:latest bitnamilegacy/minio:latest cgr.dev/chainguard/minio:latest; do
+              if docker pull -q "$img"; then
+                case "$img" in
+                  bitnamilegacy/*) docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" ;;
+                  *) docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" server /data ;;
+                esac
+                started="docker $img"; break
+              fi
+            done
+          fi
+          echo "MinIO source: $started"
+          test -n "$started"
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
           curl -sf http://127.0.0.1:9000/minio/health/live
-          docker logs minio | head -5
+          echo "MINIO_SOURCE=$started" >> $GITHUB_ENV
       - name: Contract suite (mem, fs, MinIO)
         run: SIEVE_REQUIRE_S3=1 cargo test --release -p sieveplate-store --test objstore_contract -- --nocapture
       - name: Cluster / placement / handoff-crash tests
@@ -58,6 +75,7 @@ jobs:
         if: always()
         run: |
           echo '### objstore-fencing measurements' >> $GITHUB_STEP_SUMMARY
+          echo "MinIO: $MINIO_SOURCE" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
           grep RESULT measure.txt >> $GITHUB_STEP_SUMMARY || true
           echo '```' >> $GITHUB_STEP_SUMMARY
