@@ -85,9 +85,29 @@ pub struct ProcCell {
     proc: Mutex<Option<JailProc>>,
     snapshot_waiters: Mutex<SnapshotWaiters>,
     req_counter: AtomicU64,
+    /// SA-11: promise ids this cell OWES a reply for (the `reply_to` of
+    /// every envelope forwarded to the worker and not yet answered). A
+    /// worker `__reply` for any other id is forged and dropped; each owed
+    /// id can be answered exactly once.
+    owed: Mutex<std::collections::HashSet<u64>>,
 }
 
 impl ProcCell {
+    fn owe(&self, pid: u64) {
+        self.owed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pid);
+    }
+
+    /// Consume an owed reply id; `false` = not owed (forged or duplicate).
+    fn settle_owed(&self, pid: u64) -> bool {
+        self.owed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&pid)
+    }
+
     fn full_name(&self) -> String {
         format!("{}/{}", self.vat, self.name)
     }
@@ -288,6 +308,7 @@ impl ProcCellManager {
             proc: Mutex::new(None),
             snapshot_waiters: Mutex::new(HashMap::new()),
             req_counter: AtomicU64::new(1),
+            owed: Mutex::new(Default::default()),
         });
 
         // Spawn the jailed worker (pooled when warm; Init handshake inside).
@@ -342,6 +363,9 @@ impl ProcCellManager {
                     }
                 }
                 let is_ping = env.kind == Envelope::KIND_PING;
+                if let Some(pid) = env.reply_to {
+                    cell2.owe(pid);
+                }
                 let fwd = if is_ping {
                     ParentToWorker::Ping {
                         pid: env.reply_to.unwrap_or(0),
@@ -420,6 +444,16 @@ impl ProcCellManager {
                                     let _ = fabric.deliver(rep).await;
                                 }
                             }
+                            continue;
+                        }
+                        // SA-11: a reply must answer a call this cell
+                        // actually received, exactly once.
+                        if env.kind == Envelope::KIND_REPLY && !cell.settle_owed(env.id) {
+                            tracing::warn!(
+                                cell = %cell.full_name(),
+                                pid = env.id,
+                                "worker reply for a promise it does not owe; dropped"
+                            );
                             continue;
                         }
                         let _ = fabric.deliver(env).await;
@@ -638,6 +672,30 @@ fn failure_reply(pid: u64, reason: &str) -> Envelope {
 #[cfg(test)]
 mod cap_gate_tests {
     use super::*;
+
+    #[test]
+    fn sa11_proc_reply_only_for_owed_promise_once() {
+        let dir = std::env::temp_dir().join(format!("sp-sa11-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cell = ProcCell {
+            name: "c".into(),
+            vat: "v".into(),
+            template: "t".into(),
+            caps: CapTable::default(),
+            sandbox: SandboxPolicy::default(),
+            store: Arc::new(ContentStore::open(&dir).unwrap()),
+            state_hash: Mutex::new(None),
+            proc: Mutex::new(None),
+            snapshot_waiters: Mutex::new(HashMap::new()),
+            req_counter: AtomicU64::new(1),
+            owed: Mutex::new(Default::default()),
+        };
+        assert!(!cell.settle_owed(7), "never delivered: forged");
+        cell.owe(7);
+        assert!(cell.settle_owed(7));
+        assert!(!cell.settle_owed(7), "second reply: duplicate");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn caps() -> CapTable {
         let mut t = CapTable::default();

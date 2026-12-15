@@ -36,6 +36,9 @@ struct Slot {
     waiter: Option<oneshot::Sender<PromiseResult>>,
     piped: Vec<Continuation>,
     done: Option<PromiseResult>,
+    /// When the slot was created (wall-clock limit, see
+    /// [`Promises::expire_older_than`]).
+    born: Option<std::time::Instant>,
 }
 
 impl Slot {
@@ -126,8 +129,57 @@ impl Promises {
             .unwrap_or_else(|p| p.into_inner())
             .live
             .entry(pid)
-            .or_default();
+            .or_default()
+            .born = Some(std::time::Instant::now());
         pid
+    }
+
+    /// Exactly-once resolution: like [`Promises::resolve_notify`] but an
+    /// unknown id or an already-settled one is REJECTED with a typed error
+    /// instead of being ignored (security audit SA-11).
+    pub fn try_resolve(
+        &self,
+        pid: PromiseId,
+        payload: Vec<u8>,
+    ) -> Result<Vec<Continuation>, crate::session::SessionError> {
+        {
+            let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            match st.live.get(&pid) {
+                Some(slot) if slot.done.is_some() => {
+                    return Err(crate::session::SessionError::AlreadyResolved(pid))
+                }
+                Some(_) => {}
+                None if st.settled.contains_key(&pid) => {
+                    return Err(crate::session::SessionError::AlreadyResolved(pid))
+                }
+                None => return Err(crate::session::SessionError::UnknownPromise(pid)),
+            }
+        }
+        Ok(self.resolve_notify(pid, payload))
+    }
+
+    /// Wall-clock limit: fail every still-pending promise older than
+    /// `max_age` (its waiter gets an `expired` error, continuations are
+    /// dropped). Returns the expired ids. The engine runs this
+    /// periodically (default limit 15 min).
+    pub fn expire_older_than(&self, max_age: std::time::Duration) -> Vec<PromiseId> {
+        let now = std::time::Instant::now();
+        let dead: Vec<PromiseId> = {
+            let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.live
+                .iter()
+                .filter(|(_, s)| s.done.is_none())
+                .filter(|(_, s)| s.born.is_some_and(|b| now.duration_since(b) >= max_age))
+                .map(|(pid, _)| *pid)
+                .collect()
+        };
+        for pid in &dead {
+            self.resolve_fail(
+                *pid,
+                format!("expired: promise exceeded wall-clock limit of {max_age:?}"),
+            );
+        }
+        dead
     }
 
     /// Register a waiter. If the promise is already settled, the returned
@@ -255,6 +307,37 @@ mod tests {
             kind: "add".into(),
             next: None,
         }
+    }
+
+    #[tokio::test]
+    async fn try_resolve_rejects_unknown_and_resolved() {
+        use crate::session::SessionError;
+        let p = Promises::new();
+        assert_eq!(
+            p.try_resolve(424242, vec![]).unwrap_err(),
+            SessionError::UnknownPromise(424242)
+        );
+        let pid = p.mint();
+        let rx = p.waiter(pid);
+        p.try_resolve(pid, b"ok".to_vec()).unwrap();
+        assert_eq!(rx.await.unwrap().unwrap(), b"ok");
+        assert_eq!(
+            p.try_resolve(pid, b"evil".to_vec()).unwrap_err(),
+            SessionError::AlreadyResolved(pid)
+        );
+    }
+
+    #[tokio::test]
+    async fn expire_older_than_fails_pending() {
+        let p = Promises::new();
+        let pid = p.mint();
+        let rx = p.waiter(pid);
+        assert!(p
+            .expire_older_than(std::time::Duration::from_secs(3600))
+            .is_empty());
+        let dead = p.expire_older_than(std::time::Duration::ZERO);
+        assert_eq!(dead, vec![pid]);
+        assert!(rx.await.unwrap().unwrap_err().starts_with("expired"));
     }
 
     #[tokio::test]

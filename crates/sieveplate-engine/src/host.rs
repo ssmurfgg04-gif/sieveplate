@@ -153,6 +153,12 @@ pub struct Host {
     pub transactions: Arc<Mutex<TransactionCoordinator>>,
     /// Durable timer firing service over the persisted TimerQueue.
     pub timer_service: Arc<TimerService>,
+    /// Per-peer admission policy (SA-09), installed on the fabric.
+    pub peer_gate: Arc<crate::peer_gate::HostPeerGate>,
+    /// SA-10: policy applied to capability tables of imported cells.
+    pub cap_import_policy: std::sync::RwLock<crate::peer_gate::CapImportPolicy>,
+    /// Live template versions (hot upgrade, see `versioning`).
+    pub versions: crate::versioning::LiveTemplates,
     drain_on_shutdown: bool,
     vats: Vec<(String, VatHandle)>,
 }
@@ -299,6 +305,17 @@ impl Host {
         // the service so shutdown can stop it and release the event log.
         relay.go();
 
+        // SA-09: authenticated peers are admitted per control kind.
+        let peer_gate = Arc::new(crate::peer_gate::HostPeerGate::open(
+            Arc::clone(&transactions),
+            root.join("peer_gate.json"),
+        ));
+        fabric.set_peer_gate(Arc::clone(&peer_gate) as Arc<dyn sieveplate_fabric::PeerGate>);
+
+        // Wall-clock limit on outstanding promises (capability-session
+        // checklist): anything pending longer than the limit is broken.
+        crate::capsession::spawn_promise_reaper(fabric.promises().clone());
+
         Ok(Host {
             host: cfg.host,
             fabric,
@@ -314,12 +331,15 @@ impl Host {
             transactions,
             timer_service,
             relay,
+            peer_gate,
+            cap_import_policy: std::sync::RwLock::new(Default::default()),
+            versions: Default::default(),
             drain_on_shutdown: cfg.drain_on_shutdown,
             vats,
         })
     }
 
-    fn vat_handle(&self, vat: &str) -> Result<&VatHandle, CellError> {
+    pub(crate) fn vat_handle(&self, vat: &str) -> Result<&VatHandle, CellError> {
         self.vats
             .iter()
             .find(|(n, _)| n == vat)
@@ -1095,8 +1115,25 @@ impl Host {
         }
         let mut cell = self.registry.build(&export.cell.template)?;
         cell.restore(&export.bytes)?;
-        let caps: CapTable = bincode::deserialize(&export.cell.caps)
+        let mut caps: CapTable = bincode::deserialize(&export.cell.caps)
             .map_err(|e| CellError::Store(format!("migrated caps decode failed: {e}")))?;
+        // SA-10: imported authority is re-validated against THIS host's
+        // policy; the snapshot hash proves integrity, not authority.
+        let narrowed = self
+            .cap_import_policy
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .apply(&mut caps);
+        if narrowed > 0 {
+            let _ = self.log.append(
+                "cap.import_narrowed",
+                vec![
+                    ("cell".into(), export.cell.name.clone()),
+                    ("vat".into(), export.vat.clone()),
+                    ("n".into(), narrowed.to_string()),
+                ],
+            );
+        }
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: None,
             persist_on_turn: export.cell.persist_on_turn,
@@ -1143,6 +1180,44 @@ impl Host {
             ],
         );
         Ok(h)
+    }
+
+    /// Live version migration: deploy `tpl` as the current version of
+    /// template `id`. Sleeping cells adopt it on their next wake, live
+    /// cells at their next turn boundary; state is converted by the
+    /// template's `migrate` hook. Versions must increase.
+    pub fn deploy_template(
+        &self,
+        id: &str,
+        tpl: std::sync::Arc<dyn crate::versioning::VersionedTemplate>,
+    ) -> Result<(), CellError> {
+        let version = tpl.version();
+        let prev = self.versions.deploy(&self.registry, id, tpl)?;
+        let _ = self.log.append(
+            "template.deploy",
+            vec![
+                ("template".into(), id.to_string()),
+                ("version".into(), version.to_string()),
+                (
+                    "prev".into(),
+                    prev.map(|v| v.to_string()).unwrap_or_default(),
+                ),
+            ],
+        );
+        Ok(())
+    }
+
+    /// Accept `__replica_put` bundles only from these hosts (SA-09).
+    pub fn allow_replication_from(&self, hosts: &[&str]) {
+        self.peer_gate.set_replication_sources(hosts);
+    }
+
+    /// Set the SA-10 capability import policy.
+    pub fn set_cap_import_policy(&self, policy: crate::peer_gate::CapImportPolicy) {
+        *self
+            .cap_import_policy
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = policy;
     }
 
     /// Destroy a cell (terminates it; content-addressed state remains).
