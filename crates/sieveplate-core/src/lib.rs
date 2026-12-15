@@ -43,4 +43,6 @@ pub use timer::{now_ms, DurableTimer, TimerQueue};
 pub use transaction::{
     Transaction, TransactionCoordinator, TransactionParticipant, TransactionPhase,
 };
-pub use vat::{spawn as spawn_vat, CellStub, VatCtrl, VatDeps, VatHandle, VatInput, VatStatus};
+pub use vat::{
+    spawn as spawn_vat, CellStub, VatCellExport, VatCtrl, VatDeps, VatHandle, VatInput, VatStatus,
+};

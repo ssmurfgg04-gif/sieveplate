@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sieveplate_core::{
-    now_ms, parse_port, CellError, DurableTimer, Envelope, Metrics, Port, Route, TimerQueue,
+    now_ms, parse_port, DurableTimer, Envelope, Metrics, Port, Route, TimerQueue,
 };
 use sieveplate_store::EventLog;
 

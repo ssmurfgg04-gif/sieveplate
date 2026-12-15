@@ -78,6 +78,10 @@ fn hex_to_bytes32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+fn hex_encode_bytes32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn bytes_to_hex(b: &[u8; 32]) -> String {
     let mut s = String::with_capacity(64);
     for byte in b {
@@ -120,12 +124,34 @@ pub enum VatCtrl {
         name: String,
         reply: oneshot::Sender<Result<Hash, CellError>>,
     },
+    /// Migration export: everything needed to rebuild the cell on another
+    /// host (template, caps, policy, snapshot hash). Works for sleeping
+    /// cells too — the stub carries the same metadata.
+    ExportState {
+        name: String,
+        reply: oneshot::Sender<Result<VatCellExport, CellError>>,
+    },
     Status {
         reply: oneshot::Sender<VatStatus>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+}
+
+/// One cell's portable state, produced by [`VatCtrl::ExportState`] and
+/// consumed by a migration import. The snapshot hash refers to an object
+/// already durable in the source's content store; the caller transfers the
+/// bytes and stores them with `ContentStore::put` on the target (the CAS
+/// hash must match — content addressing is the integrity check).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VatCellExport {
+    pub name: String,
+    pub template: String,
+    pub persist_on_turn: bool,
+    /// bincode-serialized capability table.
+    pub caps: Vec<u8>,
+    pub snapshot_hash: String,
 }
 
 pub enum VatInput {
@@ -965,6 +991,35 @@ impl Vat {
                         self.store.flush().map_err(CellError::from)?;
                         Ok(h)
                     }),
+                    None => Err(CellError::NotFound(name.clone())),
+                };
+                let _ = reply.send(res);
+                false
+            }
+            VatCtrl::ExportState { name, reply } => {
+                let res = match self.entries.get(&name) {
+                    Some(VatEntry::Live(e)) => e.cell.snapshot().and_then(|bytes| {
+                        let h = self.store.put_deferred(&bytes).map_err(CellError::from)?;
+                        self.store.flush().map_err(CellError::from)?;
+                        bincode::serialize(&e.caps)
+                            .map(|caps| VatCellExport {
+                                name: name.clone(),
+                                template: e.template.clone(),
+                                persist_on_turn: e.policy.persist_on_turn,
+                                caps,
+                                snapshot_hash: h,
+                            })
+                            .map_err(|err| CellError::Store(err.to_string()))
+                    }),
+                    Some(VatEntry::Stub(s)) => bincode::serialize(&s.caps)
+                        .map(|caps| VatCellExport {
+                            name: name.clone(),
+                            template: s.template.clone(),
+                            persist_on_turn: s.policy.persist_on_turn,
+                            caps,
+                            snapshot_hash: hex_encode_bytes32(&s.snapshot),
+                        })
+                        .map_err(|err| CellError::Store(err.to_string())),
                     None => Err(CellError::NotFound(name.clone())),
                 };
                 let _ = reply.send(res);

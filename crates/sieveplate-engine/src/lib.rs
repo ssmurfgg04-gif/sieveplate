@@ -8,8 +8,8 @@ pub mod replication;
 pub mod timer_service;
 pub mod wasm_cell;
 
-pub use host::{CapSpec, CellSpec, CellStatus, Host, HostConfig, Isolation};
-pub use migration::MigrationRegistry;
+pub use host::{CapSpec, CellExport, CellSpec, CellStatus, Host, HostConfig, Isolation};
+pub use migration::{relocate_cell, MigrationRegistry};
 pub use proc_cell::{ProcCell, ProcCellManager};
 pub use replication::{ReplicaManifest, ReplicationLedger};
 pub use timer_service::TimerService;

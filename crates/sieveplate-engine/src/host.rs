@@ -81,6 +81,17 @@ fn default_persist() -> bool {
     true
 }
 
+/// A portable cell bundle produced by [`Host::export_cell`] and consumed by
+/// [`Host::import_cell`]. Serializable: this is the wire format for
+/// cross-host relocation (the ctl layer posts it to the target host).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CellExport {
+    pub vat: String,
+    pub cell: sieveplate_core::VatCellExport,
+    /// Snapshot bytes; the CAS hash (`cell.snapshot_hash`) must verify.
+    pub bytes: Vec<u8>,
+}
+
 /// Host configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
@@ -571,6 +582,80 @@ impl Host {
         rx.await
             .map_err(|_| CellError::VatClosed(spec.vat.clone()))??;
         Ok(())
+    }
+
+    /// Migration export: a portable cell bundle — state bytes (already
+    /// fsynced in this host's store), template, capability table and
+    /// persist policy. Works for evicted cells (the stub carries the same
+    /// metadata). The caller transfers `bytes` to the target host, which
+    /// stores them with `ContentStore::put`; content addressing makes the
+    /// hash match the integrity check.
+    pub async fn export_cell(&self, vat: &str, name: &str) -> Result<CellExport, CellError> {
+        let (tx, rx) = oneshot::channel();
+        self.vat_handle(vat)?
+            .ctrl(VatCtrl::ExportState {
+                name: name.into(),
+                reply: tx,
+            })
+            .await?;
+        let cell = rx
+            .await
+            .map_err(|_| CellError::VatClosed(vat.to_string()))??;
+        let bytes = self
+            .store
+            .get(&cell.snapshot_hash)?
+            .ok_or_else(|| CellError::Store(format!("snapshot {} missing", cell.snapshot_hash)))?;
+        Ok(CellExport {
+            vat: vat.to_string(),
+            cell,
+            bytes,
+        })
+    }
+
+    /// Migration import: store the transferred bytes (hash must match —
+    /// content addressing IS the integrity check), rebuild the cell with
+    /// its migrated capability table and persist policy, and audit the
+    /// arrival. Routing does NOT move automatically: the fabric learns the
+    /// new owner when the source host destroys its copy and peers refresh.
+    pub async fn import_cell(&self, export: CellExport) -> Result<Hash, CellError> {
+        let h = self.store.put(&export.bytes)?;
+        if h != export.cell.snapshot_hash {
+            return Err(CellError::Store(format!(
+                "migrated snapshot hash mismatch: got {h}, want {}",
+                export.cell.snapshot_hash
+            )));
+        }
+        let mut cell = self.registry.build(&export.cell.template)?;
+        cell.restore(&export.bytes)?;
+        let caps: CapTable = bincode::deserialize(&export.cell.caps)
+            .map_err(|e| CellError::Store(format!("migrated caps decode failed: {e}")))?;
+        let policy = sieveplate_core::SleepPolicy {
+            after_idle_ms: None,
+            persist_on_turn: export.cell.persist_on_turn,
+        };
+        let (tx, rx) = oneshot::channel();
+        self.vat_handle(&export.vat)?
+            .ctrl(VatCtrl::Inject {
+                name: export.cell.name.clone(),
+                template: export.cell.template.clone(),
+                cell,
+                caps,
+                policy,
+                restart: Default::default(),
+                reply: tx,
+            })
+            .await?;
+        rx.await
+            .map_err(|_| CellError::VatClosed(export.vat.clone()))??;
+        let _ = self.log.append(
+            "cell.migrate_in",
+            vec![
+                ("cell".into(), export.cell.name.clone()),
+                ("hash".into(), h.clone()),
+                ("template".into(), export.cell.template.clone()),
+            ],
+        );
+        Ok(h)
     }
 
     /// Destroy a cell (terminates it; content-addressed state remains).
