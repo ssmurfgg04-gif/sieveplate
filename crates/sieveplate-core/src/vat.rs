@@ -224,6 +224,9 @@ impl VatHandle {
 }
 
 /// Everything a vat needs from its environment.
+/// Coordinator verdict lookup for `__tx_inquire`.
+pub type TxOracle = Arc<dyn Fn(&str) -> crate::TxVerdict + Send + Sync>;
+
 pub struct VatDeps {
     pub host: String,
     pub name: String,
@@ -242,7 +245,7 @@ pub struct VatDeps {
     /// scan reports the highest `oseq` each vat has already committed).
     pub outbox_seq_start: u64,
     /// Coordinator verdicts for `__tx_inquire` (this host as coordinator).
-    pub tx_oracle: Option<Arc<dyn Fn(&str) -> crate::TxVerdict + Send + Sync>>,
+    pub tx_oracle: Option<TxOracle>,
 }
 
 struct Vat {
@@ -263,7 +266,7 @@ struct Vat {
     /// acknowledged, and `tx.done`/`tx.abort` retires it, so a participant
     /// crash is recoverable (`VatCtrl::RestoreStash` from the log replay).
     tx_stash: HashMap<(String, String), String>,
-    tx_oracle: Option<Arc<dyn Fn(&str) -> crate::TxVerdict + Send + Sync>>,
+    tx_oracle: Option<TxOracle>,
 }
 
 /// Spawn a vat as a tokio task; returns its handle.

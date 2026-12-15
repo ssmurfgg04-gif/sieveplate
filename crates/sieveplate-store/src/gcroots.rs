@@ -79,7 +79,7 @@ pub fn compute_roots(
 ) -> Result<RootSet, StoreError> {
     let mut rs = RootSet::default();
     let mut frontier: VecDeque<Hash> = VecDeque::new();
-    let mut add = |h: Hash, rs: &mut RootSet, kind: u8, frontier: &mut VecDeque<Hash>| {
+    let add = |h: Hash, rs: &mut RootSet, kind: u8, frontier: &mut VecDeque<Hash>| {
         if rs.reachable.insert(h.clone()) {
             match kind {
                 0 => rs.from_log += 1,
