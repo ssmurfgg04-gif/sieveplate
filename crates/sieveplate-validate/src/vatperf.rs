@@ -168,7 +168,7 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
         //    the group-committed fsynced turn record). Throughput and per-call
         //    ack latency, serial (1 in flight) and as a queued burst.
         for (class, persist) in [("fast", false), ("durable", true)] {
-            for (cells, in_flight, n) in [(1usize, 1usize, 300usize), (1, 2048, turns), (64, 2048, turns)] {
+            for (cells, in_flight, n) in [(1usize, 1usize, 3000usize), (1, 2048, turns), (64, 2048, turns)] {
                 let host = start(&dir.join(format!("turns-{class}-{cells}-{in_flight}")))?;
                 create_all(&host, cells, "t", None, persist, 0).await?;
                 let sem = Arc::new(Semaphore::new(in_flight));
