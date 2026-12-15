@@ -206,6 +206,11 @@ pub enum VatCtrl {
     Status {
         reply: oneshot::Sender<VatStatus>,
     },
+    /// Barrier: replies once everything this vat staged before it (turns,
+    /// evictions, snapshots, audit records) is fsynced.
+    Settle {
+        reply: oneshot::Sender<Result<(), CellError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -267,6 +272,15 @@ impl VatHandle {
         self.tx.clone()
     }
 
+    /// Wait until every turn, eviction and checkpoint this vat accepted
+    /// before the call is durable (store + event log fsynced).
+    pub async fn await_checkpoint_settled(&self) -> Result<(), CellError> {
+        let (tx, rx) = oneshot::channel();
+        self.ctrl(VatCtrl::Settle { reply: tx }).await?;
+        rx.await
+            .map_err(|_| CellError::VatClosed(self.name.clone()))?
+    }
+
     pub async fn ctrl(&self, c: VatCtrl) -> Result<(), CellError> {
         self.tx
             .send(VatInput::Ctrl(c))
@@ -301,6 +315,9 @@ pub struct VatDeps {
     /// Idempotency keys applied before this boot (from `turn.ok` `dk`
     /// attributes), oldest first; seeds the duplicate-delivery filter.
     pub dedup_seed: Vec<String>,
+    /// Placement policy consulted at the passivation point for cells whose
+    /// idle policy has `migrate = true`. `None` = migrate is a no-op.
+    pub idle_hook: Option<Arc<dyn crate::cell::IdleHook>>,
 }
 
 struct Vat {
@@ -331,6 +348,7 @@ struct Vat {
     /// Idle-deadline index: (deadline, cell) for live cells with a sleep
     /// policy. Lazily invalidated (see `CellEntry::sched`).
     deadlines: BinaryHeap<Reverse<(Instant, String)>>,
+    idle_hook: Option<Arc<dyn crate::cell::IdleHook>>,
 }
 
 /// Spawn a vat as a tokio task; returns its handle.
@@ -359,6 +377,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         shutdown_ack: None,
         tx_stash: HashMap::new(),
         deadlines: BinaryHeap::new(),
+        idle_hook: deps.idle_hook,
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));
     VatHandle {
@@ -403,8 +422,8 @@ impl Vat {
             if e.sched.is_some() {
                 return;
             }
-            if let Some(ms) = e.policy.after_idle_ms {
-                let d = e.last_activity + Duration::from_millis(ms);
+            if let Some(idle) = e.policy.idle_policy() {
+                let d = e.last_activity + idle.after;
                 e.sched = Some(d);
                 self.deadlines.push(Reverse((d, cname.to_string())));
             }
@@ -1054,8 +1073,8 @@ impl Vat {
     // -----------------------------------------------------------------
     async fn maybe_evict(&mut self, cname: &str) {
         let due = match self.live_entry(cname) {
-            Some(e) => match e.policy.after_idle_ms {
-                Some(ms) => e.last_activity.elapsed() >= Duration::from_millis(ms),
+            Some(e) => match e.policy.idle_policy() {
+                Some(idle) => e.last_activity.elapsed() >= idle.after,
                 None => false,
             },
             None => return,
@@ -1063,7 +1082,7 @@ impl Vat {
         if due {
             // Failure is already logged inside evict_batch(); the cell
             // simply stays live and is re-queued for a retry.
-            let _ = self.evict(cname).await;
+            let _ = self.passivate(&[cname.to_string()]).await;
         }
     }
 
@@ -1091,11 +1110,11 @@ impl Vat {
             if e.sched != Some(t) {
                 continue; // stale: superseded by a newer queued deadline
             }
-            let Some(ms) = e.policy.after_idle_ms else {
+            let Some(idle) = e.policy.idle_policy() else {
                 e.sched = None;
                 continue;
             };
-            let real = e.last_activity + Duration::from_millis(ms);
+            let real = e.last_activity + idle.after;
             if real > now {
                 // Activity since it was queued: push the real deadline.
                 e.sched = Some(real);
@@ -1109,8 +1128,36 @@ impl Vat {
             self.metrics.bump("sweep_visits", visited);
         }
         if !due.is_empty() {
-            let _ = self.evict_batch(&due).await;
+            self.passivate(&due).await;
         }
+    }
+
+    /// THE passivation point: every idle-deadline passivation goes through
+    /// here (sweep and the post-turn check). Cells whose idle policy asks
+    /// for migration are first offered to the placement policy (no-op when
+    /// the vat has none), then the whole set is evicted as one batch.
+    async fn passivate(&mut self, names: &[String]) -> Vec<Result<Hash, CellError>> {
+        if let Some(hook) = self.idle_hook.clone() {
+            for n in names {
+                if let Some(VatEntry::Live(e)) = self.entries.get(n) {
+                    if let Some(idle) = e.policy.idle_policy().filter(|p| p.migrate) {
+                        self.metrics.count("idle_migrate_offered");
+                        hook.on_idle(&self.name, n, &idle);
+                    }
+                }
+            }
+        }
+        self.metrics.count("passivations");
+        self.evict_batch(names).await
+    }
+
+    /// Everything this vat has staged is durable: drain deferred CAS writes
+    /// and fsync the event log. Because the vat is a single task, a reply
+    /// to this means every earlier turn, eviction and checkpoint of this vat
+    /// has settled.
+    fn settle(&self) -> Result<(), CellError> {
+        self.store.flush().map_err(CellError::from)?;
+        self.log.flush().map_err(CellError::from)
     }
 
     /// Evict (scale to zero) one cell: a batch of one.
@@ -1455,6 +1502,10 @@ impl Vat {
                         })
                         .collect(),
                 });
+                false
+            }
+            VatCtrl::Settle { reply } => {
+                let _ = reply.send(self.settle());
                 false
             }
             VatCtrl::Shutdown { reply } => {
@@ -2057,6 +2108,16 @@ mod tests {
         }
     }
 
+    /// Placement-policy double recording every migrate-on-idle offer.
+    struct RecordingHook(StdMutex<Vec<(String, IdlePolicyT)>>);
+    use crate::cell::IdlePolicy as IdlePolicyT;
+
+    impl crate::cell::IdleHook for RecordingHook {
+        fn on_idle(&self, _vat: &str, cell: &str, policy: &IdlePolicyT) {
+            self.0.lock().unwrap().push((cell.to_string(), *policy));
+        }
+    }
+
     /// One-shot vat fixture: real ContentStore + EventLog + recording route,
     /// with a single `persist_on_turn = true` cell named `ctr`.
     struct TestVat {
@@ -2068,6 +2129,7 @@ mod tests {
         mirror: Arc<AtomicU64>,
         relay: Arc<RecordingRelay>,
         metrics: Arc<Metrics>,
+        hook: Arc<RecordingHook>,
         /// Deleting this directory breaks every future CAS write
         /// (put_deferred cannot create its temp file) while reads of
         /// already-flushed objects still work.
@@ -2116,6 +2178,7 @@ mod tests {
             let vat_relay: Option<Arc<dyn OutboxRelay>> =
                 Some(Arc::clone(&relay) as Arc<dyn OutboxRelay>);
             let metrics = Arc::new(Metrics::new());
+            let hook = Arc::new(RecordingHook(StdMutex::new(Vec::new())));
             test_hooks::with(Arc::as_ptr(&store) as usize, |h| *h = Default::default());
             let handle = spawn(VatDeps {
                 host: "h".into(),
@@ -2131,6 +2194,7 @@ mod tests {
                 outbox_seq_start,
                 tx_oracle: None,
                 dedup_seed: Vec::new(),
+                idle_hook: Some(Arc::clone(&hook) as Arc<dyn crate::cell::IdleHook>),
             });
             TestVat {
                 handle,
@@ -2141,6 +2205,7 @@ mod tests {
                 mirror,
                 relay,
                 metrics,
+                hook,
                 store_root,
                 dir,
             }
@@ -2168,6 +2233,7 @@ mod tests {
                     policy: SleepPolicy {
                         after_idle_ms: None,
                         persist_on_turn: true,
+                        ..Default::default()
                     },
                     restart: RestartPolicy::default(),
                     reply: tx,
@@ -2187,6 +2253,16 @@ mod tests {
             name: &str,
             after_idle_ms: Option<u64>,
         ) -> tokio::sync::oneshot::Receiver<Result<(), CellError>> {
+            self.inject_policy(name, after_idle_ms, false, true).await
+        }
+
+        async fn inject_policy(
+            &self,
+            name: &str,
+            after_idle_ms: Option<u64>,
+            migrate_on_idle: bool,
+            persist_on_turn: bool,
+        ) -> tokio::sync::oneshot::Receiver<Result<(), CellError>> {
             let cell: BoxedCell = Box::new(MirrorCell {
                 n: 0,
                 mirror: Arc::clone(&self.mirror),
@@ -2200,7 +2276,8 @@ mod tests {
                     caps: CapTable::default(),
                     policy: SleepPolicy {
                         after_idle_ms,
-                        persist_on_turn: true,
+                        persist_on_turn,
+                        migrate_on_idle,
                     },
                     restart: RestartPolicy::default(),
                     reply: tx,
@@ -2600,6 +2677,7 @@ mod tests {
                     policy: SleepPolicy {
                         after_idle_ms: Some(10),
                         persist_on_turn: true,
+                        ..Default::default()
                     },
                     snapshot: snap.clone(),
                     reply: tx,
@@ -2735,5 +2813,48 @@ mod tests {
             10,
             "memory rolled back to last commit"
         );
+    }
+
+    /// Idle policy: one deadline-index entry per policy deadline, a single
+    /// passivation point that offers migrate=true cells to the placement
+    /// policy (and only those), and a settle barrier after which the
+    /// passivated snapshots are durable.
+    #[tokio::test]
+    async fn idle_policy_migrate_hook_and_settle() {
+        let tv = TestVat::new();
+        tv.inject_policy("mig", Some(20), true, false)
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+        tv.inject_policy("stay", Some(20), false, false)
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+        tv.inject_policy("never", None, true, false)
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tv.handle.await_checkpoint_settled().await.unwrap();
+        let st = tv.status().await;
+        assert!(st.sleeping.contains(&"mig".to_string()));
+        assert!(st.sleeping.contains(&"stay".to_string()));
+        assert!(st.active.contains(&"never".to_string()));
+        let offers = tv.hook.0.lock().unwrap().clone();
+        assert_eq!(
+            offers.len(),
+            1,
+            "only migrate=true cells are offered: {offers:?}"
+        );
+        assert_eq!(offers[0].0, "mig");
+        assert_eq!(offers[0].1.after, Duration::from_millis(20));
+        assert!(
+            tv.metrics.counter("sweep_visits") <= 2,
+            "one index entry per deadline"
+        );
+        assert_eq!(tv.store.flush().unwrap(), 0, "settled: nothing pending");
     }
 }

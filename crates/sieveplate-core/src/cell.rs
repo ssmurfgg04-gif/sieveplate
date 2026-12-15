@@ -219,6 +219,10 @@ pub struct SleepPolicy {
     pub after_idle_ms: Option<u64>,
     /// Persist a fresh snapshot to the store after every committed turn.
     pub persist_on_turn: bool,
+    /// When the idle deadline passes, offer the cell to the vat's placement
+    /// policy ([`IdleHook`]) before passivating it. No-op without one.
+    #[serde(default)]
+    pub migrate_on_idle: bool,
 }
 
 impl Default for SleepPolicy {
@@ -226,6 +230,87 @@ impl Default for SleepPolicy {
         SleepPolicy {
             after_idle_ms: None,
             persist_on_turn: true,
+            migrate_on_idle: false,
+        }
+    }
+}
+
+impl SleepPolicy {
+    /// The cell's idle policy (`None` = never passivated).
+    pub fn idle_policy(&self) -> Option<IdlePolicy> {
+        self.after_idle_ms.map(|ms| IdlePolicy {
+            after: std::time::Duration::from_millis(ms),
+            migrate: self.migrate_on_idle,
+        })
+    }
+
+    pub fn durability(&self) -> Durability {
+        Durability::from_persist_on_turn(self.persist_on_turn)
+    }
+}
+
+/// Per-cell idle policy: after `after` without a turn the cell reaches its
+/// idle deadline (one entry in the vat's deadline index) and goes through
+/// the vat's single passivation point; with `migrate`, the placement
+/// policy is consulted first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdlePolicy {
+    pub after: std::time::Duration,
+    pub migrate: bool,
+}
+
+/// Placement policy consulted at the passivation point for cells whose
+/// idle policy has `migrate = true`. Called on the vat task, before the
+/// cell's snapshot is taken; it must not block. The cell is passivated
+/// (snapshot → stub) regardless — a placement policy that wants to move
+/// it uses the stub's durable snapshot (export/import) afterwards.
+pub trait IdleHook: Send + Sync {
+    fn on_idle(&self, vat: &str, cell: &str, policy: &IdlePolicy);
+}
+
+/// Acknowledgement durability class of a cell's turns.
+///
+/// * `Fast` — the reply is sent after the in-memory turn; the turn's state
+///   is NOT persisted per turn and is lost on node death (persisted only
+///   when the cell is passivated or snapshotted). Maps to
+///   `persist_on_turn = false`.
+/// * `Durable` — the reply is sent only after the turn's snapshot, outbox
+///   and `turn.ok` record are fsynced (group-committed with the other
+///   turns queued in the same vat batch). Maps to `persist_on_turn = true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Durability {
+    Fast,
+    #[default]
+    Durable,
+}
+
+impl Durability {
+    pub fn from_persist_on_turn(p: bool) -> Self {
+        if p {
+            Durability::Durable
+        } else {
+            Durability::Fast
+        }
+    }
+    pub fn persist_on_turn(self) -> bool {
+        matches!(self, Durability::Durable)
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Durability::Fast => "fast",
+            Durability::Durable => "durable",
+        }
+    }
+}
+
+impl std::str::FromStr for Durability {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "fast" => Ok(Durability::Fast),
+            "durable" => Ok(Durability::Durable),
+            o => Err(format!("unknown durability class '{o}' (fast|durable)")),
         }
     }
 }

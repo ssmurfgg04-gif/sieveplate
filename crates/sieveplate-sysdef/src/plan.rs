@@ -74,7 +74,7 @@ impl Plan {
                     })
                     .collect(),
                 sleep_after_ms: c.sleep_after_ms,
-                persist_on_turn: c.persist_on_turn,
+                persist_on_turn: c.effective_persist_on_turn(),
                 max_restarts: c.max_restarts,
                 isolation: match c.isolation.as_deref() {
                     Some("process") => sieveplate_engine::Isolation::Process,

@@ -5,7 +5,7 @@ name: vat-perf
 
 on:
   push:
-    branches: ["fix-vat-idle-and-flush", "validation-*"]
+    branches: ["validation-*"]
   workflow_dispatch:
 
 env:

@@ -163,35 +163,42 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
             host.shutdown().await;
         }
 
-        // 3. Durable turns/s under a queued burst (persist_on_turn = true).
-        for cells in [1usize, 64] {
-            let host = start(&dir.join(format!("turns-{cells}")))?;
-            create_all(&host, cells, "t", None, true, 0).await?;
-            let t0 = Instant::now();
-            let mut js = JoinSet::new();
-            for j in 0..turns {
-                let h = host.clone();
-                let name = format!("t{}", j % cells);
-                js.spawn(async move {
-                    let payload = serde_json::to_vec(&serde_json::json!({"k":format!("k{}", j % 16),"v":j}))?;
-                    h.fabric
-                        .call(Port::new("v", "core", &name), "put", payload, Duration::from_secs(600))
-                        .await?;
-                    Ok::<(), anyhow::Error>(())
-                });
-                while js.len() >= 2048 {
-                    if let Some(r) = js.join_next().await {
-                        r??;
-                    }
+        // 3. Ack durability classes: Fast (persist_on_turn=false, ack after
+        //    the in-memory turn) vs Durable (persist_on_turn=true, ack after
+        //    the group-committed fsynced turn record). Throughput and per-call
+        //    ack latency, serial (1 in flight) and as a queued burst.
+        for (class, persist) in [("fast", false), ("durable", true)] {
+            for (cells, in_flight, n) in [(1usize, 1usize, 300usize), (1, 2048, turns), (64, 2048, turns)] {
+                let host = start(&dir.join(format!("turns-{class}-{cells}-{in_flight}")))?;
+                create_all(&host, cells, "t", None, persist, 0).await?;
+                let sem = Arc::new(Semaphore::new(in_flight));
+                let t0 = Instant::now();
+                let mut js = JoinSet::new();
+                for j in 0..n {
+                    let h = host.clone();
+                    let permit = sem.clone().acquire_owned().await?;
+                    let name = format!("t{}", j % cells);
+                    js.spawn(async move {
+                        let payload = serde_json::to_vec(&serde_json::json!({"k":format!("k{}", j % 16),"v":j}))?;
+                        let c0 = Instant::now();
+                        h.fabric
+                            .call(Port::new("v", "core", &name), "put", payload, Duration::from_secs(600))
+                            .await?;
+                        drop(permit);
+                        Ok::<f64, anyhow::Error>(c0.elapsed().as_secs_f64() * 1e3)
+                    });
                 }
+                let mut lat = Vec::with_capacity(n);
+                while let Some(r) = js.join_next().await {
+                    lat.push(r??);
+                }
+                let s = t0.elapsed().as_secs_f64();
+                println!("RESULT {}", serde_json::json!({"test":"vat_durability_class","class":class,
+                    "persist_on_turn":persist,"cells":cells,"in_flight":in_flight,"turns":n,"seconds":s,
+                    "turns_per_s":(n as f64/s).round(),"ack_p50_ms":crate::pct(&mut lat,0.5),
+                    "ack_p99_ms":crate::pct(&mut lat,0.99)}));
+                host.shutdown().await;
             }
-            while let Some(r) = js.join_next().await {
-                r??;
-            }
-            let s = t0.elapsed().as_secs_f64();
-            println!("RESULT {}", serde_json::json!({"test":"vat_durable_turns","persist_on_turn":true,
-                "cells":cells,"turns":turns,"in_flight_max":2048,"seconds":s,"turns_per_s":(turns as f64/s).round()}));
-            host.shutdown().await;
         }
         Ok(())
     })

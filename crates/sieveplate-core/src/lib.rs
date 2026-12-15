@@ -30,7 +30,8 @@ pub mod vat;
 
 pub use cap::{Cap, CapTable, Rights};
 pub use cell::{
-    BoxedCell, Cell, CellFactory, RestartPolicy, SleepPolicy, TemplateRegistry, TurnCtx, TurnRunner,
+    BoxedCell, Cell, CellFactory, Durability, IdleHook, IdlePolicy, RestartPolicy, SleepPolicy,
+    TemplateRegistry, TurnCtx, TurnRunner,
 };
 pub use envelope::{Envelope, PromiseId, MAX_HOPS};
 pub use error::CellError;
