@@ -113,6 +113,11 @@ pub struct CellCfg {
     pub sleep_after_ms: Option<u64>,
     #[serde(default = "default_persist")]
     pub persist_on_turn: bool,
+    /// Acknowledgement durability class: `fast` (ack after the in-memory
+    /// turn) or `durable` (ack after the fsynced turn record). When set it
+    /// overrides `persist_on_turn`.
+    #[serde(default)]
+    pub durability: Option<String>,
     #[serde(default = "default_restarts")]
     pub max_restarts: u32,
     /// `thread` (default) or `process` (jailed OS process with seccomp +
@@ -172,6 +177,12 @@ impl SystemSpec {
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.system.name.trim().is_empty() {
             return Err(SpecError::Validation("system.name must be set".into()));
+        }
+        for c in &self.cells {
+            if let Some(d) = &c.durability {
+                d.parse::<sieveplate_core::Durability>()
+                    .map_err(|e| SpecError::Validation(format!("cell '{}': {e}", c.name)))?;
+            }
         }
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.senses {
@@ -279,6 +290,18 @@ impl SystemSpec {
             }
         }
         Ok(())
+    }
+}
+
+impl CellCfg {
+    /// Effective `persist_on_turn`: the durability class when set (already
+    /// checked by `validate`), else the explicit flag.
+    pub fn effective_persist_on_turn(&self) -> bool {
+        self.durability
+            .as_deref()
+            .and_then(|d| d.parse::<sieveplate_core::Durability>().ok())
+            .map(|d| d.persist_on_turn())
+            .unwrap_or(self.persist_on_turn)
     }
 }
 

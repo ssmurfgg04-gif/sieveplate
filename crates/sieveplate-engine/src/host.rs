@@ -77,6 +77,21 @@ pub struct CellSpec {
     pub sandbox: SandboxPolicy,
 }
 
+impl CellSpec {
+    /// The cell's acknowledgement durability class (maps onto
+    /// `persist_on_turn`): `Fast` acks after the in-memory turn, `Durable`
+    /// acks after the group-committed, fsynced turn record.
+    pub fn durability(&self) -> sieveplate_core::Durability {
+        sieveplate_core::Durability::from_persist_on_turn(self.persist_on_turn)
+    }
+
+    /// Builder-style setter for the durability class.
+    pub fn with_durability(mut self, d: sieveplate_core::Durability) -> Self {
+        self.persist_on_turn = d.persist_on_turn();
+        self
+    }
+}
+
 fn default_persist() -> bool {
     true
 }
@@ -236,6 +251,7 @@ impl Host {
         let mut vats = Vec::new();
         for name in &cfg.vats {
             let handle = spawn_vat(VatDeps {
+                idle_hook: None,
                 host: cfg.host.clone(),
                 name: name.clone(),
                 store: Arc::clone(&store),
@@ -632,6 +648,7 @@ impl Host {
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: spec.sleep_after_ms,
             persist_on_turn: spec.persist_on_turn,
+            ..Default::default()
         };
         let restart = sieveplate_core::RestartPolicy {
             max_restarts: spec.max_restarts,
@@ -1112,6 +1129,7 @@ impl Host {
             let policy = sieveplate_core::SleepPolicy {
                 after_idle_ms: spec.sleep_after_ms,
                 persist_on_turn: spec.persist_on_turn,
+                ..Default::default()
             };
             let (tx, rx) = oneshot::channel();
             match e.snap {
@@ -1231,6 +1249,7 @@ impl Host {
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: None,
             persist_on_turn: export.cell.persist_on_turn,
+            ..Default::default()
         };
         self.log_spec(
             &export.vat,
@@ -1376,6 +1395,7 @@ impl Host {
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: None,
             persist_on_turn,
+            ..Default::default()
         };
         self.log_spec(
             vat,

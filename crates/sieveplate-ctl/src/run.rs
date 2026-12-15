@@ -170,7 +170,13 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                 })
                 .collect(),
             sleep_after_ms: c.sleep_after_ms,
-            persist_on_turn: c.persist_on_turn,
+            persist_on_turn: match c.durability.as_deref() {
+                Some(d) => d
+                    .parse::<sieveplate_core::Durability>()
+                    .map_err(|e| anyhow::anyhow!("cell {}: {e}", c.name))?
+                    .persist_on_turn(),
+                None => c.persist_on_turn,
+            },
             max_restarts: c.max_restarts,
             isolation: match c.isolation.as_deref() {
                 Some("process") => sieveplate_engine::Isolation::Process,

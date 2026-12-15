@@ -1,0 +1,52 @@
+# Vat idle/eviction/group-commit benchmark: before (08e0cb4) vs after (HEAD),
+# both built and run sequentially on the SAME runner. The bench dir is on the
+# runner's root disk (ext4), not tmpfs.
+name: vat-perf
+
+on:
+  push:
+    branches: ["validation-*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  vat-perf:
+    name: idle CPU, sleep rate, durable turns/s (before vs after)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: prepare baseline tree (08e0cb4 + this bench harness)
+        run: |
+          git worktree add "$RUNNER_TEMP/base" 08e0cb4
+          cp crates/sieveplate-validate/src/vatperf.rs crates/sieveplate-validate/src/main.rs "$RUNNER_TEMP/base/crates/sieveplate-validate/src/"
+      - name: build after
+        run: cargo build --release -p sieveplate-validate --features cells
+      - name: build before
+        run: cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-base" cargo build --release -p sieveplate-validate --features cells
+      - name: bench disk
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/bench-disk"
+          df -T "$GITHUB_WORKSPACE/bench-disk" | tee fs.txt
+          nproc | tee -a fs.txt
+      - name: run before
+        run: ./target-base/release/sieveplate-validate vat-perf "$GITHUB_WORKSPACE/bench-disk/before" 10000,100000 5000 5000 2>/dev/null | tee before.txt
+      - name: run after
+        run: ./target/release/sieveplate-validate vat-perf "$GITHUB_WORKSPACE/bench-disk/after" 10000,100000 5000 5000 2>/dev/null | tee after.txt
+      - name: summary
+        run: |
+          echo "== before (08e0cb4) =="; grep RESULT before.txt
+          echo "== after ($GITHUB_SHA) =="; grep RESULT after.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vat-perf
+          path: |
+            fs.txt
+            before.txt
+            after.txt
