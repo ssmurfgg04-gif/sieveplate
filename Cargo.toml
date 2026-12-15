@@ -10,15 +10,15 @@ description = "Sieveplate: a living cell-grid runtime where signals flow through
 
 [workspace.dependencies]
 # internal
-sieveplate-store   = { path = "crates/sieveplate-store" }
-sieveplate-core    = { path = "crates/sieveplate-core" }
-sieveplate-cells   = { path = "crates/sieveplate-cells" }
-sieveplate-fabric  = { path = "crates/sieveplate-fabric" }
-sieveplate-engine  = { path = "crates/sieveplate-engine" }
-sieveplate-senses  = { path = "crates/sieveplate-senses" }
-sieveplate-sysdef  = { path = "crates/sieveplate-sysdef" }
-sieveplate-hearth  = { path = "crates/sieveplate-hearth" }
-sieveplate-jail    = { path = "crates/sieveplate-jail" }
+sieveplate-store   = { version = "0.1.0", path = "crates/sieveplate-store" }
+sieveplate-core    = { version = "0.1.0", path = "crates/sieveplate-core" }
+sieveplate-cells   = { version = "0.1.0", path = "crates/sieveplate-cells" }
+sieveplate-fabric  = { version = "0.1.0", path = "crates/sieveplate-fabric" }
+sieveplate-engine  = { version = "0.1.0", path = "crates/sieveplate-engine" }
+sieveplate-senses  = { version = "0.1.0", path = "crates/sieveplate-senses" }
+sieveplate-sysdef  = { version = "0.1.0", path = "crates/sieveplate-sysdef" }
+sieveplate-hearth  = { version = "0.1.0", path = "crates/sieveplate-hearth" }
+sieveplate-jail    = { version = "0.1.0", path = "crates/sieveplate-jail" }
 
 # external
 serde              = { version = "1", features = ["derive"] }

@@ -13,6 +13,61 @@ runtime works the same way.*
 
 </div>
 
+## Try it in 60 seconds
+
+One tiny worker per thing — per solar panel, sensor, user, document. Asleep,
+each costs a few KB and no CPU. A message wakes it in microseconds; a failed
+turn rolls back whole.
+
+```bash
+git clone https://github.com/ssmurfgg04-gif/sieveplate && cd sieveplate
+
+# the vertical slice, live: sleep → wake → transact → persist → restore
+cargo run -p sieveplate-ctl --release -- demo
+
+# a million sleepers: create → evict-all → wake-storm → leak check
+cargo run -p sieveplate-engine --release --example million_cells -- 100000
+
+# every benchmark row, reproducible (each row states what it measures)
+cargo run -p sieveplate-ctl --release -- bench --suite all
+```
+
+**Interactive fleet simulator + cost model:** live at
+<https://sieveplate-demo.vercel.app> (source: the `web/` page in this repo —
+deploy it anywhere static). Drag fleet size and change-rate, watch workers
+sleep/wake, compare cost against a conventional MQTT+TSDB stack.
+
+### Measured at 1M cells (Dec 2026 validation sprint, commit `4e05ce9`)
+
+Laptop-class CPU (i5-8350U, powersave governor, loaded box — conservative).
+Full tables, raw CSV/JSON, and caveats: [FINAL-BENCHMARK-REPORT.md](FINAL-BENCHMARK-REPORT.md),
+[LIMITATIONS.md](LIMITATIONS.md), [ECONOMICS.md](ECONOMICS.md).
+
+| Claim | Measured |
+|---|---|
+| Sleeping footprint | **2,253 B/cell** (2.11 GiB for 1M), 1,765 B/cell on disk, 0 errors |
+| Wake latency | 55 µs p50 wake cycle; sequential wake scale-flat ~124 µs to 1M cells |
+| 8 vats vs 1 | awake turns **8.1×** (50,089 vs 6,148/s @100k) |
+| Wake storm @1M | **0 dropped** (blocking backpressure); ~1,720 sustained wakes/s, 0 errors in ~1.28M cycles |
+| Kill + restart @100k | ready in **21.3s**, 0 loss/duplication sampled (process-kill, not power-loss; capabilities-on-restore is a known bug) |
+| Safe writes | per-object fsync p50 15–22ms (363/s @8 writers); batch-1000 group commit 442 obj/s |
+| Sleep-to-real-disk | **35/s on btrfs** — the known weak spot (per-cell flush); batched path measured at 442 obj/s in the store layer |
+
+Economics at 1M assets (10 durable changes/day): **$17–$1,173/month total**
+($0.00002–$0.00117 per asset) vs ~$40,000/month for a conventional
+per-site MQTT+TSDB shape — model-estimated, assumptions in ECONOMICS.md.
+GPU: none used, deliberately — a kernel launch (~10µs) costs a whole turn;
+GPU only wins on batched sweeps (28× @1M elements in a proxy kernel).
+
+### How it compares
+
+Closest twin: **Agoric SwingSet** (vats, transactional cranks with rollback,
+capability pipelining — Sieveplate is that architecture native, CAS-backed
+and µs-scale). Closest self-hosted cousin: **WasmKeep** (Wasm actors,
+hibernation, bucket replication — more operationally complete, ~0.5–2ms
+wake, no rollback/capability/datalog story). Honest matrix, gaps included:
+[docs/compared-with.md](docs/compared-with.md).
+
 ---
 
 ## What it is

@@ -1,4 +1,7 @@
 /target
+/RAW-RESULTS/
+bench-sprint/raw/
+benchq-out/
 **/*.rs.bk
 *.swp
 /runtime/
