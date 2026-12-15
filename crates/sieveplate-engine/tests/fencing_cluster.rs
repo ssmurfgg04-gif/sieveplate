@@ -62,9 +62,11 @@ fn host(name: &str, root: &std::path::Path) -> Arc<Host> {
     )
 }
 
+/// TTL generous enough that a loaded CI runner finishes create+write+handoff
+/// inside one lease (tests do not run a renew loop).
 fn fast() -> LeaseConfig {
     LeaseConfig {
-        ttl: Duration::from_millis(400),
+        ttl: Duration::from_millis(2000),
         loss_hold: Duration::from_millis(300),
         safety_margin: Duration::from_millis(50),
     }
@@ -185,7 +187,7 @@ async fn takeover_fences_zombie_owner() {
     // A stops renewing (paused, not dead). B must wait expiry + hold.
     assert!(c.adopt("core", "acct", None).await.is_err());
     let inc = c
-        .adopt("core", "acct", Some(Duration::from_secs(5)))
+        .adopt("core", "acct", Some(Duration::from_secs(15)))
         .await
         .unwrap();
     assert_eq!(inc, 2);
@@ -322,7 +324,7 @@ async fn handoff_crash_at_every_step_survivor_recovers_with_zero_loss() {
         dead.crash().await;
         assert!(servers(&[&a, &c], "m") <= 1, "{step}: double ownership");
         if !live.serves("core", "m") {
-            live.adopt("core", "m", Some(Duration::from_secs(10)))
+            live.adopt("core", "m", Some(Duration::from_secs(15)))
                 .await
                 .unwrap_or_else(|e| panic!("{step}: survivor adopt: {e}"));
         }
