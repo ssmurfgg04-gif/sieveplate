@@ -6,9 +6,6 @@ members = ["crates/sieveplate-store", "crates/sieveplate-core", "crates/sievepla
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-authors = ["Sieveplate Engineers"]
-repository = "https://github.com/ssmurfgg04-gif/sieveplate"
-homepage = "https://github.com/ssmurfgg04-gif/sieveplate"
 description = "Sieveplate: a living cell-grid runtime where signals flow through capability-gated channels"
 
 [workspace.dependencies]
@@ -22,15 +19,12 @@ sieveplate-senses  = { path = "crates/sieveplate-senses" }
 sieveplate-sysdef  = { path = "crates/sieveplate-sysdef" }
 sieveplate-hearth  = { path = "crates/sieveplate-hearth" }
 sieveplate-jail    = { path = "crates/sieveplate-jail" }
-sieveplate-microvm = { path = "crates/sieveplate-microvm" }
-sieveplate-os      = { path = "crates/sieveplate-os" }
 
 # external
 serde              = { version = "1", features = ["derive"] }
 serde_json         = "1"
 bincode            = "1.3"
 tokio              = { version = "1", features = ["full"] }
-tokio-util         = "0.7"
 sha2 = { version = "0.10", features = ["asm"] }
 hex                = "0.4"
 base64             = "0.22"
@@ -44,6 +38,7 @@ toml               = "0.8"
 clap               = { version = "4", features = ["derive"] }
 os_pipe            = "1"
 inotify            = "0.11"
+zstd               = "0.13"
 
 # crypto — secure host-to-host links (ADR-0004: hybrid post-quantum)
 x25519-dalek       = { version = "3", features = ["getrandom"] }
@@ -52,7 +47,6 @@ ml-kem             = "0.3"
 ml-dsa             = "0.1"
 chacha20poly1305   = "0.11"
 hkdf               = "0.13"
-hmac               = "0.13"
 zeroize            = "1"
 getrandom          = "0.4"
 

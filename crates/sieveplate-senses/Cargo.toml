@@ -7,7 +7,6 @@ description = "L1: sensory layer — zero-poll event sources (timer, TCP, inotif
 
 [dependencies]
 sieveplate-core.workspace = true
-sieveplate-fabric.workspace = true
 sieveplate-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true

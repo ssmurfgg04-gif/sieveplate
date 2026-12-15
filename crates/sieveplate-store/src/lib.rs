@@ -10,12 +10,19 @@
 //!    over the projected event log.
 
 pub mod cas;
+pub mod chunkdedup;
+pub mod compress;
 pub mod datalog;
 pub mod encrypted;
 pub mod error;
 pub mod eventlog;
 
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
+pub use chunkdedup::{
+    chunk_hashes, get_manifest, materialize, put_chunks, put_manifest, ChunkManifest,
+    DEFAULT_CHUNK_SIZE,
+};
+pub use compress::{compress, decompress, DEFAULT_LEVEL};
 pub use datalog::{parse_program, query as datalog_query, Fact, Rule, Term};
 pub use encrypted::{AtRestKey, EncryptedEnvelope, ENCRYPTED_OBJECT_VERSION};
 pub use error::StoreError;

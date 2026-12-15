@@ -2849,7 +2849,6 @@ dependencies = [
  "serde_json",
  "sieveplate-store",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -2880,7 +2879,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -2916,7 +2914,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sieveplate-core",
- "sieveplate-fabric",
  "sieveplate-store",
  "thiserror 2.0.21",
  "tokio",
@@ -2935,8 +2932,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
- "tracing",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

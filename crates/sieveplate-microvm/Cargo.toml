@@ -9,5 +9,4 @@ description = "MicroVM cell kind: Firecracker / cloud-hypervisor launch template
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 tokio.workspace = true
