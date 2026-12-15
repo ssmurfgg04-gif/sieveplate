@@ -199,3 +199,71 @@ async fn large_state_is_chunk_deduplicated_and_recovers() {
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The point of reachability: after `sieve store gc --keep-snapshots 1`
+/// (which really deletes old revisions), every cell still recovers with its
+/// latest state, including a chunk-deduplicated one and a destroyed-then-
+/// gone one.
+#[tokio::test]
+async fn gc_never_breaks_recovery() {
+    let root = fresh_root("gcsafe");
+    let big = "y".repeat(30_000);
+    {
+        let host = mk_host(&root);
+        host.create_cell(&kv_spec("blob")).await.unwrap();
+        host.create_cell(&kv_spec("small")).await.unwrap();
+        host.create_cell(&kv_spec("gone")).await.unwrap();
+        for i in 0..5 {
+            kv_put(&host, "blob", "big", &big).await;
+            kv_put(&host, "blob", "n", &i.to_string()).await;
+            kv_put(&host, "small", "n", &i.to_string()).await;
+        }
+        kv_put(&host, "gone", "n", "1").await;
+        host.destroy_cell("core", "gone").await.unwrap();
+        host.checkpoint_cells().unwrap();
+        kv_put(&host, "small", "n", "final").await;
+        host.shutdown().await;
+    }
+    let before = count_objects(&root);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sieve"))
+        .args(["store", "gc", "--keep-snapshots", "1", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = count_objects(&root);
+    println!("GC objects {before} -> {after}");
+    assert!(after < before, "gc should have reclaimed old revisions");
+    let host = mk_host(&root);
+    let rep = host.recover_cells().await.unwrap();
+    assert!(rep.is_clean(), "{rep:?}");
+    assert_eq!(kv_get(&host, "blob", "big").await.unwrap(), big);
+    assert_eq!(kv_get(&host, "blob", "n").await.unwrap(), "4");
+    assert_eq!(kv_get(&host, "small", "n").await.unwrap(), "final");
+    assert!(kv_get(&host, "gone", "n").await.is_err());
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn count_objects(root: &std::path::Path) -> usize {
+    fn walk(p: &std::path::Path) -> usize {
+        std::fs::read_dir(p)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| {
+                        if e.path().is_dir() {
+                            walk(&e.path())
+                        } else {
+                            1
+                        }
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+    walk(&root.join("objects").join("objects"))
+}

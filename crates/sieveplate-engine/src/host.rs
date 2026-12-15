@@ -650,26 +650,7 @@ impl Host {
     /// any, plus everything after it).
     pub fn cell_table(&self) -> Result<crate::recovery::CellTable, CellError> {
         let records = self.log.records()?;
-        let (mut table, tail) = match crate::recovery::last_checkpoint(&records) {
-            Some(i) => {
-                let h = records[i]
-                    .attrs
-                    .iter()
-                    .find(|(k, _)| k == "table")
-                    .map(|(_, v)| v.clone())
-                    .ok_or_else(|| CellError::Store("checkpoint without table".into()))?;
-                let bytes = self
-                    .store
-                    .get(&h)?
-                    .ok_or_else(|| CellError::Store(format!("checkpoint table {h} missing")))?;
-                let t: crate::recovery::CellTable = serde_json::from_slice(&bytes)
-                    .map_err(|e| CellError::Store(format!("checkpoint table decode: {e}")))?;
-                (t, &records[i + 1..])
-            }
-            None => (Default::default(), &records[..]),
-        };
-        table.apply(tail);
-        Ok(table)
+        crate::recovery::table_from_records(&records, &self.store)
     }
 
     /// Write the replayed cell table to the store and log a

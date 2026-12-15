@@ -39,24 +39,72 @@ pub fn stats(root: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn gc(root: &str) -> Result<()> {
-    // Maintenance barrier. The store's in-process GC lock cannot see another
-    // process, so a GC beside a running host could delete an object the host
-    // just wrote (this command's own listing races any concurrent put). A
-    // running host holds the event-log flock for its whole life, so holding
-    // that lock here makes "no host is running" a checked fact, not a hope.
-    let _barrier = EventLog::lock_exclusive(format!("{root}/events.jsonl")).map_err(|e| {
+pub fn gc(root: &str, dry_run: bool, keep_snapshots: Option<usize>, force: bool) -> Result<()> {
+    // Maintenance barrier (see backup): holding the event-log flock makes
+    // "no host is running" a checked fact. The log is what makes the
+    // reachability set trustworthy, so it is verified before use.
+    let log_path = format!("{root}/events.jsonl");
+    let _barrier = EventLog::lock_exclusive(&log_path).map_err(|e| {
         anyhow!("refusing to run gc: {e} (a host has this root open; stop it first)")
     })?;
     let s = store(root)?;
-    // Keep everything reachable from the event log + plans is out of scope
-    // for the raw store command; users should know what they keep.
-    let all: std::collections::HashSet<String> = s.list()?.into_iter().collect();
-    let (removed, freed) = s.gc(&all)?;
+    let have_log = Path::new(&log_path).exists();
+    if have_log {
+        EventLog::verify_path(&log_path)
+            .map_err(|e| anyhow!("refusing to gc: event log does not verify: {e}"))?;
+    } else if !force {
+        return Err(anyhow!(
+            "refusing to gc: no event log at {log_path}, so nothing says which objects are live (use --force to delete everything not named by sidecar files)"
+        ));
+    }
+    let records = sieveplate_store::gcroots::read_log(Path::new(root))?;
+    let table = sieveplate_engine::recovery::table_from_records(&records, &s)
+        .map_err(|e| anyhow!("cannot replay cell table: {e}"))?;
+    let mut current: Vec<String> = table
+        .cells
+        .values()
+        .filter_map(|e| e.snap.clone())
+        .collect();
+    current.extend(table.prepared.values().cloned());
+    let rs = sieveplate_store::gcroots::compute_roots(
+        Path::new(root),
+        &s,
+        &records,
+        keep_snapshots,
+        &current,
+    )?;
+    if !rs.unreadable_roots.is_empty() {
+        return Err(anyhow!(
+            "refusing to gc: {} root object(s) unreadable/corrupt (first: {}); run `sieve store verify` / restore from backup",
+            rs.unreadable_roots.len(),
+            rs.unreadable_roots[0]
+        ));
+    }
+    let all = s.list()?;
+    let doomed: Vec<&String> = all.iter().filter(|h| !rs.reachable.contains(*h)).collect();
+    let mut doomed_bytes = 0u64;
+    for h in &doomed {
+        if let Ok(Some(b)) = s.get(h) {
+            doomed_bytes += b.len() as u64;
+        }
+    }
     println!(
-        "gc: {removed} objects removed, {freed} bytes of stale temp files freed; all {} objects retained (this command computes no reachability roots)",
-        all.len()
+        "gc plan: {} objects on disk, {} reachable (log {}, sidecars {}, closure {}), {} snapshot revision(s) released by --keep-snapshots; {} collectable ({} bytes)",
+        all.len(),
+        all.len() - doomed.len(),
+        rs.from_log,
+        rs.from_sidecars,
+        rs.from_closure,
+        rs.snapshots_released,
+        doomed.len(),
+        doomed_bytes
     );
+    if dry_run {
+        println!("dry run: nothing deleted");
+        return Ok(());
+    }
+    let (removed, freed) = s.gc(&rs.reachable)?;
+    println!("gc: {removed} objects removed, {freed} bytes freed (incl. stale temp files)");
     Ok(())
 }
 
@@ -204,7 +252,10 @@ mod tests {
 
         verify(r).expect("verify is read-only and must work beside a host");
         query("turn_ok(S, C, M, U)?", &[], r).expect("query is read-only too");
-        assert!(gc(r).is_err(), "gc must refuse while a host holds the log");
+        assert!(
+            gc(r, false, None, true).is_err(),
+            "gc must refuse while a host holds the log"
+        );
         let bk = root.with_extension("bk");
         assert!(backup(r, bk.to_str().unwrap()).is_err());
         assert!(!bk.exists());
@@ -214,11 +265,82 @@ mod tests {
         assert_eq!(log.len().unwrap(), 4);
 
         drop(log);
-        gc(r).expect("gc runs once no host holds the root");
+        gc(r, false, None, true).expect("gc runs once no host holds the root");
         backup(r, bk.to_str().unwrap()).expect("backup runs once no host holds the root");
         backup_verify(bk.to_str().unwrap()).unwrap();
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&bk);
+    }
+
+    /// GC deletes exactly the unreachable objects: log-named hashes, sidecar
+    /// hashes and everything reachable through embedded hashes (chunk
+    /// manifests) survive; orphans go; --keep-snapshots releases old revisions
+    /// but never the current one; dry-run deletes nothing.
+    #[test]
+    fn gc_deletes_only_unreachable_objects() {
+        let root = tmp_root("gcroots");
+        let r = root.to_str().unwrap();
+        let st = ContentStore::open(root.join("objects")).unwrap();
+        let orphan = st.put(b"orphan").unwrap();
+        let logged = st.put(b"logged").unwrap();
+        let sidecar = st.put(b"sidecar").unwrap();
+        let big: Vec<u8> = (0..20_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let chunked = sieveplate_store::put_snapshot(&st, &big).unwrap();
+        let old_snap = st.put(b"rev1").unwrap();
+        let mid_snap = st.put(b"rev2").unwrap();
+        let new_snap = st.put(b"rev3").unwrap();
+        {
+            let log = EventLog::open(root.join("events.jsonl")).unwrap();
+            log.append("custom", vec![("ref".into(), logged.clone())])
+                .unwrap();
+            log.append("custom", vec![("ref".into(), chunked.clone())])
+                .unwrap();
+            for h in [&old_snap, &mid_snap, &new_snap] {
+                log.append(
+                    "turn.ok",
+                    vec![
+                        ("vat".into(), "core".into()),
+                        ("cell".into(), "a".into()),
+                        ("snap".into(), h.clone()),
+                    ],
+                )
+                .unwrap();
+            }
+            log.flush().unwrap();
+        }
+        fs::write(
+            root.join("replication.json"),
+            format!("{{\"s\":\"{sidecar}\"}}"),
+        )
+        .unwrap();
+        let r_ = r;
+
+        // dry run changes nothing
+        gc(r_, true, None, false).unwrap();
+        assert!(st.has(&orphan));
+        // default: only the orphan goes (all revisions are named by the log)
+        gc(r_, false, None, false).unwrap();
+        assert!(!st.has(&orphan));
+        for h in [&logged, &sidecar, &chunked, &old_snap, &mid_snap, &new_snap] {
+            assert!(st.has(h), "{h} must survive");
+        }
+        // every chunk of the chunked snapshot survived too (closure)
+        assert_eq!(
+            sieveplate_store::get_snapshot(&st, &chunked)
+                .unwrap()
+                .unwrap(),
+            big
+        );
+        // keep only the newest revision of the cell
+        gc(r_, false, Some(1), false).unwrap();
+        assert!(!st.has(&old_snap) && !st.has(&mid_snap));
+        assert!(st.has(&new_snap));
+        assert!(st.has(&logged) && st.has(&sidecar) && st.has(&chunked));
+        // no log + no --force refuses
+        let bare = tmp_root("gcbare");
+        assert!(gc(bare.to_str().unwrap(), false, None, false).is_err());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bare);
     }
 
     #[test]

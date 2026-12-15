@@ -261,10 +261,22 @@ enum StoreCmd {
         #[arg(long, default_value = "./runtime")]
         root: String,
     },
-    /// Remove stale temp files (refused while a host runs; retains all objects)
+    /// Delete unreachable objects (refused while a host runs). Roots: every
+    /// hash named by the event log or sidecar files, the current cell table,
+    /// and the closure of embedded hashes. Run with --dry-run first.
     Gc {
         #[arg(long, default_value = "./runtime")]
         root: String,
+        /// Report what would be deleted; delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Keep only the newest N committed snapshots per cell (older
+        /// revisions become collectable); the current one is always kept.
+        #[arg(long)]
+        keep_snapshots: Option<usize>,
+        /// Proceed even if the root has no event log.
+        #[arg(long)]
+        force: bool,
     },
     /// Verify the hash-chained event log
     Verify {
@@ -469,7 +481,12 @@ async fn cli_main() -> anyhow::Result<()> {
                 StoreCmd::Put { text, root } => store_cmd::put(&text, &root),
                 StoreCmd::Get { hash, root } => store_cmd::get(&hash, &root),
                 StoreCmd::Stats { root } => store_cmd::stats(&root),
-                StoreCmd::Gc { root } => store_cmd::gc(&root),
+                StoreCmd::Gc {
+                    root,
+                    dry_run,
+                    keep_snapshots,
+                    force,
+                } => store_cmd::gc(&root, dry_run, keep_snapshots, force),
                 StoreCmd::Verify { root } => store_cmd::verify(&root),
                 StoreCmd::Query { goal, rules, root } => store_cmd::query(&goal, &rules, &root),
                 StoreCmd::Backup { root, destination } => store_cmd::backup(&root, &destination),

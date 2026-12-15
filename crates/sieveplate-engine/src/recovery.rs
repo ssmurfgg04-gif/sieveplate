@@ -129,6 +129,35 @@ pub fn last_checkpoint(records: &[EventRecord]) -> Option<usize> {
     records.iter().rposition(|r| r.kind == KIND_CHECKPOINT)
 }
 
+/// Replay `records` (starting at the newest checkpoint, if any) into the
+/// current cell table. Pure over the log + store; no host needed, so
+/// offline tools (gc) share the exact logic recovery uses.
+pub fn table_from_records(
+    records: &[EventRecord],
+    store: &sieveplate_store::ContentStore,
+) -> Result<CellTable, sieveplate_core::CellError> {
+    use sieveplate_core::CellError;
+    let (mut table, tail) = match last_checkpoint(records) {
+        Some(i) => {
+            let h = records[i]
+                .attrs
+                .iter()
+                .find(|(k, _)| k == "table")
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| CellError::Store("checkpoint without table".into()))?;
+            let bytes = store
+                .get(&h)?
+                .ok_or_else(|| CellError::Store(format!("checkpoint table {h} missing")))?;
+            let t: CellTable = serde_json::from_slice(&bytes)
+                .map_err(|e| CellError::Store(format!("checkpoint table decode: {e}")))?;
+            (t, &records[i + 1..])
+        }
+        None => (CellTable::default(), records),
+    };
+    table.apply(tail);
+    Ok(table)
+}
+
 /// What [`Host::recover_cells`](crate::Host::recover_cells) did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
