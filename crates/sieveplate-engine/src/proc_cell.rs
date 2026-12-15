@@ -116,6 +116,8 @@ impl ProcCell {
 /// Manager for all process cells of a host.
 pub struct ProcCellManager {
     pub store: Arc<ContentStore>,
+    /// Where state-pointer records (`cell.pstate`) go, for restart recovery.
+    log: std::sync::OnceLock<std::sync::Weak<sieveplate_store::EventLog>>,
     pub exe: PathBuf,
     cells: Mutex<HashMap<String, Arc<ProcCell>>>,
     /// Warm workers that have exec'd + sandboxed but not yet received
@@ -130,10 +132,36 @@ impl ProcCellManager {
     pub fn new(store: Arc<ContentStore>, exe: PathBuf) -> Self {
         ProcCellManager {
             store,
+            log: std::sync::OnceLock::new(),
             exe,
             cells: Mutex::new(HashMap::new()),
             pool: Mutex::new(HashMap::new()),
             refilling: AtomicBool::new(false),
+        }
+    }
+
+    /// Attach the event log (once, at host start).
+    pub fn set_log(&self, log: Arc<sieveplate_store::EventLog>) {
+        let _ = self.log.set(Arc::downgrade(&log));
+    }
+
+    /// Durably record that `cell`'s committed state is now `hash`.
+    fn log_state(
+        log: &Option<std::sync::Weak<sieveplate_store::EventLog>>,
+        cell: &ProcCell,
+        hash: &str,
+    ) {
+        if let Some(l) = log.as_ref().and_then(|w| w.upgrade()) {
+            let _ = l
+                .append(
+                    "cell.pstate",
+                    vec![
+                        ("vat".into(), cell.vat.clone()),
+                        ("cell".into(), cell.name.clone()),
+                        ("snap".into(), hash.to_string()),
+                    ],
+                )
+                .and_then(|_| l.flush());
         }
     }
 
@@ -348,6 +376,9 @@ impl ProcCellManager {
     ) {
         let fabric = fabric.clone();
         let store = Arc::clone(&self.store);
+        // Weak: the pump can outlive the host briefly, and must not keep the
+        // event log (and its flock) alive past shutdown.
+        let log = self.log.get().cloned();
         let self_port = Port::new(
             fabric.host().to_string(),
             cell.vat.clone(),
@@ -410,6 +441,7 @@ impl ProcCellManager {
                         match store.put_deferred(&state) {
                             Ok(h) => match store.flush() {
                                 Ok(_) => {
+                                    ProcCellManager::log_state(&log, &cell, &h);
                                     *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
                                         Some(h);
                                 }
@@ -444,6 +476,7 @@ impl ProcCellManager {
                             .and_then(|h| store.flush().map(|_| h))
                         {
                             Ok(h) => {
+                                ProcCellManager::log_state(&log, &cell, &h);
                                 *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(h);
                                 if let Some(tx) = waiter {

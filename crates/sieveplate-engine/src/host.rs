@@ -218,6 +218,8 @@ impl Host {
             &root,
             Arc::clone(&metrics),
         ));
+        procs.set_log(Arc::clone(&log));
+        wasms.set_log(Arc::clone(&log));
         let timers = Arc::new(Mutex::new(TimerQueue::open(root.join("timers.json"))?));
         let replication = Arc::new(Mutex::new(ReplicationLedger::open(
             root.join("replication.json"),
@@ -500,7 +502,9 @@ impl Host {
                     })
                 })
                 .collect::<Result<Vec<Cap>, CellError>>()?;
-            self.wasms
+            self.log_proc_spec(spec, "wasm")?;
+            let created = self
+                .wasms
                 .create(
                     &self.fabric,
                     spec.name.clone(),
@@ -509,7 +513,11 @@ impl Host {
                     caps,
                     None,
                 )
-                .await?;
+                .await;
+            if let Err(e) = created {
+                self.log_spec_rollback(&spec.vat, &spec.name);
+                return Err(e);
+            }
             let _ = self.log.append(
                 "cell.create",
                 vec![
@@ -531,7 +539,9 @@ impl Host {
                     })
                 })
                 .collect::<Result<Vec<Cap>, CellError>>()?;
-            self.procs
+            self.log_proc_spec(spec, "process")?;
+            let created = self
+                .procs
                 .create(
                     &self.fabric,
                     spec.name.clone(),
@@ -541,7 +551,11 @@ impl Host {
                     spec.sandbox.clone(),
                     None,
                 )
-                .await?;
+                .await;
+            if let Err(e) = created {
+                self.log_spec_rollback(&spec.vat, &spec.name);
+                return Err(e);
+            }
             let _ = self.log.append(
                 "cell.create",
                 vec![
@@ -623,6 +637,8 @@ impl Host {
             persist_on_turn,
             sleep_after_ms,
             caps: crate::recovery::StoredSpec::encode_caps(&caps),
+            isolation: None,
+            cellspec: None,
         };
         let json = serde_json::to_string(&spec)
             .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
@@ -631,6 +647,34 @@ impl Host {
             vec![
                 ("vat".into(), vat.into()),
                 ("cell".into(), name.into()),
+                ("spec".into(), json),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Spec record for a process/wasm cell: the whole `CellSpec` as JSON so
+    /// caps and sandbox policy can be rebuilt after a restart.
+    fn log_proc_spec(&self, spec: &CellSpec, isolation: &str) -> Result<(), CellError> {
+        let cellspec = serde_json::to_string(spec)
+            .map_err(|e| CellError::Store(format!("cell spec encode failed: {e}")))?;
+        let stored = crate::recovery::StoredSpec {
+            vat: spec.vat.clone(),
+            name: spec.name.clone(),
+            template: spec.template.clone(),
+            persist_on_turn: true,
+            sleep_after_ms: spec.sleep_after_ms,
+            caps: String::new(),
+            isolation: Some(isolation.into()),
+            cellspec: Some(cellspec),
+        };
+        let json = serde_json::to_string(&stored)
+            .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
+        self.log.append(
+            crate::recovery::KIND_SPEC,
+            vec![
+                ("vat".into(), spec.vat.clone()),
+                ("cell".into(), spec.name.clone()),
                 ("spec".into(), json),
             ],
         )?;
@@ -668,6 +712,81 @@ impl Host {
         )?;
         self.log.flush()?;
         Ok(h)
+    }
+
+    /// Rebuild a process or wasm cell from its logged `CellSpec`, seeding it
+    /// with its last durable state when there is one. `Ok(true)` = restored
+    /// from state, `Ok(false)` = fresh (never persisted anything).
+    async fn recover_out_of_vat(
+        &self,
+        stored: &crate::recovery::StoredSpec,
+        snap: Option<&str>,
+    ) -> Result<bool, RecoverOov> {
+        let json = stored
+            .cellspec
+            .as_deref()
+            .ok_or_else(|| RecoverOov::Failed("spec record has no cellspec".into()))?;
+        let spec: CellSpec = serde_json::from_str(json)
+            .map_err(|e| RecoverOov::Failed(format!("cellspec decode: {e}")))?;
+        let state = match snap {
+            Some(h) => Some((
+                h.to_string(),
+                self.store
+                    .get(h)
+                    .map_err(|e| RecoverOov::Failed(e.to_string()))?
+                    .ok_or(RecoverOov::MissingSnapshot)?,
+            )),
+            None => None,
+        };
+        let caps = spec
+            .caps
+            .iter()
+            .map(|c| {
+                Ok(Cap {
+                    target: sieveplate_core::parse_port(&c.to, &self.host, &spec.vat)?,
+                    rights: Rights::parse(&c.rights)?,
+                })
+            })
+            .collect::<Result<Vec<Cap>, CellError>>()
+            .map_err(|e| RecoverOov::Failed(e.to_string()))?;
+        let restored = state.is_some();
+        let res = match spec.isolation {
+            Isolation::Wasm => self
+                .wasms
+                .create(
+                    &self.fabric,
+                    spec.name.clone(),
+                    spec.vat.clone(),
+                    spec.template.clone(),
+                    caps,
+                    state.map(|(_, b)| b),
+                )
+                .await
+                .map(|c| {
+                    if let Some(h) = snap {
+                        *c.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(h.to_string());
+                    }
+                }),
+            Isolation::Process => self
+                .procs
+                .create(
+                    &self.fabric,
+                    spec.name.clone(),
+                    spec.vat.clone(),
+                    spec.template.clone(),
+                    caps,
+                    spec.sandbox.clone(),
+                    state.map(|(h, b)| (b, Some(h))),
+                )
+                .await
+                .map(|_| ()),
+            Isolation::Thread => {
+                return Err(RecoverOov::Failed("thread cell in out-of-vat path".into()))
+            }
+        };
+        res.map_err(|e| RecoverOov::Failed(e.to_string()))?;
+        Ok(restored)
     }
 
     /// Resolve journaled 2PC participants against the local coordinator
@@ -772,6 +891,15 @@ impl Host {
             let fail = |rep: &mut crate::recovery::RecoveryReport, why: String| {
                 rep.failed.push((k.clone(), why));
             };
+            if spec.isolation.is_some() {
+                match self.recover_out_of_vat(&spec, e.snap.as_deref()).await {
+                    Ok(true) => rep.recovered.push(k),
+                    Ok(false) => rep.fresh.push(k),
+                    Err(RecoverOov::MissingSnapshot) => rep.missing_snapshot.push(k),
+                    Err(RecoverOov::Failed(why)) => fail(&mut rep, why),
+                }
+                continue;
+            }
             let vat = match self.vat_handle(&spec.vat) {
                 Ok(v) => v,
                 Err(_) => {
@@ -1227,4 +1355,9 @@ impl Host {
     pub fn event_log(&self) -> Arc<EventLog> {
         Arc::clone(&self.log)
     }
+}
+
+enum RecoverOov {
+    MissingSnapshot,
+    Failed(String),
 }

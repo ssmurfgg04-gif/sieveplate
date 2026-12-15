@@ -47,6 +47,7 @@ pub struct WasmCell {
     pub caps: CapTable,
     pub store: Arc<ContentStore>,
     pub state_hash: Mutex<Option<Hash>>,
+    log: Option<Arc<sieveplate_store::EventLog>>,
     /// Host-side directory preopened at `/state` in the guest.
     state_dir: PathBuf,
     /// Cached compilation (engine + module + linker) — the expensive part.
@@ -82,6 +83,8 @@ impl WasmCell {
 /// Manager for all wasm cells of a host.
 pub struct WasmCellManager {
     pub store: Arc<ContentStore>,
+    /// Where state-pointer records (`cell.pstate`) go, for restart recovery.
+    log: std::sync::OnceLock<Arc<sieveplate_store::EventLog>>,
     /// Runtime root: per-cell state dirs live under `wasm-state/`.
     root: PathBuf,
     /// Shared metrics (turn latencies/counters land in the same series as
@@ -94,10 +97,16 @@ impl WasmCellManager {
     pub fn new(store: Arc<ContentStore>, root: impl Into<PathBuf>, metrics: Arc<Metrics>) -> Self {
         WasmCellManager {
             store,
+            log: std::sync::OnceLock::new(),
             root: root.into(),
             metrics,
             cells: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Attach the event log (once, at host start).
+    pub fn set_log(&self, log: Arc<sieveplate_store::EventLog>) {
+        let _ = self.log.set(log);
     }
 
     pub fn get(&self, vat: &str, name: &str) -> Option<Arc<WasmCell>> {
@@ -186,6 +195,7 @@ impl WasmCellManager {
             caps: CapTable::from_caps(caps),
             store: Arc::clone(&self.store),
             state_hash: Mutex::new(None),
+            log: self.log.get().cloned(),
             state_dir,
             runtime: Mutex::new(None),
         });
@@ -357,6 +367,20 @@ impl WasmCellManager {
                 });
             match committed {
                 Ok(h) => {
+                    // Pointer for restart recovery; flushed before any guest
+                    // message is delivered (same boundary as the snapshot).
+                    if let Some(l) = &cell.log {
+                        let _ = l
+                            .append(
+                                "cell.pstate",
+                                vec![
+                                    ("vat".into(), cell.vat.clone()),
+                                    ("cell".into(), cell.name.clone()),
+                                    ("snap".into(), h.clone()),
+                                ],
+                            )
+                            .and_then(|_| l.flush());
+                    }
                     *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
                 }
                 Err(reason) => {

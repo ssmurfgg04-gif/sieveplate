@@ -36,6 +36,13 @@ pub struct StoredSpec {
     pub sleep_after_ms: Option<u64>,
     /// base64(bincode(CapTable)).
     pub caps: String,
+    /// `"process"` / `"wasm"` for out-of-vat cells; `None` = thread cell.
+    #[serde(default)]
+    pub isolation: Option<String>,
+    /// JSON of the full `CellSpec` (out-of-vat cells only: their caps and
+    /// sandbox policy are rebuilt from it).
+    #[serde(default)]
+    pub cellspec: Option<String>,
 }
 
 impl StoredSpec {
@@ -98,8 +105,9 @@ impl CellTable {
                         e.snap = Some(h.to_string());
                     }
                 }
-                "cell.snapshot" | "cell.restore" | "cell.migrate_in" => {
-                    if let (Some(e), Some(h)) = (self.cells.get_mut(&k), attr(r, "hash")) {
+                "cell.snapshot" | "cell.restore" | "cell.migrate_in" | "cell.pstate" => {
+                    let h = attr(r, "hash").or_else(|| attr(r, "snap"));
+                    if let (Some(e), Some(h)) = (self.cells.get_mut(&k), h) {
                         if !h.is_empty() {
                             e.snap = Some(h.to_string());
                         }
@@ -217,6 +225,8 @@ mod tests {
             persist_on_turn: true,
             sleep_after_ms: None,
             caps: String::new(),
+            isolation: None,
+            cellspec: None,
         })
         .unwrap()
     }
