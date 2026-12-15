@@ -1,10 +1,17 @@
 //! Durable cell ownership and replica acknowledgements.
+//!
+//! The ledger (below) records who owns a cell, which replicas hold which
+//! snapshot, and whether quorum is met. The [`replicate_cell`] /
+//! [`promote_replica`] pair closes the loop: data actually ships, integrity
+//! is verified by content addressing on arrival, and a cold replica can be
+//! promoted to a live cell from its stored bundle.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::host::{CellExport, Host};
 use sieveplate_core::CellError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,6 +147,109 @@ impl ReplicationLedger {
         }
         Ok(())
     }
+}
+
+/// Ship a cell's snapshot bundle to replica hosts and record their acks.
+///
+/// Flow: export on the leader (snapshot fsynced) → the ledger records the
+/// owner and a new generation (durable) → each replica stores the bundle
+/// in its own CAS (cold copy — the cell is NOT materialized there, so
+/// routing never splits) → the leader records a durable ack per replica →
+/// quorum is evaluated and audited. On failover, [`promote_replica`]
+/// materializes the replica's copy.
+///
+/// Boundary: same-process replica hosts here; cross-process callers ship
+/// the serializable [`CellExport`] bundle with their own transport and
+/// ack via `ReplicationLedger::ack_replica`.
+pub async fn replicate_cell(
+    leader: &Host,
+    vat: &str,
+    name: &str,
+    replicas: &[&Host],
+    quorum: usize,
+) -> Result<ReplicaManifest, CellError> {
+    let export = leader.export_cell(vat, name).await?;
+    let manifest = {
+        let mut ledger = leader.replication.lock().unwrap_or_else(|p| p.into_inner());
+        let m = ledger.set_owner(name, leader.host.clone(), export.cell.snapshot_hash.clone())?;
+        if quorum == 0 {
+            return Err(CellError::Other("replication quorum cannot be zero".into()));
+        }
+        ledger.set_quorum(name, quorum)?
+    };
+    for replica in replicas {
+        let bundle = bincode::serialize(&export)
+            .map_err(|e| CellError::Store(format!("replication bundle encode failed: {e}")))?;
+        let bundle_hash = replica.store.put(&bundle)?;
+        let _ = replica.log.append(
+            "replica.receive",
+            vec![
+                ("cell".into(), name.to_string()),
+                ("leader".into(), leader.host.clone()),
+                ("bundle".into(), bundle_hash),
+                ("snapshot".into(), export.cell.snapshot_hash.clone()),
+            ],
+        );
+        {
+            let mut ledger = leader.replication.lock().unwrap_or_else(|p| p.into_inner());
+            ledger.ack_replica(
+                name,
+                replica.host.clone(),
+                export.cell.snapshot_hash.clone(),
+            )?;
+        }
+        leader.metrics.count("replicas_acked");
+    }
+    let (met, final_manifest) = {
+        let mut ledger = leader.replication.lock().unwrap_or_else(|p| p.into_inner());
+        let met = ledger.quorum(name)?;
+        let m = ledger
+            .get(name)
+            .ok_or_else(|| CellError::NotFound(format!("replication owner for {name}")))?;
+        (met, m)
+    };
+    let _ = leader.log.append(
+        "cell.replicated",
+        vec![
+            ("cell".into(), name.to_string()),
+            ("generation".into(), manifest.generation.to_string()),
+            ("quorum_met".into(), met.to_string()),
+        ],
+    );
+    Ok(final_manifest)
+}
+
+/// Promote a cold replica into a live cell from the bundle stored in its
+/// CAS during [`replicate_cell`]. The bundle is located via the
+/// replica's `replica.receive` audit event; `import_cell` re-verifies the
+/// snapshot hash on materialization.
+pub async fn promote_replica(
+    replica: &Host,
+    vat: &str,
+    name: &str,
+) -> Result<sieveplate_store::Hash, CellError> {
+    let recs = replica.log.records()?;
+    let bundle_hash = recs
+        .iter()
+        .rev()
+        .filter(|r| r.kind == "replica.receive")
+        .find_map(|r| {
+            let cell_ok = r.attrs.iter().any(|(k, v)| k == "cell" && v == name);
+            let hash = r
+                .attrs
+                .iter()
+                .find(|(k, _)| k == "bundle")
+                .map(|(_, v)| v.clone());
+            cell_ok.then_some(hash).flatten()
+        })
+        .ok_or_else(|| CellError::NotFound(format!("replica bundle for {name}")))?;
+    let bytes = replica
+        .store
+        .get(&bundle_hash)?
+        .ok_or_else(|| CellError::Store(format!("replica bundle {bundle_hash} missing")))?;
+    let export: CellExport = bincode::deserialize(&bytes)
+        .map_err(|e| CellError::Store(format!("replica bundle decode failed: {e}")))?;
+    replica.import_cell(export).await
 }
 
 #[cfg(test)]
