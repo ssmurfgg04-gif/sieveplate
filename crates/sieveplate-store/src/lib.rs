@@ -17,7 +17,10 @@ pub mod datalog;
 pub mod encrypted;
 pub mod error;
 pub mod eventlog;
+pub mod failpoint;
+pub mod fencing;
 pub mod gcroots;
+pub mod objstore;
 
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
 pub use chunkdedup::{
@@ -30,3 +33,5 @@ pub use datalog::{parse_program, query as datalog_query, Fact, Rule, Term};
 pub use encrypted::{AtRestKey, EncryptedEnvelope, ENCRYPTED_OBJECT_VERSION};
 pub use error::StoreError;
 pub use eventlog::{facts_from_records, EventLog, EventRecord, LogGuard, SEGMENT_ROTATE_BYTES};
+pub use fencing::{CheckpointStore, FenceError, Held, LeaseConfig, LeaseManager};
+pub use objstore::{FsBucket, MemBucket, ObjError, ObjectStore, PutCond, S3Bucket, S3Config};

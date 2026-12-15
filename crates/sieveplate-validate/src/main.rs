@@ -5,6 +5,8 @@
 #[cfg(feature = "cells")]
 mod cells;
 mod crash;
+#[cfg(feature = "cells")]
+mod fencing;
 mod gcrace;
 mod storebench;
 
@@ -23,6 +25,12 @@ fn main() -> anyhow::Result<()> {
         "gc-race" => gcrace::run(rest),
         #[cfg(feature = "cells")]
         "cells" => cells::run(rest),
+        #[cfg(feature = "cells")]
+        "takeover" => fencing::takeover(rest),
+        #[cfg(feature = "cells")]
+        "takeover-holder" => fencing::holder(rest),
+        #[cfg(feature = "cells")]
+        "tier-bench" => fencing::tier_bench(rest),
         _ => {
             eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells> [args]");
             Ok(())

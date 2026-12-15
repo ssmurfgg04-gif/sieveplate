@@ -1,0 +1,482 @@
+//! Lease fencing for cell ownership across hosts — multi-node durability
+//! WITHOUT consensus. All coordination is conditional writes on one
+//! bucket ([`crate::objstore::ObjectStore`]).
+//!
+//! * **Lease** (`lease/<id>`): `{holder, incarnation, expires_wall_ms,
+//!   released}`. Claimed with `IfAbsent` / `IfMatch(etag)` so exactly one
+//!   claimer wins each transition.
+//! * **Expiry is wall + monotonic.** Another host judges expiry by the wall
+//!   clock in the record; the holder judges its *own* validity by a
+//!   monotonic deadline taken *before* the claim write (so the holder
+//!   always believes it expires no later than others do, minus
+//!   `safety_margin` for clock skew).
+//! * **Confirmed-loss hold.** An expired (not released) lease is taken over
+//!   only after the claimer has watched the *same* lease version (ETag)
+//!   stay expired for `loss_hold` (default 10 s) — a holder that was only
+//!   slow (GC pause, partition healing) gets that window to renew.
+//! * **Incarnations.** Each successful claim by a new holder bumps the
+//!   incarnation. Every checkpoint write carries it; [`CheckpointStore`]
+//!   keeps a per-id high-water mark and rejects lower incarnations with
+//!   [`FenceError::StaleIncarnation`]. The claimer fences the HWM up to its
+//!   new incarnation *before* reading state (claim-time guard), so a zombie
+//!   old holder cannot land a write after the new holder read.
+//! * **Fenced delete** tombstones the HWM (incarnation kept), so a stale
+//!   writer cannot resurrect a deleted checkpoint.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::objstore::{ObjError, ObjectStore, PutCond};
+
+/// Fencing errors.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FenceError {
+    #[error("stale incarnation for {id}: wrote {wrote}, high-water mark {hwm}")]
+    StaleIncarnation { id: String, wrote: u64, hwm: u64 },
+    #[error("lease {id} held by {holder} (incarnation {incarnation}) for {remaining_ms} ms more")]
+    Held {
+        id: String,
+        holder: String,
+        incarnation: u64,
+        remaining_ms: u64,
+    },
+    #[error("lease {id} expired; confirmed-loss hold has {remaining_ms} ms left")]
+    LossHold { id: String, remaining_ms: u64 },
+    #[error("lease {id} lost (someone else wrote it)")]
+    Lost { id: String },
+    #[error("lease {id} contended; retry")]
+    Contended { id: String },
+    #[error("checkpoint {id} was deleted at incarnation {incarnation}")]
+    Deleted { id: String, incarnation: u64 },
+    #[error("bucket: {0}")]
+    Obj(#[from] ObjError),
+    #[error("codec: {0}")]
+    Codec(String),
+}
+
+pub fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Lease timing constants.
+#[derive(Debug, Clone, Copy)]
+pub struct LeaseConfig {
+    pub ttl: Duration,
+    /// Confirmed-loss hold before taking over an expired lease.
+    pub loss_hold: Duration,
+    /// Subtracted from the holder's own monotonic deadline (clock skew).
+    pub safety_margin: Duration,
+}
+
+impl Default for LeaseConfig {
+    fn default() -> Self {
+        Self {
+            ttl: Duration::from_secs(5),
+            loss_hold: Duration::from_secs(10),
+            safety_margin: Duration::from_millis(250),
+        }
+    }
+}
+
+/// On-bucket lease record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeaseRecord {
+    pub holder: String,
+    pub incarnation: u64,
+    pub expires_wall_ms: u64,
+    pub released: bool,
+}
+
+/// A lease this process holds.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub id: String,
+    pub incarnation: u64,
+    pub etag: String,
+    /// Monotonic validity deadline (holder's own view).
+    pub valid_until: Instant,
+}
+
+impl Held {
+    pub fn is_valid(&self) -> bool {
+        Instant::now() < self.valid_until
+    }
+}
+
+/// Claims, renews and releases leases for one holder.
+pub struct LeaseManager {
+    store: Arc<dyn ObjectStore>,
+    holder: String,
+    cfg: LeaseConfig,
+    /// id → (etag observed expired, first observation) for the loss hold.
+    suspects: Mutex<HashMap<String, (String, Instant)>>,
+}
+
+fn lease_key(id: &str) -> String {
+    format!("lease/{id}")
+}
+
+impl LeaseManager {
+    pub fn new(store: Arc<dyn ObjectStore>, holder: &str, cfg: LeaseConfig) -> Self {
+        Self {
+            store,
+            holder: holder.to_string(),
+            cfg,
+            suspects: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn holder(&self) -> &str {
+        &self.holder
+    }
+
+    pub fn config(&self) -> LeaseConfig {
+        self.cfg
+    }
+
+    /// Current lease record (if any).
+    pub fn read(&self, id: &str) -> Result<Option<(LeaseRecord, String)>, FenceError> {
+        match self.store.get(&lease_key(id))? {
+            None => Ok(None),
+            Some((b, etag)) => {
+                let r: LeaseRecord =
+                    serde_json::from_slice(&b).map_err(|e| FenceError::Codec(e.to_string()))?;
+                Ok(Some((r, etag)))
+            }
+        }
+    }
+
+    /// Who may serve `id` right now (by the wall-clock record), if anyone.
+    pub fn owner(&self, id: &str) -> Result<Option<String>, FenceError> {
+        Ok(self
+            .read(id)?
+            .and_then(|(r, _)| (!r.released && r.expires_wall_ms > wall_ms()).then_some(r.holder)))
+    }
+
+    fn write(
+        &self,
+        id: &str,
+        incarnation: u64,
+        cond: PutCond,
+        started: Instant,
+    ) -> Result<Held, FenceError> {
+        let rec = LeaseRecord {
+            holder: self.holder.clone(),
+            incarnation,
+            expires_wall_ms: wall_ms() + self.cfg.ttl.as_millis() as u64,
+            released: false,
+        };
+        let body = serde_json::to_vec(&rec).map_err(|e| FenceError::Codec(e.to_string()))?;
+        match self.store.put(&lease_key(id), &body, cond) {
+            Ok(etag) => Ok(Held {
+                id: id.to_string(),
+                incarnation,
+                etag,
+                valid_until: started + self.cfg.ttl.saturating_sub(self.cfg.safety_margin),
+            }),
+            Err(ObjError::PreconditionFailed) => Err(FenceError::Contended { id: id.into() }),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Try to claim `id`. Never blocks: returns `Held`/`LossHold`/
+    /// `Contended` for the caller to retry.
+    pub fn claim(&self, id: &str) -> Result<Held, FenceError> {
+        let started = Instant::now();
+        let cur = self.read(id)?;
+        let (rec, etag) = match cur {
+            None => return self.write(id, 1, PutCond::IfAbsent, started),
+            Some(x) => x,
+        };
+        if rec.holder == self.holder && !rec.released {
+            // Re-claim our own lease: same incarnation if still live.
+            let inc = if rec.expires_wall_ms > wall_ms() {
+                rec.incarnation
+            } else {
+                rec.incarnation + 1
+            };
+            return self.write(id, inc, PutCond::IfMatch(etag), started);
+        }
+        if rec.released {
+            self.suspects.lock().unwrap().remove(id);
+            return self.write(id, rec.incarnation + 1, PutCond::IfMatch(etag), started);
+        }
+        let now = wall_ms();
+        if rec.expires_wall_ms > now {
+            self.suspects.lock().unwrap().remove(id);
+            return Err(FenceError::Held {
+                id: id.into(),
+                holder: rec.holder,
+                incarnation: rec.incarnation,
+                remaining_ms: rec.expires_wall_ms - now,
+            });
+        }
+        // Expired: confirmed-loss hold on THIS version of the record.
+        let first_seen = {
+            let mut s = self.suspects.lock().unwrap();
+            let ent = s
+                .entry(id.to_string())
+                .or_insert_with(|| (etag.clone(), Instant::now()));
+            if ent.0 != etag {
+                *ent = (etag.clone(), Instant::now());
+            }
+            ent.1
+        };
+        let waited = first_seen.elapsed();
+        if waited < self.cfg.loss_hold {
+            return Err(FenceError::LossHold {
+                id: id.into(),
+                remaining_ms: (self.cfg.loss_hold - waited).as_millis() as u64,
+            });
+        }
+        let r = self.write(id, rec.incarnation + 1, PutCond::IfMatch(etag), started);
+        if r.is_ok() {
+            self.suspects.lock().unwrap().remove(id);
+        }
+        r
+    }
+
+    /// Claim, retrying through hold/contention, up to `timeout`.
+    pub fn claim_blocking(&self, id: &str, timeout: Duration) -> Result<Held, FenceError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.claim(id) {
+                Ok(h) => return Ok(h),
+                Err(
+                    e @ (FenceError::Held { .. }
+                    | FenceError::LossHold { .. }
+                    | FenceError::Contended { .. }),
+                ) => {
+                    if Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Renew a held lease (same incarnation). `Lost` if anyone else wrote.
+    pub fn renew(&self, held: &Held) -> Result<Held, FenceError> {
+        let started = Instant::now();
+        match self.write(
+            &held.id,
+            held.incarnation,
+            PutCond::IfMatch(held.etag.clone()),
+            started,
+        ) {
+            Err(FenceError::Contended { id }) => Err(FenceError::Lost { id }),
+            r => r,
+        }
+    }
+
+    /// Voluntarily release (next claimer skips the loss hold).
+    pub fn release(&self, held: &Held) -> Result<(), FenceError> {
+        let rec = LeaseRecord {
+            holder: self.holder.clone(),
+            incarnation: held.incarnation,
+            expires_wall_ms: 0,
+            released: true,
+        };
+        let body = serde_json::to_vec(&rec).map_err(|e| FenceError::Codec(e.to_string()))?;
+        match self.store.put(
+            &lease_key(&held.id),
+            &body,
+            PutCond::IfMatch(held.etag.clone()),
+        ) {
+            Ok(_) => Ok(()),
+            Err(ObjError::PreconditionFailed) => Err(FenceError::Lost {
+                id: held.id.clone(),
+            }),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Per-id checkpoint metadata = the incarnation high-water mark.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CkptMeta {
+    pub incarnation: u64,
+    pub seq: u64,
+    pub data_key: Option<String>,
+    pub deleted: bool,
+}
+
+/// Incarnation-fenced checkpoint store over a bucket.
+pub struct CheckpointStore {
+    store: Arc<dyn ObjectStore>,
+}
+
+fn meta_key(id: &str) -> String {
+    format!("ckpt/{id}/meta")
+}
+
+impl CheckpointStore {
+    pub fn new(store: Arc<dyn ObjectStore>) -> Self {
+        Self { store }
+    }
+
+    pub fn bucket(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
+    }
+
+    pub fn meta(&self, id: &str) -> Result<Option<(CkptMeta, String)>, FenceError> {
+        match self.store.get(&meta_key(id))? {
+            None => Ok(None),
+            Some((b, e)) => Ok(Some((
+                serde_json::from_slice(&b).map_err(|e| FenceError::Codec(e.to_string()))?,
+                e,
+            ))),
+        }
+    }
+
+    fn cas_meta(&self, id: &str, m: &CkptMeta, prev: Option<&str>) -> Result<bool, FenceError> {
+        let body = serde_json::to_vec(m).map_err(|e| FenceError::Codec(e.to_string()))?;
+        let cond = match prev {
+            None => PutCond::IfAbsent,
+            Some(e) => PutCond::IfMatch(e.to_string()),
+        };
+        match self.store.put(&meta_key(id), &body, cond) {
+            Ok(_) => Ok(true),
+            Err(ObjError::PreconditionFailed) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Write a checkpoint under `incarnation`. Rejects with
+    /// `StaleIncarnation` if the HWM is higher. Returns the new seq.
+    pub fn put(&self, id: &str, incarnation: u64, bytes: &[u8]) -> Result<u64, FenceError> {
+        loop {
+            let cur = self.meta(id)?;
+            let (hwm, seq, old_key) = match &cur {
+                Some((m, _)) => (m.incarnation, m.seq, m.data_key.clone()),
+                None => (0, 0, None),
+            };
+            if incarnation < hwm {
+                return Err(FenceError::StaleIncarnation {
+                    id: id.into(),
+                    wrote: incarnation,
+                    hwm,
+                });
+            }
+            let data_key = format!("ckpt/{id}/d-{incarnation:016x}-{:016x}", seq + 1);
+            self.store.put(&data_key, bytes, PutCond::None)?;
+            let m = CkptMeta {
+                incarnation,
+                seq: seq + 1,
+                data_key: Some(data_key.clone()),
+                deleted: false,
+            };
+            if self.cas_meta(id, &m, cur.as_ref().map(|(_, e)| e.as_str()))? {
+                if let Some(k) = old_key {
+                    if k != data_key {
+                        let _ = self.store.delete(&k);
+                    }
+                }
+                return Ok(seq + 1);
+            }
+            // Lost the race: drop our orphan and re-evaluate.
+            let _ = self.store.delete(&data_key);
+        }
+    }
+
+    /// Raise the HWM to `incarnation` without changing data (claim-time
+    /// guard). Stale if the HWM is already higher.
+    pub fn fence(&self, id: &str, incarnation: u64) -> Result<(), FenceError> {
+        loop {
+            let cur = self.meta(id)?;
+            let mut m = cur.as_ref().map(|(m, _)| m.clone()).unwrap_or(CkptMeta {
+                incarnation: 0,
+                seq: 0,
+                data_key: None,
+                deleted: false,
+            });
+            if incarnation < m.incarnation {
+                return Err(FenceError::StaleIncarnation {
+                    id: id.into(),
+                    wrote: incarnation,
+                    hwm: m.incarnation,
+                });
+            }
+            if incarnation == m.incarnation && cur.is_some() {
+                return Ok(());
+            }
+            m.incarnation = incarnation;
+            if self.cas_meta(id, &m, cur.as_ref().map(|(_, e)| e.as_str()))? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Latest checkpoint: `(incarnation, seq, bytes)`.
+    pub fn get(&self, id: &str) -> Result<Option<(u64, u64, Vec<u8>)>, FenceError> {
+        let Some((m, _)) = self.meta(id)? else {
+            return Ok(None);
+        };
+        if m.deleted {
+            return Ok(None);
+        }
+        let Some(k) = m.data_key else {
+            return Ok(None);
+        };
+        match self.store.get(&k)? {
+            Some((b, _)) => Ok(Some((m.incarnation, m.seq, b))),
+            None => Err(FenceError::Obj(ObjError::Io(format!(
+                "checkpoint {id} meta points at missing {k}"
+            )))),
+        }
+    }
+
+    /// Fenced delete: tombstone (HWM kept) then remove data.
+    pub fn delete(&self, id: &str, incarnation: u64) -> Result<(), FenceError> {
+        loop {
+            let Some((m, etag)) = self.meta(id)? else {
+                return Ok(());
+            };
+            if incarnation < m.incarnation {
+                return Err(FenceError::StaleIncarnation {
+                    id: id.into(),
+                    wrote: incarnation,
+                    hwm: m.incarnation,
+                });
+            }
+            let t = CkptMeta {
+                incarnation,
+                seq: m.seq,
+                data_key: None,
+                deleted: true,
+            };
+            if self.cas_meta(id, &t, Some(&etag))? {
+                if let Some(k) = m.data_key {
+                    self.store.delete(&k)?;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    /// Ids with a live (non-deleted) checkpoint.
+    pub fn ids(&self) -> Result<Vec<String>, FenceError> {
+        let mut out = Vec::new();
+        for k in self.store.list("ckpt/")? {
+            if let Some(id) = k
+                .strip_prefix("ckpt/")
+                .and_then(|r| r.strip_suffix("/meta"))
+            {
+                if let Some((m, _)) = self.meta(id)? {
+                    if !m.deleted && m.data_key.is_some() {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
