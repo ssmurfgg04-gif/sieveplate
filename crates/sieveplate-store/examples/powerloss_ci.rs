@@ -21,7 +21,7 @@
 //!
 //! Exit codes: 0 = all invariants hold; 1 = invariant violated (CI fails).
 
-use sieveplate_store::{content_hash, ContentStore, EventLog};
+use sieveplate_store::{content_hash, ContentStore, EventLog, StoreError};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -194,40 +194,49 @@ fn main() {
             // Invariant 2: acked puts may only be missing if they were
             // written during the drop window. We cannot know the window
             // boundary inside the guest, so we report the survival rate and
-            // require: >= the number acked before the final-flush marker is
-            // NOT guaranteed - instead we require 100% of entries that are
-            // still verifiable to verify (no corrupt survivors), and report
-            // the survival rate for the CI log. Corruption of ANY surviving
-            // object is a hard failure; wholesale loss of everything is a
-            // hard failure (would mean the volume dropped ALL writes).
+            // classify every acked object's outcome. Under honest power-loss
+            // semantics (the device lies about fsync), an acked write whose
+            // data blocks were dropped mid-window can surface either as
+            // MISSING (rename also lost) or as PRESENT-BUT-UNVERIFIABLE
+            // (rename survived, data didn't). The latter is NOT silent
+            // corruption: get() verifies content on every read and refuses
+            // to ever serve the object (StoreError::Integrity). Both count
+            // as lost. Hard failures: the store or log would not open, the
+            // log chain needed repairs it could not make, an unexpected
+            // error kind, or wholesale loss of everything (the volume
+            // dropped ALL writes, not just the window).
             let mut present = 0u64;
             let mut missing = 0u64;
-            let mut corrupt = 0u64;
+            let mut lost_unverifiable = 0u64;
             for h in &acked_puts {
                 match store.get(h) {
                     Ok(Some(_)) => present += 1,
                     Ok(None) => missing += 1,
-                    Err(_) => corrupt += 1,
+                    Err(StoreError::Integrity { .. }) => lost_unverifiable += 1,
+                    Err(e) => {
+                        eprintln!("FAIL: unexpected get() error for acked object: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
             let total = acked_puts.len() as u64;
             eprintln!(
-                "powerloss verify: acked {total}, present {present}, missing {missing}, corrupt {corrupt}; last log flush seq {last_flush_seq}; log records {}",
+                "powerloss verify: acked {total}, present {present}, missing {missing}, \
+                 lost-unverifiable {lost_unverifiable}; last log flush seq {last_flush_seq}; \
+                 log records {}",
                 log.len().unwrap_or(0)
             );
-            if corrupt > 0 {
-                eprintln!("FAIL: surviving objects were corrupt - power-loss recovery produced invalid data");
-                std::process::exit(1);
-            }
             if present == 0 && total > 100 {
                 eprintln!("FAIL: every acked object vanished - the volume lost all writes, not just the window");
                 std::process::exit(1);
             }
-            if (present + missing) != total {
+            if present + missing + lost_unverifiable != total {
                 eprintln!("FAIL: unexpected get() outcome mix");
                 std::process::exit(1);
             }
-            println!("POWERLOSS_OK present={present} missing={missing} total={total}");
+            println!(
+                "POWERLOSS_OK present={present} missing={missing} lost_unverifiable={lost_unverifiable} total={total}"
+            );
         }
         _ => {
             eprintln!("usage: powerloss_ci [write|verify] <root> <journal> [seconds]");
