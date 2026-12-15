@@ -75,7 +75,7 @@ impl MigrationRegistry {
         queue.push_back(from_version);
         while let Some(v) = queue.pop_front() {
             let mut found = None;
-            for ((tpl, f, t), _) in migrations.iter() {
+            for (tpl, f, t) in migrations.keys() {
                 if *tpl == template && *f == v && !seen.contains(t) {
                     prev.insert(*t, v);
                     if *t == to_version {

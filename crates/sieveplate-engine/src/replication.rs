@@ -171,7 +171,7 @@ pub async fn replicate_cell(
     let export = leader.export_cell(vat, name).await?;
     let manifest = {
         let mut ledger = leader.replication.lock().unwrap_or_else(|p| p.into_inner());
-        let m = ledger.set_owner(name, leader.host.clone(), export.cell.snapshot_hash.clone())?;
+        ledger.set_owner(name, leader.host.clone(), export.cell.snapshot_hash.clone())?;
         if quorum == 0 {
             return Err(CellError::Other("replication quorum cannot be zero".into()));
         }
@@ -201,7 +201,7 @@ pub async fn replicate_cell(
         leader.metrics.count("replicas_acked");
     }
     let (met, final_manifest) = {
-        let mut ledger = leader.replication.lock().unwrap_or_else(|p| p.into_inner());
+        let ledger = leader.replication.lock().unwrap_or_else(|p| p.into_inner());
         let met = ledger.quorum(name)?;
         let m = ledger
             .get(name)
@@ -225,7 +225,6 @@ pub async fn replicate_cell(
 /// snapshot hash on materialization.
 pub async fn promote_replica(
     replica: &Host,
-    vat: &str,
     name: &str,
 ) -> Result<sieveplate_store::Hash, CellError> {
     let recs = replica.log.records()?;

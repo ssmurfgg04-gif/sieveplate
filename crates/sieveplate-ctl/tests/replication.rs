@@ -102,7 +102,7 @@ async fn replication_ships_acks_and_promotes() {
     assert_eq!(m2.generation, 2);
 
     // Promote the cold replica on node-b: live cell with the shipped state.
-    promote_replica(&replica_b, "core", "acct").await.unwrap();
+    promote_replica(&replica_b, "acct").await.unwrap();
     let bytes = replica_b
         .fabric
         .call(
