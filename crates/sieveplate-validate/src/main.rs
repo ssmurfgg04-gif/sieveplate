@@ -7,6 +7,8 @@ mod cells;
 mod crash;
 mod gcrace;
 mod storebench;
+#[cfg(feature = "cells")]
+mod vatperf;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -23,8 +25,10 @@ fn main() -> anyhow::Result<()> {
         "gc-race" => gcrace::run(rest),
         #[cfg(feature = "cells")]
         "cells" => cells::run(rest),
+        #[cfg(feature = "cells")]
+        "vat-perf" => vatperf::run(rest),
         _ => {
-            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells> [args]");
+            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf> [args]");
             Ok(())
         }
     }
