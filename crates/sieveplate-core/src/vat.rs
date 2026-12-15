@@ -116,6 +116,18 @@ pub enum VatCtrl {
         name: String,
         reply: oneshot::Sender<Result<Hash, CellError>>,
     },
+    /// Restart recovery: re-register a cell that existed before the host
+    /// restarted as a sleeping stub pointing at its last committed
+    /// snapshot (rebuilt lazily on first message). Logs nothing — the log
+    /// already describes this cell. Fails if the name is already present.
+    RecoverStub {
+        name: String,
+        template: String,
+        caps: CapTable,
+        policy: SleepPolicy,
+        snapshot: Hash,
+        reply: oneshot::Sender<Result<(), CellError>>,
+    },
     Destroy {
         name: String,
         reply: oneshot::Sender<Result<(), CellError>>,
@@ -608,6 +620,9 @@ impl Vat {
             ("msg".into(), kind),
             ("us".into(), elapsed_us.to_string()),
             ("vat".into(), self.name.clone()),
+            // Recovery pointer: the snapshot this turn committed. It is
+            // durable (store.flush above) BEFORE this record is appended.
+            ("snap".into(), h.clone()),
         ];
         if let Some((oh, oseq, n)) = &outbox_attr {
             attrs.push(("outbox".into(), oh.clone()));
@@ -854,9 +869,14 @@ impl Vat {
             }),
         );
         self.metrics.count("evictions");
-        let _ = self
-            .log
-            .append("cell.evict", vec![("cell".into(), cname.to_string())]);
+        let _ = self.log.append(
+            "cell.evict",
+            vec![
+                ("cell".into(), cname.to_string()),
+                ("vat".into(), self.name.clone()),
+                ("snap".into(), h.clone()),
+            ],
+        );
         // The eviction itself is already durable (store.flush() above) and
         // the stub — the commit pointer — is published, so the eviction
         // stands; the `cell.evict` record is audit-only. A failed flush is
@@ -963,6 +983,36 @@ impl Vat {
                         .append("cell.create", vec![("cell".into(), name.clone())]);
                 }
                 let _ = reply.send(Ok(()));
+                false
+            }
+            VatCtrl::RecoverStub {
+                name,
+                template,
+                caps,
+                policy,
+                snapshot,
+                reply,
+            } => {
+                let res = if self.entries.contains_key(&name) {
+                    Err(CellError::Store(format!("cell {name} already present")))
+                } else if let Some(snap) = hex_to_bytes32(&snapshot) {
+                    self.entries.insert(
+                        name,
+                        VatEntry::Stub(CellStub {
+                            template,
+                            caps,
+                            policy,
+                            snapshot: snap,
+                            last_activity: Instant::now(),
+                        }),
+                    );
+                    Ok(())
+                } else {
+                    Err(CellError::Store(format!(
+                        "invalid snapshot hash {snapshot}"
+                    )))
+                };
+                let _ = reply.send(res);
                 false
             }
             VatCtrl::Evict { name, reply } => {

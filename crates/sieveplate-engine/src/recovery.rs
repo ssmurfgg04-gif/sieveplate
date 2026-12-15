@@ -1,0 +1,236 @@
+//! Restart recovery for in-vat (thread) cells.
+//!
+//! The event log is the index. Every thread cell logs a `cell.spec` record
+//! when it is created/imported/restored (template, caps, policy, vat), and
+//! every commit that moves its state logs the snapshot hash it pinned
+//! (`turn.ok.snap`, `cell.evict.snap`, `cell.snapshot.hash`,
+//! `cell.restore.hash`, `cell.migrate_in.hash`). Replaying those records
+//! yields, for each live cell, its spec and its last committed snapshot;
+//! [`Host::recover_cells`](crate::Host::recover_cells) re-registers each one
+//! as a sleeping stub that wakes on its first message, with state exactly as
+//! of the last durable commit.
+//!
+//! `cells.checkpoint` writes the replayed table into the content store so
+//! replay can start there. A log compacted with `keep_from_seq` at or below
+//! the latest checkpoint record loses no cell information.
+//!
+//! Scope: thread cells only. Process and wasm cells keep their own state
+//! files and are not logged here.
+
+use std::collections::BTreeMap;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sieveplate_store::EventRecord;
+
+pub const KIND_SPEC: &str = "cell.spec";
+pub const KIND_CHECKPOINT: &str = "cells.checkpoint";
+
+/// What is needed to rebuild a cell's wrapper (everything but its state).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredSpec {
+    pub vat: String,
+    pub name: String,
+    pub template: String,
+    pub persist_on_turn: bool,
+    pub sleep_after_ms: Option<u64>,
+    /// base64(bincode(CapTable)).
+    pub caps: String,
+}
+
+impl StoredSpec {
+    pub fn encode_caps(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+    pub fn decode_caps(&self) -> Result<Vec<u8>, String> {
+        base64::engine::general_purpose::STANDARD
+            .decode(&self.caps)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableEntry {
+    pub spec: StoredSpec,
+    /// Last committed snapshot hash; `None` = never committed one.
+    pub snap: Option<String>,
+}
+
+/// vat/cell → entry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CellTable {
+    pub cells: BTreeMap<String, TableEntry>,
+}
+
+pub fn key(vat: &str, cell: &str) -> String {
+    format!("{vat}/{cell}")
+}
+
+fn attr<'a>(r: &'a EventRecord, k: &str) -> Option<&'a str> {
+    r.attrs
+        .iter()
+        .find(|(n, _)| n == k)
+        .map(|(_, v)| v.as_str())
+}
+
+impl CellTable {
+    /// Apply records in order on top of this table.
+    pub fn apply(&mut self, records: &[EventRecord]) {
+        for r in records {
+            let (Some(vat), Some(cell)) = (attr(r, "vat"), attr(r, "cell")) else {
+                continue;
+            };
+            let k = key(vat, cell);
+            match r.kind.as_str() {
+                KIND_SPEC => {
+                    if let Some(spec) =
+                        attr(r, "spec").and_then(|s| serde_json::from_str::<StoredSpec>(s).ok())
+                    {
+                        self.cells.insert(k, TableEntry { spec, snap: None });
+                    }
+                }
+                "turn.ok" | "cell.evict" => {
+                    if let (Some(e), Some(h)) = (self.cells.get_mut(&k), attr(r, "snap")) {
+                        e.snap = Some(h.to_string());
+                    }
+                }
+                "cell.snapshot" | "cell.restore" | "cell.migrate_in" => {
+                    if let (Some(e), Some(h)) = (self.cells.get_mut(&k), attr(r, "hash")) {
+                        if !h.is_empty() {
+                            e.snap = Some(h.to_string());
+                        }
+                    }
+                }
+                "cell.destroy" => {
+                    self.cells.remove(&k);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Index of the newest checkpoint record, if any.
+pub fn last_checkpoint(records: &[EventRecord]) -> Option<usize> {
+    records.iter().rposition(|r| r.kind == KIND_CHECKPOINT)
+}
+
+/// What [`Host::recover_cells`](crate::Host::recover_cells) did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Re-registered as sleeping stubs at their last committed snapshot.
+    pub recovered: Vec<String>,
+    /// Had no committed snapshot; recreated fresh from their template.
+    pub fresh: Vec<String>,
+    /// Snapshot object absent from the store: NOT recreated (state would be
+    /// silently lost). An operator decision.
+    pub missing_snapshot: Vec<String>,
+    /// Anything else that stopped a cell coming back (unknown vat, bad
+    /// template, undecodable caps, name already present).
+    pub failed: Vec<(String, String)>,
+}
+
+impl RecoveryReport {
+    pub fn is_clean(&self) -> bool {
+        self.missing_snapshot.is_empty() && self.failed.is_empty()
+    }
+    /// Names (`vat/cell`) now present because of recovery.
+    pub fn present(&self) -> impl Iterator<Item = &String> {
+        self.recovered.iter().chain(self.fresh.iter())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(seq: u64, kind: &str, attrs: &[(&str, &str)]) -> EventRecord {
+        EventRecord {
+            seq,
+            ts_ms: 0,
+            kind: kind.into(),
+            attrs: attrs
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            prev: String::new(),
+            hash: String::new(),
+        }
+    }
+
+    fn spec(vat: &str, name: &str) -> String {
+        serde_json::to_string(&StoredSpec {
+            vat: vat.into(),
+            name: name.into(),
+            template: "builtin:kv".into(),
+            persist_on_turn: true,
+            sleep_after_ms: None,
+            caps: String::new(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn replay_tracks_latest_snapshot_and_destroy() {
+        let s = spec("core", "a");
+        let recs = vec![
+            rec(
+                1,
+                KIND_SPEC,
+                &[("vat", "core"), ("cell", "a"), ("spec", &s)],
+            ),
+            rec(
+                2,
+                "turn.ok",
+                &[("vat", "core"), ("cell", "a"), ("snap", "h1")],
+            ),
+            rec(
+                3,
+                "turn.ok",
+                &[("vat", "core"), ("cell", "a"), ("snap", "h2")],
+            ),
+            // supervisor respawn record has no vat attr: must be ignored
+            rec(4, "cell.restore", &[("cell", "a"), ("hash", "zz")]),
+            rec(
+                5,
+                "cell.evict",
+                &[("vat", "core"), ("cell", "a"), ("snap", "h3")],
+            ),
+        ];
+        let mut t = CellTable::default();
+        t.apply(&recs);
+        assert_eq!(t.cells["core/a"].snap.as_deref(), Some("h3"));
+        t.apply(&[rec(6, "cell.destroy", &[("vat", "core"), ("cell", "a")])]);
+        assert!(t.cells.is_empty());
+    }
+
+    #[test]
+    fn recreate_resets_snapshot_and_unknown_cells_are_ignored() {
+        let s = spec("core", "a");
+        let mut t = CellTable::default();
+        t.apply(&[
+            rec(
+                1,
+                "turn.ok",
+                &[("vat", "core"), ("cell", "ghost"), ("snap", "x")],
+            ),
+            rec(
+                2,
+                KIND_SPEC,
+                &[("vat", "core"), ("cell", "a"), ("spec", &s)],
+            ),
+            rec(
+                3,
+                "turn.ok",
+                &[("vat", "core"), ("cell", "a"), ("snap", "h1")],
+            ),
+            rec(
+                4,
+                KIND_SPEC,
+                &[("vat", "core"), ("cell", "a"), ("spec", &s)],
+            ),
+        ]);
+        assert_eq!(t.cells.len(), 1);
+        assert_eq!(t.cells["core/a"].snap, None);
+    }
+}

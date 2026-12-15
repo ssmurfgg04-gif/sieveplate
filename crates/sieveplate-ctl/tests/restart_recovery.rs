@@ -1,9 +1,9 @@
-//! Restart recovery probe: does a committed cell come back after the host
-//! process restarts, with no application-level manifest?
+//! Restart recovery contract: a cell committed before a host stops comes
+//! back after `Host::start` + `recover_cells`, with its last committed state,
+//! with no application-level manifest. Destroyed cells stay destroyed.
 //!
-//! This first version PROBES the behaviour at the audited commit and asserts
-//! what actually happens, so a CI run shows the result on a real runner. The
-//! fix commit that follows flips these assertions into the recovery contract.
+//! History: at the audited commit these tests asserted the opposite (the
+//! cell was unreachable after restart); the recovery index fixed that.
 
 use std::time::Duration;
 
@@ -63,35 +63,106 @@ async fn kv_get(host: &Host, cell: &str, k: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-#[tokio::test]
-async fn probe_committed_cell_after_plain_host_restart() {
-    let root = std::env::temp_dir().join(format!("sp-restart-probe-{}", std::process::id()));
+fn fresh_root(tag: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("sp-recover-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
+    root
+}
 
-    let objects_before;
+#[tokio::test]
+async fn committed_cell_survives_plain_restart() {
+    let root = fresh_root("live");
     {
         let host = mk_host(&root);
         host.create_cell(&kv_spec("acct")).await.unwrap();
         kv_put(&host, "acct", "balance", "100").await;
-        assert_eq!(kv_get(&host, "acct", "balance").await.unwrap(), "100");
-        objects_before = host.store.stats().unwrap().objects;
         host.shutdown().await;
     }
-
-    // Plain restart on the same root. Nothing but Host::start.
     let host = mk_host(&root);
-    let after = kv_get(&host, "acct", "balance").await;
-    let objects_after = host.store.stats().unwrap().objects;
-    println!(
-        "RESTART-PROBE durable_objects_before={objects_before} durable_objects_after={objects_after} cell_after_restart={after:?}"
-    );
-    // The committed snapshot is durable...
-    assert!(objects_after >= 1, "committed snapshot must be on disk");
-    // ...and the audited behaviour is that the cell itself is not reachable.
+    let rep = host.recover_cells().await.unwrap();
+    assert!(rep.is_clean(), "{rep:?}");
+    assert_eq!(rep.recovered, vec!["core/acct".to_string()]);
+    assert_eq!(kv_get(&host, "acct", "balance").await.unwrap(), "100");
+    // Recovered cell keeps committing, and survives a second restart.
+    kv_put(&host, "acct", "balance", "250").await;
+    host.shutdown().await;
+    drop(host); // release the event-log lock before reopening
+    let host = mk_host(&root);
+    host.recover_cells().await.unwrap();
+    assert_eq!(kv_get(&host, "acct", "balance").await.unwrap(), "250");
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn evicted_and_destroyed_cells_restart_correctly() {
+    let root = fresh_root("evict");
+    {
+        let host = mk_host(&root);
+        host.create_cell(&kv_spec("sleeper")).await.unwrap();
+        host.create_cell(&kv_spec("doomed")).await.unwrap();
+        kv_put(&host, "sleeper", "k", "v1").await;
+        kv_put(&host, "doomed", "k", "x").await;
+        host.scale_to_zero("core", "sleeper").await.unwrap();
+        host.destroy_cell("core", "doomed").await.unwrap();
+        host.shutdown().await;
+    }
+    let host = mk_host(&root);
+    let rep = host.recover_cells().await.unwrap();
+    assert!(rep.is_clean(), "{rep:?}");
+    assert_eq!(rep.recovered, vec!["core/sleeper".to_string()]);
+    assert_eq!(kv_get(&host, "sleeper", "k").await.unwrap(), "v1");
     assert!(
-        after.is_err(),
-        "probe expectation at audited commit: the cell is NOT recovered (got {after:?})"
+        kv_get(&host, "doomed", "k").await.is_err(),
+        "destroyed cell must stay dead"
     );
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn checkpoint_then_more_commits_then_restart() {
+    let root = fresh_root("ckpt");
+    {
+        let host = mk_host(&root);
+        host.create_cell(&kv_spec("a")).await.unwrap();
+        host.create_cell(&kv_spec("b")).await.unwrap();
+        kv_put(&host, "a", "k", "a1").await;
+        kv_put(&host, "b", "k", "b1").await;
+        host.checkpoint_cells().unwrap();
+        // After the checkpoint: a moves on, b is destroyed, c is born.
+        kv_put(&host, "a", "k", "a2").await;
+        host.destroy_cell("core", "b").await.unwrap();
+        host.create_cell(&kv_spec("c")).await.unwrap();
+        kv_put(&host, "c", "k", "c1").await;
+        host.shutdown().await;
+    }
+    let host = mk_host(&root);
+    let rep = host.recover_cells().await.unwrap();
+    assert!(rep.is_clean(), "{rep:?}");
+    assert_eq!(kv_get(&host, "a", "k").await.unwrap(), "a2");
+    assert_eq!(kv_get(&host, "c", "k").await.unwrap(), "c1");
+    assert!(kv_get(&host, "b", "k").await.is_err());
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn missing_snapshot_is_reported_not_papered_over() {
+    let root = fresh_root("missing");
+    {
+        let host = mk_host(&root);
+        host.create_cell(&kv_spec("acct")).await.unwrap();
+        kv_put(&host, "acct", "balance", "100").await;
+        host.shutdown().await;
+    }
+    // Lose every snapshot object.
+    std::fs::remove_dir_all(root.join("objects").join("objects")).unwrap();
+    let host = mk_host(&root);
+    let rep = host.recover_cells().await.unwrap();
+    assert!(!rep.is_clean());
+    assert_eq!(rep.missing_snapshot, vec!["core/acct".to_string()]);
+    assert!(kv_get(&host, "acct", "balance").await.is_err());
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }

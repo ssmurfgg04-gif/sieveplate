@@ -131,8 +131,24 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         root,
     )?;
 
-    // Create cells (declaratively).
+    // Restart recovery: cells committed by a previous run come back at
+    // their last durable snapshot. A missing snapshot is fatal — silently
+    // recreating the cell empty would lose state without telling anyone.
+    let recovered = host.recover_cells().await?;
+    if !recovered.is_clean() {
+        return Err(anyhow!(
+            "cell recovery incomplete: missing snapshots {:?}, failures {:?}",
+            recovered.missing_snapshot,
+            recovered.failed
+        ));
+    }
+    let already: std::collections::HashSet<String> = recovered.present().cloned().collect();
+
+    // Create cells (declaratively), skipping those just recovered.
     for c in &spec.cells {
+        if already.contains(&format!("{}/{}", c.vat, c.name)) {
+            continue;
+        }
         let cs = sieveplate_engine::CellSpec {
             name: c.name.clone(),
             vat: c.vat.clone(),

@@ -567,8 +567,20 @@ impl Host {
             max_restarts: spec.max_restarts,
             ..Default::default()
         };
+        // The spec record goes in BEFORE the inject so a fast first turn's
+        // `turn.ok` can never precede it in the log (replay ignores
+        // snapshots for cells it has no spec for).
+        self.log_spec(
+            &spec.vat,
+            &spec.name,
+            &spec.template,
+            spec.persist_on_turn,
+            spec.sleep_after_ms,
+            &table,
+        )?;
         let (tx, rx) = oneshot::channel();
-        self.vat_handle(&spec.vat)?
+        let sent = self
+            .vat_handle(&spec.vat)?
             .ctrl(VatCtrl::Inject {
                 name: spec.name.clone(),
                 template: spec.template.clone(),
@@ -578,10 +590,202 @@ impl Host {
                 restart,
                 reply: tx,
             })
-            .await?;
-        rx.await
-            .map_err(|_| CellError::VatClosed(spec.vat.clone()))??;
+            .await;
+        let done = match sent {
+            Ok(()) => rx
+                .await
+                .map_err(|_| CellError::VatClosed(spec.vat.clone()))
+                .and_then(|r| r),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            self.log_spec_rollback(&spec.vat, &spec.name);
+            return Err(e);
+        }
         Ok(())
+    }
+
+    fn log_spec(
+        &self,
+        vat: &str,
+        name: &str,
+        template: &str,
+        persist_on_turn: bool,
+        sleep_after_ms: Option<u64>,
+        caps: &CapTable,
+    ) -> Result<(), CellError> {
+        let caps = bincode::serialize(caps)
+            .map_err(|e| CellError::Store(format!("caps encode failed: {e}")))?;
+        let spec = crate::recovery::StoredSpec {
+            vat: vat.into(),
+            name: name.into(),
+            template: template.into(),
+            persist_on_turn,
+            sleep_after_ms,
+            caps: crate::recovery::StoredSpec::encode_caps(&caps),
+        };
+        let json = serde_json::to_string(&spec)
+            .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
+        self.log.append(
+            crate::recovery::KIND_SPEC,
+            vec![
+                ("vat".into(), vat.into()),
+                ("cell".into(), name.into()),
+                ("spec".into(), json),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The inject failed after its spec record was logged: retract it so
+    /// recovery does not resurrect a cell that never existed.
+    fn log_spec_rollback(&self, vat: &str, name: &str) {
+        let _ = self.log.append(
+            "cell.destroy",
+            vec![("cell".into(), name.into()), ("vat".into(), vat.into())],
+        );
+    }
+
+    /// Current cell table as replayed from the log (latest checkpoint, if
+    /// any, plus everything after it).
+    pub fn cell_table(&self) -> Result<crate::recovery::CellTable, CellError> {
+        let records = self.log.records()?;
+        let (mut table, tail) = match crate::recovery::last_checkpoint(&records) {
+            Some(i) => {
+                let h = records[i]
+                    .attrs
+                    .iter()
+                    .find(|(k, _)| k == "table")
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| CellError::Store("checkpoint without table".into()))?;
+                let bytes = self
+                    .store
+                    .get(&h)?
+                    .ok_or_else(|| CellError::Store(format!("checkpoint table {h} missing")))?;
+                let t: crate::recovery::CellTable = serde_json::from_slice(&bytes)
+                    .map_err(|e| CellError::Store(format!("checkpoint table decode: {e}")))?;
+                (t, &records[i + 1..])
+            }
+            None => (Default::default(), &records[..]),
+        };
+        table.apply(tail);
+        Ok(table)
+    }
+
+    /// Write the replayed cell table to the store and log a
+    /// `cells.checkpoint` record pointing at it. Durable on return. After
+    /// this, compacting the event log with `keep_from_seq` no higher than
+    /// the checkpoint record's seq loses no cell information.
+    pub fn checkpoint_cells(&self) -> Result<Hash, CellError> {
+        let table = self.cell_table()?;
+        let bytes = serde_json::to_vec(&table)
+            .map_err(|e| CellError::Store(format!("table encode: {e}")))?;
+        let h = self.store.put(&bytes)?;
+        self.log.append(
+            crate::recovery::KIND_CHECKPOINT,
+            vec![("table".into(), h.clone())],
+        )?;
+        self.log.flush()?;
+        Ok(h)
+    }
+
+    /// Restart recovery: re-register every thread cell that existed when
+    /// the previous run stopped (or crashed), at its last committed
+    /// snapshot. Call once, right after [`Host::start`] and before creating
+    /// cells; cells already present are reported as failed, not replaced.
+    pub async fn recover_cells(&self) -> Result<crate::recovery::RecoveryReport, CellError> {
+        let table = self.cell_table()?;
+        let mut rep = crate::recovery::RecoveryReport::default();
+        for (k, e) in table.cells {
+            let spec = e.spec;
+            let fail = |rep: &mut crate::recovery::RecoveryReport, why: String| {
+                rep.failed.push((k.clone(), why));
+            };
+            let vat = match self.vat_handle(&spec.vat) {
+                Ok(v) => v,
+                Err(_) => {
+                    fail(&mut rep, format!("vat '{}' not configured", spec.vat));
+                    continue;
+                }
+            };
+            let caps: CapTable = match spec
+                .decode_caps()
+                .and_then(|b| bincode::deserialize(&b).map_err(|e| e.to_string()))
+            {
+                Ok(c) => c,
+                Err(why) => {
+                    fail(&mut rep, format!("caps decode: {why}"));
+                    continue;
+                }
+            };
+            let policy = sieveplate_core::SleepPolicy {
+                after_idle_ms: spec.sleep_after_ms,
+                persist_on_turn: spec.persist_on_turn,
+            };
+            let (tx, rx) = oneshot::channel();
+            match e.snap {
+                Some(h) => {
+                    if !self.store.has(&h) {
+                        rep.missing_snapshot.push(k);
+                        continue;
+                    }
+                    let sent = vat
+                        .ctrl(VatCtrl::RecoverStub {
+                            name: spec.name.clone(),
+                            template: spec.template.clone(),
+                            caps,
+                            policy,
+                            snapshot: h,
+                            reply: tx,
+                        })
+                        .await;
+                    match sent {
+                        Ok(()) => match rx.await {
+                            Ok(Ok(())) => rep.recovered.push(k),
+                            Ok(Err(err)) => fail(&mut rep, err.to_string()),
+                            Err(_) => fail(&mut rep, "vat closed".into()),
+                        },
+                        Err(err) => fail(&mut rep, err.to_string()),
+                    }
+                }
+                None => {
+                    let cell = match self.registry.build(&spec.template) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            fail(&mut rep, format!("template: {err}"));
+                            continue;
+                        }
+                    };
+                    let sent = vat
+                        .ctrl(VatCtrl::Inject {
+                            name: spec.name.clone(),
+                            template: spec.template.clone(),
+                            cell,
+                            caps,
+                            policy,
+                            restart: Default::default(),
+                            reply: tx,
+                        })
+                        .await;
+                    match sent {
+                        Ok(()) => match rx.await {
+                            Ok(Ok(())) => rep.fresh.push(k),
+                            Ok(Err(err)) => fail(&mut rep, err.to_string()),
+                            Err(_) => fail(&mut rep, "vat closed".into()),
+                        },
+                        Err(err) => fail(&mut rep, err.to_string()),
+                    }
+                }
+            }
+        }
+        tracing::info!(
+            recovered = rep.recovered.len(),
+            fresh = rep.fresh.len(),
+            missing = rep.missing_snapshot.len(),
+            failed = rep.failed.len(),
+            "cell recovery finished"
+        );
+        Ok(rep)
     }
 
     /// Migration export: a portable cell bundle — state bytes (already
@@ -633,8 +837,17 @@ impl Host {
             after_idle_ms: None,
             persist_on_turn: export.cell.persist_on_turn,
         };
+        self.log_spec(
+            &export.vat,
+            &export.cell.name,
+            &export.cell.template,
+            export.cell.persist_on_turn,
+            None,
+            &caps,
+        )?;
         let (tx, rx) = oneshot::channel();
-        self.vat_handle(&export.vat)?
+        let sent = self
+            .vat_handle(&export.vat)?
             .ctrl(VatCtrl::Inject {
                 name: export.cell.name.clone(),
                 template: export.cell.template.clone(),
@@ -644,13 +857,23 @@ impl Host {
                 restart: Default::default(),
                 reply: tx,
             })
-            .await?;
-        rx.await
-            .map_err(|_| CellError::VatClosed(export.vat.clone()))??;
+            .await;
+        let done = match sent {
+            Ok(()) => rx
+                .await
+                .map_err(|_| CellError::VatClosed(export.vat.clone()))
+                .and_then(|r| r),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            self.log_spec_rollback(&export.vat, &export.cell.name);
+            return Err(e);
+        }
         let _ = self.log.append(
             "cell.migrate_in",
             vec![
                 ("cell".into(), export.cell.name.clone()),
+                ("vat".into(), export.vat.clone()),
                 ("hash".into(), h.clone()),
                 ("template".into(), export.cell.template.clone()),
             ],
@@ -662,16 +885,18 @@ impl Host {
     pub async fn destroy_cell(&self, vat: &str, name: &str) -> Result<(), CellError> {
         if self.wasms.is_wasm_cell(vat, name) {
             self.wasms.destroy(&self.fabric, vat, name)?;
-            let _ = self
-                .log
-                .append("cell.destroy", vec![("cell".into(), name.into())]);
+            let _ = self.log.append(
+                "cell.destroy",
+                vec![("cell".into(), name.into()), ("vat".into(), vat.into())],
+            );
             return Ok(());
         }
         if self.procs.is_proc_cell(vat, name) {
             self.procs.destroy(vat, name).await?;
-            let _ = self
-                .log
-                .append("cell.destroy", vec![("cell".into(), name.into())]);
+            let _ = self.log.append(
+                "cell.destroy",
+                vec![("cell".into(), name.into()), ("vat".into(), vat.into())],
+            );
             return Ok(());
         }
         let (tx, rx) = oneshot::channel();
@@ -683,9 +908,10 @@ impl Host {
             .await?;
         rx.await
             .map_err(|_| CellError::VatClosed(vat.to_string()))??;
-        let _ = self
-            .log
-            .append("cell.destroy", vec![("cell".into(), name.into())]);
+        let _ = self.log.append(
+            "cell.destroy",
+            vec![("cell".into(), name.into()), ("vat".into(), vat.into())],
+        );
         Ok(())
     }
 
@@ -695,7 +921,11 @@ impl Host {
             let h = self.wasms.snapshot(vat, name)?;
             let _ = self.log.append(
                 "cell.snapshot",
-                vec![("cell".into(), name.into()), ("hash".into(), h.clone())],
+                vec![
+                    ("cell".into(), name.into()),
+                    ("vat".into(), vat.into()),
+                    ("hash".into(), h.clone()),
+                ],
             );
             return Ok(h);
         }
@@ -703,7 +933,11 @@ impl Host {
             let h = self.procs.snapshot(vat, name).await?;
             let _ = self.log.append(
                 "cell.snapshot",
-                vec![("cell".into(), name.into()), ("hash".into(), h.clone())],
+                vec![
+                    ("cell".into(), name.into()),
+                    ("vat".into(), vat.into()),
+                    ("hash".into(), h.clone()),
+                ],
             );
             return Ok(h);
         }
@@ -719,7 +953,11 @@ impl Host {
             .map_err(|_| CellError::VatClosed(vat.to_string()))??;
         let _ = self.log.append(
             "cell.snapshot",
-            vec![("cell".into(), name.into()), ("hash".into(), h.clone())],
+            vec![
+                ("cell".into(), name.into()),
+                ("vat".into(), vat.into()),
+                ("hash".into(), h.clone()),
+            ],
         );
         Ok(h)
     }
@@ -744,8 +982,17 @@ impl Host {
             after_idle_ms: None,
             persist_on_turn,
         };
+        self.log_spec(
+            vat,
+            name,
+            template,
+            persist_on_turn,
+            None,
+            &CapTable::default(),
+        )?;
         let (tx, rx) = oneshot::channel();
-        self.vat_handle(vat)?
+        let sent = self
+            .vat_handle(vat)?
             .ctrl(VatCtrl::Inject {
                 name: name.into(),
                 template: template.into(),
@@ -755,12 +1002,25 @@ impl Host {
                 restart: Default::default(),
                 reply: tx,
             })
-            .await?;
-        rx.await
-            .map_err(|_| CellError::VatClosed(vat.to_string()))??;
+            .await;
+        let done = match sent {
+            Ok(()) => rx
+                .await
+                .map_err(|_| CellError::VatClosed(vat.to_string()))
+                .and_then(|r| r),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            self.log_spec_rollback(vat, name);
+            return Err(e);
+        }
         let _ = self.log.append(
             "cell.restore",
-            vec![("cell".into(), name.into()), ("hash".into(), hash.clone())],
+            vec![
+                ("cell".into(), name.into()),
+                ("vat".into(), vat.into()),
+                ("hash".into(), hash.clone()),
+            ],
         );
         Ok(())
     }
