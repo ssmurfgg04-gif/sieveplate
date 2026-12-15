@@ -78,10 +78,6 @@ fn io_err(msg: impl Into<String>) -> StoreError {
     StoreError::Io(std::io::Error::other(msg.into()))
 }
 
-fn sha_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
 fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     File::open(dir)?.sync_all()
 }
