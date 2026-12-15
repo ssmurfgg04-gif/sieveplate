@@ -149,7 +149,11 @@ async fn compaction_keeps_pending_relay_sends_and_cells_recover() {
             .records()
             .unwrap()
             .iter()
-            .find(|r| r.kind == "turn.ok" && r.attrs.iter().any(|(k, _)| k == "outbox"))
+            .find(|r| {
+                r.kind == "turn.ok"
+                    && r.attrs.iter().any(|(k, _)| k == "outbox")
+                    && r.attrs.iter().any(|(k, v)| k == "cell" && v == "outbox")
+            })
             .map(|r| r.seq)
             .expect("outbox turn.ok");
 
