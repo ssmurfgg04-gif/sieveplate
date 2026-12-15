@@ -219,6 +219,106 @@ pub async fn replicate_cell(
     Ok(final_manifest)
 }
 
+/// Outcome of [`replicate_cell_remote`].
+#[derive(Debug, Clone)]
+pub struct RemoteReplication {
+    pub manifest: ReplicaManifest,
+    /// Replicas that acked (bundle durable there, content hash verified).
+    pub acked: Vec<String>,
+    /// Replicas that did not, with the reason (partitioned, timed out,
+    /// refused). The leader never records an ack it did not receive.
+    pub failed: Vec<(String, String)>,
+    pub quorum_met: bool,
+}
+
+/// Cross-host replication: ship the snapshot bundle to each replica HOST
+/// over the fabric (secure mesh links when remote). The replica's vat
+/// stores the bundle durably and acks with its content hash; only a reply
+/// whose hash matches what we sent is recorded as an ack. Partitioned or
+/// slow replicas are reported in `failed` and simply retried by calling
+/// again (the bundle put is idempotent); quorum counts the leader plus
+/// acked replicas.
+pub async fn replicate_cell_remote(
+    leader: &Host,
+    vat: &str,
+    name: &str,
+    replica_hosts: &[&str],
+    quorum: usize,
+    timeout: std::time::Duration,
+) -> Result<RemoteReplication, CellError> {
+    use sieveplate_core::{Envelope, Port};
+    if quorum == 0 {
+        return Err(CellError::Other("replication quorum cannot be zero".into()));
+    }
+    let export = leader.export_cell(vat, name).await?;
+    {
+        let mut ledger = leader.replication.lock().unwrap_or_else(|p| p.into_inner());
+        ledger.set_owner(name, leader.host.clone(), export.cell.snapshot_hash.clone())?;
+        ledger.set_quorum(name, quorum)?;
+    }
+    let bundle = bincode::serialize(&export)
+        .map_err(|e| CellError::Store(format!("replication bundle encode failed: {e}")))?;
+    let want = sieveplate_store::content_hash(&bundle);
+    let mut payload =
+        format!("{}\n{}\n{}\n", leader.host, name, export.cell.snapshot_hash).into_bytes();
+    payload.extend_from_slice(&bundle);
+
+    let mut acked = Vec::new();
+    let mut failed = Vec::new();
+    for host in replica_hosts {
+        let r = leader
+            .fabric
+            .call(
+                Port::new(*host, vat, "__replica"),
+                Envelope::KIND_REPLICA_PUT,
+                payload.clone(),
+                timeout,
+            )
+            .await;
+        match r {
+            Ok(reply) if reply == want.as_bytes() => {
+                let mut ledger = leader.replication.lock().unwrap_or_else(|p| p.into_inner());
+                ledger.ack_replica(name, host.to_string(), export.cell.snapshot_hash.clone())?;
+                leader.metrics.count("replicas_acked");
+                acked.push(host.to_string());
+            }
+            Ok(reply) => failed.push((
+                host.to_string(),
+                format!(
+                    "ack hash mismatch: {}",
+                    String::from_utf8_lossy(&reply)
+                        .chars()
+                        .take(16)
+                        .collect::<String>()
+                ),
+            )),
+            Err(e) => failed.push((host.to_string(), e.to_string())),
+        }
+    }
+    let (quorum_met, manifest) = {
+        let ledger = leader.replication.lock().unwrap_or_else(|p| p.into_inner());
+        let m = ledger
+            .get(name)
+            .ok_or_else(|| CellError::NotFound(format!("replication owner for {name}")))?;
+        (ledger.quorum(name)?, m)
+    };
+    let _ = leader.log.append(
+        "cell.replicated",
+        vec![
+            ("cell".into(), name.to_string()),
+            ("generation".into(), manifest.generation.to_string()),
+            ("quorum_met".into(), quorum_met.to_string()),
+            ("remote".into(), "true".into()),
+        ],
+    );
+    Ok(RemoteReplication {
+        manifest,
+        acked,
+        failed,
+        quorum_met,
+    })
+}
+
 /// Promote a cold replica into a live cell from the bundle stored in its
 /// CAS during [`replicate_cell`]. The bundle is located via the
 /// replica's `replica.receive` audit event; `import_cell` re-verifies the

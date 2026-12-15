@@ -77,10 +77,15 @@ impl Envelope {
     pub const KIND_TX_COMMIT: &'static str = "__tx_commit";
     pub const KIND_TX_ABORT: &'static str = "__tx_abort";
     pub const KIND_TX_PREFIX: &'static str = "__tx_";
+    /// Cross-host replication shipping: the vat durably stores an opaque
+    /// snapshot bundle and acks with the bundle's content hash. Payload is
+    /// `leader\ncell\nsnapshot_hash\n` followed by the bundle bytes.
+    pub const KIND_REPLICA_PUT: &'static str = "__replica_put";
     pub fn is_control(&self) -> bool {
         self.kind == Self::KIND_REPLY
             || self.kind == Self::KIND_FAULT
             || self.kind == Self::KIND_PING
+            || self.kind == Self::KIND_REPLICA_PUT
             || self.kind.starts_with(Self::KIND_TX_PREFIX)
     }
 }

@@ -351,6 +351,11 @@ impl Vat {
             self.handle_ping(env).await;
             return;
         }
+        // Replication shipping: host-level service, no cell involved.
+        if env.kind == Envelope::KIND_REPLICA_PUT {
+            self.handle_replica_put(env).await;
+            return;
+        }
         // Two-phase-commit participant protocol: the vat — not the cell —
         // holds rollback points and applies the coordinator's decision.
         if env.kind.starts_with(Envelope::KIND_TX_PREFIX) {
@@ -1399,6 +1404,62 @@ impl Vat {
     /// Sync reply builder — the caller awaits the delivery itself, so no
     /// shared `&Vat` borrow is ever held across an await point (the vat
     /// task must stay `Send`, and `dyn Cell` is not `Sync`).
+    /// Durably accept a replica bundle: store the bytes, journal the
+    /// receipt, and only then ack with the bundle's content hash — the
+    /// leader treats that hash as proof this replica holds exactly those
+    /// bytes on disk.
+    async fn handle_replica_put(&mut self, env: Envelope) {
+        let mut rest: &[u8] = &env.payload;
+        let mut head: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            match rest.iter().position(|b| *b == b'\n') {
+                Some(i) => {
+                    head.push(String::from_utf8_lossy(&rest[..i]).to_string());
+                    rest = &rest[i + 1..];
+                }
+                None => break,
+            }
+        }
+        if head.len() != 3 || rest.is_empty() {
+            let _ = self
+                .fabric
+                .deliver(self.fault_env(&env, "malformed replica bundle".into()))
+                .await;
+            return;
+        }
+        let stored = self
+            .store
+            .put(rest)
+            .map_err(CellError::from)
+            .and_then(|bundle| {
+                self.log
+                    .append(
+                        "replica.receive",
+                        vec![
+                            ("cell".into(), head[1].clone()),
+                            ("leader".into(), head[0].clone()),
+                            ("bundle".into(), bundle.clone()),
+                            ("snapshot".into(), head[2].clone()),
+                        ],
+                    )
+                    .and_then(|_| self.log.flush())
+                    .map_err(CellError::from)?;
+                Ok(bundle)
+            });
+        match stored {
+            Ok(bundle) => {
+                let reply = self.tx_reply_env(&env, "__replica".into(), bundle.as_bytes());
+                let _ = self.fabric.deliver(reply).await;
+            }
+            Err(e) => {
+                let _ = self
+                    .fabric
+                    .deliver(self.fault_env(&env, format!("replica store failed: {e}")))
+                    .await;
+            }
+        }
+    }
+
     fn tx_reply_env(&self, env: &Envelope, cname: String, payload: &[u8]) -> Envelope {
         Envelope {
             id: env.reply_to.unwrap_or_else(crate::ids::next_id),
