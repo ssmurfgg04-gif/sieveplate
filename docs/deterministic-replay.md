@@ -64,3 +64,25 @@ tests; replacing the logged PRNG seed with real entropy fails 3.
 ## Measurements
 See the `replay-bench` workflow job summary (same runner, same job); numbers
 copied below.
+
+Runner `replay-bench` job, commit b5bec99 (ubuntu-latest, one job, sequential
+durable calls through the fabric, fsync per turn):
+
+| workload | mode | turns/s | p50 us | p99 us |
+|---|---|---|---|---|
+| counter | snapshot-per-turn (today) | 632 | 1398 | 7596 |
+| counter | replay | 1035 | 810 | 3675 |
+| kv 1 MiB state | snapshot-per-turn (today) | 76 | 10311 | 19991 |
+| kv 1 MiB state | replay | 250 | 2082 | 8192 |
+
+Recovery (open = latest checkpoint + replay), ms:
+
+| turns since checkpoint | counter | kv 1 MiB |
+|---|---|---|
+| 0 | 49.8 | 51.5 |
+| 100 | 109.0 | 420.4 |
+| 1000 | 613.5 | 3815.2 |
+
+Replay costs about 0.56 ms per turn for the counter and 3.8 ms per turn for the 1 MiB kv
+(each replayed turn re-materializes the 1 MiB state file). Choose K from
+this: the default K=256 caps kv wake at about 1 s.
