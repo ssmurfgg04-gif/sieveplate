@@ -10,7 +10,7 @@ name: standard-benches
 
 on:
   push:
-    branches: ["bench-suites", "validation-integration"]
+    branches: ["bench-suites", "validation-integration", "validation-integration*"]
   workflow_dispatch:
     inputs:
       iters:

@@ -67,6 +67,7 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
                 max_restarts: 0,
                 isolation: Isolation::Thread,
                 sandbox: Default::default(),
+                audit: Default::default(),
             })
             .await?;
             let p = Port::new("g", "v0", "kv");

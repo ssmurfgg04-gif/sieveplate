@@ -895,6 +895,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&env.root);
     }
 
+    /// Safe compaction keeps a replay cell's newest checkpoint and the
+    /// inputs after it, even when the boundary asked for (and the host's
+    /// own cells.checkpoint) lie past them: recovery after compaction still
+    /// reproduces the live state.
+    #[test]
+    fn compaction_keeps_replay_checkpoint_and_inputs() {
+        let mut env = Env::new("compact");
+        let cfg = ReplayConfig {
+            checkpoint_every: 7,
+            digest_every: 1,
+            ..Default::default()
+        };
+        let (c, _) = env.open(cfg.clone());
+        mixed_workload(&c, 30);
+        let (live_digest, live_seq) = (c.digest(), c.seq());
+        drop(c);
+        // Pad past one segment so the replay records sit in a sealed
+        // segment that compaction could delete.
+        let log = Arc::clone(env.log.as_ref().unwrap());
+        let pad = "x".repeat(4096);
+        let mut written = 0u64;
+        while written < sieveplate_store::SEGMENT_ROTATE_BYTES + (1 << 20) {
+            log.append("test.pad", vec![("p".into(), pad.clone())])
+                .unwrap();
+            written += pad.len() as u64;
+        }
+        log.flush().unwrap();
+        let rep = crate::compaction::compact_safely(&log, &env.store, u64::MAX, &[]).unwrap();
+        assert!(
+            rep.plan.reason().contains("cell.rckpt"),
+            "replay checkpoint binds: {rep:?}"
+        );
+        drop(log);
+        env.restart();
+        let (c2, st) = env.open(cfg);
+        assert_eq!(c2.quarantined(), None);
+        assert_eq!(c2.seq(), live_seq);
+        assert_eq!(c2.digest(), live_digest);
+        assert_eq!(st.checkpoint_seq, 28);
+        let _ = std::fs::remove_dir_all(&env.root);
+    }
+
     /// The live host leaks the real clock (nondeterministic): the logged
     /// digest cannot be reproduced on replay, so the cell is quarantined
     /// and refuses turns, never silently diverging.

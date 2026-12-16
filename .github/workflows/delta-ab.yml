@@ -7,7 +7,7 @@ name: delta-ab
 
 on:
   push:
-    branches: ["validation-delta-commit"]
+    branches: ["validation-delta-commit", "validation-integration*"]
   workflow_dispatch:
 
 env:

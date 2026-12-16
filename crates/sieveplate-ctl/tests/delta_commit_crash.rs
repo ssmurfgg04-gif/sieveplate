@@ -81,6 +81,7 @@ async fn failed_commit_after_delta_write_rolls_back_exactly_and_recovers() {
             max_restarts: 1000,
             isolation: Isolation::Thread,
             sandbox: Default::default(),
+            audit: Default::default(),
         })
         .await
         .unwrap();
@@ -143,6 +144,7 @@ async fn take_delta_failure_mid_batch_falls_back_to_full_snapshot() {
             max_restarts: 1000,
             isolation: Isolation::Thread,
             sandbox: Default::default(),
+            audit: Default::default(),
         })
         .await
         .unwrap();

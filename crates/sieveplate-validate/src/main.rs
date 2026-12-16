@@ -10,9 +10,9 @@ mod fencing;
 #[cfg(feature = "cells")]
 mod gaps;
 mod gcrace;
-mod quorumbench;
 #[cfg(feature = "cells")]
 mod kvstate;
+mod quorumbench;
 #[cfg(feature = "cells")]
 mod savina;
 mod storebench;

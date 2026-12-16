@@ -1,7 +1,7 @@
 name: replay-bench
 on:
   push:
-    branches: [validation-wasm-replay]
+    branches: [validation-wasm-replay, "validation-integration*"]
   workflow_dispatch:
 jobs:
   bench:

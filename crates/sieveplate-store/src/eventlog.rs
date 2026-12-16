@@ -605,7 +605,8 @@ enum ReplayOutcome {
     /// Torn tail of the LAST (active) segment: truncate at this offset.
     Torn(usize),
     /// Structural damage (unterminated tail or unparseable record) in a
-    /// SEALED segment at this offset — the first byte that is not part of
+    /// SEALED segment, or an unparseable record with more bytes after it in
+    /// the active one, at this offset — the first byte that is not part of
     /// a valid, chain-linked record. Power-loss repair truncates here and
     /// discards every later segment (their chain anchor is gone).
     SealedDamage(usize),
@@ -663,17 +664,18 @@ fn replay_segment(
                 pos = next_pos;
             }
             Err(e) => {
-                if allow_torn {
-                    if bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
-                        return Ok(ReplayOutcome::Torn(pos));
-                    }
-                    // garbage AFTER a bad line in the active segment is not
-                    // a torn tail: keep the strict (fatal) behavior
-                    return Err(e.into());
+                if allow_torn && bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
+                    return Ok(ReplayOutcome::Torn(pos));
                 }
-                // unparseable record in a sealed segment: crash/garbage
-                // damage (tampering produces well-formed records, caught by
-                // the hash check above) — power-loss repair handles it
+                // An unparseable record with more bytes after it: blocks a
+                // lying device dropped (zeros or stale reused blocks) while
+                // later blocks and the file size survived. Same in the
+                // active segment as in a sealed one (seen in the dm-flakey
+                // CI run: the active segment read as garbage from byte 0).
+                // Tampering produces well-formed records, caught by the
+                // hash check above; power-loss repair rolls back to the
+                // consistent prefix.
+                eprintln!("eventlog: unparseable record at offset {pos} ({e}): power-loss repair");
                 return Ok(ReplayOutcome::SealedDamage(pos));
             }
         }
@@ -2041,6 +2043,62 @@ mod tests {
             .unwrap();
         log.flush().unwrap();
         log.verify().unwrap();
+    }
+
+    /// Simulated power loss in the ACTIVE segment: a dropped block reads as
+    /// zeros while later blocks survive (dm-flakey CI). Open must roll back
+    /// to the consistent prefix, not fail with a parse error.
+    #[test]
+    fn power_loss_dropped_block_in_active_segment_recovers_to_prefix() {
+        let dir = std::env::temp_dir().join(format!("sp-plactive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("e.jsonl");
+        {
+            let log = EventLog::open(&path).unwrap();
+            for i in 0..40 {
+                log.append(
+                    "cell.create",
+                    vec![
+                        ("cell".into(), format!("c{i}")),
+                        ("pad".into(), "x".repeat(120)),
+                    ],
+                )
+                .unwrap();
+            }
+            log.flush().unwrap();
+        }
+        let mut bytes = fs::read(&path).unwrap();
+        // zero a block-sized hole in the middle (later records survive)
+        let mid = bytes.len() / 2;
+        for b in &mut bytes[mid..mid + 1024] {
+            *b = 0;
+        }
+        fs::write(&path, &bytes).unwrap();
+        let log =
+            EventLog::open(&path).expect("dropped block must power-loss-repair, not fail open");
+        log.verify().expect("repaired log must verify");
+        let recs = log.records().unwrap();
+        assert!(
+            !recs.is_empty() && recs.len() < 40,
+            "prefix kept: {}",
+            recs.len()
+        );
+        for (w, r) in recs.iter().enumerate() {
+            assert_eq!(r.seq, (w + 1) as u64, "records contiguous from seq 1");
+        }
+        log.append("post.repair", vec![]).unwrap();
+        log.flush().unwrap();
+        log.verify().unwrap();
+        drop(log);
+        // garbage from byte 0 (the CI case): repairs to an empty log
+        fs::write(
+            &path,
+            [vec![0u8; 4096], bytes[mid + 1024..].to_vec()].concat(),
+        )
+        .unwrap();
+        let log = EventLog::open(&path).expect("zeroed head must repair");
+        assert!(log.records().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Simulated power loss: the last partially-written record of a sealed

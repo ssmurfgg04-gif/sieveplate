@@ -4,7 +4,7 @@ name: turn-profile
 
 on:
   push:
-    branches: ["validation-turn-throughput"]
+    branches: ["validation-turn-throughput", "validation-integration*"]
   workflow_dispatch:
 
 jobs:
@@ -43,9 +43,12 @@ jobs:
           lscpu > out/lscpu.txt
           for v in base head; do
           for b in counting threadring chameneos fjthrput pingpong; do
+            rm -rf /tmp/sv-$b
             /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b 2>/dev/null | tee out/$v.$b.plain.log
-            $PERF stat -d -o out/$v.$b.stat.txt /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>/dev/null
-            $PERF record -F 2999 -g -o /tmp/$v.$b.data /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>/dev/null
+            rm -rf /tmp/sv-$b
+            $PERF stat -d -o out/$v.$b.stat.txt /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>out/$v.$b.stat.err || echo "perf stat failed: $(tail -2 out/$v.$b.stat.err)"
+            rm -rf /tmp/sv-$b
+            $PERF record -F 2999 -g -o /tmp/$v.$b.data /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>out/$v.$b.rec.err || { echo "perf record failed: $(tail -2 out/$v.$b.rec.err)"; continue; }
             $PERF report -i /tmp/$v.$b.data --no-children --sort symbol --percent-limit 0.3 --stdio -g none > out/$v.$b.self.txt
             $PERF report -i /tmp/$v.$b.data --children --sort symbol --percent-limit 1 --stdio -g none > out/$v.$b.children.txt
             $PERF report -i /tmp/$v.$b.data --no-children --sort comm --stdio -g none > out/$v.$b.threads.txt

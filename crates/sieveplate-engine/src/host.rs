@@ -1666,7 +1666,10 @@ impl Host {
             let batch: Vec<String> = thread_idx.iter().map(|&i| names[i].clone()).collect();
             let (tx, rx) = oneshot::channel();
             self.vat_handle(vat)?
-                .ctrl(VatCtrl::EvictMany { names: batch, reply: tx })
+                .ctrl(VatCtrl::EvictMany {
+                    names: batch,
+                    reply: tx,
+                })
                 .await?;
             let batch_results = rx
                 .await

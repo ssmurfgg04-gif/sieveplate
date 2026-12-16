@@ -4,7 +4,7 @@ name: sharded-log-ab
 # non-durable rows) on main 3d49057 vs this branch, SAME job, interleaved runs.
 on:
   push:
-    branches: ["validation-sharded-log"]
+    branches: ["validation-sharded-log", "validation-integration*"]
   workflow_dispatch:
 jobs:
   ab:
