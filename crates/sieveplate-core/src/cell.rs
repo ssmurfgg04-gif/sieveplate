@@ -424,6 +424,13 @@ pub trait Cell: Send {
         false
     }
 
+    /// Whether this cell can produce deltas at all. The vat keeps a delta
+    /// chain position (a heap allocation) only for cells that can, so
+    /// waking millions of full-snapshot cells costs no extra memory.
+    fn supports_delta(&self) -> bool {
+        false
+    }
+
     /// Every change since the last [`Cell::delta_begin`] / `take_delta`,
     /// as a `redo` delta (old state + redo = current state) and an `undo`
     /// delta (current state + undo = old state); tracking restarts from the

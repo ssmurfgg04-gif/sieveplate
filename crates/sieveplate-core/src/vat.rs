@@ -1774,8 +1774,11 @@ impl Vat {
         let restored =
             crate::cell::restore_from_store(&mut cell, &self.store, &bytes_to_hex(&stub.snapshot))?
                 .ok_or_else(|| CellError::Store("snapshot object missing".into()))?;
+        let chain = cell
+            .supports_delta()
+            .then(|| Box::new(ChainPos::from_restored(restored)));
         Ok(CellEntry {
-            chain: Some(Box::new(ChainPos::from_restored(restored))),
+            chain,
             cell,
             caps: (*stub.caps).clone(),
             policy: stub.policy.clone(),
@@ -1804,7 +1807,9 @@ impl Vat {
                 crate::cell::restore_from_store(&mut cell, &self.store, &bytes_to_hex(h))?
             {
                 last_snapshot_new = Some(*h);
-                chain = Some(Box::new(ChainPos::from_restored(r)));
+                chain = cell
+                    .supports_delta()
+                    .then(|| Box::new(ChainPos::from_restored(r)));
             }
         }
         if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {

@@ -113,6 +113,10 @@ impl Cell for KvCell {
         Ok(())
     }
 
+    fn supports_delta(&self) -> bool {
+        true
+    }
+
     fn delta_begin(&mut self) -> bool {
         match &mut self.track {
             Some(t) => t.clear(),
