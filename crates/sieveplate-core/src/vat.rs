@@ -101,6 +101,10 @@ struct CellEntry {
     restart: RestartPolicy,
     template: String,
     last_snapshot: Option<[u8; 32]>,
+    /// Delta-chain position of the committed (or staged) state, for cells
+    /// with incremental state; `None` = the next durable turn writes a full
+    /// checkpoint.
+    chain: Option<ChainPos>,
     last_activity: Instant,
     fail_count: u32,
     /// The idle deadline this cell currently has queued in the vat's
@@ -109,6 +113,48 @@ struct CellEntry {
     /// invalidation), so each live cell owns at most one live heap entry
     /// and a turn never touches the heap if the cell is already queued.
     sched: Option<Instant>,
+}
+
+/// Position on a delta snapshot chain (see `sieveplate_store::deltachain`).
+#[derive(Debug, Clone)]
+struct ChainPos {
+    base: Hash,
+    head: Hash,
+    dseq: u64,
+    chain_bytes: u64,
+    /// Byte length of the base (full) snapshot.
+    state_len: u64,
+}
+
+impl ChainPos {
+    fn from_restored(r: crate::cell::RestoredSnapshot) -> Self {
+        ChainPos {
+            base: r.base,
+            head: r.head,
+            dseq: r.dseq,
+            chain_bytes: r.chain_bytes,
+            state_len: r.base_len,
+        }
+    }
+}
+
+/// A delta chain gets a full checkpoint after this many links...
+const DELTA_MAX_LINKS: u64 = 64;
+/// ...or once its accumulated delta bytes would exceed half of the base
+/// state (never less than this floor, so tiny states still chain).
+const DELTA_MIN_BUDGET: u64 = 4096;
+
+/// How a turn's memory is rolled back.
+enum RollbackPoint {
+    /// Full pre-turn snapshot (cells without incremental state).
+    Full(Result<Vec<u8>, CellError>),
+    /// The cell is tracking changes since the turn began (`delta_begin`);
+    /// roll back by taking the delta and applying its undo.
+    Tracked,
+    /// Undo delta of a staged turn.
+    Undo(Vec<u8>),
+    /// The change set could not be captured: respawn from the last commit.
+    Lost,
 }
 
 /// Upper bound on envelopes processed (and group-committed) together when
@@ -136,7 +182,9 @@ const EVICT_RETRY_MAX: Duration = Duration::from_secs(1);
 struct PendingTurn {
     cname: String,
     env: Envelope,
-    rollback_point: Result<Vec<u8>, CellError>,
+    rollback_point: RollbackPoint,
+    /// Chain position before this turn staged (restored on rollback).
+    prev_chain: Option<ChainPos>,
     durable: Vec<Envelope>,
     snap: Hash,
     oseq: u64,
@@ -144,8 +192,9 @@ struct PendingTurn {
     elapsed_us: u64,
 }
 
-/// (snapshot hash, outbox seq, `turn.ok` attributes) of a staged turn.
-type StagedTurn = (Hash, u64, Vec<(String, String)>);
+/// (snapshot hash, outbox seq, `turn.ok` attributes, chain position before
+/// staging) of a staged turn.
+type StagedTurn = (Hash, u64, Vec<(String, String)>, Option<ChainPos>);
 
 #[derive(Default)]
 struct TurnBatch {
@@ -695,10 +744,23 @@ impl Vat {
         }
         tb.touched.push(cname.clone());
 
-        // Snapshot = rollback point.
+        // Rollback point: a full pre-turn snapshot, or — for durable cells
+        // with incremental state — change tracking from the current state
+        // (no whole-state serialization on the durable path).
         let rollback_point = {
-            let entry = self.live_entry(&cname).unwrap();
-            entry.cell.snapshot()
+            let entry = match self.entries.get_mut(&cname) {
+                Some(VatEntry::Live(e)) => e,
+                _ => unreachable!("live entry invariant"),
+            };
+            if entry.policy.persist_on_turn && entry.cell.delta_begin() {
+                RollbackPoint::Tracked
+            } else {
+                let snap = entry.cell.snapshot();
+                if let Ok(b) = &snap {
+                    self.metrics.bump("state_bytes_serialized", b.len() as u64);
+                }
+                RollbackPoint::Full(snap)
+            }
         };
 
         let mut outbox: Vec<Envelope> = Vec::new();
@@ -783,13 +845,38 @@ impl Vat {
                     // is deliberately NOT advanced: the flushed object is an
                     // unreferenced orphan that GC reaps, and no restore path
                     // (stub / respawn / wake) can ever observe it.
-                    match self.stage_turn(
+                    // Incremental state: capture this turn's redo/undo.
+                    let (rollback_point, redo) = match rollback_point {
+                        RollbackPoint::Tracked => {
+                            match self.entries.get_mut(&cname).and_then(|e| match e {
+                                VatEntry::Live(e) => e.cell.take_delta(),
+                                VatEntry::Stub(_) => None,
+                            }) {
+                                Some(Ok(d)) => (RollbackPoint::Undo(d.undo), (Some(d.redo), true)),
+                                // Change set unavailable: commit a FULL
+                                // snapshot of current memory as a new chain
+                                // base, so the commit always matches memory.
+                                Some(Err(e)) => {
+                                    tracing::warn!(cell = %cname, error = %e, "take_delta failed; full snapshot");
+                                    self.metrics.count("delta_fallback_full");
+                                    (RollbackPoint::Lost, (None, true))
+                                }
+                                None => (RollbackPoint::Lost, (None, true)),
+                            }
+                        }
+                        other => (other, (None, false)),
+                    };
+                    let (redo, rebase) = redo;
+                    let staged = self.stage_turn(
                         &cname,
                         env.kind.clone(),
                         elapsed_us,
                         &durable,
                         env.dedup.as_deref(),
-                    ) {
+                        redo,
+                        rebase,
+                    );
+                    match staged {
                         Err(e) => {
                             self.metrics.count("turn_commit_failed");
                             self.rollback(
@@ -801,7 +888,7 @@ impl Vat {
                             )
                             .await;
                         }
-                        Ok((snap, oseq, attrs)) => {
+                        Ok((snap, oseq, attrs, prev_chain)) => {
                             if let Some(k) = &env.dedup {
                                 tb.dedup.insert(k.clone());
                             }
@@ -809,6 +896,7 @@ impl Vat {
                                 cname,
                                 env,
                                 rollback_point,
+                                prev_chain,
                                 durable,
                                 snap,
                                 oseq,
@@ -868,6 +956,7 @@ impl Vat {
     /// plus sends) as a second deferred CAS object. Returns the `turn.ok`
     /// attributes — carrying the outbox hash and the per-vat sequence — for
     /// the group commit. Nothing here is durable or visible yet.
+    #[allow(clippy::too_many_arguments)]
     fn stage_turn(
         &mut self,
         cname: &str,
@@ -875,15 +964,85 @@ impl Vat {
         elapsed_us: u64,
         durable: &[Envelope],
         dedup_key: Option<&str>,
+        redo: Option<Vec<u8>>,
+        rebase: bool,
     ) -> Result<StagedTurn, CellError> {
-        let bytes = {
-            let e = self
-                .live_entry(cname)
-                .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
-            e.cell.snapshot()?
+        let prev_chain = self
+            .live_entry(cname)
+            .ok_or_else(|| CellError::NotFound(cname.to_string()))?
+            .chain
+            .clone();
+        // Delta link when the cell tracks its changes and the chain is
+        // within budget; otherwise a full checkpoint (as before).
+        let link = match (&redo, &prev_chain) {
+            // Read-only / no-op turn: the state is unchanged, so the turn
+            // commits the current chain head again (no new object at all).
+            (Some(redo), Some(c)) if redo.is_empty() => Some((None, c.clone())),
+            (Some(redo), Some(c))
+                if c.dseq < DELTA_MAX_LINKS
+                    && c.chain_bytes + redo.len() as u64
+                        <= (c.state_len / 2).max(DELTA_MIN_BUDGET) =>
+            {
+                let (hh, dh) = sieveplate_store::put_delta_deferred(
+                    &self.store,
+                    &c.base,
+                    &c.head,
+                    c.dseq + 1,
+                    c.chain_bytes,
+                    redo,
+                )
+                .map_err(CellError::from)?;
+                self.metrics.count("delta_commits");
+                self.metrics.bump("delta_bytes", redo.len() as u64);
+                Some((
+                    Some(dh),
+                    ChainPos {
+                        base: c.base.clone(),
+                        head: hh,
+                        dseq: c.dseq + 1,
+                        chain_bytes: c.chain_bytes + redo.len() as u64,
+                        state_len: c.state_len,
+                    },
+                ))
+            }
+            _ => None,
         };
-        let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
-            .map_err(CellError::from)?;
+        let (h, new_chain, delta_attrs) = match link {
+            Some((dh, pos)) => {
+                let mut attrs = Vec::new();
+                if pos.dseq > 0 {
+                    attrs.push(("base".to_string(), pos.base.clone()));
+                    if let Some(dh) = dh {
+                        attrs.push(("delta".to_string(), dh));
+                    }
+                    attrs.push(("dseq".to_string(), pos.dseq.to_string()));
+                }
+                (pos.head.clone(), Some(pos), attrs)
+            }
+            None => {
+                let bytes = {
+                    let e = self
+                        .live_entry(cname)
+                        .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
+                    e.cell.snapshot()?
+                };
+                self.metrics
+                    .bump("state_bytes_serialized", bytes.len() as u64);
+                let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
+                    .map_err(CellError::from)?;
+                let pos = (redo.is_some() || rebase).then(|| ChainPos {
+                    base: h.clone(),
+                    head: h.clone(),
+                    dseq: 0,
+                    chain_bytes: 0,
+                    state_len: bytes.len() as u64,
+                });
+                if pos.is_some() {
+                    self.metrics.count("delta_checkpoints");
+                }
+                (h, pos, Vec::new())
+            }
+        };
         // Transactional outbox: serialize the delivery set into its own
         // content-addressed object so the snapshot and the outgoing
         // messages reach disk in ONE store flush (one fsync batch), and the
@@ -906,6 +1065,7 @@ impl Vat {
             // durable (group store flush) BEFORE this record is appended.
             ("snap".into(), h.clone()),
         ];
+        attrs.extend(delta_attrs);
         if let Some(k) = dedup_key {
             attrs.push(("dk".into(), k.to_string()));
         }
@@ -915,7 +1075,13 @@ impl Vat {
             attrs.push(("n".into(), n.to_string()));
         }
         let oseq = outbox_attr.map(|(_, s, _)| s).unwrap_or(0);
-        Ok((h, oseq, attrs))
+        // Everything staged: advance the (uncommitted) chain position so a
+        // later turn of the same batch links onto this one. A failed group
+        // commit puts `prev_chain` back.
+        if let Some(VatEntry::Live(e)) = self.entries.get_mut(cname) {
+            e.chain = new_chain;
+        }
+        Ok((h, oseq, attrs, prev_chain))
     }
 
     /// Group commit of every staged turn: ONE store flush (fsync all staged
@@ -933,6 +1099,10 @@ impl Vat {
         tb.dedup.clear();
         let res = (|| -> Result<(), CellError> {
             self.store_flush()?;
+            // Crash-model injection site: state objects (snapshots, delta
+            // links, outboxes) are durable, no `turn.ok` names them yet.
+            sieveplate_store::failpoint::check("vat.commit.before_turn_ok")
+                .map_err(CellError::Store)?;
             for p in &pending {
                 self.log
                     .append("turn.ok", p.attrs.clone())
@@ -945,6 +1115,9 @@ impl Vat {
                 self.metrics
                     .bump("turn_commit_failed", pending.len() as u64);
                 for p in pending.into_iter().rev() {
+                    if let Some(VatEntry::Live(e)) = self.entries.get_mut(&p.cname) {
+                        e.chain = p.prev_chain.clone();
+                    }
                     self.rollback(
                         &p.cname,
                         &p.env,
@@ -1055,16 +1228,40 @@ impl Vat {
         &mut self,
         cname: &str,
         env: &Envelope,
-        rollback_point: &Result<Vec<u8>, CellError>,
+        rollback_point: &RollbackPoint,
         reason: String,
         elapsed_us: u64,
     ) {
-        if let Ok(bytes) = rollback_point {
-            if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
-                if let Err(e) = entry.cell.restore(bytes) {
-                    tracing::error!(cell = %cname, error = %e, "rollback restore failed");
+        let mut respawn = false;
+        if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
+            let undo = match rollback_point {
+                RollbackPoint::Full(Ok(bytes)) => {
+                    if let Err(e) = entry.cell.restore(bytes) {
+                        tracing::error!(cell = %cname, error = %e, "rollback restore failed");
+                    }
+                    Ok(None)
                 }
+                RollbackPoint::Full(Err(_)) => Ok(None),
+                RollbackPoint::Tracked => match entry.cell.take_delta() {
+                    Some(Ok(d)) => Ok(Some(d.undo)),
+                    Some(Err(e)) => Err(e),
+                    None => Err(CellError::Other("delta tracking lost".into())),
+                },
+                RollbackPoint::Undo(u) => Ok(Some(u.clone())),
+                RollbackPoint::Lost => Err(CellError::Other("change set not captured".into())),
+            };
+            let res = undo.and_then(|u| match u {
+                Some(u) if !u.is_empty() => entry.cell.apply_delta(&u),
+                _ => Ok(()),
+            });
+            if let Err(e) = res {
+                tracing::error!(cell = %cname, error = %e, "delta rollback failed; respawning from the last commit");
+                entry.chain = None;
+                respawn = true;
             }
+        }
+        if respawn {
+            let _ = self.respawn(cname).await;
         }
         if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
             entry.fail_count += 1;
@@ -1328,11 +1525,12 @@ impl Vat {
     }
 
     fn rebuild_from_stub(&self, stub: &CellStub) -> Result<CellEntry, CellError> {
-        let bytes = sieveplate_store::get_snapshot(&self.store, &bytes_to_hex(&stub.snapshot))?
-            .ok_or_else(|| CellError::Store("snapshot object missing".into()))?;
         let mut cell = self.registry.build(&stub.template)?;
-        cell.restore(&bytes)?;
+        let restored =
+            crate::cell::restore_from_store(&mut cell, &self.store, &bytes_to_hex(&stub.snapshot))?
+                .ok_or_else(|| CellError::Store("snapshot object missing".into()))?;
         Ok(CellEntry {
+            chain: Some(ChainPos::from_restored(restored)),
             cell,
             caps: stub.caps.clone(),
             policy: stub.policy.clone(),
@@ -1355,14 +1553,18 @@ impl Vat {
         };
         let mut cell = self.registry.build(&template)?;
         let mut last_snapshot_new = None;
+        let mut chain = None;
         if let Some(h) = &last_snapshot {
-            if let Some(bytes) = sieveplate_store::get_snapshot(&self.store, &bytes_to_hex(h))? {
-                cell.restore(&bytes)?;
+            if let Some(r) =
+                crate::cell::restore_from_store(&mut cell, &self.store, &bytes_to_hex(h))?
+            {
                 last_snapshot_new = Some(*h);
+                chain = Some(ChainPos::from_restored(r));
             }
         }
         if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
             entry.cell = cell;
+            entry.chain = chain;
             entry.fail_count = 0;
             entry.last_snapshot = last_snapshot_new;
             entry.last_activity = Instant::now();
@@ -1406,6 +1608,7 @@ impl Vat {
                         restart,
                         template,
                         last_snapshot: None,
+                        chain: None,
                         last_activity: Instant::now(),
                         fail_count: 0,
                         sched: None,
@@ -1779,9 +1982,6 @@ impl Vat {
     /// restored state durably — an abort that only rewound memory would be
     /// silently undone by the next wake from the CAS.
     fn tx_undo(&mut self, cname: &str, tx_id: &str, rollback_hash: &str) -> Result<(), CellError> {
-        let bytes = sieveplate_store::get_snapshot(&self.store, rollback_hash)
-            .map_err(CellError::from)?
-            .ok_or_else(|| CellError::NotFound(format!("rollback object {rollback_hash}")))?;
         {
             let e = self
                 .entries
@@ -1790,7 +1990,9 @@ impl Vat {
             let VatEntry::Live(e) = e else {
                 return Err(CellError::NotFound(cname.to_string()));
             };
-            e.cell.restore(&bytes)?;
+            // Chain-aware (the rollback point may be a delta head).
+            crate::cell::restore_from_store(&mut e.cell, &self.store, rollback_hash)?
+                .ok_or_else(|| CellError::NotFound(format!("rollback object {rollback_hash}")))?;
         }
         let snap = {
             let e = self
@@ -1814,6 +2016,7 @@ impl Vat {
                 return Err(CellError::NotFound(cname.to_string()));
             };
             e.last_snapshot = hex_to_bytes32(&h);
+            e.chain = None;
         }
         self.log
             .append(
@@ -1907,15 +2110,31 @@ impl Vat {
                     })
                     .map_err(|err| CellError::Store(err.to_string()))
             }),
-            Some(VatEntry::Stub(s)) => bincode::serialize(&s.caps)
-                .map(|caps| VatCellExport {
-                    name: name.to_string(),
-                    template: s.template.clone(),
-                    persist_on_turn: s.policy.persist_on_turn,
-                    caps,
-                    snapshot_hash: hex_encode_bytes32(&s.snapshot),
-                })
-                .map_err(|err| CellError::Store(err.to_string())),
+            Some(VatEntry::Stub(s)) => {
+                // Exports are portable full snapshots: a stub resting on a
+                // delta chain is materialized (base + deltas, verified) and
+                // stored as one full snapshot first.
+                let mut snapshot_hash = hex_encode_bytes32(&s.snapshot);
+                if sieveplate_store::is_delta_snapshot(&self.store, &snapshot_hash)? {
+                    let bytes = crate::cell::materialize_snapshot(
+                        &self.registry,
+                        &s.template,
+                        &self.store,
+                        &snapshot_hash,
+                    )?
+                    .ok_or_else(|| CellError::Store("snapshot object missing".into()))?;
+                    snapshot_hash = sieveplate_store::put_snapshot(&self.store, &bytes)?;
+                }
+                bincode::serialize(&s.caps)
+                    .map(|caps| VatCellExport {
+                        name: name.to_string(),
+                        template: s.template.clone(),
+                        persist_on_turn: s.policy.persist_on_turn,
+                        caps,
+                        snapshot_hash,
+                    })
+                    .map_err(|err| CellError::Store(err.to_string()))
+            }
             None => Err(CellError::NotFound(name.to_string())),
         }
     }

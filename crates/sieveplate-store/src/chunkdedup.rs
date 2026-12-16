@@ -180,7 +180,8 @@ fn parse_snapshot_manifest(bytes: &[u8]) -> Option<ChunkManifest> {
 pub fn put_snapshot_deferred(store: &ContentStore, state: &[u8]) -> Result<Hash, StoreError> {
     // A small state that happens to look like a manifest would be misread
     // on the way back; chunk it so it is stored as bytes inside chunks.
-    let looks_like_manifest = parse_snapshot_manifest(state).is_some();
+    let looks_like_manifest = parse_snapshot_manifest(state).is_some()
+        || crate::deltachain::parse_delta_head(state).is_some();
     if state.len() < SNAPSHOT_CHUNK_THRESHOLD && !looks_like_manifest {
         return store.put_deferred(state);
     }
@@ -214,9 +215,27 @@ pub fn get_snapshot(store: &ContentStore, hash: &str) -> Result<Option<Vec<u8>>,
     let Some(bytes) = store.get(hash)? else {
         return Ok(None);
     };
+    if crate::deltachain::parse_delta_head(&bytes).is_some() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "snapshot {hash} is a delta chain head: materialize it through the cell \
+                 (deltachain::resolve_snapshot + Cell::apply_delta)"
+            ),
+        )));
+    }
+    get_snapshot_plain(store, hash, bytes).map(Some)
+}
+
+/// Plain/chunked snapshot bytes from an already-read object.
+pub(crate) fn get_snapshot_plain(
+    store: &ContentStore,
+    _hash: &str,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, StoreError> {
     match parse_snapshot_manifest(&bytes) {
-        Some(m) => Ok(Some(materialize(store, &m)?)),
-        None => Ok(Some(bytes)),
+        Some(m) => materialize(store, &m),
+        None => Ok(bytes),
     }
 }
 

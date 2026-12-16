@@ -122,7 +122,10 @@ pub fn compute_roots(
             if buf.is_empty() {
                 continue;
             }
-            if released.contains(&i) && k == "snap" {
+            // A released revision's delta-chain attrs (`base`, `delta`) are
+            // released with it: a KEPT chain head still roots its whole
+            // chain through the closure walk (heads embed `base`/`prev`).
+            if released.contains(&i) && (k == "snap" || k == "base" || k == "delta") {
                 rs.snapshots_released += buf.len();
                 continue;
             }

@@ -345,6 +345,100 @@ pub trait Cell: Send {
 
     /// Restore private state from bytes.
     fn restore(&mut self, data: &[u8]) -> Result<(), CellError>;
+
+    // -----------------------------------------------------------------
+    // Optional incremental state (delta commits). Defaults = unsupported:
+    // the vat keeps full snapshots for such cells, exactly as before.
+    // -----------------------------------------------------------------
+
+    /// Start tracking changes from the CURRENT state (discarding whatever
+    /// was tracked so far). Returns `false` if the cell has no incremental
+    /// state support. Called by the vat right before a durable turn.
+    fn delta_begin(&mut self) -> bool {
+        false
+    }
+
+    /// Every change since the last [`Cell::delta_begin`] / `take_delta`,
+    /// as a `redo` delta (old state + redo = current state) and an `undo`
+    /// delta (current state + undo = old state); tracking restarts from the
+    /// current state. `None` = not tracking / unsupported. An EMPTY `redo`
+    /// means "nothing changed" (the vat then commits no new state object).
+    fn take_delta(&mut self) -> Option<Result<CellDelta, CellError>> {
+        None
+    }
+
+    /// Apply a delta produced by `take_delta` (redo or undo). Must not be
+    /// recorded as a tracked change.
+    fn apply_delta(&mut self, _delta: &[u8]) -> Result<(), CellError> {
+        Err(CellError::Other(
+            "cell does not support incremental state (apply_delta)".into(),
+        ))
+    }
+}
+
+/// Redo/undo pair returned by [`Cell::take_delta`].
+#[derive(Debug, Clone, Default)]
+pub struct CellDelta {
+    pub redo: Vec<u8>,
+    pub undo: Vec<u8>,
+}
+
+/// Where a restored cell sits on its snapshot chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredSnapshot {
+    pub base: String,
+    pub head: String,
+    pub dseq: u64,
+    pub chain_bytes: u64,
+    /// Byte length of the base (full) snapshot.
+    pub base_len: u64,
+}
+
+/// Load the snapshot named by `hash` (plain, chunked or a delta chain) into
+/// `cell`: restore the base, then apply every delta in order. `None` if the
+/// object is absent.
+pub fn restore_from_store(
+    cell: &mut BoxedCell,
+    store: &sieveplate_store::ContentStore,
+    hash: &str,
+) -> Result<Option<RestoredSnapshot>, CellError> {
+    let Some(chain) = sieveplate_store::resolve_snapshot(store, hash)? else {
+        return Ok(None);
+    };
+    cell.restore(&chain.base_bytes)?;
+    for d in &chain.deltas {
+        cell.apply_delta(d)?;
+    }
+    Ok(Some(RestoredSnapshot {
+        base_len: chain.base_bytes.len() as u64,
+        base: chain.base,
+        head: chain.head,
+        dseq: chain.dseq,
+        chain_bytes: chain.chain_bytes,
+    }))
+}
+
+/// Full state bytes of the snapshot named by `hash`. A plain snapshot is
+/// returned as stored; a delta chain is materialized through a scratch cell
+/// built from `template` (base + deltas, hash-verified) and re-serialized.
+pub fn materialize_snapshot(
+    registry: &TemplateRegistry,
+    template: &str,
+    store: &sieveplate_store::ContentStore,
+    hash: &str,
+) -> Result<Option<Vec<u8>>, CellError> {
+    let Some(chain) = sieveplate_store::resolve_snapshot(store, hash)? else {
+        return Ok(None);
+    };
+    if !chain.is_delta() {
+        return Ok(Some(chain.base_bytes));
+    }
+    let mut cell = registry.build(template)?;
+    cell.restore(&chain.base_bytes)?;
+    for d in &chain.deltas {
+        cell.apply_delta(d)?;
+    }
+    cell.snapshot().map(Some)
 }
 
 /// Factory rebuilding cells from a template id (used for wake-from-store

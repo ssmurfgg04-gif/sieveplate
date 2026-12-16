@@ -11,6 +11,8 @@ mod fencing;
 mod gaps;
 mod gcrace;
 #[cfg(feature = "cells")]
+mod kvstate;
+#[cfg(feature = "cells")]
 mod savina;
 mod storebench;
 #[cfg(feature = "cells")]
@@ -47,8 +49,10 @@ fn main() -> anyhow::Result<()> {
         "ycsb" => ycsb::run(rest),
         #[cfg(feature = "cells")]
         "gaps" => gaps::run(rest),
+        #[cfg(feature = "cells")]
+        "kv-state" => kvstate::run(rest),
         _ => {
-            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf|takeover|tier-bench|savina|ycsb|gaps> [args]");
+            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf|takeover|tier-bench|savina|ycsb|gaps|kv-state> [args]");
             Ok(())
         }
     }

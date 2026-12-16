@@ -84,9 +84,15 @@ Measured or design limits that remain. Nothing below is hidden in the README.
 - **Power loss** is simulated (dm-flakey on ext4 in CI). One dm-flakey run
   failed once and passed on an unchanged re-run; cause not found. No btrfs or
   real hardware power-cut runs.
-- **Durable turns cost more as cell state grows**: every durable turn
-  snapshots the whole cell. 1.2 ms p50 on a tiny cell, 16.5 ms on a ~1 MB
-  cell (YCSB, one KV cell). Shard hot state across cells or mark it `fast`.
+- ~~**Durable turns cost more as cell state grows**~~ — CLOSED for cells
+  with incremental state (branch `validation-delta-commit`): `builtin:kv`
+  commits a delta chained to a base snapshot (full checkpoint every 64
+  links or when deltas exceed half the base). Small durable kv put, p50:
+  1 KB 461->378 µs, 100 KB 1.71 ms->384 µs, 1 MB 7.16 ms->389 µs, 10 MB
+  61.9 ms->361 µs (workflow `delta-ab`, same runner). Still open for cells
+  that do not implement `delta_begin/take_delta/apply_delta` (counter,
+  wasm, process cells): they keep whole-state snapshots. See
+  docs/durability-classes.md.
 - **Durable throughput falls with more vats on one host** (1 vat x 16
   senders 3,093/s; 8 vats x 16 senders 1,543/s): group commit is per vat,
   and all vats fsync the same host log. A cross-vat group commit or a

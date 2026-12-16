@@ -31,8 +31,9 @@ pub mod vat;
 
 pub use cap::{Cap, CapTable, Rights};
 pub use cell::{
-    BoxedCell, Cell, CellFactory, Durability, IdleHook, IdlePolicy, RestartPolicy, SleepPolicy,
-    TemplateRegistry, TurnCtx, TurnRunner,
+    materialize_snapshot, restore_from_store, BoxedCell, Cell, CellDelta, CellFactory, Durability,
+    IdleHook, IdlePolicy, RestartPolicy, RestoredSnapshot, SleepPolicy, TemplateRegistry, TurnCtx,
+    TurnRunner,
 };
 pub use envelope::{Envelope, PromiseId, MAX_HOPS};
 pub use error::CellError;
