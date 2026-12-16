@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/sieveplate-store", "crates/sieveplate-core", "crates/sieveplate-cells", "crates/sieveplate-fabric", "crates/sieveplate-engine", "crates/sieveplate-senses", "crates/sieveplate-sysdef", "crates/sieveplate-hearth", "crates/sieveplate-jail", "crates/sieveplate-microvm", "crates/sieveplate-os", "crates/sieveplate-ctl", "crates/sieveplate-validate", "crates/sieveplate-testkit"]
+# ADR-0010: frozen crates (os, microvm) are built only on request or by the weekly frozen workflow.
+default-members = ["crates/sieveplate-store", "crates/sieveplate-core", "crates/sieveplate-cells", "crates/sieveplate-fabric", "crates/sieveplate-engine", "crates/sieveplate-senses", "crates/sieveplate-sysdef", "crates/sieveplate-hearth", "crates/sieveplate-jail", "crates/sieveplate-ctl", "crates/sieveplate-validate", "crates/sieveplate-testkit"]
 
 [workspace.package]
 version = "0.1.0"

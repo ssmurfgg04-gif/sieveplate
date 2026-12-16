@@ -1,0 +1,25 @@
+name: frozen
+
+# ADR-0010: frozen crates (os, microvm, hearth) get no new features but
+# must not rot. Per-commit CI still compiles + clippy-checks them; this
+# runs their tests weekly and on request.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 2 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - "crates/sieveplate-os/**"
+      - "crates/sieveplate-microvm/**"
+      - "crates/sieveplate-hearth/**"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p sieveplate-os -p sieveplate-microvm -p sieveplate-hearth

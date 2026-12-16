@@ -29,7 +29,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace
+        # ADR-0010: frozen crates are tested weekly (frozen.yml), still clippy-checked above.
+        run: cargo test --workspace --exclude sieveplate-os --exclude sieveplate-microvm --exclude sieveplate-hearth
 
       - name: Vertical slice smoke (release)
         run: |

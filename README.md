@@ -13,6 +13,23 @@ runtime works the same way.*
 
 </div>
 
+## What it is for
+
+**Millions of mostly-sleeping, stateful, capability-secured, auditable
+entities** — devices, assets, meters, contracts, compliance records — that
+wake on events, change a little, and must be recoverable and provable.
+It competes on cost per sleeping entity, wake latency, durable change cost,
+recovery and proof — not on raw actor-messaging throughput (Akka and Erlang
+are faster at that; see the measured numbers below).
+[ADR-0010](docs/adr/0010-scope-and-target-workload.md)
+
+**Scope.** Core: store, core, cells, engine, fabric, sysdef, ctl, jail,
+senses. **Frozen** (compiles every commit, tested weekly, no new features):
+the bootable OS image (`sieveplate-os`), microVMs, and hearth.
+**Direction:** a log-first persistence core — per-vat log shards, delta
+commits, deterministic replay for wasm cells, consensus over a quorum of
+object stores. [ADR-0009](docs/adr/0009-log-first-core.md)
+
 ## Try it in 60 seconds
 
 One tiny worker per thing — per solar panel, sensor, user, document. Asleep,
