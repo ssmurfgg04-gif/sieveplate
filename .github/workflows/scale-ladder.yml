@@ -22,14 +22,22 @@ jobs:
       matrix:
         include:
           - scale: 100000
+            mode: single
             timeout: 60
           - scale: 1000000
+            mode: single
+            timeout: 180
+          - scale: 1000000
+            mode: bulk
             timeout: 180
           - scale: 5000000
+            mode: bulk
             timeout: 300
           - scale: 10000000
+            mode: bulk
             timeout: 360
           - scale: 25000000
+            mode: bulk
             timeout: 360
     steps:
       - uses: actions/checkout@v4
@@ -59,12 +67,20 @@ jobs:
             rustc --version; cargo --version
             git rev-parse HEAD
           } | tee stamp.txt
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /opt/google /usr/share/swift 2>/dev/null || true
+          df -h / | tail -n 1
       - name: Build million_cells example
-        run: cargo build -p sieveplate-engine --release --example million_cells
+        run: |
+          cargo build -p sieveplate-engine --release --example million_cells
+          cp target/release/examples/million_cells /tmp/million_cells_bin
+          rm -rf target
+          df -h / | tail -n 1
       - name: Run ladder scale ${{ matrix.scale }}
         run: |
           set +e
-          /usr/bin/time -v -o time.txt ./target/release/examples/million_cells ${{ matrix.scale }} > out.json 2> err.log
+          /usr/bin/time -v -o time.txt /tmp/million_cells_bin ${{ matrix.scale }} ${{ matrix.mode }} > out.json 2> err.log
           echo "example_exit=$?" | tee -a stamp.txt
           tail -n 15 err.log
           {
@@ -76,7 +92,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "## scale ${{ matrix.scale }}"
+            echo "## scale ${{ matrix.scale }} mode ${{ matrix.mode }}"
             echo '```'
             cat stamp.txt
             echo '--- stderr tail ---'
@@ -92,7 +108,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: scale-${{ matrix.scale }}
+          name: scale-${{ matrix.scale }}-${{ matrix.mode }}
           path: |
             out.json
             err.log
