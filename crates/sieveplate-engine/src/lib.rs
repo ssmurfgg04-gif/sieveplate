@@ -1,8 +1,10 @@
 //! L4 engine exports.
 
+pub mod cluster;
 pub mod compaction;
 pub mod host;
 pub mod migration;
+pub mod objtier;
 pub mod proc_cell;
 pub mod recovery;
 pub mod relay;
@@ -10,11 +12,13 @@ pub mod replication;
 pub mod timer_service;
 pub mod wasm_cell;
 
+pub use cluster::{handoff, wake_placed, ClusterNode, HandoffOutcome, PlacementPolicy, Route};
 pub use compaction::{CompactionPlan, CompactionReport};
 pub use host::{
     CapSpec, CellExport, CellSpec, CellStatus, Host, HostConfig, Isolation, ScrubConfig,
 };
 pub use migration::{relocate_cell, MigrationRegistry};
+pub use objtier::{restore_host_from_bucket, DurabilityTier, ObjectTier};
 pub use proc_cell::{ProcCell, ProcCellManager};
 pub use recovery::{CellTable, RecoveryReport};
 pub use replication::{ReplicaManifest, ReplicationLedger};

@@ -1,0 +1,87 @@
+# Object-storage durability tier + lease fencing, against a real MinIO.
+#
+#  - contract: the checkpoint-store contract suite on mem / fs / S3(MinIO);
+#    SIEVE_REQUIRE_S3=1 makes a missing endpoint a failure, not a skip.
+#  - cluster: engine fencing/placement/handoff-crash tests (fs bucket).
+#  - measure: tier ack latency/throughput (fs + MinIO) and takeover time
+#    (two processes on localhost, >=20 trials per lease setting).
+
+name: objstore-fencing
+
+on:
+  push:
+    branches: ["validation-*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  SIEVE_S3_ENDPOINT: http://127.0.0.1:9000
+  SIEVE_S3_BUCKET: sieve
+  SIEVE_S3_ACCESS_KEY: minioadmin
+  SIEVE_S3_SECRET_KEY: minioadmin
+
+jobs:
+  fencing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start MinIO
+        run: |
+          # The official minio/minio images were withdrawn from Docker Hub and
+          # quay.io; try the release binary first, then known mirrors.
+          export MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin
+          started=""
+          if curl -sfL -o /tmp/minio https://dl.min.io/server/minio/release/linux-amd64/minio; then
+            chmod +x /tmp/minio && /tmp/minio --version && mkdir -p /tmp/minio-data
+            nohup /tmp/minio server /tmp/minio-data --address :9000 > /tmp/minio.log 2>&1 &
+            started="binary dl.min.io"
+          else
+            for img in pgsty/minio:latest bitnamilegacy/minio:latest cgr.dev/chainguard/minio:latest; do
+              if docker pull -q "$img"; then
+                case "$img" in
+                  bitnamilegacy/*) docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" ;;
+                  *) docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" server /data ;;
+                esac
+                started="docker $img"; break
+              fi
+            done
+          fi
+          echo "MinIO source: $started"
+          test -n "$started"
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
+          curl -sf http://127.0.0.1:9000/minio/health/live
+          echo "MINIO_SOURCE=$started" >> $GITHUB_ENV
+      - name: Contract suite (mem, fs, MinIO)
+        run: SIEVE_REQUIRE_S3=1 cargo test --release -p sieveplate-store --test objstore_contract -- --nocapture
+      - name: Cluster / placement / handoff-crash tests
+        run: cargo test --release -p sieveplate-engine --test fencing_cluster -- --nocapture
+      - run: cargo build --release -p sieveplate-validate --features cells
+      - name: Tier bench (fs bucket + MinIO)
+        run: |
+          V=./target/release/sieveplate-validate
+          { $V tier-bench fs:/tmp/tierbucket 300 4096
+            $V tier-bench s3:tierbench 300 4096; } | tee measure.txt
+      - name: Takeover time (two processes, 20 trials per setting)
+        run: |
+          V=./target/release/sieveplate-validate
+          for cfg in "1000 10000" "1000 1000" "500 250" "250 100"; do
+            set -- $cfg
+            $V takeover fs:/tmp/tobucket 20 $1 $2 | tee -a measure.txt
+          done
+          $V takeover s3:takeover 20 1000 1000 | tee -a measure.txt
+      - name: Summary
+        if: always()
+        run: |
+          echo '### objstore-fencing measurements' >> $GITHUB_STEP_SUMMARY
+          echo "MinIO: $MINIO_SOURCE" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          grep RESULT measure.txt >> $GITHUB_STEP_SUMMARY || true
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          test $(grep -c '"bench":"takeover"' measure.txt) -eq 5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: objstore-fencing
+          path: measure.txt
