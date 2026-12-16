@@ -20,6 +20,10 @@ their named branches, which is most of the confusion in this list.
 | `objstore-fencing` | Push to validation-* branches, manual | Object-storage tier fencing tests (MinIO-backed). |
 | `eventlog-ab` | Push to fix-eventlog-compaction-scrub branch, manual | Event log A/B comparisons for that branch's work. |
 | `heavy-benchmarks` | Manual only | Probe jobs, not gates: solar SIGKILL demo, sieve bench build, Savina compile-only attempt, DeathStarBench attempt. |
+| `delta-ab` | Push to validation-delta-commit and validation-integration* branches, manual | Same-runner A/B against a fixed main commit: durable kv put latency by cell size and YCSB with delta commits. |
+| `sharded-log-ab` | Push to validation-sharded-log and validation-integration* branches, manual | Same-runner A/B against a fixed main commit: durable and non-durable throughput at 1/2/4/8 vats with per-vat log shards. |
+| `turn-profile` | Push to validation-turn-throughput and validation-integration* branches, manual | Savina at audit full / none vs a main build, plus a perf profile of where turn time goes. |
+| `replay-bench` | Push to validation-wasm-replay and validation-integration* branches, manual | Deterministic-replay wasm cells: turns/s vs snapshot per turn, and recovery time by inputs since the last checkpoint. |
 | `scale-ladder` | Manual only | Breaking-point ladder: 100k to 25M cells, single and bulk sleep paths, isolated jobs per scale with artifacts. Added Dec 2026. |
 
 ## Consolidation candidates (noted Dec 2026, not yet done)
