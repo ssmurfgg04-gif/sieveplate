@@ -197,7 +197,15 @@ impl RelayService {
                 })
                 .collect()
         };
+        // Targets that shed with `Overloaded` this tick: their remaining
+        // items wait for the next tick (back off, never drop).
+        let mut backoff: HashSet<(String, String)> = HashSet::new();
         for item in snapshot {
+            let target = (item.envelope.to.host.clone(), item.envelope.to.vat.clone());
+            if backoff.contains(&target) {
+                self.metrics.count("outbox_retry");
+                continue;
+            }
             match self.fabric.deliver(item.envelope.clone()).await {
                 Ok(()) => {
                     let _ = self.log.append(
@@ -213,6 +221,15 @@ impl RelayService {
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&(item.vat, item.oseq, item.idx));
                     self.metrics.count("outbox_delivered");
+                }
+                Err(CellError::Overloaded { vat }) => {
+                    // Admission control shed it: retryable. Keep it
+                    // pending and back off from this vat for the rest of
+                    // the tick; the next tick resumes.
+                    self.metrics.count("outbox_retry");
+                    self.metrics.count("outbox_overloaded");
+                    tracing::debug!(host = %self.host, vat = %vat, "relay backing off: target vat overloaded");
+                    backoff.insert(target);
                 }
                 Err(_) => {
                     // Keep for the next tick; the envelope stays pending.
@@ -249,5 +266,79 @@ impl OutboxRelay for RelayService {
             .unwrap_or_else(|p| p.into_inner())
             .insert((item.vat, item.oseq, item.idx), item.envelope);
         self.metrics.count("outbox_relayed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sieveplate_core::{Port, Promises, VatInput};
+    use sieveplate_fabric::Fabric;
+
+    /// Relay-delivered sends into an overloaded vat are retried, never
+    /// dropped: they all arrive once the vat drains.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_retries_overloaded_until_all_arrive() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-relay-ovl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(ContentStore::open(dir.join("objects")).unwrap());
+        let log = Arc::new(EventLog::open(dir.join("events.jsonl")).unwrap());
+        let metrics = Arc::new(Metrics::new());
+        let fabric = Fabric::new("h", Promises::new());
+        fabric.set_max_blocked_senders(0); // every full-mailbox send sheds
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VatInput>(8);
+        fabric.attach_local_vat("core", tx);
+        let relay = RelayService::new(
+            "h",
+            store,
+            log,
+            Arc::new(fabric.clone()),
+            Arc::clone(&metrics),
+        )
+        .with_tick_interval(Duration::from_millis(5));
+        const N: u32 = 200;
+        for i in 0..N {
+            relay
+                .submit(OutboxItem {
+                    vat: "core".into(),
+                    oseq: 1,
+                    idx: i,
+                    envelope: Envelope::new(
+                        Port::new("h", "core", "c"),
+                        "k",
+                        i.to_le_bytes().to_vec(),
+                    ),
+                })
+                .await;
+        }
+        relay.go();
+        let mut got = HashSet::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while got.len() < N as usize && tokio::time::Instant::now() < deadline {
+            // Slow consumer: the mailbox keeps filling, the relay keeps
+            // getting `Overloaded` and backing off.
+            if let Ok(Some(VatInput::Env(env))) =
+                tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+            {
+                let mut b = [0u8; 4];
+                b.copy_from_slice(&env.payload);
+                got.insert(u32::from_le_bytes(b));
+            }
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        relay.shutdown().await;
+        assert_eq!(got.len(), N as usize, "every relayed send must arrive");
+        assert_eq!(relay.pending_len(), 0);
+        assert!(
+            metrics.counter("outbox_overloaded") > 0,
+            "the storm must actually have been shed"
+        );
+        assert!(fabric.overloaded_total() > 0);
     }
 }

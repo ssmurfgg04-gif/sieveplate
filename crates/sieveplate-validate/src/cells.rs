@@ -28,7 +28,7 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
         let _ = std::fs::remove_dir_all(&root);
         let host = Arc::new(Host::start(HostConfig {
             host: "v".into(), vats: vec!["core".into()], mailbox_capacity: 4096,
-            worker_exe: None, drain_on_shutdown: true }, &root)?);
+            worker_exe: None, drain_on_shutdown: true , max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS }, &root)?);
         let base = rss_kb();
         let sem = Arc::new(Semaphore::new(512));
         let t0 = Instant::now();

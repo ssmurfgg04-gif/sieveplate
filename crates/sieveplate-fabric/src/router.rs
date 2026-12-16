@@ -77,6 +77,38 @@ struct Inner {
     promises: Promises,
     /// Multi-hop routing table (ADR-0006): dest host → next hop + cost.
     mesh: RouteTable,
+    /// Storm admission control: per-vat count of senders currently blocked
+    /// on a full mailbox (or proxy channel), and the limit beyond which
+    /// `deliver` sheds with [`CellError::Overloaded`] instead of parking
+    /// one more task (and its envelope) in memory.
+    waiters: RwLock<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    max_waiters: std::sync::atomic::AtomicUsize,
+    overloaded: std::sync::atomic::AtomicU64,
+    metrics: std::sync::OnceLock<Arc<sieveplate_core::Metrics>>,
+}
+
+/// Default per-vat limit on senders blocked waiting for mailbox space.
+pub const DEFAULT_MAX_BLOCKED_SENDERS: usize = 65_536;
+
+/// Decrements a vat's blocked-sender gauge when the wait ends (success,
+/// error or cancellation).
+struct WaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// How a local delivery may wait for mailbox space.
+#[derive(Clone, Copy)]
+enum Admit {
+    /// Wait (bounded by the blocked-sender limit).
+    Wait,
+    /// Never wait: a full mailbox is `Overloaded` immediately.
+    Try,
+    /// Wait at most until this instant, then `Timeout`.
+    Until(tokio::time::Instant, u64),
 }
 
 /// The fabric: one instance per host. Clone freely.
@@ -103,7 +135,163 @@ impl Fabric {
                 refresh_started: std::sync::atomic::AtomicBool::new(false),
                 promises,
                 mesh: RouteTable::new(host.clone()),
+                waiters: RwLock::new(HashMap::new()),
+                max_waiters: std::sync::atomic::AtomicUsize::new(DEFAULT_MAX_BLOCKED_SENDERS),
+                overloaded: std::sync::atomic::AtomicU64::new(0),
+                metrics: std::sync::OnceLock::new(),
             }),
+        }
+    }
+
+    /// Set the per-vat limit on senders blocked waiting for mailbox space.
+    /// Beyond it `deliver` fails fast with [`CellError::Overloaded`].
+    /// `0` means never block (equivalent to always `try_deliver`).
+    pub fn set_max_blocked_senders(&self, limit: usize) {
+        self.inner
+            .max_waiters
+            .store(limit, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn max_blocked_senders(&self) -> usize {
+        self.inner
+            .max_waiters
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Senders currently blocked on `vat`'s full mailbox.
+    pub fn blocked_senders(&self, vat: &str) -> usize {
+        self.inner
+            .waiters
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(vat)
+            .map(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    /// Total sends shed with `Overloaded` since start.
+    pub fn overloaded_total(&self) -> u64 {
+        self.inner
+            .overloaded
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Also count sheds into the host metrics (`fabric_overloaded`).
+    pub fn set_metrics(&self, metrics: Arc<sieveplate_core::Metrics>) {
+        let _ = self.inner.metrics.set(metrics);
+    }
+
+    /// Deliver without ever waiting for mailbox space: a full local
+    /// mailbox returns [`CellError::Overloaded`] at once. Remote sends
+    /// behave as `deliver`.
+    pub async fn try_deliver(&self, env: Envelope) -> Result<(), CellError> {
+        self.deliver_with(env, Admit::Try).await
+    }
+
+    /// Deliver, waiting for mailbox space at most `timeout`; then
+    /// [`CellError::Timeout`]. Still subject to the blocked-sender limit.
+    pub async fn deliver_within(
+        &self,
+        env: Envelope,
+        timeout: std::time::Duration,
+    ) -> Result<(), CellError> {
+        self.deliver_with(
+            env,
+            Admit::Until(
+                tokio::time::Instant::now() + timeout,
+                timeout.as_millis() as u64,
+            ),
+        )
+        .await
+    }
+
+    fn waiter_gauge(&self, vat: &str) -> Arc<std::sync::atomic::AtomicUsize> {
+        if let Some(c) = self
+            .inner
+            .waiters
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(vat)
+        {
+            return Arc::clone(c);
+        }
+        Arc::clone(
+            self.inner
+                .waiters
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(vat.to_string())
+                .or_default(),
+        )
+    }
+
+    fn shed(&self, vat: &str) -> CellError {
+        self.inner
+            .overloaded
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(m) = self.inner.metrics.get() {
+            m.count("fabric_overloaded");
+        }
+        CellError::Overloaded {
+            vat: vat.to_string(),
+        }
+    }
+
+    /// Bounded admission onto a local channel: try a non-blocking send
+    /// first; on a full channel, take a waiter slot (or shed when the
+    /// vat's limit is reached) and wait per `admit`.
+    async fn admit_send<T: Send>(
+        &self,
+        tx: &mpsc::Sender<T>,
+        item: T,
+        vat: &str,
+        closed: impl FnOnce() -> CellError,
+        admit: Admit,
+    ) -> Result<(), CellError> {
+        use mpsc::error::TrySendError;
+        use std::sync::atomic::Ordering;
+        let item = match tx.try_send(item) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Closed(_)) => return Err(closed()),
+            Err(TrySendError::Full(item)) => item,
+        };
+        if matches!(admit, Admit::Try) {
+            return Err(self.shed(vat));
+        }
+        let gauge = self.waiter_gauge(vat);
+        let limit = self.inner.max_waiters.load(Ordering::Acquire);
+        // Take a waiter slot only if one is free (CAS: the gauge never
+        // overshoots the limit, even transiently).
+        let mut cur = gauge.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return Err(self.shed(vat));
+            }
+            match gauge.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => cur = now,
+            }
+        }
+        let _guard = WaiterGuard(gauge);
+        match admit {
+            Admit::Until(deadline, ms) => {
+                match tokio::time::timeout_at(deadline, tx.send(item)).await {
+                    Ok(r) => r.map_err(|_| closed()),
+                    Err(_) => Err(CellError::Timeout(ms)),
+                }
+            }
+            _ => tx.send(item).await.map_err(|_| closed()),
+        }
+    }
+
+    async fn deliver_with(&self, env: Envelope, admit: Admit) -> Result<(), CellError> {
+        if env.to.host == self.inner.host
+            && env.kind != Envelope::KIND_FAULT
+            && env.kind != Envelope::KIND_REPLY
+        {
+            self.deliver_local(env, admit).await
+        } else {
+            self.deliver(env).await
         }
     }
 
@@ -466,7 +654,7 @@ impl Fabric {
         Ok(next_pid)
     }
 
-    async fn deliver_local(&self, env: Envelope) -> Result<(), CellError> {
+    async fn deliver_local(&self, env: Envelope, admit: Admit) -> Result<(), CellError> {
         let vat_name = env.to.vat.clone();
         // Per-cell proxies (process cells) take precedence over the
         // whole-vat mailbox: envelopes for a jailed cell never enter the
@@ -480,10 +668,10 @@ impl Fabric {
             .get(&cell_key)
             .cloned();
         if let Some(tx) = proxy {
-            return tx
-                .send(env)
-                .await
-                .map_err(|_| CellError::VatClosed(cell_key));
+            let ck = cell_key.clone();
+            return self
+                .admit_send(&tx, env, &vat_name, move || CellError::VatClosed(ck), admit)
+                .await;
         }
         let tx = self
             .inner
@@ -493,10 +681,17 @@ impl Fabric {
             .get(&env.to.vat)
             .cloned();
         match tx {
-            Some(tx) => tx
-                .send(VatInput::Env(env))
+            Some(tx) => {
+                let vn = vat_name.clone();
+                self.admit_send(
+                    &tx,
+                    VatInput::Env(env),
+                    &vat_name,
+                    move || CellError::VatClosed(vn),
+                    admit,
+                )
                 .await
-                .map_err(|_| CellError::VatClosed(vat_name)),
+            }
             None => Err(CellError::Other(format!(
                 "no local vat '{}' on host '{}'",
                 vat_name, self.inner.host
@@ -624,7 +819,7 @@ impl Route for Fabric {
             }
         }
         if env.to.host == self.inner.host {
-            self.deliver_local(env).await
+            self.deliver_local(env, Admit::Wait).await
         } else {
             self.deliver_remote(env).await
         }
@@ -641,5 +836,105 @@ impl Route for Fabric {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Storm: N ≫ limit concurrent senders into one vat whose mailbox is
+    /// full. Waiters stay bounded, the excess is shed with a typed
+    /// `Overloaded`, and every accepted send arrives once drained.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn storm_is_shed_with_bounded_waiters_and_no_loss() {
+        const CAP: usize = 64;
+        const LIMIT: usize = 256;
+        const N: usize = 20_000;
+        let fabric = Fabric::new("h", Promises::new());
+        fabric.set_max_blocked_senders(LIMIT);
+        let metrics = Arc::new(sieveplate_core::Metrics::new());
+        fabric.set_metrics(Arc::clone(&metrics));
+        let (tx, mut rx) = mpsc::channel::<VatInput>(CAP);
+        fabric.attach_local_vat("core", tx);
+
+        let mut tasks = Vec::with_capacity(N);
+        for i in 0..N {
+            let f = fabric.clone();
+            tasks.push(tokio::spawn(async move {
+                let env = Envelope::new(
+                    Port::new("h", "core", "c"),
+                    "k",
+                    (i as u64).to_le_bytes().to_vec(),
+                );
+                (i, f.deliver(env).await)
+            }));
+        }
+        // Let every sender reach its decision (blocked or shed).
+        let mut peak = 0;
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            peak = peak.max(fabric.blocked_senders("core"));
+            if fabric.overloaded_total() as usize + CAP + fabric.blocked_senders("core") >= N {
+                break;
+            }
+        }
+        assert!(
+            peak <= LIMIT,
+            "blocked senders {peak} exceeded limit {LIMIT}"
+        );
+        assert_eq!(fabric.blocked_senders("core"), LIMIT);
+        // try_deliver never waits.
+        let e = fabric
+            .try_deliver(Envelope::new(Port::new("h", "core", "c"), "k", vec![]))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, CellError::Overloaded { ref vat } if vat == "core"));
+        // A deadline-aware send times out instead of parking forever.
+        let e = fabric
+            .deliver_within(
+                Envelope::new(Port::new("h", "core", "c"), "k", vec![]),
+                std::time::Duration::from_millis(10),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, CellError::Overloaded { .. } | CellError::Timeout(_)),
+            "{e:?}"
+        );
+
+        // Drain the mailbox: every accepted send must arrive exactly once.
+        let drain = tokio::spawn(async move {
+            let mut got = HashSet::new();
+            while let Ok(Some(VatInput::Env(env))) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
+            {
+                let mut b = [0u8; 8];
+                if env.payload.len() == 8 {
+                    b.copy_from_slice(&env.payload);
+                    assert!(got.insert(u64::from_le_bytes(b)), "duplicate delivery");
+                }
+            }
+            got
+        });
+        let mut accepted = HashSet::new();
+        let mut shed = 0usize;
+        for t in tasks {
+            let (i, r) = t.await.unwrap();
+            match r {
+                Ok(()) => {
+                    accepted.insert(i as u64);
+                }
+                Err(CellError::Overloaded { .. }) => shed += 1,
+                Err(e) => panic!("unexpected error {e:?}"),
+            }
+        }
+        let got = drain.await.unwrap();
+        assert_eq!(accepted.len(), CAP + LIMIT, "accepted = mailbox + waiters");
+        assert_eq!(shed, N - CAP - LIMIT);
+        assert_eq!(got, accepted, "every accepted send arrives, nothing else");
+        assert_eq!(fabric.blocked_senders("core"), 0);
+        assert!(metrics.counter("fabric_overloaded") >= shed as u64);
     }
 }

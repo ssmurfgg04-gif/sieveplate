@@ -13,9 +13,10 @@ pub mod wasm_cell;
 pub use compaction::{CompactionPlan, CompactionReport};
 pub use host::{
     CapSpec, CellExport, CellSpec, CellStatus, Host, HostConfig, Isolation, ScrubConfig,
+    DEFAULT_MAX_BLOCKED_SENDERS,
 };
 pub use migration::{relocate_cell, MigrationRegistry};
 pub use proc_cell::{ProcCell, ProcCellManager};
 pub use recovery::{CellTable, RecoveryReport};
 pub use replication::{ReplicaManifest, ReplicationLedger};
-pub use timer_service::TimerService;
+pub use timer_service::{Clock, SystemClock, TimerService};

@@ -7,6 +7,9 @@ pub enum FabricError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("vat overloaded: {vat}")]
+    Overloaded { vat: String },
+
     #[error("frame codec error: {0}")]
     Codec(String),
 
@@ -41,6 +44,9 @@ pub enum FabricError {
 
 impl From<FabricError> for sieveplate_core::CellError {
     fn from(e: FabricError) -> Self {
-        sieveplate_core::CellError::Other(format!("fabric: {e}"))
+        match e {
+            FabricError::Overloaded { vat } => sieveplate_core::CellError::Overloaded { vat },
+            e => sieveplate_core::CellError::Other(format!("fabric: {e}")),
+        }
     }
 }

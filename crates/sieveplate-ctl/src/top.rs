@@ -715,6 +715,7 @@ async fn spawn_aux_mesh(root: &Path, main_host: &str) -> Vec<sieveplate_engine::
                 mailbox_capacity: 1024,
                 worker_exe: None,
                 drain_on_shutdown: true,
+                max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
             },
             r,
         )
