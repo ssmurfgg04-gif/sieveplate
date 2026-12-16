@@ -185,6 +185,8 @@ pub struct ProcCellManager {
     /// single-use (discarded after its cell dies, never reused).
     pool: Mutex<PooledWorkerMap>,
     refilling: AtomicBool,
+    /// Set at host shutdown: no new warm workers are forked after it.
+    closed: AtomicBool,
 }
 
 impl ProcCellManager {
@@ -196,6 +198,7 @@ impl ProcCellManager {
             cells: Mutex::new(HashMap::new()),
             pool: Mutex::new(HashMap::new()),
             refilling: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -208,10 +211,29 @@ impl ProcCellManager {
         }));
     }
 
-    /// Stop all pump access to the event log and wait for in-flight appends.
+    /// Host shutdown: stop all pump access to the event log (waiting for
+    /// in-flight appends), stop forking warm workers, and kill the pooled
+    /// ones so no worker process outlives the host.
     pub async fn close_log(&self) {
         if let Some(g) = self.log.get() {
             g.close().await;
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        while self.refilling.load(Ordering::SeqCst)
+            && t0.elapsed() < std::time::Duration::from_secs(5)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let pooled: Vec<_> = self
+            .pool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+            .flat_map(|(_, q)| q)
+            .collect();
+        for (proc_, _) in pooled {
+            proc_.kill();
         }
     }
 
@@ -294,7 +316,7 @@ impl ProcCellManager {
     }
 
     fn kick_refill(self: &Arc<Self>, key: String, policy: SandboxPolicy) {
-        if self.refilling.swap(true, Ordering::SeqCst) {
+        if self.closed.load(Ordering::SeqCst) || self.refilling.swap(true, Ordering::SeqCst) {
             return;
         }
         let mgr = Arc::clone(self);
@@ -304,7 +326,7 @@ impl ProcCellManager {
                     let g = mgr.pool.lock().unwrap_or_else(|p| p.into_inner());
                     Self::POOL_TARGET.saturating_sub(g.get(&key).map(|q| q.len()).unwrap_or(0))
                 };
-                if need == 0 {
+                if need == 0 || mgr.closed.load(Ordering::SeqCst) {
                     break;
                 }
                 match spawn_process_only(&mgr.exe, &policy).await {

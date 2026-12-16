@@ -675,6 +675,15 @@ pub struct LogGuard {
     _file: Option<fs::File>,
 }
 
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        // Explicit release: see `EventLog::lock_file` (fork safety).
+        if let Some(f) = &self._file {
+            let _ = f.unlock();
+        }
+    }
+}
+
 /// Verify hashes and the chain over `records` (anchored at the first
 /// record's `prev`, as after compaction). Returns the record count.
 fn verify_records(records: &[EventRecord]) -> Result<u64, StoreError> {
@@ -705,10 +714,12 @@ fn verify_records(records: &[EventRecord]) -> Result<u64, StoreError> {
 /// Append-only, hash-chained event log stored as JSON lines, segmented at
 /// 16 MiB. See module docs for the writer-thread and compaction design.
 pub struct EventLog {
-    /// Held for the log's lifetime: the exclusive `flock` on `path` is
-    /// released only when this fd closes (after the writer thread has
-    /// been joined in `Drop`). Never read otherwise.
-    _lock_file: fs::File,
+    /// Held for the log's lifetime: the exclusive `flock` on `path`.
+    /// `Drop` releases it EXPLICITLY (`flock(LOCK_UN)`) after joining the
+    /// writer: a child forked by this process (process-cell workers) holds
+    /// a copy of this fd until its `exec`, and closing our copy alone would
+    /// leave the lock held by that copy.
+    lock_file: fs::File,
     path: PathBuf,
     tx: Option<mpsc::SyncSender<Msg>>,
     handle: Option<JoinHandle<()>>,
@@ -725,6 +736,9 @@ impl Drop for EventLog {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        // Release the flock on the open file description itself, so a
+        // forked child that has not exec'd yet cannot keep it alive.
+        let _ = self.lock_file.unlock();
     }
 }
 
@@ -851,7 +865,7 @@ impl EventLog {
             .spawn(move || run_writer(rx, writer))
             .map_err(StoreError::from)?;
         Ok(Self {
-            _lock_file: lock_file,
+            lock_file,
             path,
             tx: Some(tx),
             handle: Some(handle),
@@ -1077,6 +1091,37 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process-cell worker is forked while the log is open: between
+    /// `fork` and `exec` it holds a copy of the lock fd (same open file
+    /// description, so the same flock). Dropping the log must release the
+    /// lock anyway, or an immediate reopen fails with "already open".
+    /// A `dup` of the fd models that copy exactly.
+    #[test]
+    fn drop_releases_flock_even_if_a_forked_copy_of_the_fd_lives() {
+        let dir = std::env::temp_dir().join(format!("sp-forkfd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("events.jsonl");
+        let log = EventLog::open(&path).unwrap();
+        log.append("x", vec![]).unwrap();
+        let child_copy = log.lock_file.try_clone().unwrap();
+        drop(log);
+        let reopened = EventLog::open(&path);
+        assert!(
+            reopened.is_ok(),
+            "lock outlived the log via a duplicated fd: {:?}",
+            reopened.err()
+        );
+        drop(child_copy);
+        drop(reopened);
+        // The maintenance guard follows the same rule.
+        let guard = EventLog::lock_exclusive(&path).unwrap();
+        let guard_copy = guard._file.as_ref().unwrap().try_clone().unwrap();
+        drop(guard);
+        assert!(EventLog::lock_exclusive(&path).is_ok());
+        drop(guard_copy);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn chain_append_verify_and_tamper_detection() {
