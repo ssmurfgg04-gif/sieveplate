@@ -76,6 +76,14 @@ async fn main() {
     // Recovery time vs turns since checkpoint.
     println!("\n| workload | turns since checkpoint | recovery ms |\n|---|---|---|");
     let module = std::fs::read(&kit).unwrap();
+    let root2 = root.clone();
+    tokio::task::spawn_blocking(move || recovery(&root2, &module))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn recovery(root: &std::path::Path, module: &[u8]) {
     for wl in ["counter", "kv-1MiB"] {
         for k in [0u64, 100, 1000] {
             let r = root.join(format!("rec-{wl}-{k}"));
@@ -90,7 +98,7 @@ async fn main() {
             let (c, _) = ReplayCell::open(
                 "b",
                 "c",
-                &module,
+                module,
                 r.join("st"),
                 Arc::clone(&st),
                 Arc::clone(&lg),
@@ -121,12 +129,11 @@ async fn main() {
             let d = c.digest();
             drop(c);
             let t = Instant::now();
-            let (c2, s) = ReplayCell::open("b", "c", &module, r.join("st2"), st, lg, cfg).unwrap();
+            let (c2, s) = ReplayCell::open("b", "c", module, r.join("st2"), st, lg, cfg).unwrap();
             let ms = t.elapsed().as_secs_f64() * 1e3;
             assert_eq!(c2.digest(), d);
             assert_eq!(s.replayed, k);
             println!("| {wl} | {k} | {ms:.1} |");
         }
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
