@@ -9,8 +9,8 @@
 //! * `tier-bench <bucket> <n> <state_bytes>` — checkpoint ack latency and
 //!   throughput per durability tier (off / async / durable).
 //!
-//! `<bucket>` is `fs:<dir>` or `s3:<prefix>` (S3 settings from
-//! `SIEVE_S3_*`).
+//! `<bucket>` is any spec accepted by `quorumbench::open_spec` (`fs:<dir>`,
+//! `s3:<prefix>`, `s3@<host:port>/<prefix>`, `quorum:<m>,<m>,<m>`).
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -20,19 +20,12 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context};
 use sieveplate_engine::ObjectTier;
 use sieveplate_engine::{CellSpec, ClusterNode, DurabilityTier, Host, HostConfig, Isolation};
-use sieveplate_store::{FsBucket, LeaseConfig, ObjectStore, S3Bucket, S3Config};
+use sieveplate_store::{LeaseConfig, ObjectStore};
 
 use crate::pct;
 
 pub fn open_bucket(spec: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
-    if let Some(d) = spec.strip_prefix("fs:") {
-        return Ok(Arc::new(FsBucket::open(d)?));
-    }
-    if let Some(p) = spec.strip_prefix("s3:") {
-        let cfg = S3Config::from_env().ok_or_else(|| anyhow!("SIEVE_S3_* not set"))?;
-        return Ok(Arc::new(S3Bucket::open(cfg, p)?));
-    }
-    Err(anyhow!("bucket spec must be fs:<dir> or s3:<prefix>"))
+    crate::quorumbench::open_spec(spec)
 }
 
 fn kv(name: &str) -> CellSpec {

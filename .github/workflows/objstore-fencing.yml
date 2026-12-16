@@ -5,6 +5,10 @@
 #  - cluster: engine fencing/placement/handoff-crash tests (fs bucket).
 #  - measure: tier ack latency/throughput (fs + MinIO) and takeover time
 #    (two processes on localhost, >=20 trials per lease setting).
+#  - quorum: QuorumStore over 3 MinIO containers (ports 9101-9103): contract
+#    suite, 1,000-seed consensus rehearsal, durable ack latency/throughput
+#    with `docker stop` of one container mid-run (zero acked-write loss
+#    verified), and takeover with that container still stopped.
 
 name: objstore-fencing
 
@@ -53,7 +57,28 @@ jobs:
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
           curl -sf http://127.0.0.1:9000/minio/health/live
           echo "MINIO_SOURCE=$started" >> $GITHUB_ENV
-      - name: Contract suite (mem, fs, MinIO)
+      - name: Start 3 MinIO for quorum mode
+        run: |
+          export MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin
+          if docker pull -q pgsty/minio:latest; then
+            for i in 1 2 3; do
+              docker run -d --name q$i -p 910$i:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD pgsty/minio:latest server /data
+            done
+            echo "QUORUM_MINIO=docker" >> $GITHUB_ENV
+          else
+            for i in 1 2 3; do
+              mkdir -p /tmp/q$i
+              nohup /tmp/minio server /tmp/q$i --address :910$i > /tmp/q$i.log 2>&1 &
+              echo $! > /tmp/q$i.pid
+            done
+            echo "QUORUM_MINIO=binary" >> $GITHUB_ENV
+          fi
+          for p in 9101 9102 9103; do
+            for i in $(seq 1 60); do curl -sf http://127.0.0.1:$p/minio/health/live && break; sleep 1; done
+            curl -sf http://127.0.0.1:$p/minio/health/live
+          done
+          echo "SIEVE_QUORUM_S3_ENDPOINTS=http://127.0.0.1:9101,http://127.0.0.1:9102,http://127.0.0.1:9103" >> $GITHUB_ENV
+      - name: Contract suite (mem, fs, MinIO, quorum incl. 3x MinIO)
         run: SIEVE_REQUIRE_S3=1 cargo test --release -p sieveplate-store --test objstore_contract -- --nocapture
       - name: Cluster / placement / handoff-crash tests
         run: cargo test --release -p sieveplate-engine --test fencing_cluster -- --nocapture
@@ -71,6 +96,37 @@ jobs:
             $V takeover fs:/tmp/tobucket 20 $1 $2 | tee -a measure.txt
           done
           $V takeover s3:takeover 20 1000 1000 | tee -a measure.txt
+      - name: Quorum fault tests + 1,000-seed consensus rehearsal
+        env:
+          QUORUM_SEEDS: "1000"
+        run: |
+          cargo test --release -p sieveplate-store --test quorum_faults -- --nocapture 2>&1 | tee rehearsal.txt
+          grep "quorum rehearsal:" rehearsal.txt >> measure.txt
+          cargo test --release -p sieveplate-engine --test quorum_cluster -- --nocapture
+      - name: Quorum(3x MinIO) tier bench, durable acks with one container stopped mid-run, takeover
+        run: |
+          V=./target/release/sieveplate-validate
+          Q=quorum:s3@127.0.0.1:9101/sieve,s3@127.0.0.1:9102/sieve,s3@127.0.0.1:9103/sieve
+          stop_q2() { if [ "$QUORUM_MINIO" = docker ]; then docker stop q2; else kill $(cat /tmp/q2.pid); fi; }
+          start_q2() { if [ "$QUORUM_MINIO" = docker ]; then docker start q2; else nohup /tmp/minio server /tmp/q2 --address :9102 > /tmp/q2.log 2>&1 & echo $! > /tmp/q2.pid; fi
+            for i in $(seq 1 60); do curl -sf http://127.0.0.1:9102/minio/health/live && break; sleep 1; done; }
+          $V tier-bench "$Q" 300 4096 | tee -a measure.txt
+          # Baseline, all three up.
+          $V quorum-ack "$Q" 10 4096 1 ckpt | tee -a measure.txt
+          $V quorum-ack "$Q" 10 4096 4 ckpt | tee -a measure.txt
+          $V quorum-ack "$Q" 10 4096 1 log | tee -a measure.txt
+          # One container stopped 8 s into a 20 s run (ckpt, 4 writers), restarted after.
+          ( sleep 8; stop_q2; echo "q2 stopped at $(date +%s.%N)" ) &
+          $V quorum-ack "$Q" 20 4096 4 ckpt | tee -a measure.txt
+          wait
+          start_q2
+          ( sleep 8; stop_q2 ) &
+          $V quorum-ack "$Q" 20 4096 1 log | tee -a measure.txt
+          wait
+          # Takeover with q2 still DOWN (minority): holder and standby open it lazily.
+          $V takeover "$Q" 20 1000 1000 | tee -a measure.txt
+          start_q2
+          $V takeover "$Q" 20 250 100 | tee -a measure.txt
       - name: Summary
         if: always()
         run: |
@@ -79,9 +135,15 @@ jobs:
           echo '```' >> $GITHUB_STEP_SUMMARY
           grep RESULT measure.txt >> $GITHUB_STEP_SUMMARY || true
           echo '```' >> $GITHUB_STEP_SUMMARY
-          test $(grep -c '"bench":"takeover"' measure.txt) -eq 5
+          echo "Quorum MinIO: $QUORUM_MINIO" >> $GITHUB_STEP_SUMMARY
+          grep "quorum rehearsal" measure.txt >> $GITHUB_STEP_SUMMARY || true
+          test $(grep -c '"bench":"takeover"' measure.txt) -eq 7
+          test $(grep -c '"bench":"quorum-ack"' measure.txt) -eq 5
+          ! grep -q '"zero_loss":false' measure.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: objstore-fencing
-          path: measure.txt
+          path: |
+            measure.txt
+            rehearsal.txt

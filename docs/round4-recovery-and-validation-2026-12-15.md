@@ -50,10 +50,15 @@ blocked senders in wake storms (typed `Overloaded` shedding), cold bitrot
 
 Measured or design limits that remain. Nothing below is hidden in the README.
 
-- **No sharded event log, no consensus.** One event log per host. Multi-node
-  durability comes from the object-store tier plus lease fencing (one owner
-  per cell, stale incarnations rejected), not from replicated agreement. A
-  bucket outage stops durable-tier acks; it does not split-brain.
+- **No sharded event log.** One event log per host. *Consensus limit
+  closed (branch `validation-consensus`):* `QuorumStore` runs Paxos over N
+  independent buckets (crash-stop, not Byzantine; safe under any timing;
+  live with a majority), and `QuorumLog` adds ballot-fenced leader election
+  and a replicated log. One bucket (minority) failing no longer stops
+  durable acks or takeover; a majority outage fails writes cleanly, never
+  acks. Still open: a backend that rolls back acknowledged writes is not
+  tolerated; membership is static (no reconfiguration); log has no
+  truncation. See "Quorum mode" in `durability-tiers-and-fencing.md`.
 - **Takeover is lease-bound**: 10.8 s p50 at the default 10 s hold; 320 ms at
   250/100 ms lease constants. Measured with two processes on one runner, not
   two machines.
