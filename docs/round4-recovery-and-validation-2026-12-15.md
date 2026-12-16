@@ -103,10 +103,18 @@ Still open:
 - **Non-durable audit records** can lose up to ~5 ms on a crash (timed
   flush); durable turns are unaffected. With `audit: none` there is no audit
   record for non-durable turns at all.
-- **Memory is not returned after cells sleep or are destroyed**: in the
-  scale ladder (up to 25M cells) process RSS stays at its awake peak
-  through eviction and deletion. Wake-all slows from ~44k to ~19k cells/s
-  at 10M+ cells. Cause not investigated.
+- **Memory is only partly returned**: in the scale ladder (up to 25M
+  cells) RSS does not drop when cells sleep, and after every cell is
+  destroyed it is still 74–89% of the awake peak (the allocator trim after
+  bulk evictions returns the rest). Sleeping cells cost the same map slot
+  as awake ones (184 B times the hash map's overhead); boxing live entries
+  would halve a sleeping cell's slot but costs awake cells more, so it was
+  measured and not kept. The wake-all slowdown at 5M+ cells is fixed by
+  bulk wake (~99k cells/s at 10M).
+- **Disk after compaction** keeps up to one 16 MiB active segment per log
+  shard (37 MB at 10M cells over 4 vats, vs 7.6 MB with one log).
+- **One-by-one eviction** is one fsync per cell (133–457 µs/cell on
+  GitHub runners, varying run to run); use bulk eviction for many cells.
 - **Takeover is lease-bound**: 10.8 s p50 at the default 10 s hold; 320 ms at
   250/100 ms lease constants. Measured with two processes on one runner, not
   two machines.

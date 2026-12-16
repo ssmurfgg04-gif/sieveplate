@@ -88,7 +88,7 @@ section "Integration"):
 | YCSB A, one cell, durable (same-runner A/B) | 44 ops/s | **630 ops/s** |
 | Savina PingPong vs Akka, same runner | 2.1× slower | **1.0–1.6× slower**; audit off: **0.4× (faster)** |
 | Savina Counting vs Akka, same runner | 29× slower | **8–9× slower**; audit off at x0.1: 4–5× |
-| Cells on one 16 GB runner (scale ladder) | — | **25M** created, slept, woken, destroyed; 383 B/cell |
+| Cells on one 16 GB runner (scale ladder, 4 vats) | 25M; wake-all 80k cells/s | **25M** created, slept, woken, destroyed; 382 B/cell (same as main); wake-all **93k cells/s** |
 | Bytes per sleeping cell, THP never / always | — | 544 / 543 (no effect) |
 
 Economics at 1M assets (10 durable changes/day): **$17–$1,173/month total**

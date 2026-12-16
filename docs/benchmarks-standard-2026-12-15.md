@@ -159,25 +159,41 @@ the base). Only `builtin:kv` has deltas so far.
 turns since the last checkpoint 0.9 s (counter) and 4.1 s (1 MiB kv). Table
 in `docs/deterministic-replay.md`.
 
-### Cell count ladder (main `bb56163`, workflow `scale-ladder`, run 49872005962)
+### Cell count ladder (workflow `scale-ladder` v3: main `82f56f2` vs integration)
 
-One free runner per scale (4 vCPU, 16 GB). Nothing broke up to 25 million
-cells.
+Main `82f56f2` (Jack's bulk sleep/wake, allocator trim and log-diet fixes),
+run 49886231287, against the integration at `7139253`, run 49896779651. One free
+runner per scale (4 vCPU, 16 GB); bulk rows spread cells over 4 vats.
+Nothing broke up to 25 million cells on either.
 
-| cells | eviction | B/cell (awake ≈ asleep) | create µs/cell | evict µs/cell | wake-all cells/s | RSS awake | disk (decimal) before → after compact |
-|---|---|---|---|---|---|---|---|
-| 100k | one by one | 396 | 7.1 | 317 | 73,397 | 43 MiB | 149 MB → 15 MB |
-| 1M | one by one | 544 | 7.3 | 457 | 54,733 | 525 MiB | 1.5 GB → 7 MB |
-| 1M | bulk | 542 | 5.2 | 11.0 | 43,725 | 523 MiB | 1.5 GB → 7 MB |
-| 5M | bulk | 454 | 4.9 | 11.3 | 44,833 | 2.1 GiB | 7.5 GB → 14 MB |
-| 10M | bulk | 453 | 5.4 | 7.4 | 18,809 | 4.2 GiB | 15.1 GB → 13 MB |
-| 25M | bulk | 383 | 5.6 | 7.5 | 18,751 | 8.9 GiB | 37.9 GB → 7 MB |
+| cells | sleep path | B/cell awake, main → integ | evict µs/cell, main → integ | wake-all cells/s, main → integ | RSS after delete, % of awake peak (integ) | disk B/cell (integ) |
+|---|---|---|---|---|---|---|
+| 100k | one by one | 394 → 397 | 244 → 133 | 67,111 → 124,966 | 89% | 1,507 |
+| 1M | one by one | 542 → 541 | 142 → 233 | 19,606 → 54,708 | 83% | 1,519 |
+| 1M | bulk, 4 vats | 544 → 542 | 10.5 → 10.5 | 90,672 → 97,879 | 82% | 1,026 |
+| 5M | bulk, 4 vats | 453 → 453 | 5.8 → 11.5 | 20,962 → 97,443 | 78% | 1,033 |
+| 10M | bulk, 4 vats | 452 → 453 | 13.4 → 12.4 | 72,838 → 99,172 | 78% | 1,035 |
+| 25M | bulk, 4 vats | 382 → 382 | 11.7 → 12.9 | 80,106 → 92,597 | 74% | 1,040 |
 
-Bulk eviction (`scale_to_zero_many`) is about 40× faster per cell than
-one by one at 1M cells (11 vs 457 µs). Process RSS does not drop after cells sleep or are destroyed (the
-allocator keeps the pages); the "asleep" bytes per cell are the awake
-footprint still held by the process, not what a sleeping cell needs.
-SCALE_INTEG_PLACEHOLDER
+Memory per cell is the same as main. It was not at first: the merged
+branches grew each map slot from 184 to 264 bytes (an inline delta-chain
+position and the audit level), which showed as 100–170 more bytes per cell
+(1M: 710 vs 544). The integration now boxes the chain position, keeps only
+`max_restarts` of the restart policy, and keeps a chain position only for
+cells that support deltas (waking 1M counter cells had cost ~240 B each
+more than main). A unit test holds the slot at 184 bytes.
+
+Bulk wake is faster on every row (wake-all no longer drops to ~19k cells/s
+at 5M+ as it did before `wake_many`; ~93k cells/s at 25M). One-by-one eviction is one fsync per
+cell and varies a lot between runners (133–457 µs/cell across runs), so the
+1M one-by-one row is noise, not a regression. Freed memory is only partly
+returned: after every cell is destroyed RSS is still 74–89% of the awake
+peak. After compaction up to one 16 MiB active segment per log shard stays
+on disk (37 MB at 10M cells over 4 vats, vs 7.6 MB on main's single log).
+
+The earlier ladder on main `bb56163` (before the v3 fixes, run
+49872005962) reached the same 25M cells with bulk eviction at 7.5 µs/cell
+but wake-all at 18,751 cells/s and 37.9 GB on disk before compaction.
 
 ## Savina results (main before integration)
 

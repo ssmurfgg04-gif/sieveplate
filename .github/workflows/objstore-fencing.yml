@@ -60,11 +60,23 @@ jobs:
       - name: Start 3 MinIO for quorum mode
         run: |
           export MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin
-          if docker pull -q pgsty/minio:latest; then
+          # Reuse whatever started the single MinIO: the binary if it was
+          # downloaded, else the image that pulled (Docker Hub rate limits
+          # can refuse pgsty/bitnami while a non-Hub mirror still works).
+          img=""
+          case "$MINIO_SOURCE" in
+            "docker cgr.dev/"*) img="${MINIO_SOURCE#docker }" ;;
+            "docker pgsty/"*) img="${MINIO_SOURCE#docker }" ;;
+          esac
+          if [ ! -x /tmp/minio ] && [ -z "$img" ] && docker pull -q pgsty/minio:latest; then
+            img=pgsty/minio:latest
+          fi
+          if [ ! -x /tmp/minio ] && [ -n "$img" ]; then
             for i in 1 2 3; do
-              docker run -d --name q$i -p 910$i:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD pgsty/minio:latest server /data
+              docker run -d --name q$i -p 910$i:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" server /data
             done
             echo "QUORUM_MINIO=docker" >> $GITHUB_ENV
+            echo "QUORUM_MINIO_IMAGE=$img" >> $GITHUB_ENV
           else
             for i in 1 2 3; do
               mkdir -p /tmp/q$i
@@ -135,7 +147,7 @@ jobs:
           echo '```' >> $GITHUB_STEP_SUMMARY
           grep RESULT measure.txt >> $GITHUB_STEP_SUMMARY || true
           echo '```' >> $GITHUB_STEP_SUMMARY
-          echo "Quorum MinIO: $QUORUM_MINIO" >> $GITHUB_STEP_SUMMARY
+          echo "Quorum MinIO: $QUORUM_MINIO ${QUORUM_MINIO_IMAGE:-}" >> $GITHUB_STEP_SUMMARY
           grep "quorum rehearsal" measure.txt >> $GITHUB_STEP_SUMMARY || true
           test $(grep -c '"bench":"takeover"' measure.txt) -eq 7
           test $(grep -c '"bench":"quorum-ack"' measure.txt) -eq 5
