@@ -1549,10 +1549,10 @@ impl Host {
     ) -> Result<(), CellError> {
         sieveplate_core::validate_name("vat", vat)?;
         sieveplate_core::validate_name("cell", name)?;
-        let bytes = sieveplate_store::get_snapshot(&self.store, hash)?
-            .ok_or_else(|| CellError::Store(format!("snapshot {hash} missing")))?;
+        // Chain-aware: `hash` may name a delta head (a `turn.ok` snap).
         let mut cell = self.registry.build(template)?;
-        cell.restore(&bytes)?;
+        sieveplate_core::restore_from_store(&mut cell, &self.store, hash)?
+            .ok_or_else(|| CellError::Store(format!("snapshot {hash} missing")))?;
 
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: None,

@@ -1,0 +1,69 @@
+# Before/after A/B for durable delta commits (docs/durability-classes.md):
+# main 3d49057 vs this branch, built and run in ONE job on the same runner.
+# The `kv-state` bench (durable put latency vs kv state size) is new on the
+# branch; its source file is copied into the base checkout so both sides
+# run identical bench code.
+name: delta-ab
+
+on:
+  push:
+    branches: ["validation-delta-commit"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE: 3d49057
+
+jobs:
+  ab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: stamp
+        run: |
+          mkdir -p out
+          lscpu | tee out/lscpu.txt
+          echo "after=$(git rev-parse HEAD) before=$BASE" | tee out/revs.txt
+      - name: build after (this branch)
+        run: |
+          cargo build --release -p sieveplate-validate --features cells
+          cp target/release/sieveplate-validate /tmp/sv-after
+      - name: build before (main 3d49057 + identical bench sources)
+        run: |
+          git worktree add /tmp/base $BASE
+          cp crates/sieveplate-validate/src/kvstate.rs crates/sieveplate-validate/src/main.rs /tmp/base/crates/sieveplate-validate/src/
+          cd /tmp/base && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-base cargo build --release -p sieveplate-validate --features cells
+          cp $GITHUB_WORKSPACE/target-base/release/sieveplate-validate /tmp/sv-before
+      - name: kv-state (3 rounds, interleaved)
+        run: |
+          for i in 1 2 3; do
+            /tmp/sv-before kv-state /tmp/kvs | tee out/kvstate.r$i.before.log
+            /tmp/sv-after  kv-state /tmp/kvs | tee out/kvstate.r$i.after.log
+          done
+      - name: ycsb single + shard64 (3 rounds, interleaved)
+        run: |
+          for i in 1 2 3; do
+            /tmp/sv-before ycsb /tmp/ycsb --durable-ops 1000 | tee out/ycsb.r$i.before.log
+            /tmp/sv-after  ycsb /tmp/ycsb --durable-ops 1000 | tee out/ycsb.r$i.after.log
+          done
+      - name: gap rows (durable turn), 3 rounds interleaved
+        run: |
+          for i in 1 2 3; do
+            /tmp/sv-before gaps /tmp/gaps | tee out/gaps.r$i.before.log
+            /tmp/sv-after  gaps /tmp/gaps | tee out/gaps.r$i.after.log
+          done
+      - name: summary
+        if: always()
+        run: |
+          python3 bench/delta/summarize.py out | tee out/summary.md
+          cat out/summary.md >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: delta-ab
+          path: out/

@@ -14,6 +14,7 @@ pub mod cas;
 pub mod chunkdedup;
 pub mod compress;
 pub mod datalog;
+pub mod deltachain;
 pub mod encrypted;
 pub mod error;
 pub mod eventlog;
@@ -31,6 +32,9 @@ pub use chunkdedup::{
 };
 pub use compress::{compress, decompress, DEFAULT_LEVEL};
 pub use datalog::{parse_program, query as datalog_query, Fact, Rule, Term};
+pub use deltachain::{
+    is_delta_snapshot, put_delta_deferred, resolve_snapshot, DeltaHead, SnapshotChain,
+};
 pub use encrypted::{AtRestKey, EncryptedEnvelope, ENCRYPTED_OBJECT_VERSION};
 pub use error::StoreError;
 pub use eventlog::{facts_from_records, EventLog, EventRecord, LogGuard, SEGMENT_ROTATE_BYTES};
