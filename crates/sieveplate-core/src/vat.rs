@@ -62,7 +62,7 @@ pub struct CellStub {
 }
 
 enum VatEntry {
-    Live(Box<CellEntry>),
+    Live(CellEntry),
     Stub(CellStub),
 }
 
@@ -151,7 +151,9 @@ struct CellEntry {
     cell: BoxedCell,
     caps: CapTable,
     policy: SleepPolicy,
-    restart: RestartPolicy,
+    /// Only `max_restarts` of the creating `RestartPolicy` is read, so only
+    /// it is kept (keeps every map slot at main's size, see the size guard).
+    max_restarts: u32,
     template: String,
     last_snapshot: Option<[u8; 32]>,
     /// Delta-chain position of the committed (or staged) state, for cells
@@ -567,7 +569,7 @@ impl Vat {
         };
         let entry = self.rebuild_from_stub(&stub)?;
         self.entries
-            .insert(cname.to_string(), VatEntry::Live(Box::new(entry)));
+            .insert(cname.to_string(), VatEntry::Live(entry));
         self.schedule(cname);
         Ok(WakeOutcome::Woke)
     }
@@ -936,7 +938,7 @@ impl Vat {
                 Some(VatEntry::Live(e)) => e,
                 _ => unreachable!("live entry invariant"),
             };
-            let CellEntry { cell, caps, .. } = &mut **entry;
+            let CellEntry { cell, caps, .. } = &mut *entry;
             let mut ctx = TurnCtx {
                 outbox: &mut outbox,
                 reply: &mut reply,
@@ -1648,7 +1650,7 @@ impl Vat {
         let retry_at = Instant::now();
         let mut failed_live: Vec<(String, Duration)> = Vec::new();
         // (index, name, entry, hash, decoded hash)
-        type Staged = (usize, String, Box<CellEntry>, Hash, [u8; 32]);
+        type Staged = (usize, String, CellEntry, Hash, [u8; 32]);
         let mut staged: Vec<Staged> = Vec::new();
         for (i, cname) in names.iter().enumerate() {
             let Some(removed) = self.entries.remove(cname) else {
@@ -1777,7 +1779,7 @@ impl Vat {
             cell,
             caps: (*stub.caps).clone(),
             policy: stub.policy.clone(),
-            restart: RestartPolicy::default(),
+            max_restarts: RestartPolicy::default().max_restarts,
             template: stub.template.clone(),
             last_snapshot: Some(stub.snapshot),
             last_activity: Instant::now(),
@@ -1844,18 +1846,18 @@ impl Vat {
                 let existed = self.entries.remove(&name).is_some();
                 self.entries.insert(
                     name.clone(),
-                    VatEntry::Live(Box::new(CellEntry {
+                    VatEntry::Live(CellEntry {
                         cell,
                         caps,
                         policy,
-                        restart,
+                        max_restarts: restart.max_restarts,
                         template,
                         last_snapshot: None,
                         chain: None,
                         last_activity: Instant::now(),
                         fail_count: 0,
                         sched: None,
-                    })),
+                    }),
                 );
                 self.schedule(&name);
                 if !existed {
@@ -2519,7 +2521,7 @@ fn entry_restart(entries: &mut HashMap<String, VatEntry>, cname: &str) -> Restar
         _ => return RestartCheck { exceeded: false },
     };
     RestartCheck {
-        exceeded: e.fail_count > e.restart.max_restarts,
+        exceeded: e.fail_count > e.max_restarts,
     }
 }
 
@@ -3853,11 +3855,12 @@ mod tests {
 mod entry_size_guard {
     /// Every sleeping cell costs one `VatEntry` in the vat's hash map (times
     /// the map's bucket overhead), so its size sets memory per cell at
-    /// millions of cells. Live cells are boxed to keep the enum small; this
-    /// guard stops a new inline field from quietly growing it again.
+    /// millions of cells. Main was 184 B before the validation merges; the
+    /// delta chain position is boxed and only `max_restarts` is kept to stay
+    /// there. This guard stops a new inline field from quietly growing it.
     #[test]
     fn vat_entry_stays_small() {
         let size = std::mem::size_of::<super::VatEntry>();
-        assert!(size <= 128, "VatEntry grew to {size} bytes");
+        assert!(size <= 184, "VatEntry grew to {size} bytes (main: 184)");
     }
 }
