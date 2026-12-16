@@ -36,7 +36,137 @@ by itself establish a regression. Compare runs inside one job.
   record per message. The numbers say what that costs; they do not say the
   features are worth it.
 
-## Savina results (current code)
+## Integration (Dec 16, evening): all validation branches merged on main
+
+Code: branch `validation-integration-1216` (security-close, delta commits,
+consensus, wasm replay, turn throughput + audit levels, sharded log, on top
+of main `bb56163` with the bulk eviction fix). Two standard-benches runs:
+`fee547a` (AMD EPYC 7763, results in `bench-results/fee547a…md`) and
+`97343cc` (Intel Xeon 8370C, run 49875349382); the runtime code is the same
+in both. Each ratio is Sieveplate ÷ Akka **in the same run** (lower is
+better; below 1 means faster than Akka).
+
+### Savina, default sizes, 1 vat
+
+| bench | ÷ Akka, main (`b9fcbb9`) | ÷ Akka, integration (`fee547a` / `97343cc`) | ÷ Erlang, integration |
+|---|---|---|---|
+| pingpong | 2.1× | **1.0× / 1.6×** | 9.9× / 10× |
+| threadring | 11× | **4.3× / 4.1×** | 8.5× / 8.2× |
+| counting | 29× | **9.2× / 8.0×** | 17× / 18× |
+| fork-join throughput | 54× | **27× / 35×** | — |
+| chameneos | 20× | **11× / 7.9×** | — |
+
+Akka's own PingPong time is noisy (84–224 ms across iterations in the
+`fee547a` run), so read PingPong as "about Akka's speed to 1.6× slower".
+
+### Savina x0.1: audit=full vs audit=none vs main, ÷ Akka x0.1 in the same run
+
+| bench | main (`b9fcbb9`) | integration, audit=full | integration, audit=none | integration, 4 vats |
+|---|---|---|---|---|
+| pingpong | 2.4× | 1.2× / 1.5× | **0.39× / 0.38×** | 1.7× / 2.0× |
+| threadring | 13× | 5.0× / 5.4× | **2.1× / 1.5×** | 8.8× / 7.2× |
+| counting | 28× | 9.9× / 8.7× | **5.2× / 3.7×** | 13× / 10× |
+| fork-join | 34× | 19× / 18× | **15× / 14×** | 15× / 16× |
+| chameneos | 24× | 13× / 10× | **6.8× / 3.9×** | 15× / 11× |
+| big | 89× | 45× / 32× | **24× / 14×** | 34× / 29× |
+
+`audit=none` (per cell, `CellSpec.audit` / sysdef `audit: none`) drops the
+hash-chained `turn.ok` record for non-durable turns; durable turns always
+keep it. `sampled:N` keeps every Nth record plus a rolling digest. With
+audit off, PingPong is faster than Akka on both runners; the bursty
+benches stay 4–24× behind Akka (each message is still a transactional turn
+with a rollback snapshot and capability-checked sends).
+
+Same-runner A/B, main `3d49057` vs integration (workflow `turn-profile`,
+run 49875349263, msgs/s, Savina x0.1, 1 vat):
+
+| bench | main | integration | integration, audit=none |
+|---|---|---|---|
+| counting | 176,748 | 558,440 (3.2×) | 937,217 (5.3×) |
+| threadring | 139,206 | 319,447 (2.3×) | 941,749 (6.8×) |
+| chameneos | 144,698 | 360,786 (2.5×) | 713,399 (4.9×) |
+| fork-join | 181,350 | 439,745 (2.4×) | 609,645 (3.4×) |
+| pingpong | 153,449 | 419,981 (2.7×) | 963,042 (6.3×) |
+
+Where the time goes, from `perf record` on the integration code (run
+49880179134, Savina x0.1, 1 vat, self time):
+
+- **audit=full**: the event-log writer thread takes 37–50% of all CPU
+  samples and the tokio vat workers 42–55%. The top symbols are spread
+  thin, each 2–4.5%: SHA-256 for the audit hash chain, `EventLog::append`
+  and `run_writer`, JSON serialize and parse of records
+  (`serialize_str`, `parse_str`), hex encoding of hashes, malloc/free, the
+  kernel's queued spinlock (writer hand-off) and `Metrics::bump`.
+- **audit=none**: the writer drops out; the turn itself dominates:
+  `Vat::run_turn` 7.3%, `Metrics::bump` 7.6%, SipHash on `String` keys
+  (HashMap lookups) about 5.6%, `publish_and_deliver` 2.8%,
+  `TurnCtx::send` 2.0%.
+- About 20% of samples land on unresolved addresses (libc without symbols)
+  in both cases.
+
+So the next gains are in the record path (one JSON round trip and hex
+string per record, SHA-256 per record) and in per-turn bookkeeping
+(metrics keyed by `String`, SipHash). Main's profile under `perf` is not
+usable: main ran about 20x slower with perf attached (21k msgs/s) and 80%
+of its samples sit on one unresolved address, so it is left out.
+
+### Durable and non-durable turns, vats x senders (sharded log + delta commits)
+
+Workflow `sharded-log-ab`, run 49877861885, main `3d49057` ("before") vs
+integration `fee547a` ("after"), same runner, 5 interleaved runs, median
+[min–max]:
+
+| durable | vats | senders | main turns/s | integration turns/s | main p99 µs | integration p99 µs |
+|---|---|---|---|---|---|---|
+| on | 1 | 4 | 1,214 [1,141–1,289] | 1,237 [1,177–1,250] | 4,845 | 4,694 |
+| on | 2 | 4 | 1,372 [1,232–1,410] | 1,424 [1,348–1,460] | 7,210 | 6,332 |
+| on | 4 | 4 | 1,713 [1,622–1,722] | 1,795 [1,775–1,873] | 4,942 | 5,088 |
+| on | 1 | 16 | 4,079 [3,843–4,097] | 4,027 [3,428–4,125] | 7,589 | 7,440 |
+| on | 2 | 16 | 2,816 [2,468–2,891] | 2,766 [2,662–2,882] | 11,685 | 11,790 |
+| on | 4 | 16 | 2,744 [2,493–2,986] | 2,746 [2,652–3,028] | 11,134 | 10,891 |
+| on | 8 | 16 | 2,024 [1,984–2,228] | 2,583 [2,085–2,912] | 26,007 | 19,088 |
+| off | 1 | 1 | 150,186 | 187,150 | 12 | 12 |
+| off | 1 | 16 | 280,779 | 439,285 | 104 | 75 |
+| off | 4 | 16 | 370,919 | 583,850 | 384 | 124 |
+| off | 8 | 16 | 361,806 | 628,559 | 499 | 163 |
+
+Merge bar met: no row worse than main beyond run-to-run noise, and durable
+throughput rises 1 → 2 → 4 vats at 4 senders (1,237 → 1,424 → 1,795). Still
+open: at 16 senders, 2+ vats are below 1 vat (each vat batches fewer turns
+per commit). Non-durable rows gain 25–74%.
+
+### Delta commits
+
+DELTA_PLACEHOLDER
+
+### Deterministic-replay wasm cells
+
+`replay-bench`, run 49877861882 (`fee547a`): counter 457 → 777 turns/s
+(snapshot per turn → replay), 1 MiB kv 60 → 165 turns/s; recovery with 1,000
+turns since the last checkpoint 0.9 s (counter) and 4.1 s (1 MiB kv). Table
+in `docs/deterministic-replay.md`.
+
+### Cell count ladder (main `bb56163`, workflow `scale-ladder`, run 49872005962)
+
+One free runner per scale (4 vCPU, 16 GB). Nothing broke up to 25 million
+cells.
+
+| cells | eviction | B/cell (awake ≈ asleep) | create µs/cell | evict µs/cell | wake-all cells/s | RSS awake | disk (decimal) before → after compact |
+|---|---|---|---|---|---|---|---|
+| 100k | one by one | 396 | 7.1 | 317 | 73,397 | 43 MiB | 149 MB → 15 MB |
+| 1M | one by one | 544 | 7.3 | 457 | 54,733 | 525 MiB | 1.5 GB → 7 MB |
+| 1M | bulk | 542 | 5.2 | 11.0 | 43,725 | 523 MiB | 1.5 GB → 7 MB |
+| 5M | bulk | 454 | 4.9 | 11.3 | 44,833 | 2.1 GiB | 7.5 GB → 14 MB |
+| 10M | bulk | 453 | 5.4 | 7.4 | 18,809 | 4.2 GiB | 15.1 GB → 13 MB |
+| 25M | bulk | 383 | 5.6 | 7.5 | 18,751 | 8.9 GiB | 37.9 GB → 7 MB |
+
+Bulk eviction (`scale_to_zero_many`) is about 40× faster per cell than
+one by one at 1M cells (11 vs 457 µs). Process RSS does not drop after cells sleep or are destroyed (the
+allocator keeps the pages); the "asleep" bytes per cell are the awake
+footprint still held by the process, not what a sleeping cell needs.
+SCALE_INTEG_PLACEHOLDER
+
+## Savina results (main before integration)
 
 Run `49709359905` on commit `b9fcbb9` (same runtime code as `main` at
 `4806be2`): AMD EPYC 9V45, 4 vCPU, THP `madvise`. Sieveplate, Akka and Erlang
@@ -99,7 +229,7 @@ turn with a rollback snapshot, capability-checked sends and a hash-chained
 non-durable turns (their state was never durable either); durable turns are
 unchanged.
 
-## Key-value, gap rows, workerd (current code)
+## Key-value, gap rows, workerd (main before integration)
 
 Same run (`b9fcbb9`), YCSB/gap/workerd job on an Intel Xeon Platinum 8573C,
 4 vCPU — the same CPU model as the earlier `08e0cb4` run of this job, so the

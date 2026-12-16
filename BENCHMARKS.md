@@ -8,6 +8,16 @@
 Environment: release build, Linux x86-64, one containerized cloud core.
 Reproduce: `cargo run -p sieveplate-ctl --release -- bench --suite all`.
 
+> **Dec 16 update.** Sections below are dated and kept as measured. The
+> latest numbers (all validation branches merged on main: Savina vs Akka
+> and Erlang with audit on and off, durable vats x senders A/B, delta
+> commits, replay cells, and a 100k to 25M cell ladder on GitHub runners)
+> are in [docs/benchmarks-standard-2026-12-15.md](docs/benchmarks-standard-2026-12-15.md),
+> section "Integration". The "no state replication, no consensus" note
+> under "Distributed and security status" is out of date: replication,
+> lease fencing over an object store and a quorum (Paxos) mode now exist,
+> see [docs/durability-tiers-and-fencing.md](docs/durability-tiers-and-fencing.md).
+
 ## Results
 
 | benchmark | n | p50 | p95 | what it measures |

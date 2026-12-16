@@ -51,10 +51,16 @@ fabric re-sends nothing. Mutation-checked: disabling the digest check fails 2
 tests; replacing the logged PRNG seed with real entropy fails 3.
 
 ## Limits
-- Host-log compaction does not yet know about replay checkpoints: compacting
-  past the latest `cell.rckpt` loses inputs (needs per-vat shards + a
-  checkpoint-aware compact watermark).
-- Recovery scans the whole host log (`records()`); O(log) until per-vat shards.
+- ~~Host-log compaction does not know about replay checkpoints~~ CLOSED
+  (integration, Dec 16): the compaction plan clamps to the newest
+  `cell.rckpt` of every replay cell (or its first `cell.rinput` when it has
+  no checkpoint yet). Tests: `compaction::plan_clamps_to_replay_checkpoints`,
+  `wasm_replay::compaction_keeps_replay_checkpoint_and_inputs` (compacts a
+  log past two segment rotations, restarts, state matches the live cell);
+  both fail with the clamp removed.
+- Recovery reads the whole merged host log (`records()`), so it is O(log).
+  The log now has per-vat shards, but replay recovery does not yet read only
+  its own shard.
 - A guest that `stat`s a file it wrote in the same turn sees the real mtime
   (not logged). Directory listing order is the host FS's.
 - Followers poll the log; no push shipping yet; the cluster/relay layer does
@@ -65,24 +71,27 @@ tests; replacing the logged PRNG seed with real entropy fails 3.
 See the `replay-bench` workflow job summary (same runner, same job); numbers
 copied below.
 
-Runner `replay-bench` job, commit b5bec99 (ubuntu-latest, one job, sequential
-durable calls through the fabric, fsync per turn):
+Runner `replay-bench` job, run 49877861882 on the integration branch
+(`fee547a`, ubuntu-latest, one job, sequential durable calls through the
+fabric, fsync per turn). This runner was slower than the one that measured
+the branch alone (`b5bec99`: counter replay 1,035 turns/s, kv 250), so
+compare rows within one table:
 
 | workload | mode | turns/s | p50 us | p99 us |
 |---|---|---|---|---|
-| counter | snapshot-per-turn (today) | 632 | 1398 | 7596 |
-| counter | replay | 1035 | 810 | 3675 |
-| kv 1 MiB state | snapshot-per-turn (today) | 76 | 10311 | 19991 |
-| kv 1 MiB state | replay | 250 | 2082 | 8192 |
+| counter | snapshot-per-turn | 457 | 2088 | 6004 |
+| counter | replay | 777 | 1221 | 3407 |
+| kv 1 MiB state | snapshot-per-turn | 60 | 16296 | 18433 |
+| kv 1 MiB state | replay | 165 | 6003 | 8176 |
 
 Recovery (open = latest checkpoint + replay), ms:
 
 | turns since checkpoint | counter | kv 1 MiB |
 |---|---|---|
-| 0 | 49.8 | 51.5 |
-| 100 | 109.0 | 420.4 |
-| 1000 | 613.5 | 3815.2 |
+| 0 | 83.6 | 85.5 |
+| 100 | 163.5 | 540.8 |
+| 1000 | 884.6 | 4141.1 |
 
-Replay costs about 0.56 ms per turn for the counter and 3.8 ms per turn for the 1 MiB kv
+Replay costs about 0.8 ms per turn for the counter and 4.1 ms per turn for the 1 MiB kv
 (each replayed turn re-materializes the 1 MiB state file). Choose K from
-this: the default K=256 caps kv wake at about 1 s.
+this: the default K=256 caps kv wake at about 1 s on this runner.

@@ -75,16 +75,19 @@ Full list, with the limits that are still open:
 [LIMITATIONS.md](LIMITATIONS.md) (status update section) and
 [docs/round4-recovery-and-validation-2026-12-15.md](docs/round4-recovery-and-validation-2026-12-15.md).
 
-Standard suites on current code (same runners, details in
-[docs/benchmarks-standard-2026-12-15.md](docs/benchmarks-standard-2026-12-15.md)):
+Standard suites, main before vs after merging the validation branches
+(ratios to Akka are from the same run; details in
+[docs/benchmarks-standard-2026-12-15.md](docs/benchmarks-standard-2026-12-15.md),
+section "Integration"):
 
 | Row | Before | Now |
 |---|---|---|
-| Non-durable turn p50 (same CPU model) | 230 µs | **25.5 µs** |
-| Turns/s, 8 vats x 16 senders, non-durable | 8,398 | **115,271** |
-| YCSB A, 64 cells, durability off / on | 3,559 / 616 ops/s | **47,606 / 1,702 ops/s** |
-| YCSB A, one ~1 MB cell, durable | 45 ops/s | 60 ops/s (durable cost grows with cell state) |
-| Savina PingPong vs Akka, same runner | 148× slower | **2.1× slower** |
+| Non-durable turns/s, 8 vats x 16 senders (same-runner A/B) | 361,806 | **628,559** |
+| Durable turns/s, 1 / 2 / 4 vats x 4 senders (same-runner A/B) | 1,214 / 1,372 / 1,713 | **1,237 / 1,424 / 1,795** |
+| Durable kv put on a 10 MB cell, p50 (delta commits) | 61.9 ms | **0.36 ms** |
+| Savina PingPong vs Akka, same runner | 2.1× slower | **1.0–1.6× slower**; audit off: **0.4× (faster)** |
+| Savina Counting vs Akka, same runner | 29× slower | **8–9× slower**; audit off at x0.1: 4–5× |
+| Cells on one 16 GB runner (scale ladder) | — | **25M** created, slept, woken, destroyed; 383 B/cell |
 | Bytes per sleeping cell, THP never / always | — | 544 / 543 (no effect) |
 
 Economics at 1M assets (10 durable changes/day): **$17–$1,173/month total**
@@ -104,12 +107,14 @@ wake, no rollback/capability/datalog story). Honest matrix, gaps included:
 
 **Message throughput, measured** (Savina, one runner, same job; details in
 [docs/benchmarks-standard-2026-12-15.md](docs/benchmarks-standard-2026-12-15.md)):
-Sieveplate is **2.1× slower than Akka** and 15× slower than Erlang/OTP on
-PingPong, and 11–54× slower than Akka on ThreadRing, Counting, Fork-Join and
-Chameneos. Every Sieveplate message is a transactional turn (rollback
+on two runners Sieveplate was **1.0–1.6× Akka's time** and about 10× Erlang/OTP's
+on PingPong, and 4–35× slower than Akka on ThreadRing, Counting, Fork-Join
+and Chameneos. Every Sieveplate message is a transactional turn (rollback
 snapshot, capability-checked sends, hash-chained audit record); Akka and
-Erlang messages are not. Before this round's fixes the PingPong gap to Akka
-was 148×.
+Erlang messages are not. Cells that do not need the per-message audit
+record can set `audit: none` (or `sampled:N`): PingPong then runs in 0.4× of
+Akka's time, and the other benches 1.5–24× behind it (x0.1 sizes). Before
+this round's fixes the PingPong gap to Akka was 148×.
 
 ---
 
@@ -244,7 +249,8 @@ CAS, so `sieve rollback` is applying the previous plan.
 | No duplicate delivery | Relayed sends carry a durable idempotency key; receivers drop repeats, also across restart (window 100k keys/vat) | `duplicate_delivery.rs` |
 | Bounded overload | Per-vat limit on blocked senders; beyond it a typed `Overloaded` error, never a silent drop; the relay backs off and retries | `router.rs::storm_is_shed_with_bounded_waiters_and_no_loss`, `relay.rs::relay_retries_overloaded_until_all_arrive` |
 | Multi-node durability without consensus | Object-store tier (off / async / durable; S3-compatible or local) + per-cell lease fencing: one owner, stale incarnations rejected, crash tested at every handoff step | `fencing_cluster.rs`, `objstore_contract.rs`, `objstore-fencing.yml` (MinIO) |
-| Safe log compaction + scrub | Compaction clamps to the last checkpoint, oldest unacked send and oldest open prepare; `sieve store scrub` re-hashes every reachable object and can quarantine | `compaction_scrub.rs` |
+| Quorum durability | `QuorumStore`: Paxos over N independent buckets (crash-stop); `QuorumLog`: ballot-fenced leader and replicated log. A minority of buckets down still acks; a majority down fails writes cleanly | `quorum_faults.rs`, `quorum_cluster.rs` |
+| Safe log compaction + scrub | Compaction clamps to the last checkpoint, oldest unacked send, oldest open prepare and each replay cell's newest `cell.rckpt`; `sieve store scrub` re-hashes every reachable object and can quarantine | `compaction_scrub.rs` |
 | Capability sessions across hosts | Exactly-once promise resolution per session, session loss fails waiting calls, exported caps expire; peers may only claim their own name and only send control kinds they take part in | `capsession.rs`, `docs/capability-sessions.md` |
 | Atomic subtree clone + live upgrade | Clone a cell and the cells it owns as one all-or-nothing snapshot set; new template versions are adopted by sleeping cells on wake and live cells at a turn boundary, in-flight calls exactly once | `facets.rs`, `live_upgrade.rs` |
 | Seeded fault testing | 1,000 seeded in-process multi-host runs per CI job (drop, duplicate, reorder, partition) over 2PC, dedup, replication, tx inquiry; failures print the seed | `rehearsal.yml` |
@@ -252,8 +258,9 @@ CAS, so `sieve rollback` is applying the previous plan.
 Not guaranteed (yet): formal verification of anything beyond what seL4
 itself proves on its port target (and seL4's proofs cover the kernel, not
 this integration code); post-quantum **at-rest** encryption (transport is
-hybrid-PQ, storage is not); replicated consensus or a sharded event log (one
-log per host; multi-node durability is lease fencing over an object store);
+hybrid-PQ, storage is not); Byzantine or rolled-back storage backends,
+quorum membership changes and log truncation (quorum mode is crash-stop
+Paxos over a static set of buckets);
 real hardware power-cut (power loss is simulated with dm-flakey in CI).
 
 ## Why sieveplate: the cost curve

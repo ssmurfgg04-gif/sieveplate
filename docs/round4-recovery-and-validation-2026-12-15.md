@@ -48,20 +48,64 @@ blocked senders in wake storms (typed `Overloaded` shedding), cold bitrot
 
 ## Known limits (still open)
 
-Measured or design limits that remain. Nothing below is hidden in the README.
+Updated Dec 16 (evening) after all validation branches were merged onto
+main (`validation-integration-1216`). Measured or design limits that remain;
+nothing below is hidden in the README. Numbers:
+`docs/benchmarks-standard-2026-12-15.md`, section "Integration".
 
-- **Sharded event log built** (branch `validation-sharded-log`): each vat
-  appends to its own hash-chained shard (`events.jsonl.shards/<vat>/`), host
-  records to the base file (`_host`); seqs are host-wide and causal; readers
-  verify each chain and merge by seq. *Consensus limit closed (branch
-  `validation-consensus`):* `QuorumStore` runs Paxos over N
-  independent buckets (crash-stop, not Byzantine; safe under any timing;
-  live with a majority), and `QuorumLog` adds ballot-fenced leader election
-  and a replicated log. One bucket (minority) failing no longer stops
-  durable acks or takeover; a majority outage fails writes cleanly, never
-  acks. Still open: a backend that rolls back acknowledged writes is not
-  tolerated; membership is static (no reconfiguration); log has no
-  truncation. See "Quorum mode" in `durability-tiers-and-fencing.md`.
+Closed in this merge, with tests on GitHub runners:
+
+- Consensus: `QuorumStore` (Paxos over N buckets, crash-stop) and
+  `QuorumLog` (ballot-fenced leader, replicated log). A minority of buckets
+  failing no longer stops durable acks or takeover.
+- Sharded event log: per-vat hash-chained shards, host-wide fsync
+  coordinator, timed audit flush off the vat thread, ticketed content-store
+  group commit. Durable 4-sender throughput now rises 1 → 2 → 4 vats
+  (1,237 → 1,424 → 1,795 turns/s); no row worse than main beyond noise.
+- Delta commits for `builtin:kv` (durable put on a 10 MB cell 61.9 ms ->
+  0.36 ms p50).
+- Deterministic-replay wasm cells, and compaction now clamps to each replay
+  cell's newest `cell.rckpt` (it used to be able to drop inputs a replay
+  cell still needed).
+- Audit levels per cell (`full | sampled:N | none`); Savina x0.1 with
+  audit off: PingPong 0.4× Akka's time.
+- All 17 security findings closed (SA-12/15/16/17 in this merge).
+- Power-loss flake root-caused and fixed: a dm-flakey dropped block in the
+  middle of the active log segment left unparseable bytes before valid
+  records, and the log refused to open. The log now truncates to the last
+  verified record (a consistent prefix) and logs the repair. Test:
+  `eventlog::power_loss_dropped_block_in_active_segment_recovers_to_prefix`.
+- Quorum test flake fixed (a straggling accept made the frozen stale
+  snapshot out of date).
+
+Still open:
+
+- **Quorum**: a backend that rolls back acknowledged writes is not
+  tolerated; membership is static (no reconfiguration); the replicated log
+  has no truncation. See "Quorum mode" in `durability-tiers-and-fencing.md`.
+- **Durable throughput at 16 senders**: 2+ vats are slower than 1 vat
+  (4,027 at 1 vat vs 2,766 / 2,746 / 2,583 at 2 / 4 / 8 vats). Each vat
+  batches fewer turns per commit, and the per-turn snapshot cost does not
+  shrink.
+- **Deltas only for `builtin:kv`**: counter, wasm and process cells still
+  write whole-state snapshots per durable turn. Recovery time of long delta
+  chains (up to 64 links) is not measured.
+- **Message throughput below Akka/Erlang** with audit on: Savina 1.0–1.6×
+  Akka on PingPong, 4–35× on ThreadRing, Counting, Fork-Join, Chameneos;
+  8–18× below Erlang. With audit off, PingPong beats Akka and the rest stay
+  1.5–24× behind (x0.1 sizes). Every message is still a transactional turn.
+- **Replay cells**: recovery reads the whole merged host log, not only the
+  cell's shard; followers poll the log (no push shipping) and nothing
+  promotes a follower automatically; a guest that `stat`s a file it wrote
+  in the same turn sees the real mtime; recovery with 1,000 turns since a
+  checkpoint takes 4.1 s for a 1 MiB kv guest (pick K accordingly).
+- **Non-durable audit records** can lose up to ~5 ms on a crash (timed
+  flush); durable turns are unaffected. With `audit: none` there is no audit
+  record for non-durable turns at all.
+- **Memory is not returned after cells sleep or are destroyed**: in the
+  scale ladder (up to 25M cells) process RSS stays at its awake peak
+  through eviction and deletion. Wake-all slows from ~44k to ~19k cells/s
+  at 10M+ cells. Cause not investigated.
 - **Takeover is lease-bound**: 10.8 s p50 at the default 10 s hold; 320 ms at
   250/100 ms lease constants. Measured with two processes on one runner, not
   two machines.
@@ -76,47 +120,18 @@ Measured or design limits that remain. Nothing below is hidden in the README.
 - **Dedup window** is 100k keys per vat; non-persisting cells keep it in
   memory only; call/reply envelopes are not deduplicated; the envelope gained
   a field, so mixed-version hosts must upgrade together.
-- **Security**: all 17 audit findings closed (SA-12/15/16/17 on branch
-  `validation-security-close`). Residual: worker namespaces depend on
-  unprivileged userns; where the host forbids it (stock Ubuntu 24.04
-  AppArmor) workers fall back to shared namespaces and the sandbox report
-  says why. Default sealed-frame limit is 4 MiB: larger single envelopes
-  need `LinkConfig::with_max_frame`. See `docs/security-audit-2026-12-15.md`.
+- **Security residuals**: worker namespaces depend on unprivileged userns;
+  where the host forbids it (stock Ubuntu 24.04 AppArmor) workers fall back
+  to shared namespaces and the sandbox report says why. Default sealed-frame
+  limit is 4 MiB. See `docs/security-audit-2026-12-15.md`.
 - **Background scrubber**: start/stop tested; detection is tested through
   `sieve store scrub`, not through the background thread.
-- **Event log with many writers**: 8 writers sharing one log were still below
-  1 writer in `storage_bench` (225k vs 1.60M rec/s); the dedicated A/B bench
-  did not report 8 writers, so this is unconfirmed either way.
 - **Raw `EventLog::compact`** stays an unchecked primitive; only the
   host/CLI entry points enforce safety.
-- **Power loss** is simulated (dm-flakey on ext4 in CI). One dm-flakey run
-  failed once and passed on an unchanged re-run; cause not found. No btrfs or
-  real hardware power-cut runs.
-- ~~**Durable turns cost more as cell state grows**~~ — CLOSED for cells
-  with incremental state (branch `validation-delta-commit`): `builtin:kv`
-  commits a delta chained to a base snapshot (full checkpoint every 64
-  links or when deltas exceed half the base). Small durable kv put, p50:
-  1 KB 461->378 µs, 100 KB 1.71 ms->384 µs, 1 MB 7.16 ms->389 µs, 10 MB
-  61.9 ms->361 µs (workflow `delta-ab`, same runner). Still open for cells
-  that do not implement `delta_begin/take_delta/apply_delta` (counter,
-  wasm, process cells): they keep whole-state snapshots. See
-  docs/durability-classes.md.
-- **Durable throughput with more vats: partly closed.** Built: per-vat
-  log shards, one writer thread, a host-wide fsync coordinator (inline
-  sync when no round runs, timed audit flushes off the vat thread) and
-  ticketed content-store group commit. A/B on one runner (sharded-log-ab
-  3a04016, median of 5, interleaved), durable turns/s main -> branch:
-  x4 senders 1/2/4 vats 2,467/2,772/2,575 -> 2,451/2,764/2,659;
-  x16 senders 1/2/4/8 vats 7,345/4,799/4,927/3,291 ->
-  7,256/4,938/5,317/3,929 (8x16 p99 16.4 -> 13.2 ms). Non-durable rows
-  are within noise of main; 8x1 p99 91 -> 62 us. Still open: at 16
-  senders, 2+ vats are slower than 1 vat. Each vat then batches fewer
-  turns per commit, and the per-turn snapshot cost does not shrink.
-- **Message throughput is below Akka/Erlang**: Savina PingPong 2.1x slower
-  than Akka and 15x slower than Erlang; ThreadRing, Counting, Fork-Join,
-  Chameneos 11-54x slower than Akka (same runner). Every message is a
-  transactional, audited turn.
-- **Non-durable audit records** can lose up to ~5 ms on a crash (lazy flush);
-  durable turns are unaffected.
-- Benchmarks: `docs/benchmarks-standard-2026-12-15.md`.
-
+- **Power loss** is simulated (dm-flakey on ext4 in CI). No btrfs or real
+  hardware power-cut runs.
+- **Per-message cost is in the audit record path**: with audit on, the
+  log writer thread takes 37–50% of CPU in Savina (SHA-256 chain, a JSON
+  round trip and hex strings per record); with audit off, per-turn
+  bookkeeping (metrics keyed by `String`, SipHash lookups) leads. Neither is
+  optimised yet. Profile: "Where the time goes" in the benchmarks doc.

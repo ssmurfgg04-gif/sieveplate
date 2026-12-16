@@ -66,9 +66,12 @@ Still open: see "Known limits (still open)" in
 `docs/round4-recovery-and-validation-2026-12-15.md`. Still requires hardware:
 true power-cut on NVMe/btrfs, performance-governor idle-machine absolutes,
 real solar-fleet ingest.
-New measured limits (standard suites, Dec 16): durable turn cost grows with
-cell state size (1.2 ms tiny cell vs 16.5 ms for a ~1 MB cell); durable
-throughput drops with more vats sharing one host log (3,093/s at 1 vat vs
-1,543/s at 8 vats, 16 senders); Savina message throughput is 2.1-54x below
-Akka and 15-47x below Erlang on the same runner. Details:
-`docs/benchmarks-standard-2026-12-15.md`.
+Update, Dec 16 evening (all validation branches merged on main): the
+durable-cost-vs-state limit is closed for `builtin:kv` by delta commits
+(10 MB cell put 61.9 ms -> 0.36 ms p50); durable throughput now rises
+1 -> 2 -> 4 vats at 4 senders (1,237 -> 1,424 -> 1,795 turns/s) but at 16
+senders 2+ vats are still below 1 vat; Savina is 1.0-1.6x Akka's time on
+PingPong and 4-35x on the other benches with audit on, and PingPong beats
+Akka with `audit: none`. 25M cells ran on one 16 GB runner. Details:
+`docs/benchmarks-standard-2026-12-15.md` (section "Integration") and the
+known-limits list in `docs/round4-recovery-and-validation-2026-12-15.md`.
