@@ -375,6 +375,8 @@ struct Vat {
     deadlines: BinaryHeap<Reverse<(Instant, String)>>,
     /// When pending audit-only records must be fsynced (None = nothing pending).
     audit_flush_at: Option<Instant>,
+    /// A background audit fsync is running (see `flush_audit_background`).
+    audit_flush_busy: Arc<std::sync::atomic::AtomicBool>,
     idle_hook: Option<Arc<dyn crate::cell::IdleHook>>,
     /// Same-vat fast path: envelopes released by a committed turn of this
     /// vat to a cell of this vat. They are run before any new mailbox input
@@ -411,6 +413,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         tx_stash: HashMap::new(),
         deadlines: BinaryHeap::new(),
         audit_flush_at: None,
+        audit_flush_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         idle_hook: deps.idle_hook,
         local: VecDeque::new(),
     };
@@ -544,7 +547,7 @@ impl Vat {
                 // Timers still fire under a sustained same-vat stream.
                 let now = Instant::now();
                 if self.audit_flush_at.is_some_and(|t| t <= now) {
-                    self.flush_audit();
+                    self.flush_audit_background();
                 }
                 if self
                     .deadlines
@@ -576,7 +579,7 @@ impl Vat {
                 _ = sleep_until_opt(next) => {
                     let now = Instant::now();
                     if self.audit_flush_at.is_some_and(|t| t <= now) {
-                        self.flush_audit();
+                        self.flush_audit_background();
                     }
                     if idle.is_some_and(|t| t <= now) {
                         self.sweep().await;
@@ -640,6 +643,40 @@ impl Vat {
     /// marked seen. Protocol envelopes (ping, tx, replica, control) first
     /// commit everything staged so far, then run unchanged.
     /// Fsync pending audit-only `turn.ok` records (see AUDIT_FLUSH_DELAY).
+    /// Timer path: the fsync runs off the vat task, so turns keep running
+    /// while the log writer catches up and syncs (the vat used to block here
+    /// until the writer had hashed and written every queued record, which
+    /// made the whole vat as slow as the writer). At most one is in flight;
+    /// a deadline that finds one running is re-armed. Durability is
+    /// unchanged: still at most AUDIT_FLUSH_DELAY (plus one in-flight sync)
+    /// of non-durable audit records at risk, and every durable commit,
+    /// settle and shutdown still flushes synchronously.
+    fn flush_audit_background(&mut self) {
+        if self
+            .audit_flush_busy
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.audit_flush_at = Some(Instant::now() + AUDIT_FLUSH_DELAY);
+            return;
+        }
+        self.audit_flush_at = None;
+        #[cfg(test)]
+        test_hooks::with(Arc::as_ptr(&self.store) as usize, |h| h.audit_flushes += 1);
+        let log = Arc::clone(&self.log);
+        let metrics = Arc::clone(&self.metrics);
+        let busy = Arc::clone(&self.audit_flush_busy);
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = log.flush() {
+                metrics.count("log_flush_failed");
+                tracing::error!(
+                    error = %e,
+                    "turn.ok flush failed (audit record may not be durable; turns already delivered, state not persisted by policy)"
+                );
+            }
+            busy.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
+
     fn flush_audit(&mut self) {
         self.audit_flush_at = None;
         #[cfg(test)]
@@ -767,7 +804,9 @@ impl Vat {
                 return;
             }
         }
-        tb.touched.push(cname.clone());
+        if tb.touched.last() != Some(&cname) {
+            tb.touched.push(cname.clone());
+        }
 
         // Snapshot = rollback point.
         let rollback_point = {
