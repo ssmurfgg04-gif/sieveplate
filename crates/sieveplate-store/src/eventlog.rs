@@ -998,6 +998,15 @@ impl EventLog {
         self.barrier_seq()
     }
 
+    /// Total bytes across all segment files (active plus sealed).
+    /// Used by the host auto-compaction threshold check.
+    pub fn total_bytes(&self) -> u64 {
+        discover_segments(&self.path)
+            .iter()
+            .map(|(_, p)| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum()
+    }
+
     /// True when the log has no records.
     pub fn is_empty(&self) -> Result<bool, StoreError> {
         Ok(self.len()? == 0)
@@ -1037,7 +1046,7 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
             match rec.kind.as_str() {
                 "cell.create" => facts.push(Fact {
                     pred: "create".into(),
-                    terms: vec![seq, Term::Sym(get("cell")), Term::Sym(get("template"))],
+                    terms: vec![seq.clone(), Term::Sym(get("cell")), Term::Sym(get("template"))],
                 }),
                 "turn.ok" => facts.push(Fact {
                     pred: "turn_ok".into(),
@@ -1057,6 +1066,20 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                         Term::Sym(get("reason")),
                     ],
                 }),
+                "cell.wake_batch" => {
+                    for pair in get("cells").split(';') {
+                        if let Some((cell, us)) = pair.split_once('=') {
+                            facts.push(Fact {
+                                pred: "wake".into(),
+                                terms: vec![
+                                    seq.clone(),
+                                    Term::Sym(cell.to_string()),
+                                    Term::Int(us.parse::<i64>().unwrap_or(0)),
+                                ],
+                            });
+                        }
+                    }
+                }
                 "cell.wake" => facts.push(Fact {
                     pred: "wake".into(),
                     terms: vec![
@@ -1065,21 +1088,31 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                         Term::Int(get("us").parse::<i64>().unwrap_or(0)),
                     ],
                 }),
+                "cell.evict_batch" => {
+                    for pair in get("cells").split(';') {
+                        if let Some((cell, _h)) = pair.split_once('=') {
+                            facts.push(Fact {
+                                pred: "evict".into(),
+                                terms: vec![seq.clone(), Term::Sym(cell.to_string())],
+                            });
+                        }
+                    }
+                }
                 "cell.evict" => facts.push(Fact {
                     pred: "evict".into(),
-                    terms: vec![seq, Term::Sym(get("cell"))],
+                    terms: vec![seq.clone(), Term::Sym(get("cell"))],
                 }),
                 "cell.snapshot" => facts.push(Fact {
                     pred: "snapshot".into(),
-                    terms: vec![seq, Term::Sym(get("cell")), Term::Sym(get("hash"))],
+                    terms: vec![seq.clone(), Term::Sym(get("cell")), Term::Sym(get("hash"))],
                 }),
                 "cell.restore" => facts.push(Fact {
                     pred: "restore".into(),
-                    terms: vec![seq, Term::Sym(get("cell")), Term::Sym(get("hash"))],
+                    terms: vec![seq.clone(), Term::Sym(get("cell")), Term::Sym(get("hash"))],
                 }),
                 "sense.fire" => facts.push(Fact {
                     pred: "sense".into(),
-                    terms: vec![seq, Term::Sym(get("source")), Term::Sym(get("name"))],
+                    terms: vec![seq.clone(), Term::Sym(get("source")), Term::Sym(get("name"))],
                 }),
                 _ => {}
             }

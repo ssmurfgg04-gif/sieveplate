@@ -98,6 +98,22 @@ impl CellTable {
     /// Apply records in order on top of this table.
     pub fn apply(&mut self, records: &[EventRecord]) {
         for r in records {
+            if r.kind == "cell.evict_batch" {
+                if let (Some(vat), Some(packed)) = (attr(r, "vat"), attr(r, "cells")) {
+                    for pair in packed.split(';') {
+                        if let Some((cell, h)) = pair.split_once('=') {
+                            let k = key(vat, cell);
+                            if let Some(e) = self.cells.get_mut(&k) {
+                                e.snap = Some(h.to_string());
+                                if !e.spec.caps.is_empty() {
+                                    self.snap_caps.insert(h.to_string(), e.spec.caps.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let (Some(vat), Some(cell)) = (attr(r, "vat"), attr(r, "cell")) else {
                 continue;
             };

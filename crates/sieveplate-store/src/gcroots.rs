@@ -95,7 +95,18 @@ pub fn compute_roots(
     let mut snap_positions: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     if keep_snapshots.is_some() {
         for (i, r) in records.iter().enumerate() {
-            if (r.kind == "turn.ok" || r.kind == "cell.evict") && attr(r, "snap").is_some() {
+            if r.kind == "cell.evict_batch" {
+                if let (Some(v), Some(packed)) = (attr(r, "vat"), attr(r, "cells")) {
+                    for pair in packed.split(';') {
+                        if let Some((c, _h)) = pair.split_once('=') {
+                            snap_positions
+                                .entry((v.to_string(), c.to_string()))
+                                .or_default()
+                                .push(i);
+                        }
+                    }
+                }
+            } else if (r.kind == "turn.ok" || r.kind == "cell.evict") && attr(r, "snap").is_some() {
                 if let (Some(v), Some(c)) = (attr(r, "vat"), attr(r, "cell")) {
                     snap_positions
                         .entry((v.to_string(), c.to_string()))

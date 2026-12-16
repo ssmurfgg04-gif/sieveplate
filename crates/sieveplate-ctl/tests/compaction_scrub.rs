@@ -296,6 +296,28 @@ async fn requested_seq_past_checkpoint_is_clamped() {
 }
 
 #[tokio::test]
+async fn auto_compaction_trigger_runs_once_above_threshold() {
+    let root = std::env::temp_dir().join(format!("sp-autocompact-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let host = mk_host("node-ac", &root);
+    host.create_cell(&spec("k", "builtin:counter", vec![]))
+        .await
+        .unwrap();
+    add(&host, "node-ac", "k", 3).await;
+    host.event_log().flush().unwrap();
+    assert!(host.event_log().total_bytes() > 0);
+    assert!(
+        host.maybe_auto_compact_once(0),
+        "threshold 0 must trigger a compaction pass"
+    );
+    host.start_auto_compaction(std::time::Duration::from_millis(50), 0);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    host.stop_auto_compaction();
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn scrub_detects_a_flipped_byte() {
     let root = std::env::temp_dir().join(format!("sp-scrub-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
