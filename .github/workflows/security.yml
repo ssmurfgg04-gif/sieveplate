@@ -57,7 +57,10 @@ jobs:
           # crates/sieveplate-jail/tests/sandbox_enforced.rs (proves seccomp
           # argument filters deny PROT_EXEC/fcntl/ioctl/clone inside a
           # sandboxed child; no safe API can issue a denied syscall).
-          budget=19
+          # 20: +1 glibc `malloc_trim` FFI call in Host::trim_allocator
+          # (crates/sieveplate-engine/src/host.rs; returns freed heap pages
+          # to the OS after bulk eviction; no arguments beyond an integer).
+          budget=20
           if [ "$total" -gt "$budget" ]; then
             echo "::error::unsafe sites grew from $budget to $total — review and update the audit + budget"
             exit 1

@@ -1841,6 +1841,10 @@ impl Host {
             extern "C" {
                 fn malloc_trim(pad: usize) -> i32;
             }
+            // SAFETY: glibc's `malloc_trim` takes a plain integer, has no
+            // preconditions, is thread-safe (it locks every arena) and only
+            // returns free heap pages to the OS; no Rust-visible memory
+            // changes.
             unsafe {
                 malloc_trim(0);
             }

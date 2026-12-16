@@ -271,6 +271,9 @@ has a `// SAFETY:` comment; three were removed (`__errno_location` derefs
 replaced with `io::Error::last_os_error()`, duplicate `geteuid` folded into
 one helper). The `security` workflow denies
 `clippy::undocumented_unsafe_blocks` and fails if the count grows past 18.
+Budget since raised deliberately: 19 for the SA-15 test-only raw-syscall
+probe, 20 (Dec 16) for the glibc `malloc_trim` call in
+`Host::trim_allocator` (returns freed heap pages after bulk eviction).
 
 ### SA-15 — Low — seccomp has no argument filtering; no namespaces (FIXED)
 `crates/sieveplate-jail/src/sandbox.rs`, `parent.rs`. Argument rules:
