@@ -39,7 +39,10 @@ fn mk_host(host: &str, root: &std::path::Path) -> Host {
 }
 
 fn mk_link(tag: &str) -> sieveplate_fabric::LinkConfig {
-    let dir = std::env::temp_dir().join(format!("sp-relay-link-{tag}-{}", std::process::id()));
+    // unique per call: the two tests run in parallel and both use node-a/b
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("sp-relay-link-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let identity = sieveplate_fabric::HostIdentity::load_or_create(&dir, tag).unwrap();
     let peers = std::sync::Arc::new(

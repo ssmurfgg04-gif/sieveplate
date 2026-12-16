@@ -35,7 +35,7 @@ jobs:
           for i in 1 2 3 4 5; do
             for v in before after; do
               rm -rf /tmp/sv-$v; mkdir -p /tmp/sv-$v
-              /tmp/$v gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^/$v run$i /" | tee -a out/ab.log
+              /tmp/$v gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^RESULT //" | sed "s/^/$v run$i /" | tee -a out/ab.log
             done
           done
       - name: summary (median of 5)
@@ -45,6 +45,7 @@ jobs:
           rows = collections.defaultdict(list)
           for line in open("out/ab.log"):
               who, run, js = line.split(" ", 2)
+              js = js.split("RESULT ", 1)[-1]
               j = json.loads(js)
               rows[(j["persist_on_turn"], j["vats"], j["senders"], who)].append(j)
           print("| durable | vats | senders | before turns/s | after turns/s | before p99 us | after p99 us |")

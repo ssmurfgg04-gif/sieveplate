@@ -50,46 +50,24 @@ blocked senders in wake storms (typed `Overloaded` shedding), cold bitrot
 
 Measured or design limits that remain. Nothing below is hidden in the README.
 
-- **No sharded event log, no consensus.** One event log per host. Multi-node
-  durability comes from the object-store tier plus lease fencing (one owner
-  per cell, stale incarnations rejected), not from replicated agreement. A
-  bucket outage stops durable-tier acks; it does not split-brain.
-- **Takeover is lease-bound**: 10.8 s p50 at the default 10 s hold; 320 ms at
-  250/100 ms lease constants. Measured with two processes on one runner, not
-  two machines.
-- **Object-store client**: `http://` endpoints only (https refused), blocking
-  I/O inside async code, fs backend locks are single-machine (not NFS).
-  Bucket restore re-imports checkpoints; event-log segments are copied for
-  audit, not replayed. Placement "least loaded" counts live cells only.
-- **Durability is chosen per cell**, not per message (`fast` | `durable`).
-  `fast` acks can be lost if the node dies before the next group commit.
-- **Migrate-on-idle** only notifies a placement hook; Host installs none, so
-  idle cells passivate in place.
-- **Dedup window** is 100k keys per vat; non-persisting cells keep it in
-  memory only; call/reply envelopes are not deduplicated; the envelope gained
-  a field, so mixed-version hosts must upgrade together.
-- **Security, open**: SA-12 (an authenticated peer can force 64 MiB frame
-  allocations, accepted), SA-15 (seccomp filters syscall numbers only; workers
-  share namespaces), SA-16 (`wasm:<path>` lets the cell creator load any host
-  file; operator-only today), SA-17 (corrupt identity file panics instead of
-  erroring). See `docs/security-audit-2026-12-15.md`.
-- **Background scrubber**: start/stop tested; detection is tested through
-  `sieve store scrub`, not through the background thread.
-- **Event log with many writers**: 8 writers sharing one log were still below
-  1 writer in `storage_bench` (225k vs 1.60M rec/s); the dedicated A/B bench
-  did not report 8 writers, so this is unconfirmed either way.
-- **Raw `EventLog::compact`** stays an unchecked primitive; only the
-  host/CLI entry points enforce safety.
-- **Power loss** is simulated (dm-flakey on ext4 in CI). One dm-flakey run
-  failed once and passed on an unchanged re-run; cause not found. No btrfs or
-  real hardware power-cut runs.
+- **Sharded event log built; no consensus.** Each vat appends to its own
+  hash-chained shard (`events.jsonl.shards/<vat>/`), host records to the
+  base file (`_host`; a pre-shard log opens unchanged as that shard). Seqs
+  are host-wide and causal; readers verify each chain and merge by seq.
+  Multi-node durability still comes from the object-store tier plus lease
+  fencing, not from replicated agreement.
 - **Durable turns cost more as cell state grows**: every durable turn
   snapshots the whole cell. 1.2 ms p50 on a tiny cell, 16.5 ms on a ~1 MB
   cell (YCSB, one KV cell). Shard hot state across cells or mark it `fast`.
-- **Durable throughput falls with more vats on one host** (1 vat x 16
-  senders 3,093/s; 8 vats x 16 senders 1,543/s): group commit is per vat,
-  and all vats fsync the same host log. A cross-vat group commit or a
-  sharded log would address it; neither is built.
+- **Durable throughput still falls with more vats** (still open). The
+  sharded log and a host-wide fsync coordinator (cross-vat group commit)
+  are built (branch `validation-sharded-log`), but did not fix it. Same
+  runner, median of 5 interleaved runs, 16 senders, durable turns/s,
+  main 3d49057 -> sharded: 1 vat 3,443 -> 2,884; 2 vats 2,401 -> 2,365;
+  4 vats 2,554 -> 2,200; 8 vats 1,950 -> 2,064. Non-durable rows fell
+  5-30% (for example 8x4: 197,891 -> 147,154). The log fsync was not the
+  bottleneck. Each durable turn also syncs the content store per vat, and
+  the coordinator adds a thread hop.
 - **Message throughput is below Akka/Erlang**: Savina PingPong 2.1x slower
   than Akka and 15x slower than Erlang; ThreadRing, Counting, Fork-Join,
   Chameneos 11-54x slower than Akka (same runner). Every message is a
