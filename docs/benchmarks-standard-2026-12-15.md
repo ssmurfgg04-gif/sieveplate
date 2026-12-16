@@ -176,6 +176,12 @@ before/after column below compares like with like (different VM instances).
 
 ### What these rows show
 
+- **Update (delta commits, workflow `delta-ab`, same-runner A/B vs
+  3d49057):** YCSB single-cell durable A 78->1,229, B 79->2,253, C
+  79->2,260, F 53->1,334 ops/s; shard64 durable A 2,805->4,614; durable kv
+  put p50 on a 1 MB cell 7.2 ms->0.39 ms, 10 MB 61.9 ms->0.36 ms; tiny-cell
+  durable turn (counter, no delta support) unchanged within noise
+  (513 vs 552 µs p50). The paragraph below describes the pre-delta state.
 - **Durable cost grows with cell state.** A durable turn on a tiny cell is
   1.2 ms p50; on one KV cell holding all 1,000 YCSB records (~1 MB) it is
   16.5 ms, because every durable turn snapshots the whole cell (chunk dedup
