@@ -77,6 +77,9 @@ struct Inner {
     promises: Promises,
     /// Multi-hop routing table (ADR-0006): dest host → next hop + cost.
     mesh: RouteTable,
+    /// Engine-installed admission policy for envelopes from peers
+    /// (SA-09). The always-on base checks live in `peer_gate::base_admit`.
+    peer_gate: RwLock<Option<Arc<dyn crate::peer_gate::PeerGate>>>,
 }
 
 /// The fabric: one instance per host. Clone freely.
@@ -103,8 +106,44 @@ impl Fabric {
                 refresh_started: std::sync::atomic::AtomicBool::new(false),
                 promises,
                 mesh: RouteTable::new(host.clone()),
+                peer_gate: RwLock::new(None),
             }),
         }
+    }
+
+    /// Install the host's peer admission policy (SA-09).
+    pub fn set_peer_gate(&self, gate: Arc<dyn crate::peer_gate::PeerGate>) {
+        *self
+            .inner
+            .peer_gate
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(gate);
+    }
+
+    /// Admission for an envelope that arrived on the link to `peer`:
+    /// base checks, then the installed gate (if any).
+    pub fn admit_from_peer(&self, peer: &str, env: &Envelope) -> Result<(), String> {
+        crate::peer_gate::base_admit(self, peer, env)?;
+        let gate = self
+            .inner
+            .peer_gate
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match gate {
+            Some(g) => g.admit(peer, env),
+            None => Ok(()),
+        }
+    }
+
+    /// True while a remote call with this promise id is in flight (sent
+    /// toward a peer, no reply/fault yet).
+    pub fn is_inflight(&self, pid: PromiseId) -> bool {
+        self.inner
+            .inflight
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&pid)
     }
 
     /// The multi-hop routing table (mesh, ADR-0006).

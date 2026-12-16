@@ -14,6 +14,7 @@ pub mod error;
 pub mod identity;
 pub mod mesh;
 pub mod net;
+pub mod peer_gate;
 pub mod router;
 pub mod secure;
 
@@ -24,6 +25,7 @@ pub use identity::{
 };
 pub use mesh::{RouteAnnounce, RouteTable, POISON};
 pub use net::{connect_peer, frame, serve, unframe, LinkConfig, Network};
+pub use peer_gate::PeerGate;
 pub use router::{Fabric, KIND_ROUTES};
 pub use secure::PROTOCOL;
 

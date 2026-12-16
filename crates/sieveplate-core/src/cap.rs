@@ -81,7 +81,7 @@ impl Rights {
 }
 
 /// An unforgeable authority: target port + rights mask.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cap {
     pub target: Port,
     pub rights: Rights,
@@ -132,6 +132,18 @@ impl CapTable {
             rights,
         };
         Ok(self.insert(child))
+    }
+
+    /// Narrow a slot's rights in place to `rights ∩ current` (slot index
+    /// unchanged — used when re-validating imported tables, SA-10).
+    pub fn restrict(&mut self, idx: u32, rights: Rights) -> bool {
+        match self.slots.get_mut(idx as usize).and_then(|s| s.as_mut()) {
+            Some(cap) => {
+                cap.rights = Rights(cap.rights.0 & rights.0);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Revocation: remove the slot. Immediate and propagates by construction

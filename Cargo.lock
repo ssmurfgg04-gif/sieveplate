@@ -2912,6 +2912,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sieveplate-testkit"
+version = "0.1.0"
+dependencies = [
+ "sieveplate-core",
+ "sieveplate-store",
+ "tokio",
+]
+
+[[package]]
 name = "sieveplate-validate"
 version = "0.1.0"
 dependencies = [
