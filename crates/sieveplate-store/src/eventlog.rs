@@ -1046,7 +1046,11 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
             match rec.kind.as_str() {
                 "cell.create" => facts.push(Fact {
                     pred: "create".into(),
-                    terms: vec![seq.clone(), Term::Sym(get("cell")), Term::Sym(get("template"))],
+                    terms: vec![
+                        seq.clone(),
+                        Term::Sym(get("cell")),
+                        Term::Sym(get("template")),
+                    ],
                 }),
                 "turn.ok" => facts.push(Fact {
                     pred: "turn_ok".into(),
@@ -1112,7 +1116,11 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                 }),
                 "sense.fire" => facts.push(Fact {
                     pred: "sense".into(),
-                    terms: vec![seq.clone(), Term::Sym(get("source")), Term::Sym(get("name"))],
+                    terms: vec![
+                        seq.clone(),
+                        Term::Sym(get("source")),
+                        Term::Sym(get("name")),
+                    ],
                 }),
                 _ => {}
             }
