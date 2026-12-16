@@ -114,6 +114,12 @@ struct CellEntry {
 /// Upper bound on envelopes processed (and group-committed) together when
 /// several are already queued in the mailbox.
 const MAX_TURN_BATCH: usize = 64;
+/// Audit-only `turn.ok` records of `persist_on_turn = false` turns are made
+/// durable lazily: at most this long after the first unflushed one (or
+/// sooner, by any durable commit, eviction, settle or shutdown, which all
+/// fsync the same log). Their turns made no durability claim, so an
+/// fdatasync per message would only cost latency.
+const AUDIT_FLUSH_DELAY: Duration = Duration::from_millis(5);
 /// Upper bound on cells evicted by one sweep (one store flush).
 const MAX_EVICT_BATCH: usize = 4096;
 /// Bounds for re-trying an eviction whose snapshot could not be made
@@ -355,6 +361,8 @@ struct Vat {
     /// Idle-deadline index: (deadline, cell) for live cells with a sleep
     /// policy. Lazily invalidated (see `CellEntry::sched`).
     deadlines: BinaryHeap<Reverse<(Instant, String)>>,
+    /// When pending audit-only records must be fsynced (None = nothing pending).
+    audit_flush_at: Option<Instant>,
     idle_hook: Option<Arc<dyn crate::cell::IdleHook>>,
 }
 
@@ -384,6 +392,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         shutdown_ack: None,
         tx_stash: HashMap::new(),
         deadlines: BinaryHeap::new(),
+        audit_flush_at: None,
         idle_hook: deps.idle_hook,
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));
@@ -490,12 +499,22 @@ impl Vat {
             // earliest queued idle deadline, or forever when no live cell
             // has one. The message hot path never polls, and sleeping
             // cells are not in the index at all.
-            let next = self.deadlines.peek().map(|Reverse((t, _))| *t);
+            let idle = self.deadlines.peek().map(|Reverse((t, _))| *t);
+            let next = match (idle, self.audit_flush_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let input = tokio::select! {
                 biased;
                 input = rx.recv() => input,
                 _ = sleep_until_opt(next) => {
-                    self.sweep().await;
+                    let now = Instant::now();
+                    if self.audit_flush_at.is_some_and(|t| t <= now) {
+                        self.flush_audit();
+                    }
+                    if idle.is_some_and(|t| t <= now) {
+                        self.sweep().await;
+                    }
                     continue;
                 }
             };
@@ -533,6 +552,9 @@ impl Vat {
             }
         }
         tracing::debug!(vat = %self.name, "vat loop exited");
+        if self.audit_flush_at.is_some() {
+            self.flush_audit();
+        }
         // Ack only once every resource (event log flock included) is gone,
         // so a host reopened right after shutdown never races us.
         let ack = self.shutdown_ack.take();
@@ -551,6 +573,20 @@ impl Vat {
     /// are their replies / outbox sends released and their dedup keys
     /// marked seen. Protocol envelopes (ping, tx, replica, control) first
     /// commit everything staged so far, then run unchanged.
+    /// Fsync pending audit-only `turn.ok` records (see AUDIT_FLUSH_DELAY).
+    fn flush_audit(&mut self) {
+        self.audit_flush_at = None;
+        #[cfg(test)]
+        test_hooks::with(Arc::as_ptr(&self.store) as usize, |h| h.audit_flushes += 1);
+        if let Err(e) = self.log.flush() {
+            self.metrics.count("log_flush_failed");
+            tracing::error!(
+                error = %e,
+                "turn.ok flush failed (audit record may not be durable; turns already delivered, state not persisted by policy)"
+            );
+        }
+    }
+
     async fn process_batch(&mut self, batch: Vec<Envelope>) {
         let mut tb = TurnBatch::default();
         for env in batch {
@@ -567,16 +603,10 @@ impl Vat {
             }
         }
         self.commit_group(&mut tb).await;
-        if tb.audit_dirty {
+        if tb.audit_dirty && self.audit_flush_at.is_none() {
             // Audit-only records of persist_on_turn = false turns (already
-            // delivered by policy): one flush for the whole batch.
-            if let Err(e) = self.log.flush() {
-                self.metrics.count("log_flush_failed");
-                tracing::error!(
-                    error = %e,
-                    "turn.ok flush failed (audit record may not be durable; turns already delivered, state not persisted by policy)"
-                );
-            }
+            // delivered by policy): flushed lazily, see AUDIT_FLUSH_DELAY.
+            self.audit_flush_at = Some(Instant::now() + AUDIT_FLUSH_DELAY);
         }
         let mut seen_cells: HashSet<String> = HashSet::new();
         for cname in std::mem::take(&mut tb.touched) {
@@ -2006,6 +2036,8 @@ pub(crate) mod test_hooks {
         pub store_flushes: u64,
         /// (turns covered, deliveries already released) per group flush.
         pub group_flushes: Vec<(usize, u64)>,
+        /// Lazy fsyncs of audit-only (persist_on_turn = false) records.
+        pub audit_flushes: u64,
     }
 
     static HOOKS: Mutex<Option<HashMap<usize, Hooks>>> = Mutex::new(None);
@@ -2870,6 +2902,48 @@ mod tests {
             10,
             "memory rolled back to last commit"
         );
+    }
+
+    /// Non-durable turns (persist_on_turn = false) must not fsync the log
+    /// per message: with one message in flight (Savina pingpong shape) the
+    /// audit records are flushed lazily, at most AUDIT_FLUSH_DELAY later,
+    /// and every record still reaches the log.
+    #[tokio::test]
+    async fn non_durable_turns_do_not_fsync_per_message() {
+        let tv = TestVat::new();
+        tv.inject_policy("np", None, false, false)
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+        let key = tv.hook_key();
+        let base = test_hooks::with(key, |h| h.audit_flushes);
+        let n = 50u64;
+        for i in 0..n {
+            let pid = tv.promises.mint();
+            let env = Envelope::new(Port::new("h", "v", "np"), "inc", Vec::new())
+                .with_from(Port::new("h", "", ""))
+                .with_reply_to(pid);
+            tv.handle.send_env(env).await.unwrap();
+            let r = tv.promises.waiter(pid).await.unwrap().unwrap();
+            assert_eq!(r, (i + 1).to_le_bytes().to_vec());
+        }
+        let during = test_hooks::with(key, |h| h.audit_flushes) - base;
+        assert!(
+            during < n / 5,
+            "{during} audit fsyncs for {n} serial non-durable turns (was one per turn)"
+        );
+        tokio::time::sleep(AUDIT_FLUSH_DELAY * 4).await;
+        let after = test_hooks::with(key, |h| h.audit_flushes) - base;
+        assert!(after >= 1, "pending audit records were never flushed");
+        let recs = tv.log.records().unwrap();
+        let ok = recs
+            .iter()
+            .filter(|r| {
+                r.kind == "turn.ok" && r.attrs.iter().any(|(k, v)| k == "cell" && v == "np")
+            })
+            .count();
+        assert_eq!(ok as u64, n, "every audit record is in the log");
     }
 
     /// Idle policy: one deadline-index entry per policy deadline, a single
