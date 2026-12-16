@@ -75,6 +75,11 @@ pub struct CellSpec {
     /// Sandbox policy for process cells (ignored for thread cells).
     #[serde(default)]
     pub sandbox: SandboxPolicy,
+    /// Per-turn audit level of non-durable turns: `full` (default),
+    /// `sampled:N` or `none`. Durable turns always write their commit
+    /// record.
+    #[serde(default)]
+    pub audit: sieveplate_core::AuditLevel,
 }
 
 impl CellSpec {
@@ -702,6 +707,7 @@ impl Host {
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: spec.sleep_after_ms,
             persist_on_turn: spec.persist_on_turn,
+            audit: spec.audit,
             ..Default::default()
         };
         let restart = sieveplate_core::RestartPolicy {
@@ -1183,6 +1189,7 @@ impl Host {
             let policy = sieveplate_core::SleepPolicy {
                 after_idle_ms: spec.sleep_after_ms,
                 persist_on_turn: spec.persist_on_turn,
+                audit: spec.audit,
                 ..Default::default()
             };
             let (tx, rx) = oneshot::channel();
@@ -1320,6 +1327,7 @@ impl Host {
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: None,
             persist_on_turn: export.cell.persist_on_turn,
+            audit: export.cell.audit,
             ..Default::default()
         };
         self.log_spec(

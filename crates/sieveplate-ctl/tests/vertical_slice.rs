@@ -20,6 +20,7 @@ fn counter_spec(sleep_after_ms: Option<u64>) -> CellSpec {
         max_restarts: 3,
         isolation: Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     }
 }
 
@@ -173,6 +174,7 @@ async fn capabilities_are_enforced() {
         max_restarts: 0,
         isolation: Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     };
     host.create_cell(&caller).await.unwrap();
     host.create_cell(&counter_spec(None)).await.unwrap();

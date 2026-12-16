@@ -94,6 +94,7 @@ fn main() {
                 max_restarts: 3,
                 isolation: Isolation::Thread,
                 sandbox: Default::default(),
+                audit: Default::default(),
             };
             if (i as usize) < sample {
                 let s = Instant::now();

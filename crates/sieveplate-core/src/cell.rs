@@ -223,6 +223,71 @@ pub struct SleepPolicy {
     /// policy ([`IdleHook`]) before passivating it. No-op without one.
     #[serde(default)]
     pub migrate_on_idle: bool,
+    /// Per-turn audit level for turns that make no durability claim
+    /// (durable turns always write their commit record).
+    #[serde(default)]
+    pub audit: AuditLevel,
+}
+
+/// How much per-turn audit trail a cell's non-durable turns leave in the
+/// hash-chained event log. Durability never depends on it: a
+/// `persist_on_turn` turn always writes its `turn.ok` commit record.
+/// Rollback, capability checks and the outbox rule are the same at every
+/// level.
+///
+/// - `Full`: one chained `turn.ok` per turn (default; unchanged behaviour).
+/// - `Sampled(n)`: one chained `turn.ok` every `n` turns, carrying the
+///   cell's turn count and a rolling SHA-256 over every turn's envelope id
+///   (`count`, `digest`), so a missing record or turn is detectable
+///   ([`crate::vat::verify_sampled_audit`]).
+/// - `None`: no per-turn record.
+///
+/// Text form (CellSpec / sysdef): `full`, `sampled:N`, `none`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuditLevel {
+    #[default]
+    Full,
+    Sampled(u32),
+    None,
+}
+
+impl std::fmt::Display for AuditLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuditLevel::Full => f.write_str("full"),
+            AuditLevel::Sampled(n) => write!(f, "sampled:{n}"),
+            AuditLevel::None => f.write_str("none"),
+        }
+    }
+}
+
+impl std::str::FromStr for AuditLevel {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "full" => Ok(AuditLevel::Full),
+            "none" => Ok(AuditLevel::None),
+            t => match t.strip_prefix("sampled:").map(|n| n.parse::<u32>()) {
+                Some(Ok(n)) if n >= 1 => Ok(AuditLevel::Sampled(n)),
+                _ => Err(format!(
+                    "audit level '{s}': expected full | sampled:N (N >= 1) | none"
+                )),
+            },
+        }
+    }
+}
+
+impl serde::Serialize for AuditLevel {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AuditLevel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 impl Default for SleepPolicy {
@@ -231,6 +296,7 @@ impl Default for SleepPolicy {
             after_idle_ms: None,
             persist_on_turn: true,
             migrate_on_idle: false,
+            audit: AuditLevel::Full,
         }
     }
 }

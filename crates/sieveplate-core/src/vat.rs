@@ -37,7 +37,7 @@ use tokio::sync::{mpsc, oneshot};
 use sieveplate_store::{ContentStore, EventLog, Hash};
 
 use crate::cap::CapTable;
-use crate::cell::{BoxedCell, RestartPolicy, SleepPolicy, TemplateRegistry, TurnCtx};
+use crate::cell::{AuditLevel, BoxedCell, RestartPolicy, SleepPolicy, TemplateRegistry, TurnCtx};
 use crate::envelope::Envelope;
 use crate::error::CellError;
 use crate::metrics::Metrics;
@@ -84,6 +84,56 @@ fn hex_to_bytes32(s: &str) -> Option<[u8; 32]> {
 
 fn hex_encode_bytes32(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One step of the sampled-audit rolling digest:
+/// `d' = SHA-256(d || envelope id (u64 LE))`, starting from 32 zero bytes.
+pub fn audit_digest_step(prev: &[u8; 32], env_id: u64) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(prev);
+    h.update(env_id.to_le_bytes());
+    h.finalize().into()
+}
+
+/// Check the sampled `turn.ok` records of one cell (in log order, e.g. from
+/// `EventLog::records()`): each must advance the cell's turn `count` by
+/// exactly its `sampled` interval. A removed (or reordered) sampled record
+/// shows up as a count gap. Returns the number of records checked.
+pub fn verify_sampled_audit(
+    records: &[sieveplate_store::EventRecord],
+    cell: &str,
+) -> Result<usize, String> {
+    let mut last: Option<u64> = None;
+    let mut n_checked = 0;
+    for r in records.iter().filter(|r| r.kind == "turn.ok") {
+        let get = |k: &str| {
+            r.attrs
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.as_str())
+        };
+        if get("cell") != Some(cell) {
+            continue;
+        }
+        let (Some(n), Some(c)) = (get("sampled"), get("count")) else {
+            continue;
+        };
+        let n: u64 = n
+            .parse()
+            .map_err(|_| format!("seq {}: bad sampled", r.seq))?;
+        let c: u64 = c.parse().map_err(|_| format!("seq {}: bad count", r.seq))?;
+        let want = last.map_or(n, |l| l + n);
+        if c != want {
+            return Err(format!(
+                "cell '{cell}': sampled audit gap at seq {}: count {c}, expected {want}",
+                r.seq
+            ));
+        }
+        last = Some(c);
+        n_checked += 1;
+    }
+    Ok(n_checked)
 }
 
 fn bytes_to_hex(b: &[u8; 32]) -> String {
@@ -377,6 +427,8 @@ struct Vat {
     audit_flush_at: Option<Instant>,
     /// A background audit fsync is running (see `flush_audit_background`).
     audit_flush_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// Sampled-audit state per cell: (turn count, rolling digest).
+    audit_digests: HashMap<String, (u64, [u8; 32])>,
     idle_hook: Option<Arc<dyn crate::cell::IdleHook>>,
     /// Same-vat fast path: envelopes released by a committed turn of this
     /// vat to a cell of this vat. They are run before any new mailbox input
@@ -414,6 +466,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         deadlines: BinaryHeap::new(),
         audit_flush_at: None,
         audit_flush_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        audit_digests: HashMap::new(),
         idle_hook: deps.idle_hook,
         local: VecDeque::new(),
     };
@@ -942,21 +995,46 @@ impl Vat {
                     // Deliveries have already escaped, so a failed audit
                     // write can neither be rolled back nor retried here —
                     // but it must not be silently ignored either.
-                    if let Err(e) = self.log.append(
-                        "turn.ok",
-                        vec![
+                    let audit = match self.entries.get(&cname) {
+                        Some(VatEntry::Live(e)) => e.policy.audit,
+                        _ => AuditLevel::Full,
+                    };
+                    let attrs = match audit {
+                        AuditLevel::Full => Some(vec![
                             ("cell".into(), cname.clone()),
                             ("msg".into(), env.kind.clone()),
                             ("us".into(), elapsed_us.to_string()),
-                        ],
-                    ) {
+                        ]),
+                        AuditLevel::None => None,
+                        AuditLevel::Sampled(n) => {
+                            let st = match self.audit_digests.get_mut(&cname) {
+                                Some(st) => st,
+                                None => self.audit_digests.entry(cname.clone()).or_default(),
+                            };
+                            st.0 += 1;
+                            st.1 = audit_digest_step(&st.1, env.id);
+                            if st.0 % u64::from(n.max(1)) == 0 {
+                                Some(vec![
+                                    ("cell".into(), cname.clone()),
+                                    ("msg".into(), env.kind.clone()),
+                                    ("us".into(), elapsed_us.to_string()),
+                                    ("sampled".into(), n.to_string()),
+                                    ("count".into(), st.0.to_string()),
+                                    ("digest".into(), bytes_to_hex(&st.1)),
+                                ])
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(Err(e)) = attrs.map(|a| self.log.append("turn.ok", a)) {
                         self.metrics.count("log_flush_failed");
                         tracing::error!(
                             cell = %cname,
                             error = %e,
                             "turn.ok append failed (audit record lost; turn already delivered, state not persisted by policy)"
                         );
-                    } else {
+                    } else if audit != AuditLevel::None {
                         tb.audit_dirty = true;
                     }
                     if let Some(k) = &env.dedup {
@@ -2519,6 +2597,7 @@ mod tests {
                         after_idle_ms,
                         persist_on_turn,
                         migrate_on_idle,
+                        audit: AuditLevel::Full,
                     },
                     restart: RestartPolicy::default(),
                     reply: tx,
@@ -3363,5 +3442,121 @@ mod tests {
         assert!(got(&seen, "b").is_empty());
         assert!(got(&seen, "a").is_empty());
         assert_eq!(tv.metrics.counter("local_fast_path"), 0);
+    }
+
+    // -----------------------------------------------------------------
+    // Audit levels
+    // -----------------------------------------------------------------
+
+    async fn inject_audit(tv: &TestVat, name: &str, durable: bool, audit: AuditLevel) {
+        let cell: BoxedCell = Box::new(MirrorCell {
+            n: 0,
+            mirror: Arc::clone(&tv.mirror),
+        });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::Inject {
+                name: name.into(),
+                template: "test:mirror".into(),
+                cell,
+                caps: CapTable::default(),
+                policy: SleepPolicy {
+                    after_idle_ms: None,
+                    persist_on_turn: durable,
+                    migrate_on_idle: false,
+                    audit,
+                },
+                restart: RestartPolicy::default(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    }
+
+    async fn incs(tv: &TestVat, name: &str, n: u64) {
+        for i in 0..n {
+            let pid = tv.promises.mint();
+            let env = Envelope::new(Port::new("h", "v", name), "inc", Vec::new())
+                .with_from(Port::new("h", "", ""))
+                .with_reply_to(pid);
+            tv.handle.send_env(env).await.unwrap();
+            let r = tv.promises.waiter(pid).await.unwrap().unwrap();
+            assert_eq!(r, (i + 1).to_le_bytes().to_vec());
+        }
+    }
+
+    fn turn_oks(tv: &TestVat, name: &str) -> Vec<sieveplate_store::EventRecord> {
+        tv.log
+            .records()
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                r.kind == "turn.ok" && r.attrs.iter().any(|(k, v)| k == "cell" && v == name)
+            })
+            .collect()
+    }
+
+    /// audit = none: non-durable turns leave no turn.ok; the turns (and
+    /// their replies) are otherwise unchanged.
+    #[tokio::test]
+    async fn audit_none_writes_no_turn_ok_for_non_durable_turns() {
+        let tv = TestVat::new();
+        inject_audit(&tv, "fast", false, AuditLevel::None).await;
+        inject_audit(&tv, "full", false, AuditLevel::Full).await;
+        incs(&tv, "fast", 20).await;
+        incs(&tv, "full", 5).await;
+        tokio::time::sleep(AUDIT_FLUSH_DELAY * 4).await;
+        assert_eq!(turn_oks(&tv, "fast").len(), 0);
+        assert_eq!(turn_oks(&tv, "full").len(), 5);
+    }
+
+    /// audit = sampled:4: one record per 4 turns with count + digest; the
+    /// digest is the rolling hash of the envelope ids, and removing one
+    /// sampled record is detected.
+    #[tokio::test]
+    async fn audit_sampled_digest_detects_removed_record() {
+        let tv = TestVat::new();
+        inject_audit(&tv, "s", false, AuditLevel::Sampled(4)).await;
+        incs(&tv, "s", 17).await;
+        tokio::time::sleep(AUDIT_FLUSH_DELAY * 4).await;
+        let recs = turn_oks(&tv, "s");
+        assert_eq!(recs.len(), 4, "17 turns at sampled:4");
+        assert_eq!(verify_sampled_audit(&recs, "s"), Ok(4));
+        let count = |r: &sieveplate_store::EventRecord| {
+            r.attrs
+                .iter()
+                .find(|(k, _)| k == "count")
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(count(&recs[3]), "16");
+        let mut gapped = recs.clone();
+        gapped.remove(1);
+        let err = verify_sampled_audit(&gapped, "s").unwrap_err();
+        assert!(err.contains("gap"), "{err}");
+    }
+
+    /// durable + audit = none: durability never depends on audit — every
+    /// durable turn still writes its commit record (snapshot pointer), and
+    /// the cell restores from it.
+    #[tokio::test]
+    async fn durable_cell_with_audit_none_keeps_commit_records() {
+        let tv = TestVat::new();
+        inject_audit(&tv, "d", true, AuditLevel::None).await;
+        incs(&tv, "d", 3).await;
+        let recs = turn_oks(&tv, "d");
+        assert_eq!(recs.len(), 3, "one commit record per durable turn");
+        let snap = recs[2]
+            .attrs
+            .iter()
+            .find(|(k, _)| k == "snap")
+            .map(|(_, v)| v.clone())
+            .expect("commit record carries the snapshot pointer");
+        let bytes = sieveplate_store::get_snapshot(&tv.store, &snap)
+            .unwrap()
+            .expect("committed snapshot is in the store");
+        assert_eq!(bytes, 3u64.to_le_bytes().to_vec(), "recovers n = 3");
     }
 }

@@ -125,6 +125,7 @@ fn kv_spec(name: &str, persist_on_turn: bool, isolation: Isolation) -> CellSpec 
         max_restarts: 3,
         isolation,
         sandbox: Default::default(),
+        audit: Default::default(),
     }
 }
 

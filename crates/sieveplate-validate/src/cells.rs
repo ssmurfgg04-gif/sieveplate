@@ -40,7 +40,7 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
                 let name = format!("c{i}");
                 h.create_cell(&CellSpec { name: name.clone(), vat: "core".into(), template: "builtin:kv".into(),
                     caps: vec![], sleep_after_ms: None, persist_on_turn: false, max_restarts: 0,
-                    isolation: Isolation::Thread, sandbox: Default::default() }).await?;
+                    isolation: Isolation::Thread, sandbox: Default::default() , audit: Default::default() }).await?;
                 let sz = [1024usize, 4096, 16384][i % 3];
                 let payload = serde_json::to_vec(&serde_json::json!({"k":"state","v":hexval(i as u64, sz)}))?;
                 h.fabric.call(Port::new("v","core",&name), "put", payload, Duration::from_secs(120)).await?;

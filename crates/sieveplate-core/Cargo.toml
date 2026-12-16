@@ -6,6 +6,7 @@ license.workspace = true
 description = "L5: actor cell substrate — vats, transactional turns, sleeping cells, capability tables, supervisors"
 
 [dependencies]
+sha2.workspace = true
 sieveplate-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -52,6 +52,11 @@ jobs:
             echo "## $v $b" >> $GITHUB_STEP_SUMMARY; grep -v '^#' out/$v.$b.self.txt | grep -v '^$' | head -30 | sed 's/^/    /' >> $GITHUB_STEP_SUMMARY
           done
           done
+          for b in counting threadring chameneos fjthrput pingpong; do
+            /tmp/sv-head savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b --audit none 2>/dev/null | tee out/head-auditnone.$b.plain.log
+          done
+          $PERF record -F 2999 -g -o /tmp/an.data /tmp/sv-head savina /tmp/sv-c --vats 1 --scale 0.1 --iters 10 --warmup 1 --only counting --audit none >/dev/null 2>/dev/null
+          $PERF report -i /tmp/an.data --no-children --sort symbol --percent-limit 0.3 --stdio -g none > out/head-auditnone.counting.self.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

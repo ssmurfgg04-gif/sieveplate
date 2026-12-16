@@ -59,6 +59,7 @@ async fn remote_replication_acks_partition_heal_and_promote() {
             max_restarts: 3,
             isolation: Isolation::Thread,
             sandbox: Default::default(),
+            audit: Default::default(),
         })
         .await
         .unwrap();

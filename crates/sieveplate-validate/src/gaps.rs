@@ -23,6 +23,7 @@ fn spec(name: &str, vat: &str, template: &str, persist: bool) -> CellSpec {
         max_restarts: 0,
         isolation: Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     }
 }
 

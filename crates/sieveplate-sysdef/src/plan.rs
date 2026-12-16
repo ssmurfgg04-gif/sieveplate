@@ -81,6 +81,7 @@ impl Plan {
                     _ => sieveplate_engine::Isolation::Thread,
                 },
                 sandbox: c.sandbox.clone().unwrap_or_default(),
+                audit: c.audit.unwrap_or_default(),
             })
             .collect();
 

@@ -56,6 +56,7 @@ async fn process_cell_survives_host_restart() {
         max_restarts: 3,
         isolation: Isolation::Process,
         sandbox: SandboxPolicy::default(),
+        audit: Default::default(),
     };
     {
         let host = mk_host(&r);
@@ -101,6 +102,7 @@ async fn wasm_cell_survives_host_restart() {
         max_restarts: 3,
         isolation: Isolation::Wasm,
         sandbox: Default::default(),
+        audit: Default::default(),
     };
     {
         let host = mk_host(&r);

@@ -31,6 +31,7 @@ fn spec(name: &str, template: &str, caps: Vec<(String, Vec<String>)>) -> CellSpe
         max_restarts: 3,
         isolation: Isolation::Thread,
         sandbox: SandboxPolicy::default(),
+        audit: Default::default(),
     }
 }
 
@@ -270,6 +271,7 @@ async fn process_cell_without_caps_is_denied_at_parent() {
         max_restarts: 3,
         isolation: Isolation::Process,
         sandbox: SandboxPolicy::default(),
+        audit: Default::default(),
     })
     .await
     .unwrap();

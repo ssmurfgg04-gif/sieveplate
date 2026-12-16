@@ -118,6 +118,11 @@ pub struct CellCfg {
     /// overrides `persist_on_turn`.
     #[serde(default)]
     pub durability: Option<String>,
+    /// Per-turn audit level of non-durable turns: `full` (default),
+    /// `sampled:N` or `none` (durable turns always write their commit
+    /// record).
+    #[serde(default)]
+    pub audit: Option<sieveplate_core::AuditLevel>,
     #[serde(default = "default_restarts")]
     pub max_restarts: u32,
     /// `thread` (default) or `process` (jailed OS process with seccomp +
@@ -351,5 +356,32 @@ name = "add"
     fn rejects_dangling_route() {
         let bad = DEMO.replace("to = \"core/counter\"", "to = \"core/ghost\"");
         assert!(SystemSpec::from_toml(&bad).is_err());
+    }
+
+    #[test]
+    fn audit_level_parses() {
+        use sieveplate_core::AuditLevel;
+        assert_eq!(SystemSpec::from_toml(DEMO).unwrap().cells[0].audit, None);
+        for (txt, want) in [
+            ("none", AuditLevel::None),
+            ("full", AuditLevel::Full),
+            ("sampled:64", AuditLevel::Sampled(64)),
+        ] {
+            let src = DEMO.replace(
+                "sleep_after_ms = 250",
+                &format!("sleep_after_ms = 250\naudit = \"{txt}\""),
+            );
+            assert_eq!(
+                SystemSpec::from_toml(&src).unwrap().cells[0].audit,
+                Some(want)
+            );
+        }
+        for bad in ["sampled:0", "sampled:x", "loud"] {
+            let src = DEMO.replace(
+                "sleep_after_ms = 250",
+                &format!("sleep_after_ms = 250\naudit = \"{bad}\""),
+            );
+            assert!(SystemSpec::from_toml(&src).is_err(), "{bad}");
+        }
     }
 }

@@ -27,6 +27,7 @@ fn wasm_spec(name: &str, caps: Vec<CapSpec>) -> CellSpec {
         max_restarts: 3,
         isolation: Isolation::Wasm,
         sandbox: Default::default(),
+        audit: Default::default(),
     }
 }
 
@@ -160,6 +161,7 @@ async fn wasm_thread_and_process_cells_coexist() {
         max_restarts: 3,
         isolation: Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     })
     .await
     .unwrap();

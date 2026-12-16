@@ -44,6 +44,7 @@ fn proc_spec(name: &str, template: &str, sandbox: SandboxPolicy) -> CellSpec {
         max_restarts: 3,
         isolation: Isolation::Process,
         sandbox,
+        audit: Default::default(),
     }
 }
 
