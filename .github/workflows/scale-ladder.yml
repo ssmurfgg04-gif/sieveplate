@@ -16,9 +16,9 @@ permissions:
 jobs:
   ladder:
     runs-on: ubuntu-latest
-    fail-fast: false
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - scale: 100000
