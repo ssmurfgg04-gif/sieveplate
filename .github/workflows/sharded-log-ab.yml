@@ -1,0 +1,64 @@
+name: sharded-log-ab
+# Before/after for the sharded event log + cross-vat group commit: gap-row
+# vats x senders matrix (durable 1/2/4/8 vats x 16 senders, plus the
+# non-durable rows) on main 3d49057 vs this branch, SAME job, interleaved runs.
+on:
+  push:
+    branches: ["validation-sharded-log"]
+  workflow_dispatch:
+jobs:
+  ab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build after (this branch)
+        run: |
+          cargo build --release -p sieveplate-validate --features cells
+          cp target/release/sieveplate-validate /tmp/after
+      - name: build before (main 3d49057, same gaps harness)
+        run: |
+          git worktree add /tmp/before-src 3d49057
+          cp crates/sieveplate-validate/src/gaps.rs /tmp/before-src/crates/sieveplate-validate/src/gaps.rs
+          cd /tmp/before-src
+          CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells
+          cp $GITHUB_WORKSPACE/target-before/release/sieveplate-validate /tmp/before
+      - name: run interleaved (5 x before/after)
+        env:
+          GAPS_MATRIX_ONLY: "1"
+        run: |
+          mkdir -p out; lscpu | head -20 | tee out/lscpu.txt
+          for i in 1 2 3 4 5; do
+            for v in before after; do
+              rm -rf /tmp/sv-$v; mkdir -p /tmp/sv-$v
+              /tmp/$v gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^/$v run$i /" | tee -a out/ab.log
+            done
+          done
+      - name: summary (median of 5)
+        run: |
+          python3 - <<'PY' | tee out/summary.md
+          import json, statistics, collections
+          rows = collections.defaultdict(list)
+          for line in open("out/ab.log"):
+              who, run, js = line.split(" ", 2)
+              j = json.loads(js)
+              rows[(j["persist_on_turn"], j["vats"], j["senders"], who)].append(j)
+          print("| durable | vats | senders | before turns/s | after turns/s | before p99 us | after p99 us |")
+          print("|---|---|---|---|---|---|---|")
+          keys = sorted({k[:3] for k in rows}, key=lambda k: (not k[0], k[1], k[2]))
+          for k in keys:
+              b = rows.get(k + ("before",), []); a = rows.get(k + ("after",), [])
+              med = lambda xs, f: statistics.median([x[f] for x in xs]) if xs else float("nan")
+              rng = lambda xs, f: f"[{min(x[f] for x in xs):,.0f}-{max(x[f] for x in xs):,.0f}]" if xs else ""
+              print(f"| {'on' if k[0] else 'off'} | {k[1]} | {k[2]} | {med(b,'turns_s'):,.0f} {rng(b,'turns_s')} | {med(a,'turns_s'):,.0f} {rng(a,'turns_s')} | {med(b,'p99_us'):,.0f} | {med(a,'p99_us'):,.0f} |")
+          PY
+          cat out/summary.md >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sharded-log-ab
+          path: out/

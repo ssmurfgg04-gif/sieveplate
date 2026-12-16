@@ -203,6 +203,11 @@ pub fn verify(root: &str) -> Result<()> {
     }
     let n = EventLog::verify_path(&path)?;
     println!("✓ event log intact ({n} records, hash-chained)");
+    let shards = EventLog::shard_counts(&path)?;
+    if shards.len() > 1 {
+        let parts: Vec<String> = shards.iter().map(|(s, c)| format!("{s}={c}")).collect();
+        println!("  shards (each chain verified): {}", parts.join(" "));
+    }
     Ok(())
 }
 

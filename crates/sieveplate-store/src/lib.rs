@@ -33,6 +33,9 @@ pub use compress::{compress, decompress, DEFAULT_LEVEL};
 pub use datalog::{parse_program, query as datalog_query, Fact, Rule, Term};
 pub use encrypted::{AtRestKey, EncryptedEnvelope, ENCRYPTED_OBJECT_VERSION};
 pub use error::StoreError;
-pub use eventlog::{facts_from_records, EventLog, EventRecord, LogGuard, SEGMENT_ROTATE_BYTES};
+pub use eventlog::{
+    facts_from_records, EventLog, EventRecord, FsyncStats, LogGuard, HOST_SHARD,
+    SEGMENT_ROTATE_BYTES,
+};
 pub use fencing::{CheckpointStore, FenceError, Held, LeaseConfig, LeaseManager};
 pub use objstore::{FsBucket, MemBucket, ObjError, ObjectStore, PutCond, S3Bucket, S3Config};
