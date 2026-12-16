@@ -59,15 +59,17 @@ Measured or design limits that remain. Nothing below is hidden in the README.
 - **Durable turns cost more as cell state grows**: every durable turn
   snapshots the whole cell. 1.2 ms p50 on a tiny cell, 16.5 ms on a ~1 MB
   cell (YCSB, one KV cell). Shard hot state across cells or mark it `fast`.
-- **Durable throughput still falls with more vats** (still open). The
-  sharded log and a host-wide fsync coordinator (cross-vat group commit)
-  are built (branch `validation-sharded-log`), but did not fix it. Same
-  runner, median of 5 interleaved runs, 16 senders, durable turns/s,
-  main 3d49057 -> sharded: 1 vat 3,443 -> 2,884; 2 vats 2,401 -> 2,365;
-  4 vats 2,554 -> 2,200; 8 vats 1,950 -> 2,064. Non-durable rows fell
-  5-30% (for example 8x4: 197,891 -> 147,154). The log fsync was not the
-  bottleneck. Each durable turn also syncs the content store per vat, and
-  the coordinator adds a thread hop.
+- **Durable throughput with more vats: partly closed.** Built: per-vat
+  log shards, one writer thread, a host-wide fsync coordinator (inline
+  sync when no round runs, timed audit flushes off the vat thread) and
+  ticketed content-store group commit. A/B on one runner (sharded-log-ab
+  3a04016, median of 5, interleaved), durable turns/s main -> branch:
+  x4 senders 1/2/4 vats 2,467/2,772/2,575 -> 2,451/2,764/2,659;
+  x16 senders 1/2/4/8 vats 7,345/4,799/4,927/3,291 ->
+  7,256/4,938/5,317/3,929 (8x16 p99 16.4 -> 13.2 ms). Non-durable rows
+  are within noise of main; 8x1 p99 91 -> 62 us. Still open: at 16
+  senders, 2+ vats are slower than 1 vat. Each vat then batches fewer
+  turns per commit, and the per-turn snapshot cost does not shrink.
 - **Message throughput is below Akka/Erlang**: Savina PingPong 2.1x slower
   than Akka and 15x slower than Erlang; ThreadRing, Counting, Fork-Join,
   Chameneos 11-54x slower than Akka (same runner). Every message is a
