@@ -1,5 +1,5 @@
-# perf profile of the Savina turn hot path (counting, threadring x0.1).
-# Artifact `turn-profile`: perf stat + flat/caller reports per benchmark.
+# perf profile of the Savina turn hot path, base (main) vs this commit, same
+# runner. Artifact `turn-profile`: perf stat + flat/inclusive reports.
 name: turn-profile
 
 on:
@@ -10,33 +10,45 @@ on:
 jobs:
   profile:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       RUSTFLAGS: "-C force-frame-pointers=yes"
       CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: install perf
         run: |
           sudo apt-get update -q || true
-          sudo apt-get install -y -q linux-tools-common linux-tools-generic linux-tools-$(uname -r) || sudo apt-get install -y -q linux-tools-generic
+          sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r) || sudo apt-get install -y -q linux-tools-azure || sudo apt-get install -y -q linux-tools-generic
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          PERF=$(ls /usr/lib/linux-tools/*/perf | head -1); echo "PERF=$PERF" >> $GITHUB_ENV
-      - run: cargo build --release -p sieveplate-validate --features cells
+          ls /usr/lib/linux-tools*/ || true
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1); echo "PERF=$PERF" >> $GITHUB_ENV
+          $PERF --version
+      - name: build base (3d49057) and head
+        run: |
+          git worktree add /tmp/base 3d49057
+          (cd /tmp/base && cargo build --release -p sieveplate-validate --features cells --target-dir /tmp/base-target)
+          cp /tmp/base-target/release/sieveplate-validate /tmp/sv-base
+          cargo build --release -p sieveplate-validate --features cells
+          cp target/release/sieveplate-validate /tmp/sv-head
       - name: profile
         run: |
           mkdir -p out
           lscpu > out/lscpu.txt
-          for b in counting threadring chameneos fjthrput; do
-            ./target/release/sieveplate-validate savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 3 --warmup 1 --only $b 2>/dev/null | tee out/$b.plain.log
-            $PERF stat -d -o out/$b.stat.txt ./target/release/sieveplate-validate savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>&1 || true
-            $PERF record -F 4999 -g -o /tmp/$b.data ./target/release/sieveplate-validate savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>&1 || true
-            $PERF report -i /tmp/$b.data --no-children --sort symbol --percent-limit 0.3 --stdio -g none > out/$b.self.txt 2>/dev/null || true
-            $PERF report -i /tmp/$b.data --children --sort symbol --percent-limit 1 --stdio -g none > out/$b.children.txt 2>/dev/null || true
-            $PERF report -i /tmp/$b.data --no-children --sort comm --stdio -g none > out/$b.threads.txt 2>/dev/null || true
-            echo "## $b" >> $GITHUB_STEP_SUMMARY; head -60 out/$b.self.txt | grep -v '^#' | grep -v '^$' | head -40 | sed 's/^/    /' >> $GITHUB_STEP_SUMMARY
+          for v in base head; do
+          for b in counting threadring chameneos fjthrput pingpong; do
+            /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b 2>/dev/null | tee out/$v.$b.plain.log
+            $PERF stat -d -o out/$v.$b.stat.txt /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>/dev/null
+            $PERF record -F 2999 -g -o /tmp/$v.$b.data /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>/dev/null
+            $PERF report -i /tmp/$v.$b.data --no-children --sort symbol --percent-limit 0.3 --stdio -g none > out/$v.$b.self.txt
+            $PERF report -i /tmp/$v.$b.data --children --sort symbol --percent-limit 1 --stdio -g none > out/$v.$b.children.txt
+            $PERF report -i /tmp/$v.$b.data --no-children --sort comm --stdio -g none > out/$v.$b.threads.txt
+            echo "## $v $b" >> $GITHUB_STEP_SUMMARY; grep -v '^#' out/$v.$b.self.txt | grep -v '^$' | head -30 | sed 's/^/    /' >> $GITHUB_STEP_SUMMARY
+          done
           done
       - uses: actions/upload-artifact@v4
         if: always()

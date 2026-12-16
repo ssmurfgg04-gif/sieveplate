@@ -7,8 +7,19 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub struct Metrics {
     counters: Mutex<BTreeMap<String, u64>>,
-    samples: Mutex<BTreeMap<String, Vec<u64>>>,
+    samples: Mutex<BTreeMap<String, Series>>,
 }
+
+/// Most recent [`MAX_SAMPLES`] samples of one series, as a ring: recording
+/// is O(1) (the old `Vec` + `drain(0..1)` memmoved 160 KB per sample once a
+/// series was full, on every turn of the vat hot path).
+#[derive(Default, Clone)]
+struct Series {
+    buf: Vec<u64>,
+    next: usize,
+}
+
+const MAX_SAMPLES: usize = 20_000;
 
 /// Summary of one latency series (microseconds).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -28,19 +39,18 @@ impl Metrics {
 
     /// Record one latency sample in microseconds.
     pub fn record_us(&self, series: &str, us: u64) {
-        self.samples
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(series.to_string())
-            .or_default()
-            .push(us);
-        // Cap memory: keep the most recent 20k samples per series.
-        let mut s = self.samples.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(v) = s.get_mut(series) {
-            if v.len() > 20_000 {
-                let cut = v.len() - 20_000;
-                v.drain(0..cut);
-            }
+        let mut map = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        // No key allocation once the series exists (hot path).
+        let s = match map.get_mut(series) {
+            Some(s) => s,
+            None => map.entry(series.to_string()).or_default(),
+        };
+        // Cap memory: keep the most recent MAX_SAMPLES samples per series.
+        if s.buf.len() < MAX_SAMPLES {
+            s.buf.push(us);
+        } else {
+            s.buf[s.next] = us;
+            s.next = (s.next + 1) % MAX_SAMPLES;
         }
     }
 
@@ -51,12 +61,13 @@ impl Metrics {
 
     /// Increment a counter by `by`.
     pub fn bump(&self, name: &str, by: u64) {
-        *self
-            .counters
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(name.to_string())
-            .or_insert(0) += by;
+        let mut c = self.counters.lock().unwrap_or_else(|p| p.into_inner());
+        match c.get_mut(name) {
+            Some(v) => *v += by,
+            None => {
+                c.insert(name.to_string(), by);
+            }
+        }
     }
 
     /// Current value of a counter.
@@ -76,7 +87,7 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(series)
-            .cloned()?;
+            .map(|s| s.buf.clone())?;
         if v.is_empty() {
             return None;
         }
@@ -97,6 +108,15 @@ impl Metrics {
             max_us: v[v.len() - 1],
             mean_us: mean,
         })
+    }
+
+    /// Number of samples currently kept for a series.
+    pub fn sample_len(&self, series: &str) -> usize {
+        self.samples
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(series)
+            .map_or(0, |s| s.buf.len())
     }
 
     /// Full snapshot (counters + all summaries) as JSON.
@@ -123,5 +143,28 @@ impl Metrics {
             }
         }
         serde_json::json!({ "counters": counters, "series": series })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn series_keeps_most_recent_window() {
+        let m = Metrics::new();
+        for i in 0..(MAX_SAMPLES as u64 + 500) {
+            m.record_us("s", i);
+        }
+        assert_eq!(m.sample_len("s"), MAX_SAMPLES);
+        let s = m.summarize("s").unwrap();
+        assert_eq!(s.n, MAX_SAMPLES as u64);
+        assert_eq!(s.max_us, MAX_SAMPLES as u64 + 499);
+        // The 500 oldest samples were overwritten.
+        let min = 500u64;
+        assert_eq!(s.mean_us, (min + MAX_SAMPLES as u64 + 499) / 2);
+        m.count("c");
+        m.bump("c", 2);
+        assert_eq!(m.counter("c"), 3);
     }
 }
