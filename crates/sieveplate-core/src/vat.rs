@@ -174,6 +174,14 @@ pub enum VatCtrl {
         name: String,
         reply: oneshot::Sender<Result<Hash, CellError>>,
     },
+    /// Evict many cells in ONE batch: one deferred-put flush and one
+    /// log flush for the whole set (see `evict_batch`). Results are in
+    /// input order; already-asleep names report `NotFound`, matching
+    /// the batch path used by idle passivation.
+    EvictMany {
+        names: Vec<String>,
+        reply: oneshot::Sender<Vec<Result<Hash, CellError>>>,
+    },
     /// Restart recovery: re-register a cell that existed before the host
     /// restarted as a sleeping stub pointing at its last committed
     /// snapshot (rebuilt lazily on first message). Logs nothing — the log
@@ -1465,6 +1473,10 @@ impl Vat {
                 } else {
                     let _ = reply.send(self.evict(&name).await);
                 }
+                false
+            }
+            VatCtrl::EvictMany { names, reply } => {
+                let _ = reply.send(self.evict_batch(&names).await);
                 false
             }
             VatCtrl::Destroy { name, reply } => {

@@ -4,7 +4,12 @@
 //! (scale-to-zero), measures RSS per asleep cell, then wakes all of them
 //! (a wake storm) and finally destroys everything to check for leaks.
 //!
-//! Run: cargo run -p sieveplate-engine --release --example million_cells -- [N]
+//! Run: cargo run -p sieveplate-engine --release --example million_cells -- [N] [single|bulk]
+//! Modes: `single` evicts one cell per scale_to_zero call. `bulk`
+//! evicts in chunks of 10,000 via scale_to_zero_many (one flush per
+//! chunk), the same batch path idle passivation uses. In bulk mode
+//! the JSON latency samples are per-chunk averages, labelled via
+//! `evict_latency_sample`.
 //! Output: human table on stderr, JSON on stdout.
 
 use sieveplate_engine::{CellSpec, Host, HostConfig, Isolation};
@@ -110,16 +115,38 @@ fn main() {
         let cp99 = pct(&mut lat, 0.99);
 
         // evict everything: scale-to-zero (snapshot -> CAS stub)
+        let bulk = std::env::args().nth(2).map(|a| a == "bulk").unwrap_or(false);
         let mut evict_lat = Vec::with_capacity(sample);
         let t1 = Instant::now();
-        for i in 0..n {
-            let name = format!("m{i}");
-            if (i as usize) < sample {
-                let s = Instant::now();
-                host.scale_to_zero("core", &name).await.unwrap();
-                evict_lat.push(s.elapsed().as_micros() as u64);
-            } else {
-                host.scale_to_zero("core", &name).await.unwrap();
+        if bulk {
+            const CHUNK: u64 = 10_000;
+            let mut start = 0u64;
+            while start < n {
+                let end = (start + CHUNK).min(n);
+                let names: Vec<String> = (start..end).map(|i| format!("m{i}")).collect();
+                let cs = Instant::now();
+                let results = host.scale_to_zero_many("core", &names).await.unwrap();
+                for r in &results {
+                    r.as_ref().unwrap();
+                }
+                if (evict_lat.len() as u64) < sample as u64 {
+                    let per = cs.elapsed().as_micros() / names.len() as u128;
+                    for _ in 0..names.len().min(sample - evict_lat.len()) {
+                        evict_lat.push(per as u64);
+                    }
+                }
+                start = end;
+            }
+        } else {
+            for i in 0..n {
+                let name = format!("m{i}");
+                if (i as usize) < sample {
+                    let s = Instant::now();
+                    host.scale_to_zero("core", &name).await.unwrap();
+                    evict_lat.push(s.elapsed().as_micros() as u64);
+                } else {
+                    host.scale_to_zero("core", &name).await.unwrap();
+                }
             }
         }
         let evict_total = t1.elapsed();
@@ -178,6 +205,9 @@ fn main() {
 
         let j = serde_json::json!({
             "cells": n,
+            "evict_mode": if bulk { "bulk" } else { "single" },
+            "evict_batch_size": if bulk { 10000 } else { 1 },
+            "evict_latency_sample": if bulk { "chunk_average" } else { "per_cell" },
             "rss_baseline_kb": rss0,
             "rss_awake_kb": rss_awake,
             "rss_asleep_kb": rss_asleep,

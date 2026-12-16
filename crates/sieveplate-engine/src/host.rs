@@ -1617,6 +1617,45 @@ impl Host {
             .map_err(|_| CellError::VatClosed(vat.to_string()))?
     }
 
+    /// Evict many thread cells as ONE batch (one store flush and one
+    /// log flush for the whole set, via `VatCtrl::EvictMany`). Wasm and
+    /// process cells in the list fall back to their per-cell paths.
+    /// Results are in input order. Already-asleep thread cells report
+    /// `Err(NotFound)` from the batch path (see `evict_batch`).
+    pub async fn scale_to_zero_many(
+        &self,
+        vat: &str,
+        names: &[String],
+    ) -> Result<Vec<Result<Hash, CellError>>, CellError> {
+        let mut results: Vec<Option<Result<Hash, CellError>>> =
+            (0..names.len()).map(|_| None).collect();
+        let mut thread_idx: Vec<usize> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            if self.wasms.is_wasm_cell(vat, name) || self.procs.is_proc_cell(vat, name) {
+                results[i] = Some(self.scale_to_zero(vat, name).await);
+            } else {
+                thread_idx.push(i);
+            }
+        }
+        if !thread_idx.is_empty() {
+            let batch: Vec<String> = thread_idx.iter().map(|&i| names[i].clone()).collect();
+            let (tx, rx) = oneshot::channel();
+            self.vat_handle(vat)?
+                .ctrl(VatCtrl::EvictMany { names: batch, reply: tx })
+                .await?;
+            let batch_results = rx
+                .await
+                .map_err(|_| CellError::VatClosed(vat.to_string()))?;
+            for (slot, r) in thread_idx.into_iter().zip(batch_results) {
+                results[slot] = Some(r);
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(CellError::NotFound("unresolved".into()))))
+            .collect())
+    }
+
     /// Force-wake a sleeping (or absent-but-stubbed) cell via the
     /// kernel-level `__ping`; returns wake latency in microseconds.
     pub async fn wake(&self, vat: &str, name: &str) -> Result<u64, CellError> {
