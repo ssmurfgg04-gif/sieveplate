@@ -1,0 +1,209 @@
+# Standard benchmark suites (Savina, YCSB, gap rows, workerd, THP)
+
+Workflow: `.github/workflows/standard-benches.yml`. Every number below comes
+from a GitHub `ubuntu-latest` runner. Results for each commit are committed to
+`bench-results/<sha>.csv` and `.md`, with a preflight stamp: CPU model, cores,
+governor, transparent-huge-pages mode, free disk, load and commit.
+
+**Reading rule:** cells show `median [min–max]` over 5 measured runs after
+warmup. Shared cloud runners are noisy, so a ratio between two rows does not
+by itself establish a regression. Compare runs inside one job.
+
+## What each suite measures
+
+| Suite | Sieveplate side | Comparison side | Same machine? |
+|---|---|---|---|
+| Savina (PingPong, ThreadRing, Counting, Fork-Join throughput, Chameneos, Big) | Every actor is a real cell (thread isolation, `persist_on_turn = false`). Actors talk only through `ctx.send` with SEND capabilities, so each message is a full transactional turn: rollback snapshot, handler, capability-checked sends, `turn.ok` audit record. | Akka 2.6.21 (JVM defaults, `bench/savina-akka`) and Erlang/OTP 27 (BEAM defaults, `bench/savina-erlang`, PingPong/ThreadRing/Counting only) | Yes, one job |
+| Parameters | shamsimam/savina defaults (PingPong N=40,000; ThreadRing N=100, R=100,000; Counting N=1,000,000; ...). Big and the one-vat-per-core runs use `--scale 0.1` (message counts x0.1, actor counts unchanged), and Akka is also run at x0.1 so each scaled row has a same-parameter Akka row. | | |
+| Timing boundary | First kick-off message to last completion signal. Cell creation is timed separately and excluded on every side. | Same boundary in the Akka and Erlang ports | |
+| YCSB-style A/B/C/F | Native Rust driver against `builtin:kv`: 1,000 records x 10 fields x 100 B, zipfian 0.99. `single` = one KV cell, 1 client; `shard64` = 64 KV cells, 16 clients. Durability is a named knob (`persist_on_turn` off/on). Workload mix matches YCSB A/B/C/F; this is not the Java YCSB binary. | — | — |
+| Gap rows | The rows the Dec 2026 sprint could not measure: durable vs non-durable turn, event-log vats x senders matrix (1/2/4/8 x 1/4/16), wake of an empty vs a 500 B-state cell, `sieve bench` with p99. | — | — |
+| workerd counter | — | Cloudflare `workerd` 1.20241106.1 Durable Object counter, memory and disk storage: HTTP with 1 and 16 clients, and an in-isolate RPC loop | Yes, the YCSB job |
+| THP | Bytes per sleeping cell at 100k cells, `transparent_hugepage` = never vs always, on its own runner | — | — |
+
+### Comparability caveats
+
+- **workerd is not an apples-to-apples row.** Its HTTP rows include an HTTP
+  server and client per request. Its `rpc_loop` row is an in-isolate call with
+  no actor boundary, no rollback snapshot and no audit record. Sieveplate rows
+  are in-process transactional turns with none of the HTTP cost. Put the rows
+  side by side for orientation only.
+- **WasmKeep, celld and the other systems in the comparison list** publish no
+  build that could run on a runner here, so they are not measured. Nothing in
+  this repo claims a measured comparison with them.
+- **Savina on Sieveplate pays for features the others do not have**: rollback
+  on error or panic, capability checks on every send, and a hash-chained audit
+  record per message. The numbers say what that costs; they do not say the
+  features are worth it.
+
+## Savina results (current code)
+
+Run `49709359905` on commit `b9fcbb9` (same runtime code as `main` at
+`4806be2`): AMD EPYC 9V45, 4 vCPU, THP `madvise`. Sieveplate, Akka and Erlang
+in **one job on one runner**. Median of 5 measured iterations after 1 warmup,
+wall ms, lower is better.
+
+| bench (Savina defaults) | Erlang/OTP 27 | Akka 2.6.21 | Sieveplate, 1 vat | Sieveplate ÷ Akka | Sieveplate ÷ Erlang |
+|---|---|---|---|---|---|
+| pingpong (80,000 msgs) | 20.2 | 143.2 | 306.0 [276.9–308.0] | 2.1× | 15× |
+| threadring (100,001 msgs) | 25.9 | 33.2 | 376.9 [370.9–401.5] | 11× | 15× |
+| counting (1,000,001 msgs) | 74.7 | 118.8 | 3,473 [3,308–3,534] | 29× | 47× |
+| fork-join throughput (600,000 msgs) | — | 32.6 | 1,754 [1,723–1,771] | 54× | — |
+| chameneos (800,300 msgs) | — | 152.0 | 3,064 [2,992–3,161] | 20× | — |
+
+At `--scale 0.1` (message counts x0.1), one vat vs one vat per core (4):
+
+| bench x0.1 | Akka | Sieveplate 1 vat | Sieveplate 4 vats |
+|---|---|---|---|
+| pingpong | 12.2 | 29.6 | 36.3 |
+| threadring | 2.7 | 35.2 | 47.9 |
+| counting | 11.0 | 305.7 | 328.5 |
+| fork-join | 4.3 | 148.2 | 125.5 |
+| chameneos | 11.5 | 281.2 | 231.9 |
+| big | 22.8 | 2,037.7 | 1,330.2 |
+
+More vats help only where work is independent (big, fork-join, chameneos);
+pingpong and threadring are one causal chain, so a second vat adds a hop.
+
+### How much this round changed it
+
+The three runs below landed on three different CPUs (Intel Xeon 8573C, AMD
+EPYC 7763, AMD EPYC 9V45), so raw milliseconds across runs mix code and
+hardware. Each row is therefore normalised by Akka **in the same run**.
+
+| bench | Sieveplate ÷ Akka, before (`08e0cb4`) | after group commit (`5490376`) | after lazy audit flush (`b9fcbb9`) |
+|---|---|---|---|
+| pingpong | 148× | 94× | **2.1×** |
+| threadring | 446× | 439× | **11×** |
+| counting | 1,117× | 62× | **29×** |
+| fork-join | 5,628× | 141× | **54×** |
+| chameneos | 760× | 51× | **20×** |
+
+Two causes, two fixes:
+
+1. **Per-turn log flush** (sprint P0 #3). Group commit (one fsync per batch
+   of queued turns) closed most of the gap for the bursty benchmarks
+   (counting, fork-join, chameneos), and almost none for the single-chain
+   ones (threadring 446× → 439×), which never queue more than one message.
+2. **A disk sync per message on non-durable turns.** With one message in
+   flight (pingpong, threadring) every batch was one turn, so every message
+   still paid an `fdatasync`, only to make its audit record durable — a turn
+   that by policy made no durability claim. Audit-only records are now
+   flushed at most 5 ms later, or sooner by any durable commit, eviction,
+   settle or shutdown. Test: `vat::tests::non_durable_turns_do_not_fsync_per_message`
+   (fails with the old code: 50 fsyncs for 50 turns).
+
+What remains is the real cost of the model: every message is a transactional
+turn with a rollback snapshot, capability-checked sends and a hash-chained
+`turn.ok` record. A crash can lose up to ~5 ms of audit records for
+non-durable turns (their state was never durable either); durable turns are
+unchanged.
+
+## Key-value, gap rows, workerd (current code)
+
+Same run (`b9fcbb9`), YCSB/gap/workerd job on an Intel Xeon Platinum 8573C,
+4 vCPU — the same CPU model as the earlier `08e0cb4` run of this job, so the
+before/after column below compares like with like (different VM instances).
+
+### YCSB-style A/B/C/F on builtin:kv (1000 records x 10 x 100 B, zipfian 0.99)
+
+| workload | layout | durability (persist_on_turn) | clients | runs | ops/s | p50 µs | p95 µs | p99 µs |
+|---|---|---|---|---|---|---|---|---|
+| A | single | off | 1.0 | 5.0 | 3,458 [3,362–3,478] | 266.6 [261.7–270.3] | 315.1 [304.1–365.1] | 735.9 [721.4–837.1] |
+| B | single | off | 1.0 | 5.0 | 3,387 [3,359–3,406] | 274.6 [273.9–276.7] | 330.2 [318.5–330.6] | 746.1 [738.4–793.6] |
+| C | single | off | 1.0 | 5.0 | 3,310 [3,155–3,382] | 277.9 [275.9–279.4] | 328.1 [323.4–483.7] | 763.4 [729.1–819.2] |
+| F | single | off | 1.0 | 5.0 | 2,266 [2,224–2,270] | 515.9 [513.5–534.2] | 730.8 [726.7–757.2] | 1,039 [1,029–1,069] |
+| A | single | on | 1.0 | 5.0 | 60.0 [60.0–61.0] | 16,503 [16,406–16,556] | 17,380 [17,273–17,459] | 18,114 [17,957–18,246] |
+| B | single | on | 1.0 | 5.0 | 61.0 [60.0–61.0] | 16,431 [16,399–16,549] | 17,357 [17,251–17,462] | 17,812 [17,696–17,908] |
+| C | single | on | 1.0 | 5.0 | 61.0 [60.0–61.0] | 16,422 [16,356–16,521] | 17,326 [17,204–17,431] | 17,984 [17,674–18,102] |
+| F | single | on | 1.0 | 5.0 | 40.0 [40.0–40.0] | 31,638 [31,507–31,726] | 34,141 [33,805–34,170] | 34,916 [34,541–34,995] |
+| A | shard64 | off | 16.0 | 5.0 | 47,606 [45,521–50,468] | 302.5 [270.9–304.7] | 383.8 [377.6–384.5] | 415.8 [406.5–436.6] |
+| B | shard64 | off | 16.0 | 5.0 | 34,273 [28,168–36,255] | 409.9 [398.2–521.4] | 590.6 [439.6–615.6] | 623.4 [453.7–811.8] |
+| C | shard64 | off | 16.0 | 5.0 | 29,167 [28,523–36,972] | 525.9 [380.2–530.1] | 607.6 [597.0–615.5] | 652.6 [636.1–738.0] |
+| F | shard64 | off | 16.0 | 5.0 | 25,395 [23,467–28,333] | 524.6 [432.0–600.8] | 820.8 [746.0–1,039] | 1,107 [792.1–1,392] |
+| A | shard64 | on | 16.0 | 5.0 | 1,702 [1,594–1,724] | 8,398 [7,942–8,574] | 16,262 [15,779–16,367] | 17,598 [17,284–50,500] |
+| B | shard64 | on | 16.0 | 5.0 | 2,038 [2,018–2,070] | 7,045 [6,807–7,129] | 13,571 [13,039–13,738] | 14,237 [14,064–14,648] |
+| C | shard64 | on | 16.0 | 5.0 | 2,041 [1,972–2,046] | 7,015 [6,967–7,251] | 13,653 [13,402–13,706] | 14,371 [14,187–34,093] |
+| F | shard64 | on | 16.0 | 5.0 | 1,312 [1,262–1,329] | 12,135 [11,935–12,753] | 20,896 [20,649–21,595] | 22,239 [21,914–23,344] |
+
+### Gap rows
+
+| test | vats | senders | durability | runs | ops/s | log rec/s | p50 µs | p99 µs |
+|---|---|---|---|---|---|---|---|---|
+| turn_nondurable | 1.0 | 1.0 | off | 5.0 | 34,153 [31,223–36,135] | — | 25.5 [25.1–25.5] | 63.8 [59.3–222.2] |
+| turn_durable | 1.0 | 1.0 | on | 5.0 | 800.0 [735.0–821.0] | — | 1,220 [1,189–1,225] | 1,574 [1,530–1,607] |
+| vats_x_senders | 1.0 | 1.0 | off | 5.0 | 59,934 [55,142–62,878] | 59,934 [55,142–62,878] | 14.2 [12.2–15.2] | 35.1 [33.7–36.7] |
+| vats_x_senders | 1.0 | 4.0 | off | 5.0 | 89,955 [74,642–91,919] | 89,955 [74,642–91,919] | 41.9 [40.8–46.3] | 103.1 [98.6–191.8] |
+| vats_x_senders | 1.0 | 16.0 | off | 5.0 | 102,472 [99,449–105,347] | 102,472 [99,449–105,347] | 157.4 [138.0–162.1] | 219.7 [214.1–235.4] |
+| vats_x_senders | 2.0 | 1.0 | off | 5.0 | 64,917 [62,903–66,218] | 64,917 [62,903–66,218] | 13.3 [12.2–13.8] | 34.4 [33.1–36.6] |
+| vats_x_senders | 2.0 | 4.0 | off | 5.0 | 81,725 [79,755–86,138] | 81,725 [79,755–86,138] | 35.4 [33.2–36.2] | 369.0 [341.0–431.8] |
+| vats_x_senders | 2.0 | 16.0 | off | 5.0 | 117,079 [115,999–117,335] | 117,079 [115,999–117,335] | 97.4 [95.3–99.8] | 650.1 [548.5–690.5] |
+| vats_x_senders | 4.0 | 1.0 | off | 5.0 | 61,897 [59,384–67,515] | 61,897 [59,384–67,515] | 12.1 [11.5–13.2] | 37.0 [33.2–39.6] |
+| vats_x_senders | 4.0 | 4.0 | off | 5.0 | 82,748 [76,938–85,893] | 82,748 [76,938–85,893] | 28.1 [27.4–28.8] | 418.4 [414.2–442.5] |
+| vats_x_senders | 4.0 | 16.0 | off | 5.0 | 113,887 [113,238–114,818] | 113,887 [113,238–114,818] | 76.9 [74.6–78.8] | 735.1 [681.2–813.1] |
+| vats_x_senders | 8.0 | 1.0 | off | 5.0 | 57,392 [56,242–57,804] | 57,392 [56,242–57,806] | 12.2 [12.0–12.5] | 39.9 [38.0–40.1] |
+| vats_x_senders | 8.0 | 4.0 | off | 5.0 | 75,658 [72,611–77,225] | 75,658 [72,611–77,225] | 23.3 [22.8–23.8] | 613.2 [567.8–622.4] |
+| vats_x_senders | 8.0 | 16.0 | off | 5.0 | 115,271 [113,040–117,808] | 115,271 [113,040–117,808] | 56.4 [53.9–57.2] | 901.5 [820.5–933.5] |
+| vats_x_senders | 1.0 | 16.0 | on | 5.0 | 3,093 [3,063–3,107] | 6,186 [6,126–6,214] | 4,759 [4,705–4,773] | 9,998 [9,736–10,082] |
+| vats_x_senders | 8.0 | 16.0 | on | 5.0 | 1,543 [1,509–1,685] | 3,085 [3,018–3,370] | 7,403 [7,303–7,842] | 33,696 [31,079–35,228] |
+| wake_empty_direct | — | — |  | 5.0 | — | — | 53.1 [48.2–60.8] | 86.3 [76.0–108.5] |
+| wake_empty_first_message | — | — |  | 5.0 | — | — | 52.7 [47.9–59.9] | 84.2 [78.2–100.1] |
+| wake_500b_direct | — | — |  | 5.0 | — | — | 51.5 [49.1–55.0] | 85.8 [76.1–89.7] |
+| wake_500b_first_message | — | — |  | 5.0 | — | — | 50.3 [48.2–56.7] | 84.3 [75.8–96.8] |
+
+### workerd Durable Object counter (same runner)
+
+| test | mode | runs | ops/s | calls/s | µs/call | p50 µs | p99 µs |
+|---|---|---|---|---|---|---|---|
+| http_c1 | mem | 5.0 | 2,608 [2,372–2,805] | — | — | 314.8 [264.3–404.3] | 1,015 [943.2–1,625] |
+| http_c16 | mem | 5.0 | 7,822 [4,921–8,090] | — | — | 1,484 [1,450–3,212] | 8,042 [7,532–9,472] |
+| rpc_loop | mem | 5.0 | — | 23,451,718 [18,108,135–24,215,127] | 0.0 [0.0–0.1] | — | — |
+| http_c1 | disk | 5.0 | 1,239 [1,134–1,278] | — | — | 813.3 [756.2–930.8] | 1,256 [1,148–1,353] |
+| http_c16 | disk | 5.0 | 2,505 [2,304–2,664] | — | — | 6,066 [5,818–7,048] | 13,362 [12,301–15,468] |
+| rpc_loop | disk | 5.0 | — | 2,352,014 [1,752,520–2,436,588] | 0.4 [0.4–0.6] | — | — |
+
+### Before/after on the same CPU model (Xeon 8573C)
+
+| row | `08e0cb4` | now | |
+|---|---|---|---|
+| non-durable turn, p50 | 230 µs | 25.5 µs | 9× |
+| event log, 1 vat x 1 sender (non-durable turns/s) | 3,915 | 59,934 | 15× |
+| event log, 8 vats x 16 senders (non-durable) | 8,398 | 115,271 | 14× |
+| YCSB A, shard64, durability off | 3,559 ops/s | 47,606 ops/s | 13× |
+| YCSB A, shard64, durability on | 616 ops/s | 1,702 ops/s | 2.8× |
+| YCSB A, one cell, durability on | 45 ops/s | 60 ops/s | 1.3× |
+| durable turn, 1 in flight | 922/s | 800/s | unchanged (fsync-bound; within run-to-run noise) |
+
+### What these rows show
+
+- **Durable cost grows with cell state.** A durable turn on a tiny cell is
+  1.2 ms p50; on one KV cell holding all 1,000 YCSB records (~1 MB) it is
+  16.5 ms, because every durable turn snapshots the whole cell (chunk dedup
+  cuts bytes written, not serialization and hashing). Split hot state across
+  cells (shard64: 1,702 ops/s durable) or use `fast` for it.
+- **More vats lower durable throughput** (1 vat x 16 senders: 3,093/s;
+  8 vats x 16: 1,543/s, p99 34 ms). Group commit batches within a vat; vats
+  sharing one host log each fsync it separately. This is the measured case
+  for the (not built) sharded / cross-vat group-committed log.
+- **Non-durable throughput tops out near 115k turns/s** on 4 vCPU; past
+  2 vats, more vats add tail latency, not throughput.
+- **Wake cost does not depend on a 500 B state** (51.5 vs 53.1 µs p50); the
+  sprint's 210–305 µs "realistic wake" is not reproduced on current code.
+- **workerd**: 2,608 ops/s over HTTP with one client (in-memory storage) vs
+  Sieveplate's 3,458 ops/s YCSB A on one cell in-process — different
+  operations (HTTP round trip vs in-process turn); orientation only.
+
+## Memory per sleeping cell vs transparent huge pages (100k cells, 5 runs each)
+
+| THP | B/cell, median [min–max] |
+|---|---|
+| never | 544 [540–560] |
+| always | 543 [525–569] |
+
+No measurable effect: unlike Wasm-isolate actors, a sleeping Sieveplate cell
+is a small stub, so huge pages have nothing to bloat. (This harness's cells
+carry ~0.9 KB of state and no caps or timers, so 544 B/cell is not comparable
+to the sprint's 2,253 B/cell, which included 500 B snapshots, 2 caps and
+pending timers.)
+
+

@@ -48,10 +48,44 @@ Full tables, raw CSV/JSON, and caveats: [FINAL-BENCHMARK-REPORT.md](FINAL-BENCHM
 | Sleeping footprint | **2,253 B/cell** (2.11 GiB for 1M), 1,765 B/cell on disk, 0 errors |
 | Wake latency | 55 µs p50 wake cycle; sequential wake scale-flat ~124 µs to 1M cells |
 | 8 vats vs 1 | awake turns **8.1×** (50,089 vs 6,148/s @100k) |
-| Wake storm @1M | **0 dropped** (blocking backpressure); ~1,720 sustained wakes/s, 0 errors in ~1.28M cycles |
-| Kill + restart @100k | ready in **21.3s**, 0 loss/duplication sampled (process-kill, not power-loss; capabilities-on-restore is a known bug) |
+| Wake storm @1M | **0 dropped**; ~1,720 sustained wakes/s, 0 errors in ~1.28M cycles (sprint used blocking backpressure; now bounded, see below) |
+| Kill + restart @100k | ready in **21.3s**, 0 loss/duplication sampled (process-kill, not power-loss; the capabilities-on-restore bug found here is fixed) |
 | Safe writes | per-object fsync p50 15–22ms (363/s @8 writers); batch-1000 group commit 442 obj/s |
-| Sleep-to-real-disk | **35/s on btrfs** — the known weak spot (per-cell flush); batched path measured at 442 obj/s in the store layer |
+| Sleep-to-real-disk | **35/s on btrfs** at the sprint — per-cell flush; fixed since (batched eviction, below) |
+
+### Fixed since the sprint (Dec 16, GitHub `ubuntu-latest` runners, ext4)
+
+Before/after on the same runner in the same job. Runner absolutes differ from
+the laptop numbers above; compare within a row.
+
+| Sprint finding | Before | After |
+|---|---|---|
+| Idle CPU, 100k sleeping cells | 1.6% of a core | **0.1%** (counter floor) — deadline index, no per-tick scan |
+| Put 100k cells to sleep | 32.9 s | **2.3 s** — batched eviction, one flush per batch |
+| Sleep rate (1 KiB state) | 1,028 cells/s | **16,047 cells/s** |
+| Durable turns, 2,048 in flight | 2.2k/s | **12.6k/s** (ack p99 167 ms) — group commit |
+| Fast turns, 2,048 in flight | 7.0k/s | **116k/s** (ack p99 18 ms) |
+| Event log, 1 writer | 181k rec/s | **1.60M rec/s** — single-pass record build |
+| Event log, 4 writers, fully written | ~310k rec/s | **~1.6M rec/s** |
+| Capabilities after restore | lost | **kept**, also across restart |
+| Wake storm | unbounded blocked senders | **bounded** (65,536/vat default), typed `Overloaded`, relay retries |
+| Lease takeover (holder killed) | — | **10.8 s** p50 at default 10 s hold; **320 ms** at 250/100 ms leases |
+
+Full list, with the limits that are still open:
+[LIMITATIONS.md](LIMITATIONS.md) (status update section) and
+[docs/round4-recovery-and-validation-2026-12-15.md](docs/round4-recovery-and-validation-2026-12-15.md).
+
+Standard suites on current code (same runners, details in
+[docs/benchmarks-standard-2026-12-15.md](docs/benchmarks-standard-2026-12-15.md)):
+
+| Row | Before | Now |
+|---|---|---|
+| Non-durable turn p50 (same CPU model) | 230 µs | **25.5 µs** |
+| Turns/s, 8 vats x 16 senders, non-durable | 8,398 | **115,271** |
+| YCSB A, 64 cells, durability off / on | 3,559 / 616 ops/s | **47,606 / 1,702 ops/s** |
+| YCSB A, one ~1 MB cell, durable | 45 ops/s | 60 ops/s (durable cost grows with cell state) |
+| Savina PingPong vs Akka, same runner | 148× slower | **2.1× slower** |
+| Bytes per sleeping cell, THP never / always | — | 544 / 543 (no effect) |
 
 Economics at 1M assets (10 durable changes/day): **$17–$1,173/month total**
 ($0.00002–$0.00117 per asset) vs ~$40,000/month for a conventional
@@ -67,6 +101,15 @@ and µs-scale). Closest self-hosted cousin: **WasmKeep** (Wasm actors,
 hibernation, bucket replication — more operationally complete, ~0.5–2ms
 wake, no rollback/capability/datalog story). Honest matrix, gaps included:
 [docs/compared-with.md](docs/compared-with.md).
+
+**Message throughput, measured** (Savina, one runner, same job; details in
+[docs/benchmarks-standard-2026-12-15.md](docs/benchmarks-standard-2026-12-15.md)):
+Sieveplate is **2.1× slower than Akka** and 15× slower than Erlang/OTP on
+PingPong, and 11–54× slower than Akka on ThreadRing, Counting, Fork-Join and
+Chameneos. Every Sieveplate message is a transactional turn (rollback
+snapshot, capability-checked sends, hash-chained audit record); Akka and
+Erlang messages are not. Before this round's fixes the PingPong gap to Akka
+was 148×.
 
 ---
 
@@ -196,11 +239,22 @@ CAS, so `sieve rollback` is applying the previous plan.
 | Arch package installs | **`spore`**: fetches real `.pkg.tar.zst` from the official mirrors, resolves deps/provides/constraints, extracts with tar metadata, records a local db. Installs and RUNS `ripgrep` inside the QEMU boot demo | `crates/sieveplate-os`, `os.yml` |
 | Links with no inbound ports | **Issue-comment bus**: the full SIEVE1 + mesh stack runs over a temporary GitHub issue (sealed frames as addressed comments); 3-runner demo with multi-hop routing and signed receipts | `sieve bus`, `three-host-demo.yml` |
 | Reproducible systems | Closure hash = f(spec, template descriptors); content-addressed plans; rollback | declarative layer |
+| Restart recovery | Event log carries cell specs + snapshot pointers; `recover_cells` brings back thread, process and wasm cells; 2PC participants journal `tx.prepared` and ask a remote coordinator for the verdict (presumed abort) | `restart_recovery.rs`, `out_of_vat_recovery.rs`, `tx_participant_crash.rs`, `tx_remote_inquiry.rs` |
+| Durability classes | Per cell: `fast` (ack after the in-memory turn; can be lost on node death) or `durable` (ack after the group-committed, fsynced turn record) | `docs/durability-classes.md` |
+| No duplicate delivery | Relayed sends carry a durable idempotency key; receivers drop repeats, also across restart (window 100k keys/vat) | `duplicate_delivery.rs` |
+| Bounded overload | Per-vat limit on blocked senders; beyond it a typed `Overloaded` error, never a silent drop; the relay backs off and retries | `router.rs::storm_is_shed_with_bounded_waiters_and_no_loss`, `relay.rs::relay_retries_overloaded_until_all_arrive` |
+| Multi-node durability without consensus | Object-store tier (off / async / durable; S3-compatible or local) + per-cell lease fencing: one owner, stale incarnations rejected, crash tested at every handoff step | `fencing_cluster.rs`, `objstore_contract.rs`, `objstore-fencing.yml` (MinIO) |
+| Safe log compaction + scrub | Compaction clamps to the last checkpoint, oldest unacked send and oldest open prepare; `sieve store scrub` re-hashes every reachable object and can quarantine | `compaction_scrub.rs` |
+| Capability sessions across hosts | Exactly-once promise resolution per session, session loss fails waiting calls, exported caps expire; peers may only claim their own name and only send control kinds they take part in | `capsession.rs`, `docs/capability-sessions.md` |
+| Atomic subtree clone + live upgrade | Clone a cell and the cells it owns as one all-or-nothing snapshot set; new template versions are adopted by sleeping cells on wake and live cells at a turn boundary, in-flight calls exactly once | `facets.rs`, `live_upgrade.rs` |
+| Seeded fault testing | 1,000 seeded in-process multi-host runs per CI job (drop, duplicate, reorder, partition) over 2PC, dedup, replication, tx inquiry; failures print the seed | `rehearsal.yml` |
 
 Not guaranteed (yet): formal verification of anything beyond what seL4
 itself proves on its port target (and seL4's proofs cover the kernel, not
 this integration code); post-quantum **at-rest** encryption (transport is
-hybrid-PQ, storage is not).
+hybrid-PQ, storage is not); replicated consensus or a sharded event log (one
+log per host; multi-node durability is lease fencing over an object store);
+real hardware power-cut (power loss is simulated with dm-flakey in CI).
 
 ## Why sieveplate: the cost curve
 
@@ -334,6 +388,14 @@ The name has no prior software collision on GitHub (verified 2026-10).
 - **Phase 5 (hardening) — this revision**: kernel-enforced process cells,
   hybrid post-quantum links, crash-failure detection, hearth versioning,
   adversarial test suite, honest benchmarks/docs.
+- **Phase 6 (Dec 2026) — operability**: restart recovery for every cell
+  kind, durable 2PC participants, exactly-once relayed sends, reachability
+  gc and scrub, safe compaction, durability classes, bounded overload, an
+  object-store tier with lease fencing and placement at wake, capability
+  sessions across hosts, atomic subtree clone, live template upgrade, a
+  seeded fault testkit, a security audit (13 of 17 findings fixed, all
+  Critical/High), and standard benchmark suites against Akka and Erlang.
+  Open limits: [docs/round4-recovery-and-validation-2026-12-15.md](docs/round4-recovery-and-validation-2026-12-15.md).
 - **Port targets**: `platforms/sel4/` maps vats/caps onto seL4 Microkit
   protection domains (CI builds a Microkit system and boots seL4 under
   QEMU as a smoke test); `ebpf/` carries the kernel-event bridge

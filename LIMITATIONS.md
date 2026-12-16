@@ -38,3 +38,37 @@ Machine for all local [M] numbers: i5-8350U (4C/8T), 15.9 GiB RAM, powersave gov
 
 ## Requires physical hardware / customer participation
 True power-loss (hardware power-cut rig on target fs/NVMe), perf-governor idle-machine reruns for quotable absolutes, cloud-NVMe flush ceilings, real solar-fleet ingest (bytes/change, GC steady state), Savina adapter validation by an actor-framework user, any multi-process/multi-host durability claim.
+
+## Status update — Dec 16, 2026 (after the fix rounds; measured on GitHub runners)
+
+The sprint record above is kept as written. This section says what changed
+since; numbers are from `ubuntu-latest` runners (ext4), not the sprint laptop,
+so compare ratios within a run, not absolutes across machines.
+
+| Sprint finding | Now | Evidence |
+|---|---|---|
+| Idle CPU 30.9% of a core @1M (O(N) sweep) | **Fixed.** Deadline index; sleeping cells cost nothing per tick. 100k sleeping: 1.6% → 0.1% of a core (counter floor) | `vat-perf` workflow; `vat::tests` sweep-cost test |
+| Sleep-to-disk 35/s (per-cell flush) | **Fixed.** Batched eviction, one flush per batch: 1,028 → 16,047 cells/s; 100k cells asleep 32.9 s → 2.3 s (ext4 runner; btrfs not re-run) | `vat-perf` |
+| Per-turn log flush dominates durable numbers | **Fixed.** Group commit: durable bursts 2.2k → 12.6k turns/s, fast bursts 7.0k → 116k turns/s; serial unchanged (6.9k fast / 2.2k durable) | `docs/durability-classes.md` |
+| EventLog double record build, decline with senders | **Fixed** (single pass, backpressure instead of forced flush): 1 writer 181k → 1.60M rec/s, 4 writers ~310k → ~1.6M rec/s | `eventlog-ab` workflow |
+| Caps lost on restore (host.rs:753) | **Fixed**, also across restart and for snapshot hashes of destroyed cells | `caps_survive_snapshot_destroy_restore_and_restart` |
+| Storm: 959k blocked senders, +3.5 GiB, blocking-only | **Fixed.** Per-vat waiter limit (default 65,536); beyond it typed `Overloaded`; relay retries. Bounded waiters and zero loss are tested; the 1M-storm RSS has not been re-measured | `storm_is_shed_with_bounded_waiters_and_no_loss`, `relay_retries_overloaded_until_all_arrive` |
+| Timers on SystemTime, no clock-jump tests | **Fixed.** Monotonic scheduling, wall deadlines persisted, `timer.fired` fencing | `wall_jump_forward_does_not_fire_early`, `wall_jump_backward_does_not_stall`, `restart_with_overdue_timer_fires_exactly_once`, `fence_blocks_double_fire_after_restart` |
+| Host::start never resurrects cells | **Fixed** in round 4 (`recover_cells`), including process and wasm cells | `restart_recovery.rs`, `out_of_vat_recovery.rs` |
+| 2PC participant undo in memory | **Fixed** in round 4 (journaled `tx.prepared`), remote coordinator inquiry in round 5 | `tx_participant_crash.rs`, `tx_remote_inquiry.rs` |
+| Replication same-process only | **Fixed**: cross-process shipping (round 4) and an object-store tier with lease fencing | `replication_remote.rs`, `fencing_cluster.rs` |
+| Cold bitrot latent until read | **Fixed**: `sieve store scrub` (+ optional background scrubber) | `compaction_scrub.rs` |
+| Migration crash-window atomicity | **Tested**: failpoint + crash at every handoff step, zero loss, never two owners | `fencing_cluster.rs` |
+| Savina/DeathStarBench: no Sieveplate numbers anywhere | **Measured** natively on cells vs Akka and Erlang on one runner — see below | `docs/benchmarks-standard-2026-12-15.md` |
+| EventLog vats × senders matrix not measured | **Measured** (1/2/4/8 vats × 1/4/16 senders) | same |
+
+Still open: see "Known limits (still open)" in
+`docs/round4-recovery-and-validation-2026-12-15.md`. Still requires hardware:
+true power-cut on NVMe/btrfs, performance-governor idle-machine absolutes,
+real solar-fleet ingest.
+New measured limits (standard suites, Dec 16): durable turn cost grows with
+cell state size (1.2 ms tiny cell vs 16.5 ms for a ~1 MB cell); durable
+throughput drops with more vats sharing one host log (3,093/s at 1 vat vs
+1,543/s at 8 vats, 16 senders); Savina message throughput is 2.1-54x below
+Akka and 15-47x below Erlang on the same runner. Details:
+`docs/benchmarks-standard-2026-12-15.md`.
