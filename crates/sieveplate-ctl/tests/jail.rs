@@ -24,6 +24,7 @@ fn test_host(tag: &str, host_name: &str) -> Host {
             mailbox_capacity: 1024,
             worker_exe: Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_sieve"))),
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &rt,
     )

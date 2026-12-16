@@ -43,6 +43,7 @@ pub async fn run() -> Result<()> {
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &root,
     )?;

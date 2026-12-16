@@ -58,6 +58,7 @@ async fn peer_death_mid_call_fails_not_hangs() {
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &rt_a,
     )
@@ -71,6 +72,7 @@ async fn peer_death_mid_call_fails_not_hangs() {
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: false,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &rt_b,
     )
@@ -251,6 +253,7 @@ async fn process_cell_without_caps_is_denied_at_parent() {
             mailbox_capacity: 1024,
             worker_exe: Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_sieve"))),
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &rt,
     )

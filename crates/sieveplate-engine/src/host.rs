@@ -124,6 +124,38 @@ pub struct HostConfig {
     /// dropped mid-flight, replies never sent (crash semantics).
     #[serde(default = "default_drain")]
     pub drain_on_shutdown: bool,
+    /// Storm admission control: per-vat limit on senders blocked waiting
+    /// for mailbox space. Beyond it `deliver` fails fast with
+    /// `CellError::Overloaded` (retryable). Default
+    /// [`DEFAULT_MAX_BLOCKED_SENDERS`].
+    #[serde(default = "default_max_blocked")]
+    pub max_blocked_senders_per_vat: usize,
+}
+
+pub use sieveplate_fabric::DEFAULT_MAX_BLOCKED_SENDERS;
+
+fn default_max_blocked() -> usize {
+    DEFAULT_MAX_BLOCKED_SENDERS
+}
+
+impl HostConfig {
+    /// A config with every field at its default (one `core` vat).
+    pub fn named(host: impl Into<String>) -> Self {
+        HostConfig {
+            host: host.into(),
+            vats: default_vats(),
+            mailbox_capacity: default_mailbox(),
+            worker_exe: None,
+            drain_on_shutdown: default_drain(),
+            max_blocked_senders_per_vat: DEFAULT_MAX_BLOCKED_SENDERS,
+        }
+    }
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        HostConfig::named("local")
+    }
 }
 
 fn default_drain() -> bool {
@@ -214,6 +246,8 @@ impl Host {
         let registry = Arc::new(builtin_registry());
         let promises = Promises::new();
         let fabric = Fabric::new(cfg.host.clone(), promises);
+        fabric.set_max_blocked_senders(cfg.max_blocked_senders_per_vat);
+        fabric.set_metrics(Arc::clone(&metrics));
 
         // Durable outbox relay. Recovery runs BEFORE the vats spawn: it
         // re-queues committed-but-undelivered envelopes from the previous
@@ -1377,6 +1411,11 @@ impl Host {
     }
 
     /// Restore a cell from a snapshot hash (build + restore + inject).
+    ///
+    /// Capabilities are restored too: the grants recorded with that
+    /// snapshot hash (from the cell it was taken from — survives
+    /// `cell.destroy`), else the live spec of a cell with this name, else
+    /// none. Use [`Host::restore_cell_with_caps`] to set them explicitly.
     pub async fn restore_cell(
         &self,
         vat: &str,
@@ -1384,6 +1423,54 @@ impl Host {
         template: &str,
         hash: &Hash,
         persist_on_turn: bool,
+    ) -> Result<(), CellError> {
+        let caps = self.caps_for_snapshot(vat, name, hash)?;
+        self.restore_cell_with_caps(vat, name, template, hash, persist_on_turn, caps)
+            .await
+    }
+
+    /// Capability table recorded for a snapshot hash (see `restore_cell`).
+    pub fn caps_for_snapshot(
+        &self,
+        vat: &str,
+        name: &str,
+        hash: &Hash,
+    ) -> Result<CapTable, CellError> {
+        let table = self.cell_table()?;
+        let encoded = table.snap_caps.get(hash).cloned().or_else(|| {
+            table
+                .cells
+                .get(&crate::recovery::key(vat, name))
+                .map(|e| e.spec.caps.clone())
+                .filter(|c| !c.is_empty())
+        });
+        let Some(encoded) = encoded else {
+            return Ok(CapTable::default());
+        };
+        let probe = crate::recovery::StoredSpec {
+            vat: vat.into(),
+            name: name.into(),
+            template: String::new(),
+            persist_on_turn: false,
+            sleep_after_ms: None,
+            caps: encoded,
+            isolation: None,
+            cellspec: None,
+        };
+        let bytes = probe.decode_caps().map_err(CellError::Store)?;
+        bincode::deserialize(&bytes)
+            .map_err(|e| CellError::Store(format!("snapshot caps decode failed: {e}")))
+    }
+
+    /// `restore_cell` with an explicit capability table.
+    pub async fn restore_cell_with_caps(
+        &self,
+        vat: &str,
+        name: &str,
+        template: &str,
+        hash: &Hash,
+        persist_on_turn: bool,
+        caps: CapTable,
     ) -> Result<(), CellError> {
         sieveplate_core::validate_name("vat", vat)?;
         sieveplate_core::validate_name("cell", name)?;
@@ -1397,14 +1484,7 @@ impl Host {
             persist_on_turn,
             ..Default::default()
         };
-        self.log_spec(
-            vat,
-            name,
-            template,
-            persist_on_turn,
-            None,
-            &CapTable::default(),
-        )?;
+        self.log_spec(vat, name, template, persist_on_turn, None, &caps)?;
         let (tx, rx) = oneshot::channel();
         let sent = self
             .vat_handle(vat)?
@@ -1412,7 +1492,7 @@ impl Host {
                 name: name.into(),
                 template: template.into(),
                 cell,
-                caps: CapTable::default(),
+                caps,
                 policy,
                 restart: Default::default(),
                 reply: tx,

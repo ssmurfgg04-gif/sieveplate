@@ -304,6 +304,7 @@ async fn cell_smoke() -> bool {
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &root,
     );
@@ -374,6 +375,7 @@ async fn sieve1_loopback() -> bool {
             mailbox_capacity: 256,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &dir_a,
     ) {
@@ -390,6 +392,7 @@ async fn sieve1_loopback() -> bool {
             mailbox_capacity: 256,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &dir_b,
     ) {
@@ -601,6 +604,7 @@ async fn cas_boot(root: &Path, persistent: bool, demo: bool) -> Option<sieveplat
             mailbox_capacity: 1024,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         root,
     ) {
