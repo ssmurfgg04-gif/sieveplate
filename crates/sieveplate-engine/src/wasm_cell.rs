@@ -52,6 +52,9 @@ pub struct WasmCell {
     state_dir: PathBuf,
     /// Cached compilation (engine + module + linker) — the expensive part.
     runtime: Mutex<Option<Arc<WasmRuntime>>>,
+    /// Deterministic-replay durability (template `...#deterministic`):
+    /// turns log inputs only; see `wasm_replay`.
+    pub replay: Option<Arc<crate::wasm_replay::ReplayCell>>,
 }
 
 /// A compiled module ready to instantiate (one per cell).
@@ -211,7 +214,37 @@ impl WasmCellManager {
     ) -> Result<Arc<WasmCell>, CellError> {
         sieveplate_core::validate_name("vat", &vat)?;
         sieveplate_core::validate_name("cell", &name)?;
-        let bytes = self.module_bytes(&template)?;
+        let (template, deterministic) = crate::wasm_replay::split_template(&template);
+        let bytes = self.module_bytes(template)?;
+        let replay = if deterministic {
+            let log = self.log.get().and_then(|w| w.upgrade()).ok_or_else(|| {
+                CellError::Other("deterministic replay needs an event log".into())
+            })?;
+            // Recovery replays guest turns (sync WASI): off the async thread.
+            let (v2, n2, b2) = (vat.clone(), name.clone(), bytes.clone());
+            let dir = self.root.join("wasm-replay").join(&vat).join(&name);
+            let st = Arc::clone(&self.store);
+            let (rc, stats) = tokio::task::spawn_blocking(move || {
+                crate::wasm_replay::ReplayCell::open(
+                    &v2,
+                    &n2,
+                    &b2,
+                    dir,
+                    st,
+                    log,
+                    crate::wasm_replay::ReplayConfig::default(),
+                )
+            })
+            .await
+            .map_err(|e| CellError::Other(format!("replay recovery: {e}")))??;
+            if let Some(q) = rc.quarantined() {
+                tracing::error!(cell = %format!("{vat}/{name}"), %q, "replay cell opened quarantined");
+            }
+            self.metrics.record_us("replay_recover_us", stats.micros);
+            Some(Arc::new(rc))
+        } else {
+            None
+        };
         let state_dir = self.root.join("wasm-state").join(&vat).join(&name);
         std::fs::create_dir_all(&state_dir)
             .map_err(|e| CellError::Other(format!("state dir: {e}")))?;
@@ -226,12 +259,20 @@ impl WasmCellManager {
             log: self.log.get().cloned(),
             state_dir,
             runtime: Mutex::new(None),
+            replay,
         });
         if let Some(state) = restore_state {
             std::fs::write(cell.state_file(), &state)
                 .map_err(|e| CellError::Other(format!("state seed: {e}")))?;
         }
 
+        // Replay cells compiled their own deterministic runtime.
+        let bytes = if cell.replay.is_some() {
+            wat::parse_str("(module (func (export \"_start\")))")
+                .map_err(|e| CellError::Other(e.to_string()))?
+        } else {
+            bytes
+        };
         // Compile once (sync — module bytes are already in memory).
         let runtime = Arc::new(compile(&bytes)?);
         *cell.runtime.lock().unwrap_or_else(|p| p.into_inner()) = Some(runtime);
@@ -325,6 +366,22 @@ impl WasmCellManager {
     ) -> Result<Vec<GuestMessage>, String> {
         let turn_started = std::time::Instant::now();
         self.metrics.count("messages_in");
+        if let Some(rc) = &cell.replay {
+            // Log-first: input appended + flushed before outputs escape.
+            let lines = rc.turn(turn_json(env)?)?;
+            self.metrics
+                .record_us("turn_us", turn_started.elapsed().as_micros() as u64);
+            let mut messages = Vec::new();
+            for line in &lines {
+                match parse_guest_line(line) {
+                    Ok(m) => messages.push(m),
+                    Err(e) => {
+                        tracing::warn!(cell = %cell.full_name(), line, error = %e, "bad guest line")
+                    }
+                }
+            }
+            return Ok(messages);
+        }
         let runtime = cell
             .runtime
             .lock()
@@ -445,6 +502,9 @@ impl WasmCellManager {
         let cell = self
             .get(vat, name)
             .ok_or_else(|| CellError::NotFound(format!("{vat}/{name}")))?;
+        if let Some(rc) = &cell.replay {
+            return rc.checkpoint().map_err(CellError::Store);
+        }
         let hash = cell
             .state_hash
             .lock()
@@ -878,6 +938,77 @@ mod tests {
         assert_eq!(store.get(&h2).unwrap().unwrap(), b"5");
 
         manager.destroy(&fabric, "core", "wctr").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Replay cell through the fabric: outputs (sends) are delivered once
+    /// live; restart recovers by replay with the same state and re-sends
+    /// nothing.
+    #[tokio::test]
+    async fn replay_cell_restart_never_resends_outputs() {
+        let root = sa_root("replay");
+        let kit = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/cells/replay-kit.wasm")
+            .canonicalize()
+            .unwrap();
+        let tpl = format!("wasm:{}#deterministic", kit.display());
+        let fabric = Fabric::new("test-host", Promises::new());
+        let (sink_tx, mut sink_rx) = mpsc::channel::<Envelope>(64);
+        fabric.attach_proxy("core", "sink", sink_tx);
+        let caps = vec![Cap {
+            target: Port::new("test-host", "core", "sink"),
+            rights: Rights(Rights::SEND),
+        }];
+        let port = Port::new("test-host", "core", "rk");
+        let mut live = 0u64;
+        for incarnation in 0..2 {
+            let store = Arc::new(ContentStore::open(root.join("objects")).unwrap());
+            let log =
+                Arc::new(sieveplate_store::EventLog::open(root.join("events.jsonl")).unwrap());
+            let m = Arc::new(WasmCellManager::new(store, &root, Arc::new(Metrics::new())));
+            m.set_log(Arc::clone(&log));
+            let c = m
+                .create(
+                    &fabric,
+                    "rk".into(),
+                    "core".into(),
+                    tpl.clone(),
+                    caps.clone(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let rc = c.replay.clone().unwrap();
+            assert_eq!(rc.seq(), incarnation * 3, "recovered by replay");
+            for _ in 0..3 {
+                let r = fabric
+                    .call(
+                        port.clone(),
+                        "send",
+                        b"test-host/core/sink".to_vec(),
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .unwrap();
+                live = u64::from_le_bytes(r[..8].try_into().unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut got = 0;
+            while sink_rx.try_recv().is_ok() {
+                got += 1;
+            }
+            assert_eq!(
+                got, 3,
+                "incarnation {incarnation}: exactly the live sends, no replayed ones"
+            );
+            m.destroy(&fabric, "core", "rk").unwrap();
+            m.wait_pumps(Duration::from_secs(5)).await;
+            drop(c);
+            drop(rc);
+            drop(m);
+            drop(log);
+        }
+        assert_eq!(live, 6);
         let _ = std::fs::remove_dir_all(&root);
     }
 

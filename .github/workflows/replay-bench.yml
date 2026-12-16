@@ -1,0 +1,13 @@
+name: replay-bench
+on:
+  push:
+    branches: [validation-wasm-replay]
+  workflow_dispatch:
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo run --release -p sieveplate-engine --example replay_bench | tee replay-bench.md
+      - run: cat replay-bench.md >> "$GITHUB_STEP_SUMMARY"
