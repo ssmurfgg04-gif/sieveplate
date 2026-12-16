@@ -82,6 +82,7 @@ fn host(tag: &str) -> Host {
             mailbox_capacity: 4096,
             worker_exe: None,
             drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
         },
         &r,
     )

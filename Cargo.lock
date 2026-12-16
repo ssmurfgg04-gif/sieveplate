@@ -2925,6 +2925,9 @@ name = "sieveplate-validate"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "bincode",
+ "serde",
  "serde_json",
  "sieveplate-core",
  "sieveplate-engine",

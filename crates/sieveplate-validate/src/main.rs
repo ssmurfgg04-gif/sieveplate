@@ -7,10 +7,16 @@ mod cells;
 mod crash;
 #[cfg(feature = "cells")]
 mod fencing;
+#[cfg(feature = "cells")]
+mod gaps;
 mod gcrace;
+#[cfg(feature = "cells")]
+mod savina;
 mod storebench;
 #[cfg(feature = "cells")]
 mod vatperf;
+#[cfg(feature = "cells")]
+mod ycsb;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -35,8 +41,14 @@ fn main() -> anyhow::Result<()> {
         "takeover-holder" => fencing::holder(rest),
         #[cfg(feature = "cells")]
         "tier-bench" => fencing::tier_bench(rest),
+        #[cfg(feature = "cells")]
+        "savina" => savina::run(rest),
+        #[cfg(feature = "cells")]
+        "ycsb" => ycsb::run(rest),
+        #[cfg(feature = "cells")]
+        "gaps" => gaps::run(rest),
         _ => {
-            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf|takeover|tier-bench> [args]");
+            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf|takeover|tier-bench|savina|ycsb|gaps> [args]");
             Ok(())
         }
     }
