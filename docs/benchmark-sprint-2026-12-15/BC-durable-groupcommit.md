@@ -12,7 +12,7 @@ Coordinator stopped the sprint before the flock queue released a second slot. No
 - CPU: Intel Core i5-8350U @ 1.70 GHz, 4 cores / 8 threads (`lscpu`: 4/socket, 2 threads/core). RAM 15,852 MiB total.
 - Kernel: `7.3.8-1-cachyos` x86_64. CPU governor: **powersave** (`scaling_governor`) — turbo behaviour not pinned; latency tails may include frequency ramp.
 - Disk: NVMe `SAMSUNG MZVLB256HBHQ-00007` (256 GB, PM981 family), rotational=0.
-- **Filesystem of test dir: btrfs** (`df -T`: `/dev/nvme0n1p2` btrfs mounted at `/home`). All measured data under `~/Projects/sieveplate-gpu/bench-sprint/raw/BC/data-storage/` — real fsync semantics (btrfs transaction commits), NOT tmpfs. Note `/tmp` on this machine is tmpfs, where fsync is ~a no-op: any bench defaulting to `std::env::temp_dir()` does not measure durability here (see `flush_batches` caveat below).
+- **Filesystem of test dir: btrfs** (`df -T`: `/dev/nvme0n1p2` btrfs mounted at `/home`). All measured data under `~/Projects/sieveplate-gpu/docs/benchmark-sprint-2026-12-15/raw/BC/data-storage/` — real fsync semantics (btrfs transaction commits), NOT tmpfs. Note `/tmp` on this machine is tmpfs, where fsync is ~a no-op: any bench defaulting to `std::env::temp_dir()` does not measure durability here (see `flush_batches` caveat below).
 - Machine was concurrently used by other sprint agents (shared host); runs below were flock-serialized against sprint benches, but general host load was non-zero (12 GB RAM in use at capture).
 
 ## Harness inventory (existing, reused first per instructions)
@@ -44,7 +44,7 @@ EventLog (`crates/sieveplate-store/src/eventlog.rs`, 2ad318b):
 - `flush()` = barrier message → writer `sync_data()` (fdatasync) on active segment → reply. Concurrent flush callers queue as separate barriers (each gets its own fdatasync; no caller coalescing beyond writer-loop sequencing). Clean shutdown does one final fdatasync.
 
 ## MEASURED — existing `storage_bench` cross-check (this machine, btrfs, 4 KiB unique random, fresh roots)
-Run 2026-12-15 17:22–17:24 +03:00 under flock (attempt 1). Raw: `bench-sprint/raw/BC/storage_bench.json` (+ `.stderr.log`). All rows `objects_existing=0` (uniqueness verified by the harness itself). Physical bytes = apparent size (that harness reports no allocated-blocks figure).
+Run 2026-12-15 17:22–17:24 +03:00 under flock (attempt 1). Raw: `docs/benchmark-sprint-2026-12-15/raw/BC/storage_bench.json` (+ `.stderr.log`). All rows `objects_existing=0` (uniqueness verified by the harness itself). Physical bytes = apparent size (that harness reports no allocated-blocks figure).
 
 Durable put, fsync per object:
 | writers | obj/s (measured) | p50 | p95 | p99 |
@@ -91,7 +91,7 @@ Amplification (measured, apparent bytes): physical == logical in **every** row (
 ```sh
 # measured cross-check (existing harness; base MUST be on btrfs, not /tmp):
 cargo run -p sieveplate-store --release --example storage_bench -- \
-  ~/Projects/sieveplate-gpu/bench-sprint/raw/BC/data-storage
+  ~/Projects/sieveplate-gpu/docs/benchmark-sprint-2026-12-15/raw/BC/data-storage
 #   → raw/BC/storage_bench.json (stdout) + .stderr.log. Note: fs field prints "?" (exact-match bug); verify with df -T.
 
 # pending B/C harness (after the 1-line format fix; compile not yet verified):
@@ -99,13 +99,13 @@ git -C ~/Projects/sieveplate-gpu worktree add /tmp/opencode/sieve-BC 4e05ce9
 #   place bc_durable_bench.rs (worktree copy) under crates/sieveplate-store/examples/
 CARGO_TARGET_DIR=/tmp/opencode/sieve-target-BC \
 cargo run -p sieveplate-store --release --example bc_durable_bench -- \
-  ~/Projects/sieveplate-gpu/bench-sprint/raw/BC/data
+  ~/Projects/sieveplate-gpu/docs/benchmark-sprint-2026-12-15/raw/BC/data
 #   → human table stderr, JSON stdout. Run under the sprint flock after waiting out sieveplate-ctl.
 ```
 
 ## Files added/changed (complete list)
 - Added (worktree only, bench-only): `crates/sieveplate-store/examples/bc_durable_bench.rs` in `/tmp/opencode/sieve-BC` (1-line uncompiled fix pending verification).
-- Added (repo, untracked sprint dir): `bench-sprint/BC-durable-groupcommit.md` (this file), `bench-sprint/raw/BC/{storage_bench.json, storage_bench.stderr.log, build.log, bc_durable.json (0 B), bc_durable.stderr.log, data/, data-storage/}`.
+- Added (repo, untracked sprint dir): `docs/benchmark-sprint-2026-12-15/BC-durable-groupcommit.md` (this file), `docs/benchmark-sprint-2026-12-15/raw/BC/{storage_bench.json, storage_bench.stderr.log, build.log, bc_durable.json (0 B), bc_durable.stderr.log, data/, data-storage/}`.
 - Driver (outside repo): `/tmp/opencode/run-bc.sh`.
 - **No library code changed. No features added.**
 

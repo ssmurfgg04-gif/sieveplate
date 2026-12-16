@@ -4,7 +4,7 @@ Repo: `/home/ryioshi/Projects/sieveplate-gpu`, HEAD verified `4e05ce9 test: fix 
 `git ls-remote origin HEAD` = same `4e05ce9aaab920062ec69802512f1a00844ce679` at audit start (remote had not moved; stayed on 4e05ce9 regardless).
 Machine: i5-8350U 4C/8T, Arch Linux, NVMe; `/home` is btrfs on NVMe, `/tmp` is tmpfs (matters below).
 Worktree used for runs: `/tmp/opencode/sieve-G` at 4e05ce9, `CARGO_TARGET_DIR=/tmp/opencode/sieve-target-G`.
-Raw logs: `bench-sprint/raw/G/`.
+Raw logs: `docs/benchmark-sprint-2026-12-15/raw/G/`.
 
 **Terminology discipline (used throughout):** SIGKILL/process-kill tests are *never* described as power-loss tests. Categories are kept separate: (1) process kill = page cache survives; (2) dm-flakey `drop_writes` = device-layer simulation, closest VM proxy, still not hardware power loss; (3) file-mutilation unit simulations (zero/truncate/corrupt a file, then reopen) = software-level torn-write models; (4) graceful `Host::shutdown()` + new `Host` on same root = in-process restart simulation, weaker than (1) because shutdown drains/flushes cleanly.
 
@@ -120,7 +120,7 @@ Docs claim (unverified by G locally): durability+ci+validation green at `ab897ae
 
 ## 3. Local run results (this sprint, i5-8350U)
 
-All runs in worktree `/tmp/opencode/sieve-G` @4e05ce9, `CARGO_TARGET_DIR=/tmp/opencode/sieve-target-G`, holding `/tmp/opencode/sievebench.lock` (`flock -w 3600`), after baseline bench pid 53169 exited. Raw logs in `bench-sprint/raw/G/`; machine load was ~9–11 at run start (other sprint agents building), falling to ~1.7 later — wall times below include that contention and first-time release builds in this target dir.
+All runs in worktree `/tmp/opencode/sieve-G` @4e05ce9, `CARGO_TARGET_DIR=/tmp/opencode/sieve-target-G`, holding `/tmp/opencode/sievebench.lock` (`flock -w 3600`), after baseline bench pid 53169 exited. Raw logs in `docs/benchmark-sprint-2026-12-15/raw/G/`; machine load was ~9–11 at run start (other sprint agents building), falling to ~1.7 later — wall times below include that contention and first-time release builds in this target dir.
 
 | Suite | Command | Result | Wall |
 |---|---|---|---|
@@ -179,4 +179,4 @@ cargo run --release -p sieveplate-store --example crash_harness -- 8   # SIGKILL
 ## 6. Sandbox / privilege notes (local machine)
 
 - `sudo dmsetup version` works on this host (driver 4.50.0); `/dev/loop0` free at audit time. Non-sudo `dmsetup` correctly fails (`/dev/mapper/control` permission denied). So dm-flakey was *not* blocked by sandbox privileges locally — but the local dm-flakey run itself was **NOT RUN at cutoff** (§3); only the privilege pre-flight was verified.
-- `/tmp` is tmpfs: `cargo test` unit tests using `std::env::temp_dir()` exercise tmpfs semantics (fsync ≈ no-op), so §1C/§1D units prove software logic, not disk-fsync behaviour. `crash_harness`/solar local runs use a btrfs scratch dir under `bench-sprint/raw/G/scratch` for real-fs semantics (still SIGKILL, page cache survives).
+- `/tmp` is tmpfs: `cargo test` unit tests using `std::env::temp_dir()` exercise tmpfs semantics (fsync ≈ no-op), so §1C/§1D units prove software logic, not disk-fsync behaviour. `crash_harness`/solar local runs use a btrfs scratch dir under `docs/benchmark-sprint-2026-12-15/raw/G/scratch` for real-fs semantics (still SIGKILL, page cache survives).

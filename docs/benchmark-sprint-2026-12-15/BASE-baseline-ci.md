@@ -1,7 +1,7 @@
 # BASE — Baseline, CI inventory & machine specification (Workstream 0)
 
 Repo: `/home/ryioshi/Projects/sieveplate-gpu` · Worktree: `/tmp/opencode/sieve-BASE` @ `4e05ce9`
-Raw outputs: `bench-sprint/raw/base/` · No code changes in this workstream.
+Raw outputs: `docs/benchmark-sprint-2026-12-15/raw/base/` · No code changes in this workstream.
 
 ## 1. HEAD verification
 

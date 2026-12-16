@@ -3,7 +3,7 @@
 Who else does something like this, where each one is better, and where
 Sieveplate is different. Numbers are linked to their source measurement;
 hardware differs between studies, so treat cross-project numbers as
-orders of magnitude. Sieveplate numbers: [FINAL-BENCHMARK-REPORT.md](../FINAL-BENCHMARK-REPORT.md)
+orders of magnitude. Sieveplate numbers: [FINAL-BENCHMARK-REPORT.md](FINAL-BENCHMARK-REPORT.md)
 (commit `4e05ce9`, i5-8350U laptop, powersave governor, contended box —
 conservative by construction).
 
@@ -117,4 +117,4 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
 Multi-node failover timing, EventLog scaling ceiling (matrix built,
 runs pending on a quiet performance-governor machine), hardware
 power-loss durability (proxy-tested only), and any number measured on
-tmpfs as if it were disk. See [LIMITATIONS.md](../LIMITATIONS.md).
+tmpfs as if it were disk. See [LIMITATIONS.md](LIMITATIONS.md).

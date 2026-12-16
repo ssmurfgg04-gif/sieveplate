@@ -3,7 +3,7 @@
 Workstream F, Sieveplate Final Benchmark & Commercial Validation Sprint.
 Repo HEAD verified: `4e05ce9` ("test: fix timer idempotency test's hidden now_ms dependency").
 No code changes. No CPU benchmarks run (shared box under lock; only trivial
-`/proc`, `df`, `ls`, `sqlite3 -readonly` reads). `bench-sprint/raw/` was
+`/proc`, `df`, `ls`, `sqlite3 -readonly` reads). `docs/benchmark-sprint-2026-12-15/raw/` was
 checked at start and again before finishing: at finish only zero-byte
 placeholders in `G/` (`runner-outer.log`, `summary-runs.txt`) had appeared;
 no B/C/D/E data files existed. All B/C/D/E measured inputs below are therefore
@@ -64,7 +64,7 @@ peak = 3× average. Full scenario table in §5–§6.
 | 17 | Prior modelled comparison @1k assets, 5-min telemetry: Cloudflare DO ~$6.15/mo; Lambda+API+DynamoDB ~$21–43/mo; Sieveplate 1 small VM ~$5–10/mo flat. Not re-derived here. | modelled (prior) | BENCHMARKS.md:201-215 |
 | 18 | Environment note: "release build, Linux x86-64, one containerized cloud core" for the main suite; scale rows on local i5-8350U; runner rows on GitHub ubuntu-latest | [M] scope | BENCHMARKS.md:8,132-156 |
 | 19 | Local box (trivial reads 2026-12-15): i5-8350U, MemTotal 16,232,968 kB (~15 GiB), NVMe 238.5 GB (61 GB free on /home at read time), 8 logical CPUs | [M] trivial | `/proc/cpuinfo`, `/proc/meminfo`, `df`, `lsblk` |
-| 20 | B/C/D/E raw files | pending | `bench-sprint/raw/` checked at start & finish; at finish only zero-byte `G/` placeholders, no B/C/D/E data |
+| 20 | B/C/D/E raw files | pending | `docs/benchmark-sprint-2026-12-15/raw/` checked at start & finish; at finish only zero-byte `G/` placeholders, no B/C/D/E data |
 
 **Known discrepancy, kept visible:** RSS/cell is 341 B awake / 352 B asleep
 in BENCHMARKS @4e05ce9 [M] but the CortexM @e283dae multivat peak is
@@ -303,7 +303,7 @@ above by 4 [C]; instance counts unchanged except at 1M×100/day.
 ## 9. Raw-inputs table (measured values consumed) & missing measurements
 
 Consumed measured values: rows #1–#19 in §1 (verbatim provenance there).
-Pending at finish: B/C/D/E raw files — `bench-sprint/raw/` contained no
+Pending at finish: B/C/D/E raw files — `docs/benchmark-sprint-2026-12-15/raw/` contained no
 B/C/D/E data [M, checked twice; only zero-byte `G/` placeholders];
 when they appear, re-run §5–§6 ceilings/costs with them
 and strike the corresponding [E] transfers.

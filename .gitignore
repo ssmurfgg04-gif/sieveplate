@@ -1,6 +1,6 @@
 /target
 /RAW-RESULTS/
-bench-sprint/raw/
+docs/benchmark-sprint-2026-12-15/raw/
 benchq-out/
 **/*.rs.bk
 *.swp

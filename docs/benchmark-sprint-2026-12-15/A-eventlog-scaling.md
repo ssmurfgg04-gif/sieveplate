@@ -13,7 +13,7 @@ results. The measured batch starved on the global bench lock:
 - 18:13 batch #2 relaunched with a bounded retry loop around the same
   prescribed `flock -w 3600`; still queued at sprint close, terminated
   by coordinator instruction. It never acquired the lock.
-- Raw dir `bench-sprint/raw/A/` therefore contains only `machine.txt`
+- Raw dir `docs/benchmark-sprint-2026-12-15/raw/A/` therefore contains only `machine.txt`
   (specs captured at batch start) and `run.log` — no result JSONs.
 
 Commit verified at start: local HEAD `4e05ce9`, `git ls-remote origin HEAD`

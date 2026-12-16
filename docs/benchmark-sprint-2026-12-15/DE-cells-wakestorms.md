@@ -8,7 +8,7 @@ ls-remote inside the driver failed with DNS resolution error (network flake at 1
 initial verification above is the recorded one.
 Worktree: `/tmp/opencode/sieve-DE` @ 4e05ce9. `CARGO_TARGET_DIR=/tmp/opencode/sieve-target-DE`.
 All measured runs executed under `flock -w 3600 /tmp/opencode/sievebench.lock` (driver queued
-behind other workstreams, ran 17:24–18:05 +03:00). Raw outputs: `bench-sprint/raw/DE/`
+behind other workstreams, ran 17:24–18:05 +03:00). Raw outputs: `docs/benchmark-sprint-2026-12-15/raw/DE/`
 (JSON per run, `.log`, RSS sampler CSV per run, `driver.log`, `machine-spec.txt`,
 harness+driver copies, kill manifest). Labels: **measured** = timed/sampled during the run;
 **calculated** = arithmetic on measured values; **estimated** = extrapolation (btrfs probe).
