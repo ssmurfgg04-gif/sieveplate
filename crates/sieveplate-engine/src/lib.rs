@@ -15,6 +15,7 @@ pub mod replication;
 pub mod timer_service;
 pub mod versioning;
 pub mod wasm_cell;
+pub mod wasm_replay;
 
 pub use cluster::{handoff, wake_placed, ClusterNode, HandoffOutcome, PlacementPolicy, Route};
 pub use compaction::{CompactionPlan, CompactionReport};
