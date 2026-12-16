@@ -40,8 +40,8 @@ sleep/wake, compare cost against a conventional MQTT+TSDB stack.
 ### Measured at 1M cells (Dec 2026 validation sprint, commit `4e05ce9`)
 
 Laptop-class CPU (i5-8350U, powersave governor, loaded box — conservative).
-Full tables, raw CSV/JSON, and caveats: [FINAL-BENCHMARK-REPORT.md](FINAL-BENCHMARK-REPORT.md),
-[LIMITATIONS.md](LIMITATIONS.md), [ECONOMICS.md](ECONOMICS.md).
+Full tables, raw CSV/JSON, and caveats: [FINAL-BENCHMARK-REPORT.md](docs/FINAL-BENCHMARK-REPORT.md),
+[LIMITATIONS.md](docs/LIMITATIONS.md), [ECONOMICS.md](docs/ECONOMICS.md).
 
 | Claim | Measured |
 |---|---|
@@ -72,7 +72,7 @@ the laptop numbers above; compare within a row.
 | Lease takeover (holder killed) | — | **10.8 s** p50 at default 10 s hold; **320 ms** at 250/100 ms leases |
 
 Full list, with the limits that are still open:
-[LIMITATIONS.md](LIMITATIONS.md) (status update section) and
+[LIMITATIONS.md](docs/LIMITATIONS.md) (status update section) and
 [docs/round4-recovery-and-validation-2026-12-15.md](docs/round4-recovery-and-validation-2026-12-15.md).
 
 Standard suites, main before vs after merging the validation branches

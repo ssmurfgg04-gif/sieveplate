@@ -1,0 +1,34 @@
+# GitHub workflows index
+
+What each workflow does and when it runs. Triggers verified from the
+workflow files on Dec 16 2026. Branch-specific workflows only run on
+their named branches, which is most of the confusion in this list.
+
+| Workflow | Runs when | What it does |
+|---|---|---|
+| `ci` | Push to main, validation-* and security-* branches, and every PR | Format check, clippy with warnings as errors, full workspace tests, plus the sandbox job (jail and adversarial tests). This is the main gate. |
+| `durability` | Push to main, durability-hardening, validation-*, security-*, PRs, manual | Crash harness across ext4/xfs/btrfs loop volumes, dm-flakey power-loss simulation on ext4, release store and core tests. |
+| `security` | Push to main, security-*, validation-*, PRs, manual, weekly Mondays | Cargo deny and audit checks (dependency licenses and advisories). |
+| `os` | Push to main on OS paths, manual | Boots the real OS image in QEMU and asserts the milestone chain (boot, cell created, restored after reboot, network, package install, app run, clean shutdown). |
+| `three-host-demo` | Push to main on fabric/ctl paths, manual | Three-runner mesh demo over the GitHub issue bus with sealed frames and signed receipts. |
+| `bench-vs-linux` | Push to main on ctl paths, manual, weekly Mondays | Sieveplate bench suites vs stock Linux primitives on the same runner. Results in the job summary. |
+| `standard-benches` | Push to bench-suites and validation-integration branches, manual (iteration count input) | Savina vs Akka/Erlang, YCSB-style workloads, gap rows, workerd counter, huge-page memory. Per-commit result CSVs committed to bench-results/. |
+| `validation-benches` | Push to main, durability-hardening, validation-*, security-*, PRs, manual | Crash harness default filesystem, million-cells probe (100k and 1M), corrected storage bench, economics bench. |
+| `validation-probes` | Push to validation-* and security-* branches, manual (cell count input, default 250k) | Population and wake-storm probes at configurable cell counts. |
+| `vat-perf` | Push to validation-* branches, manual | Pinned vat performance baseline harness. |
+| `rehearsal` | Push to main, validation-*, security-*, PRs | Seeded fault rehearsal runs (testkit). |
+| `objstore-fencing` | Push to validation-* branches, manual | Object-storage tier fencing tests (MinIO-backed). |
+| `eventlog-ab` | Push to fix-eventlog-compaction-scrub branch, manual | Event log A/B comparisons for that branch's work. |
+| `heavy-benchmarks` | Manual only | Probe jobs, not gates: solar SIGKILL demo, sieve bench build, Savina compile-only attempt, DeathStarBench attempt. |
+| `scale-ladder` | Manual only | Breaking-point ladder: 100k to 25M cells, single and bulk sleep paths, isolated jobs per scale with artifacts. Added Dec 2026. |
+
+## Consolidation candidates (noted Dec 2026, not yet done)
+
+- Four bench workflows overlap in purpose (bench-vs-linux,
+  standard-benches, validation-benches, vat-perf). One bench entry
+  point with suites would be easier to trust.
+- Branch-only workflows (eventlog-ab, objstore-fencing, vat-perf,
+  validation-probes) quietly stop running when their branches are
+  deleted. Move or retire them at branch cleanup time.
+- heavy-benchmarks probes are dispatch-only by design. Keep, but
+  label clearly in the UI that they are probes, not gates.
