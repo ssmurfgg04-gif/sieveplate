@@ -172,6 +172,7 @@ impl Host {
                     name: m.name.clone(),
                     template: m.template.clone(),
                     persist_on_turn: m.persist_on_turn,
+                    audit: Default::default(),
                     caps: m.caps.clone(),
                     snapshot_hash: m.snapshot_hash.clone(),
                 },

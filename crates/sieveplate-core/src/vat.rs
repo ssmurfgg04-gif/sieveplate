@@ -304,6 +304,9 @@ pub struct VatCellExport {
     /// bincode-serialized capability table.
     pub caps: Vec<u8>,
     pub snapshot_hash: String,
+    /// Audit level (travels with the cell on migration).
+    #[serde(default)]
+    pub audit: AuditLevel,
 }
 
 pub enum VatInput {
@@ -2120,6 +2123,7 @@ impl Vat {
                         name: name.to_string(),
                         template: e.template.clone(),
                         persist_on_turn: e.policy.persist_on_turn,
+                        audit: e.policy.audit,
                         caps,
                         snapshot_hash: h,
                     })
@@ -2130,6 +2134,7 @@ impl Vat {
                     name: name.to_string(),
                     template: s.template.clone(),
                     persist_on_turn: s.policy.persist_on_turn,
+                    audit: s.policy.audit,
                     caps,
                     snapshot_hash: hex_encode_bytes32(&s.snapshot),
                 })

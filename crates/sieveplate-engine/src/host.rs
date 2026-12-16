@@ -724,6 +724,7 @@ impl Host {
             spec.persist_on_turn,
             spec.sleep_after_ms,
             &table,
+            spec.audit,
         )?;
         let (tx, rx) = oneshot::channel();
         let sent = self
@@ -752,6 +753,7 @@ impl Host {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn log_spec(
         &self,
         vat: &str,
@@ -760,6 +762,7 @@ impl Host {
         persist_on_turn: bool,
         sleep_after_ms: Option<u64>,
         caps: &CapTable,
+        audit: sieveplate_core::AuditLevel,
     ) -> Result<(), CellError> {
         let caps = bincode::serialize(caps)
             .map_err(|e| CellError::Store(format!("caps encode failed: {e}")))?;
@@ -772,6 +775,7 @@ impl Host {
             caps: crate::recovery::StoredSpec::encode_caps(&caps),
             isolation: None,
             cellspec: None,
+            audit,
         };
         let json = serde_json::to_string(&spec)
             .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
@@ -800,6 +804,7 @@ impl Host {
             caps: String::new(),
             isolation: Some(isolation.into()),
             cellspec: Some(cellspec),
+            audit: Default::default(),
         };
         let json = serde_json::to_string(&stored)
             .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
@@ -1337,6 +1342,7 @@ impl Host {
             export.cell.persist_on_turn,
             None,
             &caps,
+            export.cell.audit,
         )?;
         let (tx, rx) = oneshot::channel();
         let sent = self
@@ -1539,6 +1545,7 @@ impl Host {
             caps: encoded,
             isolation: None,
             cellspec: None,
+            audit: Default::default(),
         };
         let bytes = probe.decode_caps().map_err(CellError::Store)?;
         bincode::deserialize(&bytes)
@@ -1567,7 +1574,15 @@ impl Host {
             persist_on_turn,
             ..Default::default()
         };
-        self.log_spec(vat, name, template, persist_on_turn, None, &caps)?;
+        self.log_spec(
+            vat,
+            name,
+            template,
+            persist_on_turn,
+            None,
+            &caps,
+            Default::default(),
+        )?;
         let (tx, rx) = oneshot::channel();
         let sent = self
             .vat_handle(vat)?
