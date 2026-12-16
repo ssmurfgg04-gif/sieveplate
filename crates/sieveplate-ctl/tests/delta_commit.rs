@@ -239,7 +239,7 @@ async fn gc_keeps_every_link_of_a_live_chain() {
         String::from_utf8_lossy(&out.stderr)
     );
     // Every delta payload + head of the chain is still on disk.
-    let store = sieveplate_store::ContentStore::open(&root).unwrap();
+    let store = sieveplate_store::ContentStore::open(root.join("objects")).unwrap();
     let chain = sieveplate_store::resolve_snapshot(&store, attr(last, "snap").unwrap())
         .unwrap()
         .expect("chain head kept");
