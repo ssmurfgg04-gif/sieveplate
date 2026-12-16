@@ -25,7 +25,9 @@ jobs:
       - name: prepare baseline tree (08e0cb4 + this bench harness)
         run: |
           git worktree add "$RUNNER_TEMP/base" 08e0cb4
-          cp crates/sieveplate-validate/src/vatperf.rs crates/sieveplate-validate/src/main.rs "$RUNNER_TEMP/base/crates/sieveplate-validate/src/"
+          # Pinned harness (606e954 = last version that builds against 08e0cb4's
+          # API); the current harness may use newer engine APIs.
+          for f in vatperf.rs main.rs; do git show 606e954:crates/sieveplate-validate/src/$f > "$RUNNER_TEMP/base/crates/sieveplate-validate/src/$f"; done
       - name: build after
         run: cargo build --release -p sieveplate-validate --features cells
       - name: build before
