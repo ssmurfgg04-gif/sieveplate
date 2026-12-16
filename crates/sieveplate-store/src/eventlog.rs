@@ -926,6 +926,9 @@ pub(crate) struct ShardSync {
 struct SyncReq {
     shards: Vec<Arc<ShardSync>>,
     reply: mpsc::Sender<Result<(), (ErrorKind, String)>>,
+    /// `flush_async`: the coordinator must barrier the writer first (the
+    /// caller did not wait for its appends to be written).
+    barrier: Option<mpsc::SyncSender<Msg>>,
 }
 
 #[derive(Default)]
@@ -961,6 +964,13 @@ fn run_coordinator(rx: mpsc::Receiver<SyncReq>, stats: Arc<CoordStats>) {
         let mut reqs = vec![first];
         while let Ok(r) = rx.try_recv() {
             reqs.push(r);
+        }
+        // async requests: one writer barrier covers all of them
+        if let Some(wtx) = reqs.iter().find_map(|r| r.barrier.clone()) {
+            let (btx, brx) = mpsc::channel();
+            if wtx.send(Msg::Barrier(btx)).is_ok() {
+                let _ = brx.recv();
+            }
         }
         let mut uniq: Vec<Arc<ShardSync>> = Vec::new();
         for r in &reqs {
@@ -1004,6 +1014,7 @@ fn run_coordinator(rx: mpsc::Receiver<SyncReq>, stats: Arc<CoordStats>) {
         let mut failed: Vec<(usize, (ErrorKind, String))> = Vec::new();
         for (i, r) in results {
             if let Err(e) = r {
+                eprintln!("eventlog: fdatasync failed in coordinator round: {e}");
                 // keep it dirty: the next round retries the sync
                 uniq[i].dirty.store(true, Ordering::Release);
                 failed.push((i, (e.kind(), e.to_string())));
@@ -1416,25 +1427,8 @@ impl EventLog {
     /// host-wide coordinator's next round, shared with concurrent flushes
     /// of other vats (cross-vat group commit).
     pub fn flush(&self) -> Result<(), StoreError> {
-        let shards: Vec<Arc<ShardSync>> = if self.name == HOST_SHARD {
-            self.shard.barrier()?;
-            self.all_shards()
-                .iter()
-                .map(|s| Arc::clone(&s.sync))
-                .collect()
-        } else {
-            self.shard.barrier()?;
-            let host = self
-                .inner
-                .shards
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(HOST_SHARD)
-                .map(|h| Arc::clone(&h.sync));
-            let mut v = vec![Arc::clone(&self.shard.sync)];
-            v.extend(host);
-            v
-        };
+        self.shard.barrier()?;
+        let shards = self.sync_set();
         // Fast path: no round in progress -> fdatasync inline on the
         // caller (no thread hop). The coordinator only coalesces requests
         // that arrive while a round runs.
@@ -1467,13 +1461,61 @@ impl EventLog {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let ctx = g.as_ref().ok_or_else(writer_stopped)?;
-            ctx.send(SyncReq { shards, reply: tx })
-                .map_err(|_| writer_stopped())?;
+            ctx.send(SyncReq {
+                shards,
+                reply: tx,
+                barrier: None,
+            })
+            .map_err(|_| writer_stopped())?;
         }
         match rx.recv().map_err(|_| writer_stopped())? {
             Ok(()) => Ok(()),
             Err((k, m)) => Err(StoreError::Io(io::Error::new(k, m))),
         }
+    }
+
+    /// Shards a flush through this handle must sync: every shard for the
+    /// `_host` handle; own shard + `_host` for a vat handle.
+    fn sync_set(&self) -> Vec<Arc<ShardSync>> {
+        if self.name == HOST_SHARD {
+            return self
+                .all_shards()
+                .iter()
+                .map(|s| Arc::clone(&s.sync))
+                .collect();
+        }
+        let host = self
+            .inner
+            .shards
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(HOST_SHARD)
+            .map(|h| Arc::clone(&h.sync));
+        let mut v = vec![Arc::clone(&self.shard.sync)];
+        v.extend(host);
+        v
+    }
+
+    /// Queue a flush of this handle's shard(s) on the fsync coordinator
+    /// and return without waiting (for audit-only records: the caller
+    /// acknowledges nothing on it). Records appended before the call are
+    /// covered: the coordinator barriers the writer before syncing.
+    /// A failed sync keeps the shard dirty and is reported on stderr.
+    pub fn flush_async(&self) -> Result<(), StoreError> {
+        let shards = self.sync_set();
+        let (tx, _rx) = mpsc::channel();
+        let g = self
+            .inner
+            .coord_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ctx = g.as_ref().ok_or_else(writer_stopped)?;
+        ctx.send(SyncReq {
+            shards,
+            reply: tx,
+            barrier: Some(self.shard.tx.clone()),
+        })
+        .map_err(|_| writer_stopped())
     }
 
     /// Fsync-coordinator counters (observability and tests).

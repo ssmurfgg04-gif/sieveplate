@@ -122,6 +122,9 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
         for v in [1usize, 2, 4, 8] {
             cases.push((v, 16, true));
         }
+        for v in [1usize, 2, 4] {
+            cases.push((v, 4, true));
+        }
         // GAPS_CASES="8:16:1,8:4:0" (vats:senders:durable): only these rows.
         if let Ok(sel) = std::env::var("GAPS_CASES") {
             let want: Vec<String> = sel.split(',').map(str::to_string).collect();

@@ -510,7 +510,9 @@ impl Vat {
                 _ = sleep_until_opt(next) => {
                     let now = Instant::now();
                     if self.audit_flush_at.is_some_and(|t| t <= now) {
-                        self.flush_audit();
+                        // timed audit flush: handed to the log's fsync
+                        // coordinator, never blocks the vat thread
+                        self.flush_audit_async();
                     }
                     if idle.is_some_and(|t| t <= now) {
                         self.sweep().await;
@@ -573,6 +575,18 @@ impl Vat {
     /// are their replies / outbox sends released and their dedup keys
     /// marked seen. Protocol envelopes (ping, tx, replica, control) first
     /// commit everything staged so far, then run unchanged.
+    /// Deadline path: queue the audit fsync on the log's coordinator thread
+    /// and return at once (audit records only; nothing waits on them).
+    fn flush_audit_async(&mut self) {
+        self.audit_flush_at = None;
+        #[cfg(test)]
+        test_hooks::with(Arc::as_ptr(&self.store) as usize, |h| h.audit_flushes += 1);
+        if let Err(e) = self.log.flush_async() {
+            self.metrics.count("log_flush_failed");
+            tracing::error!(error = %e, "turn.ok async flush could not be queued");
+        }
+    }
+
     /// Fsync pending audit-only `turn.ok` records (see AUDIT_FLUSH_DELAY).
     fn flush_audit(&mut self) {
         self.audit_flush_at = None;

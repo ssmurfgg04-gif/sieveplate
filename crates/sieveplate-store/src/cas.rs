@@ -1473,4 +1473,41 @@ mod tests {
         assert_eq!(stats.flush_verify_repairs, 1, "one rewrite attempted");
         assert_eq!(stats.flush_verify_failures, 1, "then the loud failure");
     }
+
+    /// Group commit across vats: a flush answered by another caller's
+    /// round is only skipped when that round started after the caller's
+    /// ticket; every acked put is on disk (nothing left pending).
+    #[test]
+    fn ticketed_flushes_never_ack_uncovered_puts() {
+        let dir = std::env::temp_dir().join(format!("sp-cas-ticket-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Arc::new(ContentStore::open(&dir).unwrap());
+        store.put_deferred(b"first object").unwrap();
+        assert_eq!(store.flush().unwrap(), 1);
+        // a later put must get its own sync: the earlier completed round
+        // does not cover it
+        store.put_deferred(b"second object").unwrap();
+        assert_eq!(store.flush().unwrap(), 1, "uncovered waiter was acked");
+        // 8 "vats" committing concurrently: every flush returns only after
+        // its own put is synced, and some are answered by a shared round
+        std::thread::scope(|sc| {
+            for v in 0..8u8 {
+                let st = Arc::clone(&store);
+                sc.spawn(move || {
+                    for t in 0..20u8 {
+                        st.put_deferred(&[v, t, 0xAB]).unwrap();
+                        st.flush().unwrap();
+                        assert!(
+                            st.pending.lock().unwrap().iter().count() <= 8,
+                            "pending bounded"
+                        );
+                    }
+                });
+            }
+        });
+        assert!(store.pending.lock().unwrap().is_empty(), "every put synced");
+        let s = store.stats().unwrap();
+        assert_eq!(s.flush_calls, 2 + 160);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
