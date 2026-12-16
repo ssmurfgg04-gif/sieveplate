@@ -20,6 +20,7 @@ fn spec(name: &str, template: &str, caps: Vec<CapSpec>, sleep: Option<u64>) -> C
         max_restarts: 3,
         isolation: Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     }
 }
 

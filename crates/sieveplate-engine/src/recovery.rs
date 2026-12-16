@@ -43,6 +43,9 @@ pub struct StoredSpec {
     /// sandbox policy are rebuilt from it).
     #[serde(default)]
     pub cellspec: Option<String>,
+    /// Audit level of the cell's non-durable turns (default `full`).
+    #[serde(default)]
+    pub audit: sieveplate_core::AuditLevel,
 }
 
 impl StoredSpec {
@@ -250,6 +253,7 @@ mod tests {
             caps: String::new(),
             isolation: None,
             cellspec: None,
+            audit: Default::default(),
         })
         .unwrap()
     }

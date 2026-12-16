@@ -189,6 +189,7 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
                         max_restarts: 0,
                         isolation: Isolation::Thread,
                         sandbox: Default::default(),
+                        audit: Default::default(),
                     })
                     .await?;
                     cells.push(Port::new("y", "core", &name));

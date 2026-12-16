@@ -57,6 +57,7 @@ pub async fn run() -> Result<()> {
         max_restarts: 3,
         isolation: sieveplate_engine::Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     };
     let t0 = Instant::now();
     host.create_cell(&counter).await?;

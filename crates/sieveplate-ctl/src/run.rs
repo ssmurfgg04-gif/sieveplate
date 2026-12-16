@@ -185,6 +185,7 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                 _ => sieveplate_engine::Isolation::Thread,
             },
             sandbox: c.sandbox.clone().unwrap_or_default(),
+            audit: Default::default(),
         };
         host.create_cell(&cs).await?;
     }

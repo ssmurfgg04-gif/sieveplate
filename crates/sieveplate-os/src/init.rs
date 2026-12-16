@@ -325,6 +325,7 @@ async fn cell_smoke() -> bool {
         max_restarts: 3,
         isolation: sieveplate_engine::Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     };
     if let Err(e) = host.create_cell(&spec).await {
         println!("cell smoke: create failed: {e}");
@@ -412,6 +413,7 @@ async fn sieve1_loopback() -> bool {
         max_restarts: 3,
         isolation: sieveplate_engine::Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     };
     if host_b.create_cell(&cell_b).await.is_err() {
         return false;
@@ -660,6 +662,7 @@ async fn cas_boot(root: &Path, persistent: bool, demo: bool) -> Option<sieveplat
         max_restarts: 3,
         isolation: sieveplate_engine::Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     };
     if let Err(e) = host.create_cell(&spec).await {
         println!("CAS-DEMO-FAIL create root: {e}");

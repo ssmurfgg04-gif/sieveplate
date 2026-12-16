@@ -177,6 +177,7 @@ impl Host {
                     name: m.name.clone(),
                     template: m.template.clone(),
                     persist_on_turn: m.persist_on_turn,
+                    audit: Default::default(),
                     caps: m.caps.clone(),
                     // Full-snapshot hash of the materialized bytes (equals
                     // m.snapshot_hash unless that named a delta chain).

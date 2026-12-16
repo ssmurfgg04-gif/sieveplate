@@ -37,7 +37,7 @@ use tokio::sync::{mpsc, oneshot};
 use sieveplate_store::{ContentStore, EventLog, Hash};
 
 use crate::cap::CapTable;
-use crate::cell::{BoxedCell, RestartPolicy, SleepPolicy, TemplateRegistry, TurnCtx};
+use crate::cell::{AuditLevel, BoxedCell, RestartPolicy, SleepPolicy, TemplateRegistry, TurnCtx};
 use crate::envelope::Envelope;
 use crate::error::CellError;
 use crate::metrics::Metrics;
@@ -84,6 +84,56 @@ fn hex_to_bytes32(s: &str) -> Option<[u8; 32]> {
 
 fn hex_encode_bytes32(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One step of the sampled-audit rolling digest:
+/// `d' = SHA-256(d || envelope id (u64 LE))`, starting from 32 zero bytes.
+pub fn audit_digest_step(prev: &[u8; 32], env_id: u64) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(prev);
+    h.update(env_id.to_le_bytes());
+    h.finalize().into()
+}
+
+/// Check the sampled `turn.ok` records of one cell (in log order, e.g. from
+/// `EventLog::records()`): each must advance the cell's turn `count` by
+/// exactly its `sampled` interval. A removed (or reordered) sampled record
+/// shows up as a count gap. Returns the number of records checked.
+pub fn verify_sampled_audit(
+    records: &[sieveplate_store::EventRecord],
+    cell: &str,
+) -> Result<usize, String> {
+    let mut last: Option<u64> = None;
+    let mut n_checked = 0;
+    for r in records.iter().filter(|r| r.kind == "turn.ok") {
+        let get = |k: &str| {
+            r.attrs
+                .iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.as_str())
+        };
+        if get("cell") != Some(cell) {
+            continue;
+        }
+        let (Some(n), Some(c)) = (get("sampled"), get("count")) else {
+            continue;
+        };
+        let n: u64 = n
+            .parse()
+            .map_err(|_| format!("seq {}: bad sampled", r.seq))?;
+        let c: u64 = c.parse().map_err(|_| format!("seq {}: bad count", r.seq))?;
+        let want = last.map_or(n, |l| l + n);
+        if c != want {
+            return Err(format!(
+                "cell '{cell}': sampled audit gap at seq {}: count {c}, expected {want}",
+                r.seq
+            ));
+        }
+        last = Some(c);
+        n_checked += 1;
+    }
+    Ok(n_checked)
 }
 
 fn bytes_to_hex(b: &[u8; 32]) -> String {
@@ -160,6 +210,18 @@ enum RollbackPoint {
 /// Upper bound on envelopes processed (and group-committed) together when
 /// several are already queued in the mailbox.
 const MAX_TURN_BATCH: usize = 64;
+
+/// Same-vat fast-path turns run per batch before the vat looks at its
+/// mailbox (and control commands) again.
+const MAX_LOCAL_TURNS: usize = 1024;
+
+fn is_special(env: &Envelope) -> bool {
+    env.kind == Envelope::KIND_REPLY
+        || env.kind == Envelope::KIND_FAULT
+        || env.kind == Envelope::KIND_PING
+        || env.kind == Envelope::KIND_REPLICA_PUT
+        || env.kind.starts_with(Envelope::KIND_TX_PREFIX)
+}
 /// Audit-only `turn.ok` records of `persist_on_turn = false` turns are made
 /// durable lazily: at most this long after the first unflushed one (or
 /// sooner, by any durable commit, eviction, settle or shutdown, which all
@@ -299,6 +361,9 @@ pub struct VatCellExport {
     /// bincode-serialized capability table.
     pub caps: Vec<u8>,
     pub snapshot_hash: String,
+    /// Audit level (travels with the cell on migration).
+    #[serde(default)]
+    pub audit: AuditLevel,
 }
 
 pub enum VatInput {
@@ -420,7 +485,17 @@ struct Vat {
     deadlines: BinaryHeap<Reverse<(Instant, String)>>,
     /// When pending audit-only records must be fsynced (None = nothing pending).
     audit_flush_at: Option<Instant>,
+    /// A background audit fsync is running (see `flush_audit_background`).
+    audit_flush_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// Sampled-audit state per cell: (turn count, rolling digest).
+    audit_digests: HashMap<String, (u64, [u8; 32])>,
     idle_hook: Option<Arc<dyn crate::cell::IdleHook>>,
+    /// Same-vat fast path: envelopes released by a committed turn of this
+    /// vat to a cell of this vat. They are run before any new mailbox input
+    /// is admitted, in the order they were released (per-sender FIFO holds:
+    /// every same-vat send of a sender takes this queue). They never leave
+    /// the vat, so they skip the fabric lookup and the mailbox round trip.
+    local: VecDeque<Envelope>,
 }
 
 /// Spawn a vat as a tokio task; returns its handle.
@@ -450,7 +525,10 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         tx_stash: HashMap::new(),
         deadlines: BinaryHeap::new(),
         audit_flush_at: None,
+        audit_flush_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        audit_digests: HashMap::new(),
         idle_hook: deps.idle_hook,
+        local: VecDeque::new(),
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));
     VatHandle {
@@ -552,6 +630,53 @@ impl Vat {
 
     async fn run(mut self, mut rx: mpsc::Receiver<VatInput>) {
         loop {
+            if !self.local.is_empty() {
+                // Same-vat sends are pending: keep turning without blocking,
+                // but admit whatever the mailbox already holds (bounded) so
+                // external senders and control commands are not starved.
+                let mut batch = Vec::new();
+                let mut ctrl = None;
+                let mut closed = false;
+                while batch.len() < MAX_TURN_BATCH {
+                    match rx.try_recv() {
+                        Ok(VatInput::Env(e)) => batch.push(e),
+                        Ok(VatInput::Ctrl(c)) => {
+                            ctrl = Some(c);
+                            break;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed && batch.is_empty() {
+                    // Mailbox gone: a send into it would have failed, so
+                    // the pending same-vat sends are dropped the same way.
+                    self.local.clear();
+                    break;
+                }
+                // Timers still fire under a sustained same-vat stream.
+                let now = Instant::now();
+                if self.audit_flush_at.is_some_and(|t| t <= now) {
+                    self.flush_audit_background();
+                }
+                if self
+                    .deadlines
+                    .peek()
+                    .is_some_and(|Reverse((t, _))| *t <= now)
+                {
+                    self.sweep().await;
+                }
+                self.process_batch(batch).await;
+                if let Some(c) = ctrl {
+                    if self.handle_ctrl(c).await {
+                        break;
+                    }
+                }
+                continue;
+            }
             // Control-plane deadline for idle eviction: sleep until the
             // earliest queued idle deadline, or forever when no live cell
             // has one. The message hot path never polls, and sleeping
@@ -567,7 +692,7 @@ impl Vat {
                 _ = sleep_until_opt(next) => {
                     let now = Instant::now();
                     if self.audit_flush_at.is_some_and(|t| t <= now) {
-                        self.flush_audit();
+                        self.flush_audit_background();
                     }
                     if idle.is_some_and(|t| t <= now) {
                         self.sweep().await;
@@ -631,6 +756,40 @@ impl Vat {
     /// marked seen. Protocol envelopes (ping, tx, replica, control) first
     /// commit everything staged so far, then run unchanged.
     /// Fsync pending audit-only `turn.ok` records (see AUDIT_FLUSH_DELAY).
+    /// Timer path: the fsync runs off the vat task, so turns keep running
+    /// while the log writer catches up and syncs (the vat used to block here
+    /// until the writer had hashed and written every queued record, which
+    /// made the whole vat as slow as the writer). At most one is in flight;
+    /// a deadline that finds one running is re-armed. Durability is
+    /// unchanged: still at most AUDIT_FLUSH_DELAY (plus one in-flight sync)
+    /// of non-durable audit records at risk, and every durable commit,
+    /// settle and shutdown still flushes synchronously.
+    fn flush_audit_background(&mut self) {
+        if self
+            .audit_flush_busy
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.audit_flush_at = Some(Instant::now() + AUDIT_FLUSH_DELAY);
+            return;
+        }
+        self.audit_flush_at = None;
+        #[cfg(test)]
+        test_hooks::with(Arc::as_ptr(&self.store) as usize, |h| h.audit_flushes += 1);
+        let log = Arc::clone(&self.log);
+        let metrics = Arc::clone(&self.metrics);
+        let busy = Arc::clone(&self.audit_flush_busy);
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = log.flush() {
+                metrics.count("log_flush_failed");
+                tracing::error!(
+                    error = %e,
+                    "turn.ok flush failed (audit record may not be durable; turns already delivered, state not persisted by policy)"
+                );
+            }
+            busy.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
+
     fn flush_audit(&mut self) {
         self.audit_flush_at = None;
         #[cfg(test)]
@@ -647,17 +806,33 @@ impl Vat {
     async fn process_batch(&mut self, batch: Vec<Envelope>) {
         let mut tb = TurnBatch::default();
         for env in batch {
-            let special = env.kind == Envelope::KIND_REPLY
-                || env.kind == Envelope::KIND_FAULT
-                || env.kind == Envelope::KIND_PING
-                || env.kind == Envelope::KIND_REPLICA_PUT
-                || env.kind.starts_with(Envelope::KIND_TX_PREFIX);
-            if special {
+            if is_special(&env) {
                 self.commit_group(&mut tb).await;
                 self.special_turn(env).await;
             } else {
                 self.run_turn(env, &mut tb).await;
             }
+        }
+        // Same-vat sends released by the turns above (and by earlier
+        // batches), in release order, bounded per batch. A durable turn's
+        // sends are only released after its group commit, so commit before
+        // draining whenever something is staged.
+        let mut local_turns = 0;
+        loop {
+            if self.local.is_empty() {
+                self.commit_group(&mut tb).await;
+                if self.local.is_empty() {
+                    break;
+                }
+            }
+            if local_turns >= MAX_LOCAL_TURNS {
+                break;
+            }
+            let Some(env) = self.local.pop_front() else {
+                continue;
+            };
+            local_turns += 1;
+            self.run_turn(env, &mut tb).await;
         }
         self.commit_group(&mut tb).await;
         if tb.audit_dirty && self.audit_flush_at.is_none() {
@@ -742,7 +917,9 @@ impl Vat {
                 return;
             }
         }
-        tb.touched.push(cname.clone());
+        if tb.touched.last() != Some(&cname) {
+            tb.touched.push(cname.clone());
+        }
 
         // Rollback point: a full pre-turn snapshot, or — for durable cells
         // with incremental state — change tracking from the current state
@@ -917,21 +1094,46 @@ impl Vat {
                     // Deliveries have already escaped, so a failed audit
                     // write can neither be rolled back nor retried here —
                     // but it must not be silently ignored either.
-                    if let Err(e) = self.log.append(
-                        "turn.ok",
-                        vec![
+                    let audit = match self.entries.get(&cname) {
+                        Some(VatEntry::Live(e)) => e.policy.audit,
+                        _ => AuditLevel::Full,
+                    };
+                    let attrs = match audit {
+                        AuditLevel::Full => Some(vec![
                             ("cell".into(), cname.clone()),
                             ("msg".into(), env.kind.clone()),
                             ("us".into(), elapsed_us.to_string()),
-                        ],
-                    ) {
+                        ]),
+                        AuditLevel::None => None,
+                        AuditLevel::Sampled(n) => {
+                            let st = match self.audit_digests.get_mut(&cname) {
+                                Some(st) => st,
+                                None => self.audit_digests.entry(cname.clone()).or_default(),
+                            };
+                            st.0 += 1;
+                            st.1 = audit_digest_step(&st.1, env.id);
+                            if st.0 % u64::from(n.max(1)) == 0 {
+                                Some(vec![
+                                    ("cell".into(), cname.clone()),
+                                    ("msg".into(), env.kind.clone()),
+                                    ("us".into(), elapsed_us.to_string()),
+                                    ("sampled".into(), n.to_string()),
+                                    ("count".into(), st.0.to_string()),
+                                    ("digest".into(), bytes_to_hex(&st.1)),
+                                ])
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(Err(e)) = attrs.map(|a| self.log.append("turn.ok", a)) {
                         self.metrics.count("log_flush_failed");
                         tracing::error!(
                             cell = %cname,
                             error = %e,
                             "turn.ok append failed (audit record lost; turn already delivered, state not persisted by policy)"
                         );
-                    } else {
+                    } else if audit != AuditLevel::None {
                         tb.audit_dirty = true;
                     }
                     if let Some(k) = &env.dedup {
@@ -1181,6 +1383,25 @@ impl Vat {
         }
         for (idx, item) in durable.into_iter().enumerate() {
             let idx = idx as u32;
+            if self.is_same_vat_cell(&item) {
+                // Same-vat fast path: accepted into this vat's own queue
+                // (the equivalent of the fabric accepting it into this
+                // vat's mailbox, without the round trip).
+                self.local.push_back(item);
+                self.metrics.count("outbox_delivered");
+                self.metrics.count("local_fast_path");
+                if let Some(oseq) = committed_oseq {
+                    let _ = self.log.append(
+                        "outbox.del",
+                        vec![
+                            ("vat".into(), self.name.clone()),
+                            ("oseq".into(), oseq.to_string()),
+                            ("idx".into(), idx.to_string()),
+                        ],
+                    );
+                }
+                continue;
+            }
             match self.fabric.deliver(item.clone()).await {
                 Ok(()) => {
                     self.metrics.count("outbox_delivered");
@@ -1222,6 +1443,18 @@ impl Vat {
         }
         self.metrics.count("turns_ok");
         self.metrics.record_us("turn_us", elapsed_us);
+    }
+
+    /// An envelope the fast path may keep inside this vat: a plain message
+    /// (not a reply, fault, ping, replica or 2PC envelope) to a cell this
+    /// vat hosts (live or sleeping). Process-isolated cells are not vat
+    /// entries, so their fabric proxy is never bypassed.
+    fn is_same_vat_cell(&self, env: &Envelope) -> bool {
+        env.to.host == self.host
+            && env.to.vat == self.name
+            && !env.to.cell.is_empty()
+            && !is_special(env)
+            && self.entries.contains_key(&env.to.cell)
     }
 
     async fn rollback(
@@ -2105,6 +2338,7 @@ impl Vat {
                         name: name.to_string(),
                         template: e.template.clone(),
                         persist_on_turn: e.policy.persist_on_turn,
+                        audit: e.policy.audit,
                         caps,
                         snapshot_hash: h,
                     })
@@ -2130,6 +2364,7 @@ impl Vat {
                         name: name.to_string(),
                         template: s.template.clone(),
                         persist_on_turn: s.policy.persist_on_turn,
+                        audit: s.policy.audit,
                         caps,
                         snapshot_hash,
                     })
@@ -2598,6 +2833,7 @@ mod tests {
                         after_idle_ms,
                         persist_on_turn,
                         migrate_on_idle,
+                        audit: AuditLevel::Full,
                     },
                     restart: RestartPolicy::default(),
                     reply: tx,
@@ -3218,5 +3454,345 @@ mod tests {
             "one index entry per deadline"
         );
         assert_eq!(tv.store.flush().unwrap(), 0, "settled: nothing pending");
+    }
+
+    // -----------------------------------------------------------------
+    // Same-vat fast path
+    // -----------------------------------------------------------------
+
+    /// Observed committed state of every PeerCell, by name (published on
+    /// every successful turn AND on restore, so a rollback is visible).
+    type Seen = Arc<StdMutex<HashMap<String, Vec<u64>>>>;
+
+    /// Test cell for same-vat sends. `fan` (payload: n, mode) sends `rec i`
+    /// for i in 0..n to `peer`, then succeeds, errors (mode 1) or panics
+    /// (mode 2) — a failed turn must release none of its sends. `rec`
+    /// appends its payload to the cell's state; `rec 13` fails the turn.
+    struct PeerCell {
+        name: String,
+        peer: String,
+        got: Vec<u64>,
+        seen: Seen,
+    }
+
+    impl PeerCell {
+        fn publish(&self) {
+            self.seen
+                .lock()
+                .unwrap()
+                .insert(self.name.clone(), self.got.clone());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Cell for PeerCell {
+        async fn handle(&mut self, env: &Envelope, ctx: &mut TurnCtx<'_>) -> Result<(), CellError> {
+            match env.kind.as_str() {
+                "fan" => {
+                    let n = u64::from_le_bytes(env.payload[..8].try_into().unwrap());
+                    let mode = env.payload[8];
+                    self.got.push(1_000_000 + n);
+                    for i in 0..n {
+                        ctx.send(&self.peer, "rec", i.to_le_bytes().to_vec())?;
+                    }
+                    match mode {
+                        1 => return Err(CellError::Other("fan failed".into())),
+                        2 => panic!("fan panicked"),
+                        _ => {}
+                    }
+                }
+                "rec" => {
+                    let v = u64::from_le_bytes(env.payload[..8].try_into().unwrap());
+                    self.got.push(v);
+                    if v == 13 {
+                        return Err(CellError::Other("unlucky".into()));
+                    }
+                }
+                other => return Err(CellError::Other(format!("unknown verb '{other}'"))),
+            }
+            self.publish();
+            Ok(())
+        }
+
+        fn snapshot(&self) -> Result<Vec<u8>, CellError> {
+            Ok(bincode::serialize(&self.got).unwrap())
+        }
+
+        fn restore(&mut self, data: &[u8]) -> Result<(), CellError> {
+            self.got = bincode::deserialize(data).map_err(|e| CellError::Other(e.to_string()))?;
+            self.publish();
+            Ok(())
+        }
+    }
+
+    async fn inject_peer(
+        tv: &TestVat,
+        seen: &Seen,
+        name: &str,
+        peer: &str,
+        cap: bool,
+        durable: bool,
+    ) {
+        let mut caps = CapTable::default();
+        if cap {
+            caps.insert(Cap {
+                target: Port::new("h", "v", peer),
+                rights: Rights(Rights::SEND),
+            });
+        }
+        let cell: BoxedCell = Box::new(PeerCell {
+            name: name.into(),
+            peer: format!("h/v/{peer}"),
+            got: Vec::new(),
+            seen: Arc::clone(seen),
+        });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::Inject {
+                name: name.into(),
+                template: "test:mirror".into(),
+                cell,
+                caps,
+                policy: SleepPolicy {
+                    after_idle_ms: None,
+                    persist_on_turn: durable,
+                    ..Default::default()
+                },
+                restart: RestartPolicy {
+                    max_restarts: 1_000,
+                    ..Default::default()
+                },
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    }
+
+    async fn fan(tv: &TestVat, to: &str, n: u64, mode: u8) -> Result<Vec<u8>, String> {
+        let pid = tv.promises.mint();
+        let mut payload = n.to_le_bytes().to_vec();
+        payload.push(mode);
+        let env = Envelope::new(Port::new("h", "v", to), "fan", payload)
+            .with_from(Port::new("h", "", ""))
+            .with_reply_to(pid);
+        tv.handle.send_env(env).await.unwrap();
+        tv.promises.waiter(pid).await.unwrap()
+    }
+
+    fn got(seen: &Seen, name: &str) -> Vec<u64> {
+        seen.lock().unwrap().get(name).cloned().unwrap_or_default()
+    }
+
+    async fn wait_got(seen: &Seen, name: &str, len: usize) -> Vec<u64> {
+        for _ in 0..500 {
+            let g = got(seen, name);
+            if g.len() >= len {
+                return g;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        got(seen, name)
+    }
+
+    /// Same-vat sends skip the fabric, arrive in send order, and every one
+    /// is a full turn (audit record per turn), for both durability classes.
+    #[tokio::test]
+    async fn same_vat_sends_take_fast_path_in_order() {
+        for durable in [false, true] {
+            let tv = TestVat::new();
+            let seen: Seen = Default::default();
+            inject_peer(&tv, &seen, "a", "b", true, durable).await;
+            inject_peer(&tv, &seen, "b", "a", false, durable).await;
+            fan(&tv, "a", 300, 0).await.unwrap();
+            // `rec 13` fails by design (rolled back, so absent).
+            let g = wait_got(&seen, "b", 299).await;
+            let want: Vec<u64> = (0..300).filter(|&i| i != 13).collect();
+            assert_eq!(g, want, "durable={durable}");
+            assert!(
+                tv.route.delivered().iter().all(|e| e.kind != "rec"),
+                "same-vat sends must not go through the fabric"
+            );
+            assert_eq!(tv.metrics.counter("local_fast_path"), 300);
+            tokio::time::sleep(AUDIT_FLUSH_DELAY * 4).await;
+            let recs = tv.log.records().unwrap();
+            let ok_b = recs
+                .iter()
+                .filter(|r| {
+                    r.kind == "turn.ok" && r.attrs.iter().any(|(k, v)| k == "cell" && v == "b")
+                })
+                .count();
+            assert_eq!(ok_b, 299, "one audit record per committed fast-path turn");
+        }
+    }
+
+    /// A failed or panicking turn releases none of its same-vat sends and
+    /// rolls its own state back; the vat keeps working afterwards.
+    #[tokio::test]
+    async fn same_vat_sends_of_failed_turn_are_never_released() {
+        for mode in [1u8, 2u8] {
+            let tv = TestVat::new();
+            let seen: Seen = Default::default();
+            inject_peer(&tv, &seen, "a", "b", true, false).await;
+            inject_peer(&tv, &seen, "b", "a", false, false).await;
+            assert!(fan(&tv, "a", 5, mode).await.is_err());
+            fan(&tv, "a", 2, 0).await.unwrap();
+            let g = wait_got(&seen, "b", 2).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(got(&seen, "b"), vec![0, 1], "mode {mode}: {g:?}");
+            assert_eq!(
+                got(&seen, "a"),
+                vec![1_000_002],
+                "a rolled back the failed fan"
+            );
+        }
+    }
+
+    /// A fast-path turn that fails rolls back only itself; later same-vat
+    /// messages still run, in order.
+    #[tokio::test]
+    async fn failing_fast_path_turn_rolls_back_alone() {
+        let tv = TestVat::new();
+        let seen: Seen = Default::default();
+        inject_peer(&tv, &seen, "a", "b", true, false).await;
+        inject_peer(&tv, &seen, "b", "a", false, false).await;
+        fan(&tv, "a", 20, 0).await.unwrap();
+        let _ = wait_got(&seen, "b", 19).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let want: Vec<u64> = (0..20).filter(|&i| i != 13).collect();
+        assert_eq!(got(&seen, "b"), want);
+        assert_eq!(tv.metrics.counter("turns_rolled_back"), 1);
+    }
+
+    /// The fast path never bypasses the capability check: without a SEND
+    /// capability the send fails inside the handler and the turn rolls back.
+    #[tokio::test]
+    async fn same_vat_send_without_capability_is_denied() {
+        let tv = TestVat::new();
+        let seen: Seen = Default::default();
+        inject_peer(&tv, &seen, "a", "b", false, false).await;
+        inject_peer(&tv, &seen, "b", "a", false, false).await;
+        let err = fan(&tv, "a", 3, 0).await.unwrap_err();
+        assert!(err.contains("send"), "{err}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(got(&seen, "b").is_empty());
+        assert!(got(&seen, "a").is_empty());
+        assert_eq!(tv.metrics.counter("local_fast_path"), 0);
+    }
+
+    // -----------------------------------------------------------------
+    // Audit levels
+    // -----------------------------------------------------------------
+
+    async fn inject_audit(tv: &TestVat, name: &str, durable: bool, audit: AuditLevel) {
+        let cell: BoxedCell = Box::new(MirrorCell {
+            n: 0,
+            mirror: Arc::clone(&tv.mirror),
+        });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::Inject {
+                name: name.into(),
+                template: "test:mirror".into(),
+                cell,
+                caps: CapTable::default(),
+                policy: SleepPolicy {
+                    after_idle_ms: None,
+                    persist_on_turn: durable,
+                    migrate_on_idle: false,
+                    audit,
+                },
+                restart: RestartPolicy::default(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    }
+
+    async fn incs(tv: &TestVat, name: &str, n: u64) {
+        for i in 0..n {
+            let pid = tv.promises.mint();
+            let env = Envelope::new(Port::new("h", "v", name), "inc", Vec::new())
+                .with_from(Port::new("h", "", ""))
+                .with_reply_to(pid);
+            tv.handle.send_env(env).await.unwrap();
+            let r = tv.promises.waiter(pid).await.unwrap().unwrap();
+            assert_eq!(r, (i + 1).to_le_bytes().to_vec());
+        }
+    }
+
+    fn turn_oks(tv: &TestVat, name: &str) -> Vec<sieveplate_store::EventRecord> {
+        tv.log
+            .records()
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                r.kind == "turn.ok" && r.attrs.iter().any(|(k, v)| k == "cell" && v == name)
+            })
+            .collect()
+    }
+
+    /// audit = none: non-durable turns leave no turn.ok; the turns (and
+    /// their replies) are otherwise unchanged.
+    #[tokio::test]
+    async fn audit_none_writes_no_turn_ok_for_non_durable_turns() {
+        let tv = TestVat::new();
+        inject_audit(&tv, "fast", false, AuditLevel::None).await;
+        inject_audit(&tv, "full", false, AuditLevel::Full).await;
+        incs(&tv, "fast", 20).await;
+        incs(&tv, "full", 5).await;
+        tokio::time::sleep(AUDIT_FLUSH_DELAY * 4).await;
+        assert_eq!(turn_oks(&tv, "fast").len(), 0);
+        assert_eq!(turn_oks(&tv, "full").len(), 5);
+    }
+
+    /// audit = sampled:4: one record per 4 turns with count + digest; the
+    /// digest is the rolling hash of the envelope ids, and removing one
+    /// sampled record is detected.
+    #[tokio::test]
+    async fn audit_sampled_digest_detects_removed_record() {
+        let tv = TestVat::new();
+        inject_audit(&tv, "s", false, AuditLevel::Sampled(4)).await;
+        incs(&tv, "s", 17).await;
+        tokio::time::sleep(AUDIT_FLUSH_DELAY * 4).await;
+        let recs = turn_oks(&tv, "s");
+        assert_eq!(recs.len(), 4, "17 turns at sampled:4");
+        assert_eq!(verify_sampled_audit(&recs, "s"), Ok(4));
+        let count = |r: &sieveplate_store::EventRecord| {
+            r.attrs
+                .iter()
+                .find(|(k, _)| k == "count")
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(count(&recs[3]), "16");
+        let mut gapped = recs.clone();
+        gapped.remove(1);
+        let err = verify_sampled_audit(&gapped, "s").unwrap_err();
+        assert!(err.contains("gap"), "{err}");
+    }
+
+    /// durable + audit = none: durability never depends on audit — every
+    /// durable turn still writes its commit record (snapshot pointer), and
+    /// the cell restores from it.
+    #[tokio::test]
+    async fn durable_cell_with_audit_none_keeps_commit_records() {
+        let tv = TestVat::new();
+        inject_audit(&tv, "d", true, AuditLevel::None).await;
+        incs(&tv, "d", 3).await;
+        let recs = turn_oks(&tv, "d");
+        assert_eq!(recs.len(), 3, "one commit record per durable turn");
+        let snap = recs[2]
+            .attrs
+            .iter()
+            .find(|(k, _)| k == "snap")
+            .map(|(_, v)| v.clone())
+            .expect("commit record carries the snapshot pointer");
+        let bytes = sieveplate_store::get_snapshot(&tv.store, &snap)
+            .unwrap()
+            .expect("committed snapshot is in the store");
+        assert_eq!(bytes, 3u64.to_le_bytes().to_vec(), "recovers n = 3");
     }
 }

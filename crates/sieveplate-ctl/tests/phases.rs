@@ -23,6 +23,7 @@ fn spec(
         max_restarts: 3,
         isolation: Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     }
 }
 
