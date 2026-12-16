@@ -103,8 +103,13 @@ impl HostIdentity {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("identity.json");
         if path.exists() {
+            let corrupt = |reason: String| FabricError::CorruptIdentity {
+                path: path.display().to_string(),
+                reason,
+            };
             let id: HostIdentity = serde_json::from_slice(&std::fs::read(&path)?)
-                .map_err(|e| FabricError::Codec(e.to_string()))?;
+                .map_err(|e| corrupt(e.to_string()))?;
+            id.validate().map_err(corrupt)?;
             Ok(id)
         } else {
             let id = HostIdentity::generate(host)?;
@@ -117,6 +122,24 @@ impl HostIdentity {
         }
     }
 
+    /// SA-17: check decoded key material so later accessors cannot panic.
+    pub fn validate(&self) -> Result<(), String> {
+        fn seed(name: &str, h: &str) -> Result<(), String> {
+            let b = hex::decode(h).map_err(|e| format!("{name}: {e}"))?;
+            if b.len() != 32 {
+                return Err(format!("{name}: {} bytes, want 32", b.len()));
+            }
+            Ok(())
+        }
+        if self.host.is_empty() {
+            return Err("empty host name".into());
+        }
+        seed("ed_seed_hex", &self.ed_seed_hex)?;
+        seed("pq_seed_hex", &self.pq_seed_hex)
+    }
+
+    /// Ed25519 signing key. Identities from `load_or_create`/`generate`
+    /// are validated (SA-17); a hand-built corrupt one still panics here.
     pub fn ed_signing(&self) -> SigningKey {
         let seed: [u8; 32] = hex::decode(&self.ed_seed_hex)
             .expect("ed seed hex")
@@ -772,6 +795,83 @@ mod tests {
         HostIdentity::load_or_create(&dir, "alpha").unwrap();
         let mode = std::fs::metadata(&p).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SA-17: a corrupt identity file is a typed error, not a panic.
+    #[test]
+    fn sa17_corrupt_identity_is_typed_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "spx-sa17-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = serde_json::to_value(HostIdentity::generate("alpha").unwrap()).unwrap();
+        let mut cases: Vec<Vec<u8>> = vec![b"{not json".to_vec(), Vec::new()];
+        for (field, val) in [
+            ("ed_seed_hex", "zz"),
+            ("ed_seed_hex", "abcd"),
+            ("pq_seed_hex", "00"),
+            ("pq_seed_hex", "not hex at all"),
+            ("host", ""),
+        ] {
+            let mut v = good.clone();
+            v[field] = serde_json::Value::String(val.into());
+            cases.push(serde_json::to_vec(&v).unwrap());
+        }
+        for bytes in cases {
+            let p = dir.join("identity.json");
+            let _ = std::fs::remove_file(&p);
+            write_private(&p, &bytes).unwrap();
+            let r = std::panic::catch_unwind(|| {
+                crate::net::LinkConfig::open(&dir, "alpha").map(|l| l.identity.ed_public_bytes())
+            })
+            .expect("corrupt identity panicked");
+            assert!(
+                matches!(r, Err(FabricError::CorruptIdentity { .. })),
+                "{:?} -> {r:?}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fuzz pass: mutated identity files never panic on load or use.
+    #[test]
+    fn fuzz_identity_parsing() {
+        let dir = std::env::temp_dir().join(format!(
+            "spx-idfuzz-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = serde_json::to_vec(&HostIdentity::generate("alpha").unwrap()).unwrap();
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let p = dir.join("identity.json");
+        for _ in 0..600 {
+            let mut b = good.clone();
+            for _ in 0..(1 + next() % 4) {
+                let pos = (next() as usize) % b.len();
+                b[pos] = next() as u8;
+            }
+            if next().is_multiple_of(5) {
+                b.truncate((next() as usize) % b.len());
+            }
+            let _ = std::fs::remove_file(&p);
+            write_private(&p, &b).unwrap();
+            let r = std::panic::catch_unwind(|| {
+                HostIdentity::load_or_create(&dir, "alpha")
+                    .map(|id| (id.ed_public_bytes(), id.pq_vk_bytes().len(), id.public()))
+            });
+            assert!(r.is_ok(), "panic on {:?}", String::from_utf8_lossy(&b));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

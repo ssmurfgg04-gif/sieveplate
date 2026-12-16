@@ -22,3 +22,9 @@ async-trait.workspace = true
 
 [dev-dependencies]
 sieveplate-cells.workspace = true
+
+# SA-15: re-executes itself as a jailed worker / syscall probe, so it needs
+# its own main (no libtest harness threads inside the sandbox).
+[[test]]
+name = "sandbox_enforced"
+harness = false

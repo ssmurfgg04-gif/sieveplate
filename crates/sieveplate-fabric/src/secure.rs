@@ -155,6 +155,25 @@ impl SecureRx {
     pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, FabricError> {
         self.0.open(ciphertext)
     }
+
+    /// Account for a frame that was discarded unread (SA-12: oversized
+    /// frames are skipped without allocating). The sender sealed it under
+    /// the next sequence number, so advance past it.
+    pub fn skip(&mut self) {
+        self.0.seq += 1;
+    }
+}
+
+/// Test-only: a matching seal/open pair without a handshake.
+#[cfg(test)]
+pub(crate) fn test_pair() -> (SecureTx, SecureRx) {
+    let k = [7u8; 32];
+    let n = [9u8; 12];
+    let a = [1u8; 32];
+    (
+        SecureTx(Direction::new(k, n, a)),
+        SecureRx(Direction::new(k, n, a)),
+    )
 }
 
 /// Established channel: split into halves for the reader/writer tasks.

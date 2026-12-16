@@ -18,9 +18,14 @@ TOFU key). (4) A *local unprivileged user* on the same machine.
 |---|---|---|---|
 | Critical | 2 | 2 | 0 |
 | High | 4 | 4 | 0 |
-| Medium | 6 | 6 | 0 (SA-12 accepted) |
-| Low | 5 | 2 | 3 |
-| **Total** | **17** | **14** | **3 + 1 accepted** |
+| Medium | 6 | 6 | 0 |
+| Low | 5 | 5 | 0 |
+| **Total** | **17** | **17** | **0** |
+
+Update 2026-12-16 (branch `validation-security-close`): SA-12, SA-15,
+SA-16, SA-17 fixed; plus a deterministic fuzz pass over frame/envelope
+decoding and identity parsing (`net::sa_tests::fuzz_frame_and_envelope_decoding`,
+`identity::tests::fuzz_identity_parsing`; no crashes found).
 
 Update 2026-12-15 (branch `validation-capsession-facets`): SA-07, SA-09,
 SA-10 and SA-11 fixed under the peer trust model below; residuals are
@@ -237,12 +242,17 @@ not in flight; `Promises::try_resolve` and `CapSession` give the typed
 `promise::tests::try_resolve_rejects_unknown_and_resolved`.
 
 
-### SA-12 — Medium — 64 MiB sealed frame allocation per authenticated frame (OPEN, accepted)
-`net.rs:30,166`. An authenticated peer can make the receiver allocate
-64 MiB per frame before the AEAD check. Bounded by link count; inner
-bincode decoding is bounded by the frame length (bincode 1 limits
-preallocation), so no amplification. Pre-auth handshake frames are capped
-at 1 MiB (`secure.rs:53`). Accepted; lower the cap if snapshots allow.
+### SA-12 — Medium — 64 MiB sealed frame allocation per authenticated frame (FIXED)
+`net.rs` (`read_sealed`, `pump`). Default sealed-frame limit is now
+`DEFAULT_MAX_FRAME` = 4 MiB (`LinkConfig::with_max_frame`, capped at 64 MiB).
+The length is checked against the limit AND a per-identity in-flight byte
+budget (`PeerBudget`, default 16 MiB, shared across all links of that
+identity) BEFORE allocating. An over-limit frame is streamed to a sink
+(never allocated), its AEAD sequence slot skipped, and counted; the link is
+closed after `DEFAULT_MAX_FRAME_VIOLATIONS` = 3. The writer refuses to send
+frames over its own limit.
+**Tests:** `net::sa_tests::sa12_64mib_frame_rejected_without_allocation`,
+`sa12_peer_budget_bounds_in_flight_bytes`, `sa12_link_closed_after_repeated_violations`.
 
 ### SA-13 — Low — backup copy briefly world-readable, setuid bits kept (FIXED)
 `crates/sieveplate-store/src/backup.rs:122` (`copy_hashed`) created the copy
@@ -262,24 +272,43 @@ replaced with `io::Error::last_os_error()`, duplicate `geteuid` folded into
 one helper). The `security` workflow denies
 `clippy::undocumented_unsafe_blocks` and fails if the count grows past 18.
 
-### SA-15 — Low — seccomp has no argument filtering; no namespaces (OPEN)
-`crates/sieveplate-jail/src/sandbox.rs:99`. The allowlist is default-deny
-and blocks open/socket/clone/execve, which is the important part. But
-`mmap/mprotect` allow PROT_EXEC, `fcntl` is unrestricted, and the worker
-shares PID/net/mount namespaces with the host (it simply cannot call the
-syscalls that would use them). Landlock is best-effort and reported
-honestly. Acceptable for a syscall-allowlist jail.
+### SA-15 — Low — seccomp has no argument filtering; no namespaces (FIXED)
+`crates/sieveplate-jail/src/sandbox.rs`, `parent.rs`. Argument rules:
+`mmap`/`mprotect` with `PROT_EXEC` denied; `fcntl` only
+F_GETFD/F_SETFD/F_GETFL/F_SETFL. `clone`/`clone3`/`ioctl`/`unshare`/`setns`
+/`execve` remain off the allowlist entirely. Workers are spawned through
+util-linux `unshare --user --mount --pid --net --ipc --fork --kill-child`
+(fixed path, no new `unsafe`) when a one-time probe shows unprivileged
+userns works; otherwise they run with shared namespaces and the
+`SandboxReport.namespace_note` carries the fallback reason (e.g. Ubuntu
+AppArmor `apparmor_restrict_unprivileged_userns`). The worker verifies
+namespaces itself by comparing `/proc/self/ns/*` with the parent's ids and
+reports `namespaces` + `seccomp_arg_filters`. Policy `namespaces = false`
+opts out (reported).
+**Tests:** `crates/sieveplate-jail/tests/sandbox_enforced.rs` (harness-less,
+re-execs itself): `sa15_denied_{mmap_exec,mprotect_exec,fcntl_dupfd,ioctl,
+clone_newuser,unshare,socket}`, `sa15_report_lists_namespaces` /
+`sa15_fallback_reason_reported`, `sa15_worker_spawn_path_reports_namespaces`.
+The `security` workflow job `jail-sandbox` runs it on the stock runner and
+with the AppArmor restriction lifted (`SIEVE_REQUIRE_USERNS=1`).
+Unsafe budget 18 → 19: one test-only raw-syscall probe (`// SAFETY` documented).
 
-### SA-16 — Low — `wasm:<path>` templates read any host file (OPEN, operator surface)
-`wasm_cell.rs:166` (`module_bytes`). Whoever can create a cell chooses the
-module path. Only the operator (spec / CLI) can create cells, so this is
-not a cell-reachable surface, but a future remote spawn API must restrict
-it to `cas:` hashes.
+### SA-16 — Low — `wasm:<path>` templates read any host file (FIXED)
+`wasm_cell.rs` (`resolve_module_path`, `module_bytes`). `wasm:<path>` loads
+only from allowlisted module dirs (default `<root>/modules`, plus
+`SIEVE_WASM_MODULE_DIRS`, or `WasmCellManager::set_module_dirs`); `..` is
+refused, the target is canonicalized and must stay inside the canonical
+dir (symlink escapes refused). `wasm:sha256:<hash>` (and `cas:<hash>`)
+load integrity-checked bytes from the CAS. Tests/examples moved off
+absolute paths.
+**Test:** `wasm_cell::tests::sa16_wasm_module_paths_confined`.
 
-### SA-17 — Low — panics on malformed identity file (OPEN)
-`identity.rs` `ed_signing` / `pq_signing` use `expect` on decoded key
-material; a corrupt `identity.json` panics the host instead of returning
-an error. Local-only, the file is owner-only now.
+### SA-17 — Low — panics on malformed identity file (FIXED)
+`identity.rs`: `load_or_create` validates JSON, host name, and both seeds
+(hex, 32 bytes) and returns `FabricError::CorruptIdentity { path, reason }`;
+`LinkConfig::open` (host start) fails cleanly.
+**Tests:** `identity::tests::sa17_corrupt_identity_is_typed_error`,
+`identity::tests::fuzz_identity_parsing`.
 
 ## Supply chain
 `deny.toml` allows only permissive/weak-copyleft licenses, crates.io as the

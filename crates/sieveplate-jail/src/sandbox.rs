@@ -39,6 +39,42 @@ pub struct SandboxPolicy {
     /// Address-space cap in MiB (rlimit). 0 = unlimited.
     #[serde(default = "default_mem")]
     pub max_mem_mib: u64,
+    /// SA-15: run the worker in fresh user+mount+pid+net+ipc namespaces
+    /// when unprivileged user namespaces are available (else the report
+    /// carries the fallback reason).
+    #[serde(default = "default_true")]
+    pub namespaces: bool,
+    /// Filled in by the parent at spawn time (not user configuration):
+    /// what was requested and the parent's own namespace ids, so the
+    /// worker can verify and report what it actually entered.
+    #[serde(default)]
+    pub ns_plan: NsPlan,
+}
+
+/// SA-15: the namespaces kinds a worker is placed in.
+pub const NAMESPACE_KINDS: &[&str] = &["user", "mnt", "pid", "net", "ipc"];
+
+/// Parent → worker namespace plan (see [`SandboxPolicy::ns_plan`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NsPlan {
+    /// Parent's `/proc/self/ns/<kind>` link targets.
+    #[serde(default)]
+    pub parent_ids: std::collections::BTreeMap<String, String>,
+    /// Why namespaces were not used (None = the worker was wrapped).
+    #[serde(default)]
+    pub fallback: Option<String>,
+}
+
+/// Read this process's namespace ids (`/proc/self/ns/<kind>` targets).
+pub fn namespace_ids() -> std::collections::BTreeMap<String, String> {
+    NAMESPACE_KINDS
+        .iter()
+        .filter_map(|k| {
+            std::fs::read_link(format!("/proc/self/ns/{k}"))
+                .ok()
+                .map(|t| (k.to_string(), t.display().to_string()))
+        })
+        .collect()
 }
 
 fn default_true() -> bool {
@@ -55,6 +91,8 @@ impl Default for SandboxPolicy {
             landlock: true,
             readonly_paths: Vec::new(),
             max_mem_mib: 512,
+            namespaces: true,
+            ns_plan: NsPlan::default(),
         }
     }
 }
@@ -67,6 +105,16 @@ pub struct SandboxReport {
     pub landlock: LandlockStatus,
     /// Human note (e.g. why landlock is unsupported).
     pub note: String,
+    /// SA-15: namespaces the worker runs in that differ from the
+    /// parent's (verified in the worker by comparing namespace ids).
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    /// SA-15: why namespaces are absent (disabled, unavailable, …).
+    #[serde(default)]
+    pub namespace_note: String,
+    /// SA-15: syscalls allowed only with restricted arguments.
+    #[serde(default)]
+    pub seccomp_arg_filters: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -108,10 +156,8 @@ const WORKER_ALLOWLIST: &[i64] = &[
     libc::SYS_fstat,
     libc::SYS_statx,
     libc::SYS_flock,
-    // memory management
-    libc::SYS_mmap,
+    // memory management (mmap/mprotect: see ARG_FILTERED)
     libc::SYS_munmap,
-    libc::SYS_mprotect,
     libc::SYS_madvise,
     libc::SYS_mremap,
     libc::SYS_brk,
@@ -142,11 +188,46 @@ const WORKER_ALLOWLIST: &[i64] = &[
     libc::SYS_rt_sigprocmask,
     libc::SYS_rt_sigaction,
     libc::SYS_rt_sigreturn,
-    libc::SYS_fcntl,
     // exit
     libc::SYS_exit,
     libc::SYS_exit_group,
 ];
+
+/// SA-15: syscalls allowed only with restricted arguments (reported).
+/// `clone`/`clone3`/`fork`/`execve`/`ioctl`/`unshare`/`setns` are not on
+/// the allowlist at all, so they need no argument rules.
+pub const ARG_FILTERED: &[&str] = &[
+    "mmap: PROT_EXEC denied",
+    "mprotect: PROT_EXEC denied",
+    "fcntl: only F_GETFD/F_SETFD/F_GETFL/F_SETFL",
+];
+
+/// Argument-filtered rules for [`ARG_FILTERED`].
+fn arg_rules() -> Result<Vec<(i64, Vec<seccompiler::SeccompRule>)>, SandboxError> {
+    use seccompiler::{SeccompCmpArgLen as Len, SeccompCmpOp as Op, SeccompCondition as Cond};
+    let err = |e: seccompiler::BackendError| SandboxError::Seccomp(e.to_string());
+    let rule = |c: Vec<Cond>| seccompiler::SeccompRule::new(c).map_err(err);
+    let no_exec = |idx: u8| -> Result<Vec<seccompiler::SeccompRule>, SandboxError> {
+        Ok(vec![rule(vec![Cond::new(
+            idx,
+            Len::Dword,
+            Op::MaskedEq(libc::PROT_EXEC as u64),
+            0,
+        )
+        .map_err(err)?])?])
+    };
+    let mut fcntl = Vec::new();
+    for cmd in [libc::F_GETFD, libc::F_SETFD, libc::F_GETFL, libc::F_SETFL] {
+        fcntl.push(rule(vec![
+            Cond::new(1, Len::Dword, Op::Eq, cmd as u64).map_err(err)?
+        ])?);
+    }
+    Ok(vec![
+        (libc::SYS_mmap, no_exec(2)?),
+        (libc::SYS_mprotect, no_exec(2)?),
+        (libc::SYS_fcntl, fcntl),
+    ])
+}
 
 /// Apply the sandbox to the CURRENT process. Order matters:
 /// rlimits → Landlock (may set NO_NEW_PRIVS itself) → explicit
@@ -173,7 +254,32 @@ pub fn apply_self(policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError>
         seccomp_enforced: false,
         landlock: LandlockStatus::Disabled,
         note: String::new(),
+        namespaces: Vec::new(),
+        namespace_note: String::new(),
+        seccomp_arg_filters: Vec::new(),
     };
+    // 1b. Namespaces (SA-15): verify what the parent's wrapper gave us.
+    if !policy.namespaces {
+        report.namespace_note = "disabled by policy".into();
+    } else if let Some(why) = &policy.ns_plan.fallback {
+        report.namespace_note = format!("fallback (shared host namespaces): {why}");
+    } else {
+        let mine = namespace_ids();
+        report.namespaces = NAMESPACE_KINDS
+            .iter()
+            .filter(|k| {
+                matches!((mine.get(**k), policy.ns_plan.parent_ids.get(**k)),
+                    (Some(a), Some(b)) if a != b)
+            })
+            .map(|k| k.to_string())
+            .collect();
+        if report.namespaces.len() != NAMESPACE_KINDS.len() {
+            report.namespace_note = format!(
+                "partial: entered {:?} of {:?}",
+                report.namespaces, NAMESPACE_KINDS
+            );
+        }
+    }
     if policy.landlock {
         match apply_landlock(&policy.readonly_paths) {
             Ok(true) => report.landlock = LandlockStatus::Enforced,
@@ -205,6 +311,7 @@ pub fn apply_self(policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError>
     if policy.seccomp {
         apply_seccomp()?;
         report.seccomp_enforced = true;
+        report.seccomp_arg_filters = ARG_FILTERED.iter().map(|s| s.to_string()).collect();
     }
     Ok(report)
 }
@@ -248,10 +355,12 @@ fn apply_seccomp() -> Result<(), SandboxError> {
             return Err(SandboxError::Seccomp(format!("unsupported arch {other}")));
         }
     };
-    let rules: std::collections::BTreeMap<i64, Vec<seccompiler::SeccompRule>> = WORKER_ALLOWLIST
-        .iter()
-        .map(|&nr| (nr, Vec::new()))
-        .collect();
+    let mut rules: std::collections::BTreeMap<i64, Vec<seccompiler::SeccompRule>> =
+        WORKER_ALLOWLIST
+            .iter()
+            .map(|&nr| (nr, Vec::new()))
+            .collect();
+    rules.extend(arg_rules()?);
     let filter: SeccompFilter = SeccompFilter::new(
         rules,
         // Denied syscalls fail observably with EPERM rather than killing
@@ -293,6 +402,18 @@ mod tests {
         let back: SandboxPolicy = serde_json::from_str(&j).unwrap();
         assert!(back.seccomp);
         assert_eq!(back.max_mem_mib, 512);
+        assert!(back.namespaces);
+        // old policies (no namespace fields) still parse
+        let old: SandboxPolicy = serde_json::from_str(r#"{"seccomp":true}"#).unwrap();
+        assert!(old.namespaces && old.ns_plan.fallback.is_none());
+    }
+
+    #[test]
+    fn arg_filtered_syscalls_not_blanket_allowed() {
+        for nr in [libc::SYS_mmap, libc::SYS_mprotect, libc::SYS_fcntl] {
+            assert!(!WORKER_ALLOWLIST.contains(&nr));
+        }
+        assert_eq!(arg_rules().unwrap().len(), ARG_FILTERED.len());
     }
 
     // NOTE: apply_self() is exercised for real by the worker subprocess in
