@@ -1,26 +1,33 @@
 //! L4 engine exports.
 
+pub mod capsession;
 pub mod cluster;
 pub mod compaction;
+pub mod facets;
 pub mod host;
 pub mod migration;
 pub mod objtier;
+pub mod peer_gate;
 pub mod proc_cell;
 pub mod recovery;
 pub mod relay;
 pub mod replication;
 pub mod timer_service;
+pub mod versioning;
 pub mod wasm_cell;
 
 pub use cluster::{handoff, wake_placed, ClusterNode, HandoffOutcome, PlacementPolicy, Route};
 pub use compaction::{CompactionPlan, CompactionReport};
+pub use facets::{FacetClone, FacetMember};
 pub use host::{
     CapSpec, CellExport, CellSpec, CellStatus, Host, HostConfig, Isolation, ScrubConfig,
     DEFAULT_MAX_BLOCKED_SENDERS,
 };
 pub use migration::{relocate_cell, MigrationRegistry};
 pub use objtier::{restore_host_from_bucket, DurabilityTier, ObjectTier};
+pub use peer_gate::{CapImportPolicy, HostPeerGate};
 pub use proc_cell::{ProcCell, ProcCellManager};
 pub use recovery::{CellTable, RecoveryReport};
 pub use replication::{ReplicaManifest, ReplicationLedger};
 pub use timer_service::{Clock, SystemClock, TimerService};
+pub use versioning::{LiveTemplates, VersionedTemplate};

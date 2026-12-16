@@ -18,9 +18,53 @@ TOFU key). (4) A *local unprivileged user* on the same machine.
 |---|---|---|---|
 | Critical | 2 | 2 | 0 |
 | High | 4 | 4 | 0 |
-| Medium | 6 | 2 | 4 |
+| Medium | 6 | 6 | 0 (SA-12 accepted) |
 | Low | 5 | 2 | 3 |
-| **Total** | **17** | **10** | **7** |
+| **Total** | **17** | **14** | **3 + 1 accepted** |
+
+Update 2026-12-15 (branch `validation-capsession-facets`): SA-07, SA-09,
+SA-10 and SA-11 fixed under the peer trust model below; residuals are
+listed per finding. Capability-session checklist and its tests:
+`docs/capability-sessions.md`.
+
+## Peer trust model (after SA-07/09/10/11)
+
+An authenticated peer is **not** trusted with the whole fabric. It is
+trusted only to speak for itself and for the cells/transactions it
+legitimately participates in:
+
+1. **Name binding (SA-07).** A peer may announce (`__hello`) only the
+   fabric name equal to its authenticated identity, or a name the
+   operator bound to that identity (`LinkConfig::with_fabric_alias`). A
+   mismatch closes the link. Route announcements must come from the
+   link's own name and may not claim a path to the receiving host.
+2. **Sender binding (SA-09).** `from.host` must be the link's peer, or a
+   host the mesh currently routes via that peer (legitimate forwarding).
+   Nobody may claim to be the receiving host. Idempotency keys are
+   namespaced: `dedup` must start with `"{from.host}/"`.
+3. **Control kinds per participation (SA-09).** `__tx_inquire` is
+   answered only to hosts recorded as participants of that transaction in
+   the coordinator ledger; `__tx_commit`/`__tx_abort` are accepted only
+   from the peer that sent the `__tx_prepare` for that transaction
+   (recorded durably in `peer_gate.json`); `__replica_put` only from
+   configured replication sources (`Host::allow_replication_from`, empty
+   by default = deny) and only for bundles naming the sender as leader;
+   any other reserved kind from a peer is denied. Denied calls get a
+   typed fault on the caller's host, never a hang.
+4. **Exactly-once resolution (SA-11).** A peer's `__reply`/`__fault` is
+   admitted only for a promise this host actually sent toward a peer and
+   that is still in flight; cells (wasm/process) may reply only to
+   promises of envelopes delivered to them, once.
+5. **Imported authority is re-validated (SA-10).** Capability tables of
+   imported cells pass the importing host's `CapImportPolicy`.
+
+Still trusted: an authenticated peer can send ordinary (non-reserved)
+messages to any cell port it can name — cell-level authorization of
+*inbound* peer traffic is the cell's job (no per-peer CapTable yet), and
+distance-vector route announcements for third-party hosts are believed
+(a peer can attract traffic for hosts it claims to reach; payloads stay
+end-to-end attributable via rule 2 but are not end-to-end encrypted).
+
 
 ## Findings
 
@@ -99,17 +143,27 @@ host identity and impersonate the host to every peer that pins it.
 mode 0600, fsynced. Existing 0644 files are tightened to 0600 on load.
 **Test:** `identity::tests::identity_file_is_owner_only`.
 
-### SA-07 — Medium — `__hello` lets an authenticated peer claim any fabric name (OPEN)
+### SA-07 — Medium — `__hello` lets an authenticated peer claim any fabric name (FIXED)
 `net.rs:189`. After the handshake, the first `__hello` names the peer's
 fabric host and the link is re-keyed to that name without checking it
 against the authenticated identity (`channel.peer.host`). A pinned peer
 `mallory` can announce `__hello: alpha` and receive traffic meant for
 `alpha`. Route announcements (`mesh.rs` `learn`) have the same property:
 any peer can announce a short path to any host.
-**Why open:** fabric names and identity names legitimately differ in the
+**Originally open because:** fabric names and identity names legitimately differ in the
 current deployments (aliases, bus transport). Fix direction: bind fabric
 name to identity in `known_peers.json` and reject mismatching hello /
 announcements.
+**Fix:** `net.rs` `pump` checks every `__hello` name against the link's
+authenticated identity (or an explicit `LinkConfig::with_fabric_alias`
+binding) and closes the link on mismatch. Route announcements whose
+`from` differs from the link's name are dropped, and entries for the
+receiving host are stripped. Tests that dialled under throw-away identity
+names (`mesh.rs`) now use the host's own identity.
+**Residual:** paths to *third-party* hosts in announcements are believed
+(distance-vector); see trust model.
+**Test:** `capsession::capsession_hello_name_bound_to_identity`.
+
 
 ### SA-08 — Medium — predictable temp files in microVM launch (FIXED)
 `crates/sieveplate-microvm/src/lib.rs` wrote
@@ -120,7 +174,7 @@ root) launcher can write.
 `O_CREAT|O_EXCL`, 0600 — a raced symlink makes the create fail.
 **Test:** `write_exclusive_does_not_follow_symlinks`.
 
-### SA-09 — Medium — authenticated peers are fully trusted (OPEN, by design)
+### SA-09 — Medium — authenticated peers are fully trusted (FIXED, trust model above)
 `crates/sieveplate-fabric/src/router.rs:586` (`deliver`). Envelopes from a
 peer are delivered with whatever `from`, `kind`, `dedup` and `reply_to`
 the peer chose. A peer can therefore send `__tx_inquire` (harmless: reads a
@@ -133,8 +187,19 @@ the fabric.
 **Fix direction:** per-peer allowlist of control kinds; check `from.host`
 equals the link's peer name for non-forwarded traffic; namespace dedup keys
 by origin host and verify on receipt.
+**Fix:** `sieveplate-fabric/src/peer_gate.rs` (`base_admit`: sender-host
+binding, dedup-key namespace, reply admission) and
+`sieveplate-engine/src/peer_gate.rs` (`HostPeerGate`: per-kind,
+per-transaction, per-source rules), applied in `net.rs` before
+`Fabric::deliver`.
+**Tests:** `capsession::capsession_spoofed_sender_host_rejected`,
+`capsession::capsession_tx_inquire_answered_only_to_participants`,
+`capsession::capsession_replica_put_only_from_configured_sources`,
+plus the existing `tx_remote_inquiry` and `replication_remote` suites
+under the gate.
 
-### SA-10 — Medium — migrated/replicated capability tables are trusted (OPEN)
+
+### SA-10 — Medium — migrated/replicated capability tables are trusted (FIXED)
 `crates/sieveplate-engine/src/host.rs:1098` (`import_cell`). The caps of an
 imported cell are bincode-decoded from the export and installed as is. A
 malicious source host (or a forged `__replica_put` bundle — now blocked for
@@ -142,14 +207,35 @@ cells by SA-02, still possible for peers per SA-09) can mint any capability
 on the destination. The snapshot hash check is integrity, not authority.
 **Fix direction:** intersect imported caps with a destination-side policy,
 or require the destination operator to re-grant.
+**Fix:** `Host::import_cell` runs the imported CapTable through
+`Host::cap_import_policy` (`CapImportPolicy`): the default drops caps to
+runtime-reserved endpoints; `AllowList` keeps only caps under configured
+path prefixes with intersected rights. Slot indices are preserved; every
+narrowing is logged (`cap.import_narrowed`).
+**Residual:** the default is permissive for ordinary targets (backward
+compatible); operators who import from less-trusted hosts should set an
+`AllowList`.
+**Test:** `peer_gate::tests::sa10_import_policy_preserves_slots_and_intersects`.
 
-### SA-11 — Medium — wasm/process cells can resolve any promise id (OPEN)
+
+### SA-11 — Medium — wasm/process cells can resolve any promise id (FIXED)
 `wasm_cell.rs` (`GuestMessage::Reply`) and `proc_cell.rs:43`: a guest
 `reply` with an arbitrary `id` becomes a `__reply` that resolves that
 promise host-wide. Ids come from a counter, so they are guessable. A hostile
 guest can answer calls that other cells made to third parties.
 **Fix direction:** only allow a reply id that equals the `reply_to` of an
 envelope delivered to that cell and not yet answered.
+**Fix:** process cells keep an owed-reply set (the `reply_to` of every
+envelope forwarded to the worker); a worker `__reply` for an id not owed,
+or a second reply, is dropped. Wasm cells may reply only to the envelope
+being handled, once. Across hosts, `base_admit` rejects replies for ids
+not in flight; `Promises::try_resolve` and `CapSession` give the typed
+`UnknownPromise` / `AlreadyResolved` errors.
+**Tests:** `proc_cell::cap_gate_tests::sa11_proc_reply_only_for_owed_promise_once`,
+`wasm_cell::tests::sa11_wasm_reply_only_for_handled_promise_once`,
+`capsession::capsession_forged_reply_for_unknown_promise_rejected`,
+`promise::tests::try_resolve_rejects_unknown_and_resolved`.
+
 
 ### SA-12 — Medium — 64 MiB sealed frame allocation per authenticated frame (OPEN, accepted)
 `net.rs:30,166`. An authenticated peer can make the receiver allocate

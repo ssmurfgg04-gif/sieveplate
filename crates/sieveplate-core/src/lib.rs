@@ -24,6 +24,7 @@ pub mod port;
 pub mod promise;
 pub mod relay;
 pub mod route;
+pub mod session;
 pub mod timer;
 pub mod transaction;
 pub mod vat;
@@ -40,6 +41,7 @@ pub use port::{parse_port, validate_name, Port, MAX_NAME_LEN};
 pub use promise::{Continuation, Promises};
 pub use relay::{OutboxItem, OutboxRelay};
 pub use route::Route;
+pub use session::{CapSession, SessionConfig, SessionError, DEFAULT_EXPORT_TTL};
 pub use timer::{now_ms, DurableTimer, TimerQueue};
 pub use transaction::{
     Transaction, TransactionCoordinator, TransactionParticipant, TransactionPhase, TxVerdict,

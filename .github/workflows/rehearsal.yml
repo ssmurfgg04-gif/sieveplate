@@ -1,0 +1,28 @@
+name: rehearsal
+
+# Seeded, virtual-time multi-host fault testkit (crates/sieveplate-testkit).
+# Finds protocol LOGIC bugs (2PC, relay dedup, replication, remote tx
+# inquiry, capability sessions) under drop/dup/reorder/partition faults.
+# It is NOT a power-loss test — see the `durability` workflow for that.
+# A failure prints `REHEARSAL FAILURE seed=N` and the replay command.
+
+on:
+  push:
+    branches: [main, "validation-*", "security-*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rehearsal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Rehearsal (1,000 seeds) + planted-bug self-test
+        env:
+          REHEARSAL_SEEDS: "1000"
+        run: cargo test --release -p sieveplate-testkit -- --nocapture

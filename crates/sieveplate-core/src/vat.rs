@@ -203,6 +203,13 @@ pub enum VatCtrl {
         name: String,
         reply: oneshot::Sender<Result<VatCellExport, CellError>>,
     },
+    /// Facets: export `root` plus every cell of this vat reachable from it
+    /// through capability targets, in ONE vat step (a consistent cut: no
+    /// turn runs between the member snapshots). All-or-nothing.
+    ExportSubtree {
+        root: String,
+        reply: oneshot::Sender<Result<Vec<VatCellExport>, CellError>>,
+    },
     Status {
         reply: oneshot::Sender<VatStatus>,
     },
@@ -1453,33 +1460,12 @@ impl Vat {
                 false
             }
             VatCtrl::ExportState { name, reply } => {
-                let res = match self.entries.get(&name) {
-                    Some(VatEntry::Live(e)) => e.cell.snapshot().and_then(|bytes| {
-                        let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
-                            .map_err(CellError::from)?;
-                        self.store.flush().map_err(CellError::from)?;
-                        bincode::serialize(&e.caps)
-                            .map(|caps| VatCellExport {
-                                name: name.clone(),
-                                template: e.template.clone(),
-                                persist_on_turn: e.policy.persist_on_turn,
-                                caps,
-                                snapshot_hash: h,
-                            })
-                            .map_err(|err| CellError::Store(err.to_string()))
-                    }),
-                    Some(VatEntry::Stub(s)) => bincode::serialize(&s.caps)
-                        .map(|caps| VatCellExport {
-                            name: name.clone(),
-                            template: s.template.clone(),
-                            persist_on_turn: s.policy.persist_on_turn,
-                            caps,
-                            snapshot_hash: hex_encode_bytes32(&s.snapshot),
-                        })
-                        .map_err(|err| CellError::Store(err.to_string())),
-                    None => Err(CellError::NotFound(name.clone())),
-                };
+                let res = self.export_one(&name);
                 let _ = reply.send(res);
+                false
+            }
+            VatCtrl::ExportSubtree { root, reply } => {
+                let _ = reply.send(self.export_subtree(&root));
                 false
             }
             VatCtrl::Status { reply } => {
@@ -1859,6 +1845,77 @@ impl Vat {
                     .await;
             }
         }
+    }
+
+    /// One cell's portable export (live: fresh durable snapshot; asleep:
+    /// the stub's snapshot).
+    fn export_one(&self, name: &str) -> Result<VatCellExport, CellError> {
+        match self.entries.get(name) {
+            Some(VatEntry::Live(e)) => e.cell.snapshot().and_then(|bytes| {
+                let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
+                    .map_err(CellError::from)?;
+                self.store.flush().map_err(CellError::from)?;
+                bincode::serialize(&e.caps)
+                    .map(|caps| VatCellExport {
+                        name: name.to_string(),
+                        template: e.template.clone(),
+                        persist_on_turn: e.policy.persist_on_turn,
+                        caps,
+                        snapshot_hash: h,
+                    })
+                    .map_err(|err| CellError::Store(err.to_string()))
+            }),
+            Some(VatEntry::Stub(s)) => bincode::serialize(&s.caps)
+                .map(|caps| VatCellExport {
+                    name: name.to_string(),
+                    template: s.template.clone(),
+                    persist_on_turn: s.policy.persist_on_turn,
+                    caps,
+                    snapshot_hash: hex_encode_bytes32(&s.snapshot),
+                })
+                .map_err(|err| CellError::Store(err.to_string())),
+            None => Err(CellError::NotFound(name.to_string())),
+        }
+    }
+
+    /// Members of `root`'s subtree: BFS over capability targets that name
+    /// a cell of THIS vat on THIS host (root first, deterministic order).
+    fn subtree_members(&self, root: &str) -> Result<Vec<String>, CellError> {
+        if !self.entries.contains_key(root) {
+            return Err(CellError::NotFound(root.to_string()));
+        }
+        let mut order = vec![root.to_string()];
+        let mut seen: std::collections::HashSet<String> = order.iter().cloned().collect();
+        let mut i = 0;
+        while i < order.len() {
+            let caps = match self.entries.get(&order[i]) {
+                Some(VatEntry::Live(e)) => e.caps.list(),
+                Some(VatEntry::Stub(s)) => s.caps.list(),
+                None => Vec::new(),
+            };
+            let mut next: Vec<String> = caps
+                .into_iter()
+                .map(|(_, c)| c.target)
+                .filter(|t| (t.host.is_empty() || t.host == self.host) && t.vat == self.name)
+                .map(|t| t.cell)
+                .filter(|c| self.entries.contains_key(c))
+                .collect();
+            next.sort();
+            for c in next {
+                if seen.insert(c.clone()) {
+                    order.push(c);
+                }
+            }
+            i += 1;
+        }
+        Ok(order)
+    }
+
+    fn export_subtree(&self, root: &str) -> Result<Vec<VatCellExport>, CellError> {
+        self.subtree_members(root)?
+            .iter()
+            .map(|m| self.export_one(m))
+            .collect()
     }
 
     fn mint_dedup_key(&self) -> String {

@@ -43,6 +43,10 @@ pub struct LinkConfig {
     /// Present when this host has rotated (ADR-0007): peers still pinning
     /// old keys verify the statement and re-pin during the handshake.
     pub rotation: Option<RotationStatement>,
+    /// SA-07: extra FABRIC names an authenticated identity may announce in
+    /// `__hello` (identity host → allowed fabric names). By default a peer
+    /// may only claim its own identity name.
+    pub fabric_aliases: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl LinkConfig {
@@ -51,7 +55,27 @@ impl LinkConfig {
             identity,
             peers,
             rotation: None,
+            fabric_aliases: Default::default(),
         }
+    }
+
+    /// Allow the peer authenticated as `identity` to announce itself under
+    /// the fabric name `fabric_name` (SA-07 binding).
+    pub fn with_fabric_alias(mut self, identity: &str, fabric_name: &str) -> Self {
+        self.fabric_aliases
+            .entry(identity.to_string())
+            .or_default()
+            .push(fabric_name.to_string());
+        self
+    }
+
+    /// May the peer authenticated as `identity` call itself `name`?
+    pub fn hello_allowed(&self, identity: &str, name: &str) -> bool {
+        name == identity
+            || self
+                .fabric_aliases
+                .get(identity)
+                .is_some_and(|v| v.iter().any(|n| n == name))
     }
 
     /// Open the standard fabric directory layout:
@@ -65,6 +89,7 @@ impl LinkConfig {
             identity,
             peers,
             rotation,
+            fabric_aliases: Default::default(),
         })
     }
 }
@@ -148,6 +173,29 @@ impl Network {
     }
 }
 
+/// The authenticated identity of a link plus the fabric names it may use.
+pub(crate) struct PeerAuth {
+    identity: String,
+    names: Vec<String>,
+}
+
+impl PeerAuth {
+    fn new(link: &LinkConfig, identity: &str) -> Self {
+        PeerAuth {
+            identity: identity.to_string(),
+            names: link
+                .fabric_aliases
+                .get(identity)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn allows(&self, name: &str) -> bool {
+        name == self.identity || self.names.iter().any(|n| n == name)
+    }
+}
+
 /// Sealed-frame pump shared by inbound and outbound links.
 ///
 /// Peers are keyed by their FABRIC host name (the name routes are
@@ -162,6 +210,7 @@ pub(crate) async fn pump<R>(
     mut sec_rx: secure::SecureRx,
     tx: PeerTx,
     attach_now: String,
+    auth: PeerAuth,
 ) where
     R: AsyncRead + Unpin,
 {
@@ -191,6 +240,17 @@ pub(crate) async fn pump<R>(
                     // it. Re-key the peer entry when it differs from the
                     // provisional attach name.
                     if let Ok(name) = String::from_utf8(env.payload) {
+                        // SA-07: the announced fabric name must be bound
+                        // to the authenticated identity. A mismatch is a
+                        // takeover attempt: close the link.
+                        if !name.is_empty() && !auth.allows(&name) {
+                            tracing::warn!(
+                                identity = %auth.identity,
+                                claimed = %name,
+                                "peer announced a fabric name not bound to its identity; closing link"
+                            );
+                            break;
+                        }
                         if !name.is_empty() && name != peer_name {
                             fabric.drop_peer(&peer_name);
                             my_conn = fabric.attach_peer(&name, tx.clone());
@@ -200,13 +260,44 @@ pub(crate) async fn pump<R>(
                     continue;
                 }
                 if env.kind == crate::router::KIND_ROUTES {
+                    // SA-07 (routes): a peer may not announce a path to
+                    // us, nor present itself under another bound name.
                     match serde_json::from_slice::<crate::mesh::RouteAnnounce>(&env.payload) {
-                        Ok(ann) => fabric.mesh_receive(&ann),
+                        Ok(ann) if ann.from != peer_name => tracing::warn!(
+                            peer = %peer_name,
+                            claimed = %ann.from,
+                            "route announcement under a foreign name dropped"
+                        ),
+                        Ok(mut ann) => {
+                            let me = fabric.host().to_string();
+                            ann.entries.retain(|e| e.host != me);
+                            fabric.mesh_receive(&ann)
+                        }
                         Err(e) => tracing::warn!(
                             error = %e,
                             peer = %peer_name,
                             "bad route announcement"
                         ),
+                    }
+                    continue;
+                }
+                // SA-09 / SA-11: per-peer admission before delivery.
+                if let Err(reason) = fabric.admit_from_peer(&peer_name, &env) {
+                    tracing::warn!(peer = %peer_name, kind = %env.kind, %reason, "envelope from peer denied");
+                    if env.kind != Envelope::KIND_REPLY && env.kind != Envelope::KIND_FAULT {
+                        if let (Some(pid), Some(from)) = (env.reply_to, env.from.clone()) {
+                            // Fail the caller's promise on ITS host: the
+                            // fault goes straight back on this link.
+                            let mut fault = Envelope::new(
+                                from,
+                                Envelope::KIND_FAULT,
+                                format!("denied by peer policy: {reason}").into_bytes(),
+                            );
+                            fault.id = pid;
+                            if let Ok(bytes) = frame(&fault) {
+                                let _ = tx.send(bytes).await;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -287,7 +378,8 @@ where
     );
     let _ = tx.send(frame(&hello)?).await;
 
-    pump(fabric, rd, channel.rx, tx, id_host).await;
+    let auth = PeerAuth::new(&link, &id_host);
+    pump(fabric, rd, channel.rx, tx, id_host, auth).await;
     Ok(())
 }
 
@@ -343,7 +435,8 @@ where
     let _ = tx.send(frame(&hello)?).await;
 
     fabric.attach_peer(&alias, tx.clone());
-    let reader = tokio::spawn(pump(fabric.clone(), rd, channel.rx, tx, alias));
+    let auth = PeerAuth::new(link, &channel.peer.host);
+    let reader = tokio::spawn(pump(fabric.clone(), rd, channel.rx, tx, alias, auth));
     fabric.track_link(reader);
     Ok(())
 }

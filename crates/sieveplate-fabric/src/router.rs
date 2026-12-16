@@ -85,6 +85,9 @@ struct Inner {
     max_waiters: std::sync::atomic::AtomicUsize,
     overloaded: std::sync::atomic::AtomicU64,
     metrics: std::sync::OnceLock<Arc<sieveplate_core::Metrics>>,
+    /// Engine-installed admission policy for envelopes from peers
+    /// (SA-09). The always-on base checks live in `peer_gate::base_admit`.
+    peer_gate: RwLock<Option<Arc<dyn crate::peer_gate::PeerGate>>>,
 }
 
 /// Default per-vat limit on senders blocked waiting for mailbox space.
@@ -139,6 +142,7 @@ impl Fabric {
                 max_waiters: std::sync::atomic::AtomicUsize::new(DEFAULT_MAX_BLOCKED_SENDERS),
                 overloaded: std::sync::atomic::AtomicU64::new(0),
                 metrics: std::sync::OnceLock::new(),
+                peer_gate: RwLock::new(None),
             }),
         }
     }
@@ -293,6 +297,41 @@ impl Fabric {
         } else {
             self.deliver(env).await
         }
+    }
+
+    /// Install the host's peer admission policy (SA-09).
+    pub fn set_peer_gate(&self, gate: Arc<dyn crate::peer_gate::PeerGate>) {
+        *self
+            .inner
+            .peer_gate
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(gate);
+    }
+
+    /// Admission for an envelope that arrived on the link to `peer`:
+    /// base checks, then the installed gate (if any).
+    pub fn admit_from_peer(&self, peer: &str, env: &Envelope) -> Result<(), String> {
+        crate::peer_gate::base_admit(self, peer, env)?;
+        let gate = self
+            .inner
+            .peer_gate
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match gate {
+            Some(g) => g.admit(peer, env),
+            None => Ok(()),
+        }
+    }
+
+    /// True while a remote call with this promise id is in flight (sent
+    /// toward a peer, no reply/fault yet).
+    pub fn is_inflight(&self, pid: PromiseId) -> bool {
+        self.inner
+            .inflight
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&pid)
     }
 
     /// The multi-hop routing table (mesh, ADR-0006).

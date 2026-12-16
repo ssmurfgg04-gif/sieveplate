@@ -45,6 +45,9 @@ async fn remote_replication_acks_partition_heal_and_promote() {
     let leader = mk_host("node-a", &root("a"));
     let b = mk_host("node-b", &root("b"));
     let c = mk_host("node-c", &root("c"));
+    // SA-09: replicas accept bundles only from configured sources.
+    b.allow_replication_from(&["node-a"]);
+    c.allow_replication_from(&["node-a"]);
     leader
         .create_cell(&CellSpec {
             name: "acct".into(),

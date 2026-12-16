@@ -41,6 +41,8 @@ fn host_cfg(name: &str) -> HostConfig {
     }
 }
 
+/// A host uses ONE identity for serving and dialing: since SA-07 the
+/// fabric name a peer announces must equal its authenticated identity.
 fn mk_link(tag: &str) -> LinkConfig {
     // NOTE: the identity dir is NOT wiped between calls — a relinking host
     // keeps its keys (TOFU pinning on the far side must keep verifying).
@@ -129,7 +131,7 @@ async fn mesh_line_three_hosts_multi_hop_call() {
         &a.fabric,
         "mesh-b",
         &_nb.local_addr.to_string(),
-        &mk_link("a2b"),
+        &mk_link("mesh-a"),
     )
     .await
     .unwrap();
@@ -137,7 +139,7 @@ async fn mesh_line_three_hosts_multi_hop_call() {
         &c.fabric,
         "mesh-b",
         &_nb.local_addr.to_string(),
-        &mk_link("c2b"),
+        &mk_link("mesh-c"),
     )
     .await
     .unwrap();
@@ -220,7 +222,7 @@ async fn mesh_relay_crash_fails_fast_then_recovers() {
         &a.fabric,
         "mcrash-b",
         &_nb.local_addr.to_string(),
-        &mk_link("ca2b"),
+        &mk_link("mcrash-a"),
     )
     .await
     .unwrap();
@@ -228,7 +230,7 @@ async fn mesh_relay_crash_fails_fast_then_recovers() {
         &c.fabric,
         "mcrash-b",
         &_nb.local_addr.to_string(),
-        &mk_link("cc2b"),
+        &mk_link("mcrash-c"),
     )
     .await
     .unwrap();
@@ -279,7 +281,7 @@ async fn mesh_relay_crash_fails_fast_then_recovers() {
         &a.fabric,
         "mcrash-b",
         &net_b2.local_addr.to_string(),
-        &mk_link("ca2b2"),
+        &mk_link("mcrash-a"),
     )
     .await
     .unwrap();
@@ -287,7 +289,7 @@ async fn mesh_relay_crash_fails_fast_then_recovers() {
         &c.fabric,
         "mcrash-b",
         &net_b2.local_addr.to_string(),
-        &mk_link("cc2b2"),
+        &mk_link("mcrash-c"),
     )
     .await
     .unwrap();
@@ -326,7 +328,7 @@ async fn mesh_ring_reroutes_around_dead_hub() {
         &a.fabric,
         "ring-b",
         &_nb.local_addr.to_string(),
-        &mk_link("rab"),
+        &mk_link("ring-a"),
     )
     .await
     .unwrap();
@@ -334,7 +336,7 @@ async fn mesh_ring_reroutes_around_dead_hub() {
         &b.fabric,
         "ring-c",
         &_nc.local_addr.to_string(),
-        &mk_link("rbc"),
+        &mk_link("ring-b"),
     )
     .await
     .unwrap();
@@ -342,7 +344,7 @@ async fn mesh_ring_reroutes_around_dead_hub() {
         &c.fabric,
         "ring-d",
         &_nd.local_addr.to_string(),
-        &mk_link("rcd"),
+        &mk_link("ring-c"),
     )
     .await
     .unwrap();
@@ -350,7 +352,7 @@ async fn mesh_ring_reroutes_around_dead_hub() {
         &d.fabric,
         "ring-a",
         &_na.local_addr.to_string(),
-        &mk_link("rda"),
+        &mk_link("ring-d"),
     )
     .await
     .unwrap();

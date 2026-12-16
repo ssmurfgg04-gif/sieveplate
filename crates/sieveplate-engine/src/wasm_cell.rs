@@ -267,6 +267,10 @@ impl WasmCellManager {
                 }
                 match manager.run_turn(&fabric2, &cell2, &env) {
                     Ok(messages) => {
+                        // SA-11: a guest may answer only the promise of the
+                        // envelope it is handling, and only once.
+                        let messages =
+                            owed_replies_only(&cell2.full_name(), env.reply_to, messages);
                         // Guest reported an error? Its state changes were
                         // ignored (no harvest); fail the caller's promise
                         // unless the guest also produced the matching
@@ -669,6 +673,31 @@ fn apply_messages(
     }
 }
 
+/// Keep at most one guest `Reply`, and only for `owed` (the handled
+/// envelope's `reply_to`). Forged or duplicate replies are dropped.
+fn owed_replies_only(
+    cell: &str,
+    owed: Option<u64>,
+    messages: Vec<GuestMessage>,
+) -> Vec<GuestMessage> {
+    let mut answered = false;
+    messages
+        .into_iter()
+        .filter(|m| match m {
+            GuestMessage::Reply { id, .. } => {
+                let ok = Some(*id) == owed && !answered;
+                if ok {
+                    answered = true;
+                } else {
+                    tracing::warn!(%cell, pid = *id, "wasm reply for a promise it does not owe; dropped");
+                }
+                ok
+            }
+            _ => true,
+        })
+        .collect()
+}
+
 /// A `__reply` envelope resolving `id` (delivered to the promise registry).
 fn reply_env(id: u64, payload: Vec<u8>) -> Envelope {
     let mut rep = Envelope::new(Port::new("", "", ""), Envelope::KIND_REPLY, payload);
@@ -691,6 +720,44 @@ fn unb64(s: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sa11_wasm_reply_only_for_handled_promise_once() {
+        let msgs = vec![
+            GuestMessage::Reply {
+                id: 99,
+                payload: vec![],
+            },
+            GuestMessage::Reply {
+                id: 5,
+                payload: b"a".to_vec(),
+            },
+            GuestMessage::Reply {
+                id: 5,
+                payload: b"b".to_vec(),
+            },
+            GuestMessage::Error("x".into()),
+        ];
+        let out = owed_replies_only("v/c", Some(5), msgs);
+        let replies: Vec<_> = out
+            .iter()
+            .filter_map(|m| match m {
+                GuestMessage::Reply { id, payload } => Some((*id, payload.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies, vec![(5, b"a".to_vec())]);
+        assert_eq!(out.len(), 2);
+        let none = owed_replies_only(
+            "v/c",
+            None,
+            vec![GuestMessage::Reply {
+                id: 1,
+                payload: vec![],
+            }],
+        );
+        assert!(none.is_empty());
+    }
 
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
