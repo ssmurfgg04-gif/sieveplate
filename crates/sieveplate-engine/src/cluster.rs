@@ -59,6 +59,8 @@ pub struct ClusterNode {
     handing_off: Mutex<HashSet<String>>,
     stale: Mutex<HashSet<(String, String)>>,
     dead: std::sync::atomic::AtomicBool,
+    /// Renewal cadence for [`ClusterNode::start_renewal`] (ttl / 3).
+    renew_every: Duration,
 }
 
 fn fp(name: &str) -> Result<(), CellError> {
@@ -68,7 +70,9 @@ fn fp(name: &str) -> Result<(), CellError> {
 impl ClusterNode {
     pub fn new(host: Arc<Host>, bucket: Arc<dyn ObjectStore>, cfg: LeaseConfig) -> Self {
         let id = host.host.clone();
+        let renew_every = (cfg.ttl / 3).max(Duration::from_millis(5));
         Self {
+            renew_every,
             leases: LeaseManager::new(bucket.clone(), &id, cfg),
             ckpts: CheckpointStore::new(bucket.clone()),
             id,
@@ -208,8 +212,20 @@ impl ClusterNode {
         let res = self.import_from_bucket(&id).await;
         match res {
             Ok(()) => {
-                self.owned.lock().unwrap().insert(id, held);
-                Ok(inc)
+                // The import can outlast a short lease: renew before
+                // claiming ownership, so `adopt` never returns success with
+                // a lease that already lapsed. If renewal fails the lease
+                // is gone (fenced or taken): drop the imported copy.
+                match self.leases.renew(&held) {
+                    Ok(fresh) => {
+                        self.owned.lock().unwrap().insert(id, fresh);
+                        Ok(inc)
+                    }
+                    Err(e) => {
+                        let _ = self.host.destroy_cell(vat, name).await;
+                        Err(fence_err(e))
+                    }
+                }
             }
             Err(e) => {
                 let _ = self.leases.release(&held);
@@ -248,6 +264,25 @@ impl ClusterNode {
         let held = self.claim_and_fence(id, Some(Duration::from_secs(30)))?;
         self.owned.lock().unwrap().insert(id.to_string(), held);
         Ok(())
+    }
+
+    /// Renew every held lease in the background, every ttl/3, until the
+    /// node crashes or is dropped. Without this (or a caller-driven
+    /// [`ClusterNode::renew_all`] loop) a node loses its leases after one
+    /// TTL and, correctly, stops serving.
+    pub fn start_renewal(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let me = Arc::downgrade(self);
+        let every = self.renew_every;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(node) = me.upgrade() else { break };
+                if node.is_dead() {
+                    break;
+                }
+                node.renew_all();
+            }
+        })
     }
 
     /// Renew every held lease; drop (and stop serving) any that were lost.

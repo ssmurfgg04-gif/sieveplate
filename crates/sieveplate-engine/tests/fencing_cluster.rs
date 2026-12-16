@@ -338,3 +338,35 @@ async fn handoff_crash_at_every_step_survivor_recovers_with_zero_loss() {
         live.host.shutdown().await;
     }
 }
+
+/// A node keeps its leases only while something renews them. With the
+/// built-in renewal task it serves well past one TTL; without it, it stops
+/// serving after the TTL (fencing working as designed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewal_task_keeps_ownership_past_ttl() {
+    let _g = SERIAL.lock().await;
+    let short = LeaseConfig {
+        ttl: Duration::from_millis(150),
+        loss_hold: Duration::from_millis(50),
+        safety_margin: Duration::from_millis(20),
+    };
+    let b = bucket("renew");
+    let kept = Arc::new(ClusterNode::new(host("hR", &tmp("r-a")), b.clone(), short));
+    let lapsed = ClusterNode::new(host("hL", &tmp("r-b")), b.clone(), short);
+    kept.create(&kv("kept")).await.unwrap();
+    lapsed.create(&kv("lapsed")).await.unwrap();
+    let _task = kept.start_renewal();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        kept.serves("core", "kept"),
+        "renewed lease must still be held"
+    );
+    put(&kept, "kept", "k", "v").await;
+    assert_eq!(get(&kept, "kept", "k").await.unwrap(), "v");
+    assert!(
+        !lapsed.serves("core", "lapsed"),
+        "an unrenewed lease must lapse after its TTL"
+    );
+    kept.host.shutdown().await;
+    lapsed.host.shutdown().await;
+}

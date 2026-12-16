@@ -123,11 +123,13 @@ pub fn takeover(a: &[String]) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async move {
-        let standby = ClusterNode::new(
+        let standby = Arc::new(ClusterNode::new(
             host("standby", &work.join("standby"))?,
             bucket.clone(),
             lease_cfg(ttl, hold),
-        );
+        ));
+        // Keep adopted leases alive while the trial reads them back.
+        let _renew = standby.start_renewal();
         let mut ms = Vec::new();
         let tag = sieveplate_store::fencing::wall_ms();
         for i in 0..trials {
