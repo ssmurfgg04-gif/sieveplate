@@ -271,6 +271,24 @@ fn stale_backend_never_serves_an_old_value() {
     let c = Cluster::new(3);
     let w = c.client(10, QuorumMutation::None);
     w.store.put("k", b"v1", PutCond::None).unwrap();
+    // The put returns once a majority accepted; the third backend's write
+    // may still be in flight. Freeze the snapshot only after every backend
+    // holds v1, or the frozen etag is older than the real one and backend 2
+    // (correctly) rejects the next prepare, leaving no majority.
+    let t0 = std::time::Instant::now();
+    while !(0..3).all(|i| {
+        c.shared[i]
+            .get("k")
+            .ok()
+            .flatten()
+            .is_some_and(|(v, _)| v.ends_with(b"v1"))
+    }) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "v1 never reached all backends"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // Backend 2 starts serving a frozen snapshot (v1) to everybody; backend
     // 1 misses the next write.
     let r = c.client(11, QuorumMutation::None);
