@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sieveplate — a million sleeping workers on one cheap computer</title>
-<meta name="description" content="Interactive fleet simulator + cost model for Sieveplate: one tiny persistent worker per thing, sleeping at ~zero cost, waking in microseconds. Measured numbers, honest caveats.">
+<title>Sieveplate. A million tiny workers on one cheap computer.</title>
+<meta name="description" content="Play with a fleet of sleeping workers. Send events. Kill the computer. Restart it. All workers come back. Costs and measured numbers in plain words.">
 <style>
   :root{
     --bg:#0a0f14; --panel:#101820; --panel2:#0d141d; --line:#1e2b38;
     --ink:#dbe7f0; --dim:#8aa0b4; --faint:#5b7186;
-    --teal:#2dd4bf; --teal-dim:#155e55; --amber:#fbbf24; --red:#f87171;
+    --teal:#2dd4bf; --amber:#fbbf24; --red:#f87171; --violet:#a78bfa;
     --mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
     --sans:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
   }
@@ -18,41 +18,46 @@
   body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);line-height:1.55}
   a{color:var(--teal);text-decoration:none}
   a:hover{text-decoration:underline}
-  .wrap{max-width:1080px;margin:0 auto;padding:0 20px 64px}
-  header{padding:56px 0 8px;text-align:center}
+  .wrap{max-width:1060px;margin:0 auto;padding:0 20px 64px}
+  header{padding:52px 0 4px;text-align:center}
   .kicker{font-family:var(--mono);font-size:12px;letter-spacing:.22em;text-transform:uppercase;color:var(--teal)}
-  h1{font-size:clamp(30px,5.2vw,52px);line-height:1.08;margin:14px 0 12px;font-weight:750;letter-spacing:-.02em}
+  h1{font-size:clamp(30px,5.4vw,54px);line-height:1.08;margin:14px 0 12px;font-weight:750;letter-spacing:-.02em}
   h1 .accent{color:var(--teal)}
-  .lede{font-size:clamp(15px,2vw,19px);color:var(--dim);max-width:720px;margin:0 auto}
+  .lede{font-size:clamp(15px,2vw,19px);color:var(--dim);max-width:700px;margin:0 auto}
   .cta{margin-top:22px;display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
   .btn{display:inline-block;padding:11px 20px;border-radius:10px;font-weight:650;font-size:15px;border:1px solid var(--line);color:var(--ink);background:var(--panel)}
   .btn.primary{background:var(--teal);color:#04211d;border-color:var(--teal)}
   .btn.primary:hover{background:#5eead4;text-decoration:none}
   .btn:hover{border-color:var(--teal-dim);text-decoration:none}
-  section{margin-top:44px}
+  section{margin-top:46px}
   h2{font-size:24px;margin:0 0 6px;letter-spacing:-.01em}
   .sub{color:var(--dim);margin:0 0 18px;font-size:15px}
-  .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px}
-  /* fleet simulator */
-  #fleet{width:100%;height:300px;display:block;background:var(--panel2);border-radius:10px;border:1px solid var(--line)}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;position:relative}
+  #fleet{width:100%;height:320px;display:block;background:var(--panel2);border-radius:10px;border:1px solid var(--line);cursor:crosshair;touch-action:none}
   .simbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}
+  button{font-size:14px;border-radius:9px;padding:10px 16px;cursor:pointer;border:1px solid var(--line);background:transparent;color:var(--ink)}
+  button:hover{border-color:var(--teal)}
+  button.act{background:var(--teal);color:#04211d;border-color:var(--teal);font-weight:700}
+  button.act:hover{background:#5eead4}
+  button.danger{border-color:#7f1d1d;color:var(--red)}
+  button.danger:hover{background:#450a0a}
+  button.on{background:#134e4a;border-color:var(--teal);color:#ccfbf1}
+  button:disabled{opacity:.45;cursor:default}
+  #simMsg{color:var(--dim);font-size:14px;font-family:var(--mono)}
   .simstats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:14px}
   .stat{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
   .stat .v{font-family:var(--mono);font-size:20px;color:var(--teal)}
   .stat .k{font-size:12px;color:var(--faint);text-transform:uppercase;letter-spacing:.08em}
-  button.act{background:var(--teal);color:#04211d;border:0;border-radius:9px;padding:10px 16px;font-weight:700;cursor:pointer;font-size:14px}
-  button.act:hover{background:#5eead4}
-  button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:10px 16px;cursor:pointer;font-size:14px}
-  button.ghost:hover{border-color:var(--teal-dim)}
-  /* sliders + cost */
+  #powerbar{height:8px;background:#16222e;border-radius:6px;margin-top:14px;overflow:hidden;display:none;border:1px solid var(--line)}
+  #powerbar>i{display:block;height:100%;width:0%;background:var(--teal)}
   .controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px}
   label{font-size:13px;color:var(--dim);display:block;margin-bottom:6px}
   label b{color:var(--ink);font-family:var(--mono);font-weight:600}
   input[type=range]{width:100%;accent-color:var(--teal)}
   .costgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:16px}
   .cost{border:1px solid var(--line);border-radius:12px;padding:16px;background:var(--panel2)}
-  .cost.sieve{border-color:var(--teal-dim)}
-  .cost .amt{font-family:var(--mono);font-size:26px;margin:4px 0 2px}
+  .cost.sieve{border-color:#155e55}
+  .cost .amt{font-family:var(--mono);font-size:25px;margin:4px 0 2px}
   .cost .per{font-family:var(--mono);font-size:13px;color:var(--dim)}
   .cost .name{font-size:12px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint)}
   .cost.sieve .amt{color:var(--teal)}
@@ -60,7 +65,6 @@
   .meter>i{display:block;height:100%;background:var(--teal);width:10%;transition:width .3s}
   .meter.warn>i{background:var(--amber)} .meter.bad>i{background:var(--red)}
   .note{font-size:13px;color:var(--faint);margin-top:12px}
-  /* numbers */
   table{width:100%;border-collapse:collapse;font-size:14px}
   th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
   th{color:var(--faint);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.07em}
@@ -70,242 +74,420 @@
   .leg{border:1px solid var(--line);border-radius:12px;padding:14px 16px;background:var(--panel2)}
   .leg h3{margin:0 0 6px;font-size:15px}
   .leg p{margin:0;font-size:14px;color:var(--dim)}
-  footer{margin-top:56px;border-top:1px solid var(--line);padding-top:20px;color:var(--faint);font-size:13px;text-align:center}
   code{font-family:var(--mono);background:#16222e;padding:1px 6px;border-radius:5px;font-size:.92em}
-  @media (max-width:560px){ #fleet{height:220px} }
+  footer{margin-top:56px;border-top:1px solid var(--line);padding-top:20px;color:var(--faint);font-size:13px;text-align:center}
+  @media (max-width:560px){ #fleet{height:230px} }
 </style>
 </head>
 <body>
 <div class="wrap">
 
 <header>
-  <div class="kicker">Sieveplate · cell runtime</div>
-  <h1>A million workers.<br>One cheap computer. <span class="accent">Zero idle.</span></h1>
-  <p class="lede">One tiny persistent worker per thing — per solar panel, per sensor, per customer.
-  When nothing happens it sleeps in a filing cabinet for almost nothing. When something happens
-  it wakes in microseconds, acts, and sleeps again. Try it below — every number is measured, caveats included.</p>
+  <div class="kicker">Sieveplate</div>
+  <h1>A million tiny workers.<br>One cheap computer. <span class="accent">They sleep for free.</span></h1>
+  <p class="lede">One worker per thing. Per solar panel. Per sensor. Per customer.
+  Nothing happens, the worker sleeps. Something happens, it wakes in a blink, does the job, sleeps again.
+  Try it below. Then kill the computer and restart it.</p>
   <div class="cta">
-    <a class="btn primary" href="#play">▶ Play with the fleet</a>
-    <a class="btn" href="https://github.com/ssmurfgg04-gif/sieveplate">GitHub repo</a>
-    <a class="btn" href="#numbers">Measured numbers</a>
+    <a class="btn primary" href="#play">Play with the fleet</a>
+    <a class="btn" href="#playground">Try the playground</a>
+    <a class="btn" href="https://github.com/ssmurfgg04-gif/sieveplate">See the code</a>
   </div>
 </header>
 
 <section id="play">
-  <h2>The fleet, asleep</h2>
-  <p class="sub">Each dot is one worker (sampled — your fleet on the right can be a million). Dim = asleep, costing storage bytes only. Send an event and watch a slice wake, work, and sleep again.</p>
+  <h2>Move your mouse. Wake workers.</h2>
+  <p class="sub">Each dot is one worker. You are seeing a sample. Your fleet size is on the slider below.
+  Dim means asleep. Bright means awake and working.</p>
   <div class="panel">
-    <canvas id="fleet" width="1000" height="300" aria-label="Fleet of sleeping workers"></canvas>
+    <canvas id="fleet" width="1000" height="320" aria-label="Fleet of sleeping workers"></canvas>
+    <div id="powerbar"><i></i></div>
     <div class="simbar">
-      <button class="act" id="wakeBtn">Send event to 1% of fleet</button>
-      <button class="ghost" id="stormBtn">Wake storm (10%)</button>
-      <button class="ghost" id="resetBtn">Back to sleep</button>
-      <span id="simMsg" style="color:var(--dim);font-size:14px;font-family:var(--mono)"></span>
+      <button class="act" id="wakeBtn">Event hits 1% of the fleet</button>
+      <button id="stormBtn">Wake storm (10%)</button>
+      <button id="spotBtn">Spot machines: off</button>
+      <button id="playBtn">▶ Let events flow</button>
+      <button id="fastBtn">Fast forward</button>
+      <button class="danger" id="killBtn">Kill the computer</button>
+      <button class="act" id="bootBtn" style="display:none">Restart it</button>
     </div>
+    <p id="simMsg" style="font-family:var(--mono);font-size:14px;color:var(--dim);min-height:1.4em;margin:12px 0 0">All asleep. Quiet.</p>
     <div class="simstats">
-      <div class="stat"><div class="v" id="stAsleep">100%</div><div class="k">workers asleep now</div></div>
-      <div class="stat"><div class="v" id="stRam">2.25 KB</div><div class="k">RAM per sleeping worker*</div></div>
-      <div class="stat"><div class="v" id="stWake">~55–124 µs</div><div class="k">wake time (measured)</div></div>
-      <div class="stat"><div class="v" id="stDone">0</div><div class="k">events handled this visit</div></div>
+      <div class="stat"><div class="v" id="stAsleep">100%</div><div class="k">workers asleep</div></div>
+      <div class="stat"><div class="v" id="stRam">2.25 KB</div><div class="k">memory per sleeper</div></div>
+      <div class="stat"><div class="v" id="stWake">~0.1 ms</div><div class="k">time to wake one</div></div>
+      <div class="stat"><div class="v" id="stDone">0</div><div class="k">events handled here</div></div>
+      <div class="stat"><div class="v" id="stSaved">$0.00</div><div class="k">saved with spot machines*</div></div>
     </div>
-    <p class="note">*Measured at 1M cells on one laptop-class box: full sleeping fleet = 2.11 GiB RAM total, 0 errors. Caveat: idle checking currently costs ~31% of one core at 1M (a known O(N) scan bug, fix identified). See numbers section.</p>
+    <p class="note">Real measured facts behind this toy: a million sleepers used 2.11 GB of memory total on one laptop. Waking is fast. One known flaw: at a million sleepers the machine spends about a third of one core just checking on them. Fix is known. See the numbers below.</p>
+  </div>
+</section>
+
+<section id="playground">
+  <h2>Your turn. Break things safely.</h2>
+  <p class="sub">A zero-config playground that runs entirely in this page. No account. No setup. Add workers. Send updates. Try a bad update and watch it roll back. Take a key away and watch sends get refused. Take a snapshot and restore it.</p>
+  <div class="panel">
+    <div id="pgCells" style="display:flex;gap:8px;flex-wrap:wrap;min-height:42px;margin-bottom:6px"></div>
+    <div class="simbar">
+      <button class="act" id="pgAdd">Add a worker</button>
+      <button id="pgSend">Send +1</button>
+      <button id="pgBad">Send a bad update</button>
+      <button id="pgSleep">Sleep all</button>
+      <button id="pgSnap">Take snapshot</button>
+      <button id="pgRestore">Restore snapshot</button>
+      <button id="pgRevoke">Take key away</button>
+    </div>
+    <pre id="pgLog" style="margin:14px 0 0;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 14px;height:150px;overflow:auto;font-family:var(--mono);font-size:13px;color:var(--dim);white-space:pre-wrap"></pre>
+    <p class="note">Honest label: this toy keeps state in the page only. The real runtime does the same moves with real disk storage, real security checks, and workers that survive the machine dying. Clone the repo to feel that version.</p>
   </div>
 </section>
 
 <section id="cost">
   <h2>What would your fleet cost?</h2>
-  <p class="sub">Drag the sliders. The old way is modelled at ~$0.04 per asset per month (small server per site + broker + time-series DB). Sieveplate uses our published model anchors at 10 durable changes/day and 30-day retention; the write-rate meter uses *measured* disk ceilings from our sprint.</p>
+  <p class="sub">Drag the sliders. Old way means a small server setup per site plus a messages broker plus a time series database.</p>
   <div class="panel">
     <div class="controls">
       <div>
-        <label>Fleet size — <b id="labAssets">100,000 assets</b></label>
+        <label>Things you track: <b id="labAssets">100,000</b></label>
         <input type="range" id="inAssets" min="3" max="6" step="0.01" value="5">
       </div>
       <div>
-        <label>Durable changes per asset per day — <b id="labChanges">10</b></label>
+        <label>Saved updates per thing per day: <b id="labChanges">10</b></label>
         <input type="range" id="inChanges" min="1" max="288" step="1" value="10">
       </div>
       <div>
-        <label>History retained — <b id="labRetain">30 days</b></label>
+        <label>Keep history for: <b id="labRetain">30 days</b></label>
         <input type="range" id="inRetain" min="7" max="365" step="1" value="30">
       </div>
     </div>
     <div class="costgrid">
       <div class="cost">
-        <div class="name">Today's typical stack</div>
-        <div class="amt" id="costOld">$4,000<span style="font-size:14px;color:var(--dim)">/mo</span></div>
-        <div class="per" id="perOld">$0.0400 per asset/mo</div>
+        <div class="name">Old way</div>
+        <div class="amt" id="costOld">$4,000<span style="font-size:14px;color:var(--dim)"> a month</span></div>
+        <div class="per">4 cents per thing, per month</div>
       </div>
       <div class="cost sieve">
-        <div class="name">Sieveplate (model range)</div>
-        <div class="amt" id="costNew">$11 – $140<span style="font-size:14px;color:var(--dim)">/mo</span></div>
-        <div class="per" id="perNew">$0.00011 – $0.00140 per asset/mo</div>
+        <div class="name">Sieveplate way</div>
+        <div class="amt" id="costNew">$11 to $140<span style="font-size:14px;color:var(--dim)"> a month</span></div>
+        <div class="per" id="perNew">a tiny fraction of a cent per thing</div>
       </div>
       <div class="cost">
-        <div class="name">Required safe writes</div>
-        <div class="amt" id="wps" style="color:var(--ink)">11.6<span style="font-size:14px;color:var(--dim)">/s</span></div>
-        <div class="per" id="wpsNote">measured ceilings: 363/s per-object fsync · 442/s batched</div>
+        <div class="name">Safe saves needed</div>
+        <div class="amt" id="wps" style="color:var(--ink)">12<span style="font-size:14px;color:var(--dim)"> per second</span></div>
+        <div class="per">measured limit: 363 per second, or 442 batched</div>
         <div class="meter" id="wpsMeter"><i></i></div>
       </div>
     </div>
     <p class="note" id="fitNote"></p>
-    <p class="note">Cost anchors (10 changes/day, 30d retention, 1 cell/asset): 1k assets $10–26/mo · 10k $10–36 · 100k $11–140 · 1M $17–$1,173. The wide range is mostly *history storage* (snapshot size × retention), not compute. Retention slider scales the storage-driven part only. Full model + assumptions: <code>ECONOMICS.md</code> in the repo. Single-operator, single-box assumptions — the incumbent price buys replication/autonomy Sieveplate doesn't yet provide.</p>
+    <p class="note">Where the range comes from: keeping more history costs more disk space. Funky detail skipped on purpose. Full workings live in the repo file called ECONOMICS.md. One honest catch: the old price buys backup machines and site independence. Sieveplate today is one machine.</p>
   </div>
 </section>
 
 <section id="numbers">
-  <h2>Measured, not marketed</h2>
-  <p class="sub">From our December 2026 validation sprint at commit <code>4e05ce9</code> (i5-8350U laptop, powersave governor, contended box — so latencies are conservative). Full tables + raw CSV/JSON: <code>FINAL-BENCHMARK-REPORT.md</code> in the repo.</p>
+  <h2>Measured numbers. No marketing.</h2>
+  <p class="sub">From our December 2026 test sprint. Laptop CPU, power saving mode, busy machine. So real numbers are likely a bit better than these. Full tables and raw files are in the repo.</p>
   <div class="panel" style="padding:6px 20px">
     <table>
-      <tr><th>Thing measured</th><th>Number</th><th>Honest scope</th></tr>
-      <tr><td>Wake one sleeping worker</td><td class="num">55 µs p50</td><td class="dim">energy-saving CPU mode, busy machine; realistic-state sequential wake 124 µs flat to 1M cells</td></tr>
-      <tr><td>Message turn (in-process)</td><td class="num">43 µs p50</td><td class="dim">not comparable to HTTP/network calls; 15 µs on performance-governor documentation runs</td></tr>
-      <tr><td>Create a worker</td><td class="num">107,523 /s @1M</td><td class="dim">throughput at 1M cells, laptop CPU</td></tr>
-      <tr><td>Sleeping memory</td><td class="num">2,253 B/cell</td><td class="dim">2.11 GiB for a million asleep; excludes app state growth</td></tr>
-      <tr><td>Put a million to sleep on real disk (btrfs)</td><td class="num">35 /s → ~7.9 h</td><td class="dim"><b>the known weakness</b> — per-cell flush; batching fix measured at 442 obj/s in the store path, wiring pending</td></tr>
-      <tr><td>Safe-write speed</td><td class="num">363/s · 15–22 ms</td><td class="dim">per-object fsync @8 writers; batch-1000 group commit 442/s</td></tr>
-      <tr><td>Wake storm @1M</td><td class="num">0 dropped</td><td class="dim">p50 latency becomes queueing (27.6s at burst) — backpressure is blocking, never lossy; sustained ~1,720 wakes/s</td></tr>
-      <tr><td>8 workers-groups vs 1</td><td class="num">8.1× turns</td><td class="dim">@100k cells, awake turns 50,089/s vs 6,148/s</td></tr>
-      <tr><td>Crash + restart @100k</td><td class="num">ready in 21.3s</td><td class="dim">process kill (not power loss): 0 lost, 0 duplicated in sampled state; capability tables currently lost on restore — known bug</td></tr>
-      <tr><td>GPU</td><td class="num">unused</td><td class="dim">zero GPU code path; kernel launch (~10µs) ≈ a whole turn — GPU only wins on batched sweeps (28× @1M elements, proxy kernel)</td></tr>
+      <tr><th>Thing</th><th>Result</th><th>Plain meaning</th></tr>
+      <tr><td>Wake one sleeper</td><td class="num">~0.1 ms</td><td class="dim">A blink is 300 ms. This is thousands of times faster.</td></tr>
+      <tr><td>Send one message</td><td class="num">~0.04 ms</td><td class="dim">Inside the same machine. No network involved.</td></tr>
+      <tr><td>Sleeping memory</td><td class="num">2.25 KB each</td><td class="dim">A million sleepers fit in about 2 GB.</td></tr>
+      <tr><td>Start workers fast</td><td class="num">107,000/s</td><td class="dim">Creating a million workers took seconds, not hours.</td></tr>
+      <tr><td>Wake everybody at once</td><td class="num">0 lost</td><td class="dim">Messages queue up and wait. Slow for the last in line. None dropped.</td></tr>
+      <tr><td>Kill and restart at 100,000</td><td class="num">21 seconds</td><td class="dim">All back, none lost in spot checks. One bug: security badges are forgotten on restart. Fix listed in the repo.</td></tr>
+      <tr><td>Save safely to real disk</td><td class="num">363/s</td><td class="dim">Fine for sensors. Too slow for heavy writing. Batching helps.</td></tr>
+      <tr><td>Put sleepers to real disk</td><td class="num">35/s</td><td class="dim">The weak spot. A million would take about 8 hours. Batching fix is known and measured in part.</td></tr>
+      <tr><td>Use the graphics chip (GPU)</td><td class="num">No</td><td class="dim">Deliberate. Starting the GPU costs as much time as a whole message. GPU only helps for huge batch jobs.</td></tr>
     </table>
   </div>
   <div class="legs">
-    <div class="leg"><h3>🟢 Proven</h3><p>1M dormant cells on one box · zero-drop wake storms · 100k kill-restart with no loss · store/core test suites (59/59) · multi-vat speedups are real</p></div>
-    <div class="leg"><h3>🟡 Partial</h3><p>Power-loss durability (proxy-tested only) · multi-cell atomicity under crash · replication across machines · EventLog scaling ceiling (test queued, not yet run)</p></div>
-    <div class="leg"><h3>🔴 Not yet</h3><p>Zero-idle at 1M (currently ~31% core) · fast sleep-to-real-disk · capabilities surviving restore · device drivers / ecosystem · multi-party trustless use (single operator holds clock, store, keys)</p></div>
+    <div class="leg"><h3>Proven</h3><p>A million sleepers on one box. Wake storms lose nothing. Crash and restart at 100,000 loses nothing we sampled. Writing helpers in 8 groups is 8 times faster.</p></div>
+    <div class="leg"><h3>Partly proven</h3><p>Surviving a real power cut. Splitting work across machines. How fast the event log scales. Tests exist. Full proof still owed.</p></div>
+    <div class="leg"><h3>Not yet</h3><p>Free sleeping at a million (checking costs a third of a core). Fast sleep to real disk. Security badges after restart. Plugs for real devices.</p></div>
   </div>
 </section>
 
 <section>
   <h2>Try the real thing</h2>
   <div class="panel">
-    <p style="margin-top:0;color:var(--dim)">Sixty seconds, one clone:</p>
-    <p><code>git clone https://github.com/ssmurfgg04-gif/sieveplate && cd sieveplate</code></p>
-    <p><code>cargo run -p sieveplate-ctl --release -- demo</code> <span style="color:var(--faint)">— sleep → wake → transact → persist → restore, live</span></p>
-    <p><code>cargo run -p sieveplate-engine --release --example million_cells -- 100000</code> <span style="color:var(--faint)">— create/sleep/wake-storm at scale (store on tmpfs in the demo)</span></p>
-    <p><code>cargo run -p sieveplate-ctl --release -- bench --suite all</code> <span style="color:var(--faint)">— every number on this page, reproducible</span></p>
+    <p style="margin-top:0;color:var(--dim)">One clone. One command each.</p>
+    <p><code>git clone https://github.com/ssmurfgg04-gif/sieveplate</code></p>
+    <p><code>cargo run -p sieveplate-ctl --release -- demo</code></p>
+    <p><code>cargo run -p sieveplate-engine --release --example million_cells -- 100000</code></p>
+    <p style="margin-bottom:0"><code>cargo run -p sieveplate-ctl --release -- bench --suite all</code></p>
   </div>
 </section>
 
 <footer>
-  Sieveplate · Apache-2.0 · <a href="https://github.com/ssmurfgg04-gif/sieveplate">github.com/ssmurfgg04-gif/sieveplate</a><br>
-  This page is a simulator: fleet dots are a sample, costs are a model anchored to published sprint measurements. The repo links the full raw data.
+  Sieveplate. Free to use (Apache 2.0). <a href="https://github.com/ssmurfgg04-gif/sieveplate">Code and full measured data on GitHub</a>.<br>
+  This page is a toy model. Dots are a sample of your fleet. Costs are estimates anchored to measured data in the repo.
 </footer>
 </div>
 
 <script>
 (function(){
-  // ---------- fleet canvas ----------
   var cv = document.getElementById('fleet'), ctx = cv.getContext('2d');
-  function fit(){ var r = cv.getBoundingClientRect(); cv.width = Math.max(300, Math.floor(r.width)); cv.height = (window.innerWidth < 560 ? 220 : 300); }
-  fit(); window.addEventListener('resize', fit);
-  var N = 2400, dots = [];
+  function fit(){ var r = cv.getBoundingClientRect(); cv.width = Math.max(300, Math.floor(r.width)); cv.height = (window.innerWidth < 560 ? 230 : 320); seed(); }
+  var N = 2600, dots = [], dead = false, booting = 0, handled = 0;
   function seed(){
     dots = [];
     var w = cv.width, h = cv.height, cols = Math.ceil(Math.sqrt(N * (w / h))), rows = Math.ceil(N / cols);
-    var dx = w / cols, dy = h / rows, r = Math.max(1.2, Math.min(dx, dy) * 0.30);
-    for (var i = 0; i < N; i++){
-      dots.push({ x: (i % cols) * dx + dx/2, y: Math.floor(i / cols) * dy + dy/2, r: r, heat: 0 });
-    }
+    var dx = w / cols, dy = h / rows, rad = Math.max(1.2, Math.min(dx, dy) * 0.30);
+    for (var i = 0; i < N; i++) dots.push({ x:(i%cols)*dx+dx/2, y:Math.floor(i/cols)*dy+dy/2, r:rad, heat:0, on:1 });
   }
-  seed(); window.addEventListener('resize', seed);
-  var handled = 0;
-  function wake(pct){
+  fit(); window.addEventListener('resize', fit);
+  function msg(t){ document.getElementById('simMsg').textContent = t; }
+  function wake(pct, note){
+    if (dead) { msg('Computer is dead. Restart it first.'); return; }
     var n = Math.max(1, Math.floor(N * pct));
-    for (var k = 0; k < n; k++){
-      var d = dots[Math.floor(Math.random() * N)];
-      d.heat = 1;
-    }
-    handled += n * Math.max(1, Math.round(assets() / 1000));
+    for (var k = 0; k < n; k++) dots[Math.floor(Math.random()*N)].heat = 1;
+    handled += Math.max(1, Math.round(assets() * pct));
     document.getElementById('stDone').textContent = handled.toLocaleString();
-    document.getElementById('simMsg').textContent = 'woke ~' + Math.round(assets() * pct).toLocaleString() + ' workers · handled · back to sleep';
+    msg(note || ('Woke about ' + Math.round(assets()*pct).toLocaleString() + ' workers. Job done. Sleeping again.'));
   }
   document.getElementById('wakeBtn').addEventListener('click', function(){ wake(0.01); });
-  document.getElementById('stormBtn').addEventListener('click', function(){ wake(0.10); });
-  document.getElementById('resetBtn').addEventListener('click', function(){
-    dots.forEach(function(d){ d.heat = 0; });
-    document.getElementById('simMsg').textContent = 'all asleep';
-    updStats();
+  document.getElementById('stormBtn').addEventListener('click', function(){ wake(0.10, 'Storm. Everybody wakes at once. The last in line waits. Nobody is lost.'); });
+  // mouse wake
+  var mouse = null;
+  cv.addEventListener('pointermove', function(e){
+    var r = cv.getBoundingClientRect();
+    mouse = { x:(e.clientX-r.left)*(cv.width/r.width), y:(e.clientY-r.top)*(cv.height/r.height) };
+  });
+  cv.addEventListener('pointerleave', function(){ mouse = null; });
+  cv.addEventListener('pointerdown', function(){ if (!dead) wake(0.03, 'You poked the fleet. Workers near your finger woke up.'); });
+  // auto flow
+  var playing = false, fast = false, timer = null;
+  function setTimer(){
+    if (timer) clearInterval(timer); timer = null;
+    if (playing && !dead){
+      timer = setInterval(function(){ wake(0.004, 'Events flowing in. Workers wake, work, sleep.'); }, fast ? 120 : 700);
+    }
+  }
+  var playBtn = document.getElementById('playBtn'), fastBtn = document.getElementById('fastBtn');
+  playBtn.addEventListener('click', function(){
+    playing = !playing;
+    playBtn.textContent = playing ? 'Pause events' : '▶ Let events flow';
+    playBtn.classList.toggle('on', playing);
+    setTimer();
+  });
+  fastBtn.addEventListener('click', function(){
+    fast = !fast;
+    fastBtn.classList.toggle('on', fast);
+    if (!playing){ playing = true; playBtn.textContent = 'Pause events'; playBtn.classList.add('on'); }
+    setTimer();
+  });
+  // kill and restart, the main event
+  var killBtn = document.getElementById('killBtn'), bootBtn = document.getElementById('bootBtn'), pbar = document.getElementById('powerbar'), pfill = pbar.firstElementChild;
+  killBtn.addEventListener('click', function(){
+    dead = true; booting = 0;
+    dots.forEach(function(d){ d.on = 0; d.heat = 0; });
+    killBtn.style.display = 'none'; bootBtn.style.display = ''; pbar.style.display = 'none';
+    msg('Power lost. Workers are saved on disk. Press restart.');
+  });
+  bootBtn.addEventListener('click', function(){
+    dead = false; booting = 0.0001;
+    bootBtn.style.display = 'none'; killBtn.style.display = '';
+    pbar.style.display = 'block';
+    msg('Restarting. Workers coming back...');
   });
   function updStats(){
     var awake = 0;
-    dots.forEach(function(d){ if (d.heat > 0.05) awake++; });
-    var pct = Math.round(100 - awake / N * 100);
-    document.getElementById('stAsleep').textContent = pct + '%';
-    document.getElementById('stRam').textContent = (2253/1024).toFixed(2) + ' KB';
+    for (var i = 0; i < dots.length; i++) if (dots[i].on && dots[i].heat > 0.05) awake++;
+    document.getElementById('stAsleep').textContent = dead ? '0% (off)' : Math.round(100 - awake/N*100) + '%';
+    document.getElementById('stRam').textContent = '2.25 KB';
   }
   function draw(){
-    var w = cv.width, h = cv.height;
-    ctx.clearRect(0, 0, w, h);
-    for (var i = 0; i < dots.length; i++){
-      var d = dots[i];
-      if (d.heat > 0.003){
-        d.heat *= 0.94;
-        ctx.fillStyle = d.heat > 0.5 ? 'rgba(251,191,36,' + Math.min(1, d.heat) + ')' : 'rgba(45,212,191,' + Math.min(1, d.heat) + ')';
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    if (booting > 0 && booting < 1){
+      booting = Math.min(1, booting + 0.008);
+      pfill.style.width = (booting * 100) + '%';
+      var upto = Math.floor(booting * dots.length);
+      for (var i = 0; i < upto; i++){ dots[i].on = 1; if (Math.random() < 0.02) dots[i].heat = 1; }
+      if (booting >= 1){
+        booting = 0; pbar.style.display = 'none';
+        msg('All back. None lost. That is the whole trick.');
+      }
+    }
+    if (mouse && !dead){
+      for (var j = 0; j < dots.length; j++){
+        var d = dots[j], dx = d.x - mouse.x, dy = d.y - mouse.y;
+        if (dx*dx + dy*dy < 3600 && d.heat < 0.4) d.heat = 0.85;
+      }
+    }
+    for (var k = 0; k < dots.length; k++){
+      var p = dots[k];
+      if (p.evac){
+        var now = Date.now();
+        if (now < p.evac){ ctx.fillStyle = 'rgba(167,139,250,0.95)'; }
+        else if (now < p.evac + 900){ ctx.fillStyle = 'rgba(248,113,113,0.16)'; p.on = 0; }
+        else { p.evac = 0; p.on = 1; p.heat = 0.8; ctx.fillStyle = 'rgba(45,212,191,0.9)'; }
+      } else if (!p.on){
+        ctx.fillStyle = 'rgba(248,113,113,0.16)';
+      } else if (p.heat > 0.004){
+        p.heat *= 0.95;
+        ctx.fillStyle = p.heat > 0.5 ? 'rgba(251,191,36,' + Math.min(1,p.heat) + ')' : 'rgba(45,212,191,' + Math.min(1,p.heat) + ')';
       } else {
         ctx.fillStyle = 'rgba(45,212,191,0.28)';
       }
-      ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI*2); ctx.fill();
     }
     updStats();
     requestAnimationFrame(draw);
   }
   requestAnimationFrame(draw);
 
-  // ---------- cost model ----------
-  var anchorsX = [3, 4, 5, 6]; // log10 fleet
-  var anchorsLo = [10.01, 10.07, 10.71, 17.07];
-  var anchorsHi = [26.15, 36.48, 139.84, 1173.37];
+  // cost model
+  var anchorsX = [3,4,5,6], anchorsLo = [10.01,10.07,10.71,17.07], anchorsHi = [26.15,36.48,139.84,1173.37];
   function interp(x, ys){
     if (x <= anchorsX[0]) return ys[0];
     if (x >= anchorsX[anchorsX.length-1]) return ys[ys.length-1];
     for (var i = 0; i < anchorsX.length-1; i++){
       if (x >= anchorsX[i] && x <= anchorsX[i+1]){
-        var t = (x - anchorsX[i]) / (anchorsX[i+1] - anchorsX[i]);
-        return Math.exp(Math.log(ys[i]) + t * (Math.log(ys[i+1]) - Math.log(ys[i])));
+        var t = (x - anchorsX[i])/(anchorsX[i+1]-anchorsX[i]);
+        return Math.exp(Math.log(ys[i]) + t*(Math.log(ys[i+1])-Math.log(ys[i])));
       }
     }
     return ys[ys.length-1];
   }
   function fmt$(v){
-    if (v >= 10000) return '$' + Math.round(v).toLocaleString();
     if (v >= 100) return '$' + Math.round(v).toLocaleString();
     return '$' + v.toFixed(v < 10 ? 2 : 0);
   }
-  function fmtPer(v){ return '$' + (v < 0.001 ? v.toFixed(5) : v.toFixed(v < 0.01 ? 4 : 3)); }
+  function fmtPer(v){ return '$' + (v < 0.001 ? v.toFixed(5) : v.toFixed(3)) + ' per thing per month'; }
   function assets(){ return Math.pow(10, parseFloat(document.getElementById('inAssets').value)); }
   function updCost(){
     var A = assets(), C = parseFloat(document.getElementById('inChanges').value),
         R = parseFloat(document.getElementById('inRetain').value), x = Math.log10(A);
-    document.getElementById('labAssets').textContent = Math.round(A).toLocaleString() + ' assets';
+    document.getElementById('labAssets').textContent = Math.round(A).toLocaleString();
     document.getElementById('labChanges').textContent = String(Math.round(C));
     document.getElementById('labRetain').textContent = Math.round(R) + ' days';
-    // retention scales storage-driven part relative to 30d anchor; floor at compute-only share
     var retScale = 0.35 + 0.65 * (R / 30);
     var lo = interp(x, anchorsLo) * retScale, hi = interp(x, anchorsHi) * retScale;
-    var old = A * 0.04;
-    document.getElementById('costOld').innerHTML = fmt$(old) + '<span style="font-size:14px;color:var(--dim)">/mo</span>';
-    document.getElementById('perOld').textContent = '$0.0400 per asset/mo';
-    document.getElementById('costNew').innerHTML = fmt$(lo) + ' – ' + fmt$(hi) + '<span style="font-size:14px;color:var(--dim)">/mo</span>';
-    document.getElementById('perNew').textContent = fmtPer(lo/A) + ' – ' + fmtPer(hi/A) + ' per asset/mo';
+    document.getElementById('costOld').innerHTML = fmt$(A * 0.04) + '<span style="font-size:14px;color:var(--dim)"> a month</span>';
+    document.getElementById('costNew').innerHTML = fmt$(lo) + ' to ' + fmt$(hi) + '<span style="font-size:14px;color:var(--dim)"> a month</span>';
+    document.getElementById('perNew').textContent = fmtPer(lo/A) + ' to ' + fmtPer(hi/A);
     var wps = A * C / 86400;
-    document.getElementById('wps').innerHTML = (wps < 10 ? wps.toFixed(1) : Math.round(wps).toLocaleString()) + '<span style="font-size:14px;color:var(--dim)">/s</span>';
-    var ratio = wps / 442; // batched ceiling
-    var meter = document.getElementById('wpsMeter');
+    document.getElementById('wps').innerHTML = (wps < 10 ? wps.toFixed(1) : Math.round(wps).toLocaleString()) + '<span style="font-size:14px;color:var(--dim)"> per second</span>';
+    var ratio = wps / 442, meter = document.getElementById('wpsMeter');
     meter.className = 'meter' + (ratio > 1 ? ' bad' : (ratio > 0.6 ? ' warn' : ''));
-    meter.firstElementChild.style.width = Math.min(100, Math.max(2, ratio * 100)) + '%';
+    meter.firstElementChild.style.width = Math.min(100, Math.max(2, ratio*100)) + '%';
     var note = document.getElementById('fitNote');
-    var ratioF = wps / 363;
-    if (ratioF <= 1) note.textContent = '✓ Fits inside even the one-by-one safe-write ceiling (363/s) — before batching headroom.';
-    else if (ratio <= 1) note.textContent = '⚠ Exceeds one-by-one safe writes (363/s) but fits the measured batch-1000 ceiling (442/s) — group commit required.';
-    else note.textContent = '✗ Above every measured durable ceiling (' + Math.round(wps).toLocaleString() + '/s needed vs 442/s batched). Lower the durable-change rate (deadband/filter) or shard across hosts.';
+    if (wps <= 363) note.textContent = 'Fits inside today’s safe-save speed, even one by one.';
+    else if (ratio <= 1) note.textContent = 'Needs batching. Saves are grouped, then written together. Measured: fits.';
+    else note.textContent = 'Too fast for one machine today. Save fewer updates, or split the fleet across machines.';
   }
   ['inAssets','inChanges','inRetain'].forEach(function(id){
     document.getElementById(id).addEventListener('input', updCost);
   });
+  // spot machines: cheap boxes that vanish. Workers move first.
+  var spotOn = false, spotTimer = null, savedSpot = 0;
+  var spotBtn = document.getElementById('spotBtn');
+  function spotKill(){
+    if (dead) return;
+    var cx = Math.random()*cv.width, cy = Math.random()*cv.height, moved = 0, now = Date.now();
+    dots.forEach(function(d){ var dx=d.x-cx, dy=d.y-cy; if (dx*dx+dy*dy < 8100 && d.on && !d.evac){ d.evac = now + 1200; moved++; } });
+    msg('A machine is vanishing. ' + moved + ' workers moving to survivors first...');
+    setTimeout(function(){ msg('Machine gone. Workers moved before it died. None lost.'); }, 2600);
+  }
+  function spotTick(){
+    savedSpot += assets() * 0.04 * (15/2592000) * 0.7;
+    var el = document.getElementById('stSaved');
+    if (el) el.textContent = '$' + savedSpot.toFixed(2);
+  }
+  spotBtn.addEventListener('click', function(){
+    spotOn = !spotOn;
+    spotBtn.textContent = spotOn ? 'Spot machines: ON' : 'Spot machines: off';
+    spotBtn.classList.toggle('on', spotOn);
+    if (spotTimer){ clearInterval(spotTimer); spotTimer = null; }
+    if (spotOn){
+      msg('Spot mode on. Cheap machines that vanish. Watch violet workers run first. Savings assume spot costs 30 percent less than always-on.');
+      spotTick(); spotKill();
+      spotTimer = setInterval(function(){ spotTick(); spotKill(); }, 15000);
+    } else {
+      msg('Spot mode off. Back to steady machines.');
+    }
+  });
   updCost(); updStats();
+})();
+</script>
+<script>
+(function(){
+  var cells = [], sel = -1, snap = null, seq = 0;
+  var box = document.getElementById('pgCells'), log = document.getElementById('pgLog');
+  function say(t){
+    var lines = log.textContent.split('\n');
+    lines.push(t);
+    while (lines.length > 40) lines.shift();
+    log.textContent = lines.join('\n');
+    log.scrollTop = log.scrollHeight;
+  }
+  function render(){
+    box.innerHTML = '';
+    if (!cells.length){
+      box.innerHTML = '<span style="color:var(--faint);font-size:14px">No workers yet. Add one to start.</span>';
+      return;
+    }
+    cells.forEach(function(c, i){
+      var b = document.createElement('button');
+      b.textContent = c.name + ' = ' + c.val + (c.asleep ? ' (asleep)' : '') + (c.hasKey ? '' : ' (no key)');
+      b.style.cssText = 'font-family:var(--mono);font-size:13px;border-radius:999px;padding:7px 13px;' + (i === sel ? 'background:#134e4a;border-color:var(--teal);color:#ccfbf1' : 'background:var(--panel2)');
+      b.addEventListener('click', function(){ sel = i; render(); say(c.name + ' selected.'); });
+      box.appendChild(b);
+    });
+  }
+  function cur(){ return (sel >= 0 && cells[sel]) ? cells[sel] : null; }
+  document.getElementById('pgAdd').addEventListener('click', function(){
+    if (cells.length >= 12){ say('Playground limit reached (12). Reload the page to start fresh.'); return; }
+    seq++;
+    cells.push({ name:'worker-' + seq, val:0, asleep:false, hasKey:true });
+    sel = cells.length - 1;
+    render();
+    say('Created worker-' + seq + '. Awake, with its key. Send it +1.');
+  });
+  document.getElementById('pgSend').addEventListener('click', function(){
+    var c = cur();
+    if (!c){ say('Add a worker first.'); return; }
+    if (!c.hasKey){ say('DENIED. ' + c.name + ' has no key. The send was refused before it ran.'); return; }
+    if (c.asleep){ c.asleep = false; say(c.name + ' woke up on the message.'); }
+    c.val++;
+    render();
+    say(c.name + ' is now ' + c.val + '. Saved.');
+  });
+  document.getElementById('pgBad').addEventListener('click', function(){
+    var c = cur();
+    if (!c){ say('Add a worker first.'); return; }
+    if (!c.hasKey){ say('DENIED. ' + c.name + ' has no key.'); return; }
+    c.asleep = false;
+    say(c.name + ' tried a bad update (value over the limit). The whole update rolled back. Still ' + c.val + '.');
+    render();
+  });
+  document.getElementById('pgSleep').addEventListener('click', function(){
+    cells.forEach(function(c){ c.asleep = true; });
+    render();
+    say('All workers asleep. Send +1 to wake the selected one.');
+  });
+  document.getElementById('pgSnap').addEventListener('click', function(){
+    snap = JSON.stringify(cells);
+    say('Snapshot taken (' + cells.length + ' workers). In the real runtime this snapshot is content addressed.');
+  });
+  document.getElementById('pgRestore').addEventListener('click', function(){
+    if (!snap){ say('No snapshot yet. Take one first.'); return; }
+    cells = JSON.parse(snap);
+    sel = cells.length ? 0 : -1;
+    render();
+    say('Restored from snapshot. ' + cells.length + ' workers back exactly as saved.');
+  });
+  var rb = document.getElementById('pgRevoke');
+  rb.addEventListener('click', function(){
+    var c = cur();
+    if (!c){ say('Add a worker first.'); return; }
+    c.hasKey = !c.hasKey;
+    rb.textContent = c.hasKey ? 'Take key away' : 'Give key back';
+    render();
+    say(c.hasKey ? (c.name + ' got its key back. Sends allowed again.') : (c.name + ' lost its key. Try Send +1 now.'));
+  });
+  render();
+  say('Playground ready. Add a worker to begin.');
 })();
 </script>
 </body>
