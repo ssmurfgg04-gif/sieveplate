@@ -888,6 +888,8 @@ struct CoordStats {
     /// Test knob: pause before draining each round (simulates a slow
     /// device so batching is deterministic in tests).
     delay_us: AtomicU64,
+    /// Held for the duration of every round (coordinator or inline).
+    round: Mutex<()>,
 }
 
 /// Counters of the host-wide fsync coordinator (see [`EventLog::fsync_stats`]).
@@ -903,6 +905,7 @@ pub struct FsyncStats {
 
 fn run_coordinator(rx: mpsc::Receiver<SyncReq>, stats: Arc<CoordStats>) {
     while let Ok(first) = rx.recv() {
+        let _round = stats.round.lock().unwrap_or_else(|e| e.into_inner());
         let d = stats.delay_us.load(Ordering::Relaxed);
         if d > 0 {
             std::thread::sleep(std::time::Duration::from_micros(d));
@@ -1381,6 +1384,30 @@ impl EventLog {
             v.extend(host);
             v
         };
+        // Fast path: no round in progress -> fdatasync inline on the
+        // caller (no thread hop). The coordinator only coalesces requests
+        // that arrive while a round runs.
+        if let Ok(_round) = self.inner.stats.round.try_lock() {
+            let mut res = Ok(());
+            let mut n = 0u64;
+            for sh in &shards {
+                if sh.dirty.swap(false, Ordering::AcqRel) {
+                    let f = Arc::clone(&sh.file.lock().unwrap_or_else(|e| e.into_inner()));
+                    n += 1;
+                    if let Err(e) = f.sync_data() {
+                        sh.dirty.store(true, Ordering::Release);
+                        if res.is_ok() {
+                            res = Err(StoreError::Io(e));
+                        }
+                    }
+                }
+            }
+            let st = &self.inner.stats;
+            st.rounds.fetch_add(1, Ordering::Relaxed);
+            st.requests.fetch_add(1, Ordering::Relaxed);
+            st.files_synced.fetch_add(n, Ordering::Relaxed);
+            return res;
+        }
         let (tx, rx) = mpsc::channel();
         {
             let g = self

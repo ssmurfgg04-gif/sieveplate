@@ -100,6 +100,8 @@ pub struct StoreStats {
     pub puts_deferred_existing_requeued: u64,
     /// `flush` invocations, including no-op flushes.
     pub flush_calls: u64,
+    /// `flush` calls answered by a concurrent flush's round (group commit).
+    pub flush_coalesced: u64,
     /// Read-back verifications that found a dropped write and repaired it
     /// by rewriting the original content (a device that acked the sync but
     /// lost the data — a lying device).
@@ -118,6 +120,7 @@ struct Counters {
     puts_deferred_existing_repaired: AtomicU64,
     puts_deferred_existing_requeued: AtomicU64,
     flush_calls: AtomicU64,
+    flush_coalesced: AtomicU64,
     flush_verify_repairs: AtomicU64,
     flush_verify_failures: AtomicU64,
 }
@@ -233,6 +236,13 @@ pub struct ContentStore {
     /// that sync completes — breaking "durable on return" for the deferred
     /// path.
     flush_lock: Arc<Mutex<()>>,
+    /// Group commit across callers (e.g. every vat of a host): each
+    /// `flush` takes a ticket before waiting for `flush_lock`; a flush
+    /// covers every ticket issued before it took the pending list, and
+    /// records the highest covered ticket in `flush_done`. A waiter whose
+    /// ticket is already covered returns without another sync round.
+    flush_tickets: Arc<AtomicU64>,
+    flush_done: Arc<AtomicU64>,
     /// Shared for writer phases (`put`, `put_deferred`, `flush`), exclusive
     /// for maintenance (`gc`). See the module docs for the guarantees and
     /// the single-process caveat.
@@ -251,6 +261,8 @@ impl ContentStore {
             pending: Arc::new(Mutex::new(Vec::new())),
             pending_inodes: Arc::new(Mutex::new(HashSet::new())),
             flush_lock: Arc::new(Mutex::new(())),
+            flush_tickets: Arc::new(AtomicU64::new(0)),
+            flush_done: Arc::new(AtomicU64::new(0)),
             maintenance: Arc::new(RwLock::new(())),
             counters: Arc::new(Counters::default()),
         })
@@ -578,7 +590,18 @@ impl ContentStore {
         // would otherwise each take part of the pending list and the later
         // caller's flush could return while the earlier one's syncs are
         // still in flight.
+        let ticket = self.flush_tickets.fetch_add(1, Ordering::SeqCst) + 1;
         let _flush_guard = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if self.flush_done.load(Ordering::SeqCst) >= ticket {
+            self.counters.flush_calls.fetch_add(1, Ordering::Relaxed);
+            // a flush that started after our ticket already completed:
+            // everything we put before calling is durable
+            self.counters
+                .flush_coalesced
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(0);
+        }
+        let cover = self.flush_tickets.load(Ordering::SeqCst);
         let _maintenance = self.maintenance.read().unwrap_or_else(|p| p.into_inner());
         self.counters.flush_calls.fetch_add(1, Ordering::Relaxed);
         let pending: Vec<PendingFile> = {
@@ -682,7 +705,10 @@ impl ContentStore {
         }
         match first_err {
             Some(e) => Err(e),
-            None => Ok(synced),
+            None => {
+                self.flush_done.fetch_max(cover, Ordering::SeqCst);
+                Ok(synced)
+            }
         }
     }
 
@@ -836,6 +862,7 @@ impl ContentStore {
                 .puts_deferred_existing_requeued
                 .load(Ordering::Relaxed),
             flush_calls: c.flush_calls.load(Ordering::Relaxed),
+            flush_coalesced: c.flush_coalesced.load(Ordering::Relaxed),
             flush_verify_repairs: c.flush_verify_repairs.load(Ordering::Relaxed),
             flush_verify_failures: c.flush_verify_failures.load(Ordering::Relaxed),
         })

@@ -38,6 +38,21 @@ jobs:
               /tmp/$v gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^RESULT //" | sed "s/^/$v run$i /" | tee -a out/ab.log
             done
           done
+      - name: perf profile (after; 8x16 durable, 8x4 non-durable)
+        continue-on-error: true
+        env:
+          GAPS_MATRIX_ONLY: "1"
+        run: |
+          sudo apt-get update -q || true && sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r) || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          for c in 8:16:1 8:4:0; do
+            for v in before after; do
+              rm -rf /tmp/sv-p; mkdir -p /tmp/sv-p
+              GAPS_CASES=$c perf record -g -o /tmp/perf-$v.data /tmp/$v gaps /tmp/sv-p >/dev/null 2>&1
+              echo "== $v $c" | tee -a out/perf.txt
+              perf report -i /tmp/perf-$v.data --no-children --sort symbol --stdio 2>/dev/null | grep -E "^ +[0-9]" | head -25 | tee -a out/perf.txt
+            done
+          done
       - name: summary (median of 5)
         run: |
           python3 - <<'PY' | tee out/summary.md
