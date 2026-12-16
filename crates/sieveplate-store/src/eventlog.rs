@@ -122,6 +122,8 @@ enum Msg {
     /// the SENDER (in parallel, off the writer thread) with serde_json, so
     /// the writer only splices seq/ts/prev around it and hashes once.
     Append {
+        /// Index of the target shard in the writer's shard table.
+        shard: usize,
         /// Host-wide sequence, assigned by the SENDER from the log's shared
         /// counter (see [`EventLog::append`]): causal across shards.
         seq: u64,
@@ -136,6 +138,8 @@ enum Msg {
         keep_from_seq: u64,
         reply: mpsc::Sender<Result<u64, StoreError>>,
     },
+    /// Register a newly created shard; replies with its index.
+    AddShard(Box<Writer>, mpsc::Sender<usize>),
 }
 
 /// Serialize the `"kind":..,"attrs":..` fragment exactly as serde_json
@@ -195,6 +199,7 @@ fn line_len(seq: u64, ts_ms: u128, frag: &str, prev: &str) -> u64 {
 }
 
 enum Action {
+    AddShard(Box<Writer>, mpsc::Sender<usize>),
     Barrier(mpsc::Sender<u64>),
     Compact {
         keep_from_seq: u64,
@@ -390,9 +395,15 @@ impl Writer {
 
 type Pending = (u64, String, Option<u64>);
 
-fn classify(msg: Msg, appends: &mut Vec<Pending>, actions: &mut Vec<Action>) {
+fn classify(msg: Msg, appends: &mut Vec<(usize, Pending)>, actions: &mut Vec<Action>) {
     match msg {
-        Msg::Append { seq, frag, rotate } => appends.push((seq, frag, rotate)),
+        Msg::Append {
+            shard,
+            seq,
+            frag,
+            rotate,
+        } => appends.push((shard, (seq, frag, rotate))),
+        Msg::AddShard(w, tx) => actions.push(Action::AddShard(w, tx)),
         Msg::Barrier(tx) => actions.push(Action::Barrier(tx)),
         Msg::Compact {
             keep_from_seq,
@@ -408,8 +419,13 @@ fn classify(msg: Msg, appends: &mut Vec<Pending>, actions: &mut Vec<Action>) {
 /// flood cannot starve barriers/flushes queued behind it indefinitely.
 const MAX_BATCH: usize = 4096;
 
-fn run_writer(rx: mpsc::Receiver<Msg>, mut w: Writer) {
-    let mut appends: Vec<Pending> = Vec::new();
+/// ONE writer thread serves every shard of a log (a thread per shard woke
+/// N threads per burst and measurably cost non-durable throughput): each
+/// drained batch is split by shard, each shard's part keeps its enqueue
+/// order and goes out in one `write_all` to that shard's file.
+fn run_writer(rx: mpsc::Receiver<Msg>, mut ws: Vec<Writer>) {
+    let mut appends: Vec<(usize, Pending)> = Vec::new();
+    let mut part: Vec<Pending> = Vec::new();
     let mut actions: Vec<Action> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     loop {
@@ -428,25 +444,57 @@ fn run_writer(rx: mpsc::Receiver<Msg>, mut w: Writer) {
             }
         }
         if !appends.is_empty() {
-            w.process_batch(&mut appends, &mut buf);
+            // stable: per-shard enqueue order is preserved
+            appends.sort_by_key(|(i, _)| *i);
+            let mut it = appends.drain(..).peekable();
+            while let Some((idx, p)) = it.next() {
+                part.push(p);
+                while let Some((_, p)) = it.next_if(|(j, _)| *j == idx) {
+                    part.push(p);
+                }
+                if let Some(w) = ws.get_mut(idx) {
+                    w.process_batch(&mut part, &mut buf);
+                }
+                part.clear();
+            }
         }
         for a in actions.drain(..) {
             match a {
+                Action::AddShard(w, tx) => {
+                    ws.push(*w);
+                    let _ = tx.send(ws.len() - 1);
+                }
                 Action::Barrier(tx) => {
-                    let _ = tx.send(w.seq);
+                    let _ = tx.send(ws.iter().map(|w| w.seq).max().unwrap_or(0));
                 }
                 Action::Compact {
                     keep_from_seq,
                     reply,
                 } => {
-                    let r = w.compact(keep_from_seq);
+                    let mut r: Result<u64, StoreError> = Ok(0);
+                    for w in ws.iter_mut() {
+                        match w.compact(keep_from_seq) {
+                            Ok(n) => {
+                                if let Ok(t) = &mut r {
+                                    *t += n;
+                                }
+                            }
+                            Err(e) => {
+                                if r.is_ok() {
+                                    r = Err(e);
+                                }
+                            }
+                        }
+                    }
                     let _ = reply.send(r);
                 }
             }
         }
     }
     // Clean shutdown: channel closed and drained — one last fdatasync.
-    let _ = w.file.sync_data();
+    for w in &ws {
+        let _ = w.file.sync_data();
+    }
 }
 
 impl Writer {
@@ -1025,50 +1073,36 @@ fn verify_records(records: &[EventRecord]) -> Result<u64, StoreError> {
 // EventLog
 
 struct Shard {
+    idx: usize,
     /// Sender-side estimate of the active segment's size (exact for a
     /// single appender): drives the rotation decision in `append`.
     est_bytes: AtomicU64,
     threshold: u64,
-    tx: Option<mpsc::SyncSender<Msg>>,
-    handle: Option<JoinHandle<()>>,
+    tx: mpsc::SyncSender<Msg>,
     sync: Arc<ShardSync>,
 }
 
 impl Shard {
-    fn spawn(name: &str, w: Writer) -> Result<Shard, StoreError> {
-        let sync = Arc::clone(&w.sync);
-        let est_bytes = AtomicU64::new(w.seg_bytes);
-        let threshold = w.threshold;
-        let (tx, rx) = mpsc::sync_channel::<Msg>(APPEND_QUEUE_CAPACITY);
-        let handle = std::thread::Builder::new()
-            .name(format!("eventlog-{name}"))
-            .spawn(move || run_writer(rx, w))
-            .map_err(StoreError::from)?;
-        Ok(Shard {
-            est_bytes,
-            threshold,
-            tx: Some(tx),
-            handle: Some(handle),
-            sync,
-        })
+    fn new(idx: usize, w: &Writer, tx: mpsc::SyncSender<Msg>) -> Shard {
+        Shard {
+            idx,
+            est_bytes: AtomicU64::new(w.seg_bytes),
+            threshold: w.threshold,
+            tx,
+            sync: Arc::clone(&w.sync),
+        }
     }
 
     fn send(&self, msg: Msg) -> Result<(), StoreError> {
-        let tx = self.tx.as_ref().ok_or_else(writer_stopped)?;
-        tx.send(msg).map_err(|_| writer_stopped())
+        self.tx.send(msg).map_err(|_| writer_stopped())
     }
 
+    /// Barrier on the (shared) writer: every append enqueued on ANY shard
+    /// before the call is written. Yields the highest seq written.
     fn barrier(&self) -> Result<u64, StoreError> {
         let (tx, rx) = mpsc::channel();
         self.send(Msg::Barrier(tx))?;
         rx.recv().map_err(|_| writer_stopped())
-    }
-
-    fn stop(mut self) {
-        drop(self.tx.take());
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
     }
 }
 
@@ -1102,6 +1136,7 @@ struct Inner {
     threshold: u64,
     counter: Arc<AtomicU64>,
     shards: RwLock<HashMap<String, Arc<Shard>>>,
+    writer: Mutex<Option<JoinHandle<()>>>,
     coord_tx: Mutex<Option<mpsc::Sender<SyncReq>>>,
     coord_handle: Mutex<Option<JoinHandle<()>>>,
     stats: Arc<CoordStats>,
@@ -1127,11 +1162,13 @@ impl Drop for Inner {
         {
             let _ = h.join();
         }
-        let shards = std::mem::take(&mut *self.shards.write().unwrap_or_else(|e| e.into_inner()));
-        for (_, s) in shards {
-            if let Ok(s) = Arc::try_unwrap(s) {
-                s.stop();
-            }
+        // dropping every shard drops every sender: the writer drains,
+        // fdatasyncs each shard and exits
+        drop(std::mem::take(
+            &mut *self.shards.write().unwrap_or_else(|e| e.into_inner()),
+        ));
+        if let Some(h) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = h.join();
         }
         // Release the flock on the open file description itself, so a
         // forked child that has not exec'd yet cannot keep it alive.
@@ -1204,11 +1241,18 @@ impl EventLog {
         }
         let max = writers.iter().map(|(_, w)| w.seq).max().unwrap_or(0);
         counter.store(max, Ordering::SeqCst);
+        let (tx, rx) = mpsc::sync_channel::<Msg>(APPEND_QUEUE_CAPACITY);
         let mut map = HashMap::new();
-        for (name, w) in writers {
-            let s = Shard::spawn(&name, w)?;
-            map.insert(name, Arc::new(s));
+        let mut ws = Vec::new();
+        for (idx, (name, w)) in writers.into_iter().enumerate() {
+            map.insert(name, Arc::new(Shard::new(idx, &w, tx.clone())));
+            ws.push(w);
         }
+        drop(tx);
+        let writer = std::thread::Builder::new()
+            .name("eventlog-writer".to_string())
+            .spawn(move || run_writer(rx, ws))
+            .map_err(StoreError::from)?;
         let stats = Arc::new(CoordStats::default());
         let (ctx, crx) = mpsc::channel::<SyncReq>();
         let st = Arc::clone(&stats);
@@ -1226,6 +1270,7 @@ impl EventLog {
                 threshold,
                 counter,
                 shards: RwLock::new(map),
+                writer: Mutex::new(Some(writer)),
                 coord_tx: Mutex::new(Some(ctx)),
                 coord_handle: Mutex::new(Some(coord)),
                 stats,
@@ -1265,7 +1310,12 @@ impl EventLog {
             fsync_dir(&dir)?;
         }
         let w = new_writer(base, self.inner.threshold)?;
-        let s = Arc::new(Shard::spawn(name, w)?);
+        let host_tx = self.shard.tx.clone();
+        let mut proto = Shard::new(usize::MAX, &w, host_tx);
+        let (rtx, rrx) = mpsc::channel();
+        proto.send(Msg::AddShard(Box::new(w), rtx))?;
+        proto.idx = rrx.recv().map_err(|_| writer_stopped())?;
+        let s = Arc::new(proto);
         map.insert(name.to_string(), Arc::clone(&s));
         Ok(self.bound(name, s))
     }
@@ -1297,11 +1347,7 @@ impl EventLog {
     /// Barrier on every shard: every append enqueued (on any shard) before
     /// this call has been written. Yields the highest seq written.
     fn barrier_all(&self) -> Result<u64, StoreError> {
-        let mut max = 0;
-        for s in self.all_shards() {
-            max = max.max(s.barrier()?);
-        }
-        Ok(max)
+        self.shard.barrier()
     }
 
     /// Append an event, fire-and-forget: enqueue it for the bound shard's
@@ -1348,7 +1394,12 @@ impl EventLog {
         };
         let rotate = rotate.then(|| counter.fetch_add(1, Ordering::SeqCst) + 1);
         let seq = counter.fetch_add(1, Ordering::SeqCst) + 1;
-        sh.send(Msg::Append { seq, frag, rotate })?;
+        sh.send(Msg::Append {
+            shard: sh.idx,
+            seq,
+            frag,
+            rotate,
+        })?;
         Ok(EventRecord {
             seq: 0,
             ts_ms: now_ms(),
@@ -1366,11 +1417,11 @@ impl EventLog {
     /// of other vats (cross-vat group commit).
     pub fn flush(&self) -> Result<(), StoreError> {
         let shards: Vec<Arc<ShardSync>> = if self.name == HOST_SHARD {
-            let all = self.all_shards();
-            for s in &all {
-                s.barrier()?;
-            }
-            all.iter().map(|s| Arc::clone(&s.sync)).collect()
+            self.shard.barrier()?;
+            self.all_shards()
+                .iter()
+                .map(|s| Arc::clone(&s.sync))
+                .collect()
         } else {
             self.shard.barrier()?;
             let host = self
@@ -1451,16 +1502,12 @@ impl EventLog {
     /// are gone by design; afterwards `verify()` anchors each shard's chain
     /// check at its first retained record's `prev` (see module docs).
     pub fn compact(&self, keep_from_seq: u64) -> Result<u64, StoreError> {
-        let mut total = 0;
-        for s in self.all_shards() {
-            let (tx, rx) = mpsc::channel();
-            s.send(Msg::Compact {
-                keep_from_seq,
-                reply: tx,
-            })?;
-            total += rx.recv().map_err(|_| writer_stopped())??;
-        }
-        Ok(total)
+        let (tx, rx) = mpsc::channel();
+        self.shard.send(Msg::Compact {
+            keep_from_seq,
+            reply: tx,
+        })?;
+        rx.recv().map_err(|_| writer_stopped())?
     }
 
     /// Read every record of every shard, in host-wide (seq) order.
