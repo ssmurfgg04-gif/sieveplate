@@ -54,6 +54,9 @@ async fn put(host: &Host, k: &str, v: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Failpoints are process-global: tests in this binary run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn full_bytes(model: &BTreeMap<String, String>) -> Vec<u8> {
     KvCell::new(KvState { map: model.clone() })
         .snapshot()
@@ -62,6 +65,7 @@ fn full_bytes(model: &BTreeMap<String, String>) -> Vec<u8> {
 
 #[tokio::test]
 async fn failed_commit_after_delta_write_rolls_back_exactly_and_recovers() {
+    let _serial = SERIAL.lock().await;
     let root = std::env::temp_dir().join(format!("sp-delta-crash-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let mut model = BTreeMap::new();
@@ -113,6 +117,69 @@ async fn failed_commit_after_delta_write_rolls_back_exactly_and_recovers() {
         host.export_cell("core", "kv").await.unwrap().bytes,
         full_bytes(&model),
         "recovered state must be the committed one, orphan links ignored"
+    );
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// take_delta fails for one turn inside a batch of queued durable puts:
+/// that turn commits a full snapshot of current memory (new chain base),
+/// every put succeeds, and memory == committed state, live and after restart.
+#[tokio::test]
+async fn take_delta_failure_mid_batch_falls_back_to_full_snapshot() {
+    let _serial = SERIAL.lock().await;
+    let root = std::env::temp_dir().join(format!("sp-delta-tdfail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut model = BTreeMap::new();
+    {
+        let host = mk_host(&root);
+        host.create_cell(&CellSpec {
+            name: "kv".into(),
+            vat: "core".into(),
+            template: "builtin:kv".into(),
+            caps: vec![],
+            sleep_after_ms: None,
+            persist_on_turn: true,
+            max_restarts: 1000,
+            isolation: Isolation::Thread,
+            sandbox: Default::default(),
+        })
+        .await
+        .unwrap();
+        for i in 0..5 {
+            put(&host, &format!("seed{i}"), "s").await.unwrap();
+            model.insert(format!("seed{i}"), "s".to_string());
+        }
+        for round in 0..5 {
+            // Fail one take_delta in the middle of a burst of queued puts.
+            failpoint::arm("kv.take_delta", FailAction::Times(1));
+            let futs: Vec<_> = (0..16)
+                .map(|i| {
+                    let (k, v) = (format!("b{round}-{i}"), format!("v{i}"));
+                    model.insert(k.clone(), v.clone());
+                    let h = &host;
+                    async move { put(h, &k, &v).await }
+                })
+                .collect();
+            for r in futures::future::join_all(futs).await {
+                r.expect("every put commits (full-snapshot fallback)");
+            }
+            failpoint::disarm("kv.take_delta");
+            assert_eq!(
+                host.export_cell("core", "kv").await.unwrap().bytes,
+                full_bytes(&model),
+                "memory != model (round {round})"
+            );
+        }
+        assert!(host.metrics.counter("delta_fallback_full") >= 1);
+        host.shutdown().await;
+    }
+    let host = mk_host(&root);
+    assert!(host.recover_cells().await.unwrap().is_clean());
+    assert_eq!(
+        host.export_cell("core", "kv").await.unwrap().bytes,
+        full_bytes(&model),
+        "committed state != memory after restart"
     );
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);

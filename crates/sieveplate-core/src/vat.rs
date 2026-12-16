@@ -844,26 +844,30 @@ impl Vat {
                                 VatEntry::Live(e) => e.cell.take_delta(),
                                 VatEntry::Stub(_) => None,
                             }) {
-                                Some(Ok(d)) => (RollbackPoint::Undo(d.undo), Ok(Some(d.redo))),
-                                Some(Err(e)) => (RollbackPoint::Lost, Err(e)),
-                                None => (
-                                    RollbackPoint::Lost,
-                                    Err(CellError::Other("cell stopped tracking its delta".into())),
-                                ),
+                                Some(Ok(d)) => (RollbackPoint::Undo(d.undo), (Some(d.redo), true)),
+                                // Change set unavailable: commit a FULL
+                                // snapshot of current memory as a new chain
+                                // base, so the commit always matches memory.
+                                Some(Err(e)) => {
+                                    tracing::warn!(cell = %cname, error = %e, "take_delta failed; full snapshot");
+                                    self.metrics.count("delta_fallback_full");
+                                    (RollbackPoint::Lost, (None, true))
+                                }
+                                None => (RollbackPoint::Lost, (None, true)),
                             }
                         }
-                        other => (other, Ok(None)),
+                        other => (other, (None, false)),
                     };
-                    let staged = redo.and_then(|redo| {
-                        self.stage_turn(
-                            &cname,
-                            env.kind.clone(),
-                            elapsed_us,
-                            &durable,
-                            env.dedup.as_deref(),
-                            redo,
-                        )
-                    });
+                    let (redo, rebase) = redo;
+                    let staged = self.stage_turn(
+                        &cname,
+                        env.kind.clone(),
+                        elapsed_us,
+                        &durable,
+                        env.dedup.as_deref(),
+                        redo,
+                        rebase,
+                    );
                     match staged {
                         Err(e) => {
                             self.metrics.count("turn_commit_failed");
@@ -944,6 +948,7 @@ impl Vat {
     /// plus sends) as a second deferred CAS object. Returns the `turn.ok`
     /// attributes — carrying the outbox hash and the per-vat sequence — for
     /// the group commit. Nothing here is durable or visible yet.
+    #[allow(clippy::too_many_arguments)]
     fn stage_turn(
         &mut self,
         cname: &str,
@@ -952,6 +957,7 @@ impl Vat {
         durable: &[Envelope],
         dedup_key: Option<&str>,
         redo: Option<Vec<u8>>,
+        rebase: bool,
     ) -> Result<StagedTurn, CellError> {
         let prev_chain = self
             .live_entry(cname)
@@ -1016,7 +1022,7 @@ impl Vat {
                     .bump("state_bytes_serialized", bytes.len() as u64);
                 let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
                     .map_err(CellError::from)?;
-                let pos = redo.is_some().then(|| ChainPos {
+                let pos = (redo.is_some() || rebase).then(|| ChainPos {
                     base: h.clone(),
                     head: h.clone(),
                     dseq: 0,

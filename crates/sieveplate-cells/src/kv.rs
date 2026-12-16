@@ -122,6 +122,11 @@ impl Cell for KvCell {
     }
 
     fn take_delta(&mut self) -> Option<Result<sieveplate_core::CellDelta, CellError>> {
+        if let Err(e) = sieveplate_store::failpoint::check("kv.take_delta") {
+            // Test-only injection (unarmed in production).
+            self.track.as_mut()?.clear();
+            return Some(Err(CellError::Other(e)));
+        }
         let t = std::mem::take(self.track.as_mut()?);
         let mut redo: KvDelta = Vec::with_capacity(t.len());
         let mut undo: KvDelta = Vec::with_capacity(t.len());
