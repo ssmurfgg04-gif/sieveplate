@@ -24,6 +24,7 @@ jobs:
         run: |
           git worktree add /tmp/before-src 3d49057
           cp crates/sieveplate-validate/src/gaps.rs /tmp/before-src/crates/sieveplate-validate/src/gaps.rs
+          sed -i '/^ *audit: Default::default(),$/d' /tmp/before-src/crates/sieveplate-validate/src/gaps.rs
           cd /tmp/before-src
           CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells
           cp $GITHUB_WORKSPACE/target-before/release/sieveplate-validate /tmp/before

@@ -30,6 +30,10 @@ async fn main() {
         &root,
         Arc::new(Metrics::new()),
     ));
+    // SA-16: allowlist the directory of the committed kit
+    let mut dirs = m.module_dirs();
+    dirs.push(kit.parent().unwrap().to_path_buf());
+    m.set_module_dirs(dirs);
     m.set_log(Arc::clone(&log));
     let fabric = Fabric::new("bench", Promises::new());
     println!("| workload | mode | turns | turns/s | p50 us | p99 us |\n|---|---|---|---|---|---|");

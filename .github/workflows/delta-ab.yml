@@ -37,6 +37,9 @@ jobs:
         run: |
           git worktree add /tmp/base $BASE
           cp crates/sieveplate-validate/src/kvstate.rs crates/sieveplate-validate/src/main.rs /tmp/base/crates/sieveplate-validate/src/
+          # integration branches: strip APIs the base does not have (audit
+          # level field, quorum bench module) from the copied sources
+          sed -i -e '/^ *audit: Default::default(),$/d' -e '/^mod quorumbench;$/d' -e '/"quorum-ack" => quorumbench::ack_bench(rest),/d' /tmp/base/crates/sieveplate-validate/src/kvstate.rs /tmp/base/crates/sieveplate-validate/src/main.rs
           cd /tmp/base && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-base cargo build --release -p sieveplate-validate --features cells
           cp $GITHUB_WORKSPACE/target-base/release/sieveplate-validate /tmp/sv-before
       - name: kv-state (3 rounds, interleaved)

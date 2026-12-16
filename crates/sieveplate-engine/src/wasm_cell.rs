@@ -1037,6 +1037,10 @@ mod tests {
             let log =
                 Arc::new(sieveplate_store::EventLog::open(root.join("events.jsonl")).unwrap());
             let m = Arc::new(WasmCellManager::new(store, &root, Arc::new(Metrics::new())));
+            // SA-16: the committed kit lives outside <root>/modules
+            let mut dirs = m.module_dirs();
+            dirs.push(kit.parent().unwrap().to_path_buf());
+            m.set_module_dirs(dirs);
             m.set_log(Arc::clone(&log));
             let c = m
                 .create(
