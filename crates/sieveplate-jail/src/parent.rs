@@ -52,17 +52,99 @@ impl JailProc {
     }
 }
 
+/// SA-15: path of the util-linux `unshare` wrapper (fixed locations only;
+/// the parent's PATH is not trusted).
+fn unshare_bin() -> Option<&'static str> {
+    ["/usr/bin/unshare", "/bin/unshare"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+}
+
+/// Arguments placing the wrapped program in new user+mount+pid+net+ipc
+/// namespaces. `--fork` makes the worker pid 1 of its pid namespace;
+/// `--kill-child` kills it when the wrapper is killed.
+const UNSHARE_ARGS: &[&str] = &[
+    "--user",
+    "--mount",
+    "--pid",
+    "--net",
+    "--ipc",
+    "--fork",
+    "--kill-child",
+    "--",
+];
+
+/// SA-15: can this host create unprivileged namespaces? Probed once by
+/// running the wrapper around a no-op; `Err` carries the reason (missing
+/// binary, `user.max_user_namespaces=0`, Ubuntu's AppArmor
+/// `apparmor_restrict_unprivileged_userns`, …).
+pub fn namespace_support() -> Result<&'static str, String> {
+    static PROBE: std::sync::OnceLock<Result<&'static str, String>> = std::sync::OnceLock::new();
+    PROBE
+        .get_or_init(|| {
+            let bin = unshare_bin().ok_or_else(|| "unshare(1) not found".to_string())?;
+            let out = Command::new(bin)
+                .args(UNSHARE_ARGS)
+                .args([bin, "--version"])
+                .env_clear()
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("unshare probe failed to run: {e}"))?;
+            if out.status.success() {
+                Ok(bin)
+            } else {
+                Err(format!(
+                    "unprivileged user namespaces unavailable: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        })
+        .clone()
+}
+
+/// Build the command for a jailed program: `exe args…`, wrapped in fresh
+/// namespaces when the policy asks and the host allows (SA-15). The
+/// returned policy carries the namespace plan the worker verifies.
+pub fn jailed_command(
+    exe: &std::path::Path,
+    args: &[&str],
+    policy: &SandboxPolicy,
+) -> (Command, SandboxPolicy) {
+    let mut policy = policy.clone();
+    policy.ns_plan = crate::sandbox::NsPlan {
+        parent_ids: crate::sandbox::namespace_ids(),
+        fallback: None,
+    };
+    let mut cmd = if policy.namespaces {
+        match namespace_support() {
+            Ok(bin) => {
+                let mut c = Command::new(bin);
+                c.args(UNSHARE_ARGS).arg(exe);
+                c
+            }
+            Err(why) => {
+                policy.ns_plan.fallback = Some(why);
+                Command::new(exe)
+            }
+        }
+    } else {
+        Command::new(exe)
+    };
+    cmd.args(args);
+    (cmd, policy)
+}
+
 /// Spawn `exe __worker` with the given template + optional restored state.
 /// Returns the handle plus a receiver of everything the worker emits.
 pub async fn spawn_process_only(
     exe: &std::path::Path,
     policy: &SandboxPolicy,
 ) -> Result<(JailProc, mpsc::Receiver<WorkerToParent>), CellError> {
-    let mut cmd = Command::new(exe);
+    let (mut cmd, policy) = jailed_command(exe, &[], policy);
     cmd.args([
         "__worker",
         "--sandbox",
-        serde_json::to_string(policy)
+        serde_json::to_string(&policy)
             .map_err(|e| CellError::Other(e.to_string()))?
             .as_str(),
     ])

@@ -88,10 +88,13 @@ async fn wasm_cell_survives_host_restart() {
         .join("../../examples/cells/counter.wasm")
         .canonicalize()
         .unwrap();
+    // SA-16: modules load from the allowlisted `<root>/modules` dir.
+    std::fs::create_dir_all(r.join("modules")).unwrap();
+    std::fs::copy(&module, r.join("modules/counter.wasm")).unwrap();
     let spec = CellSpec {
         name: "wctr".into(),
         vat: "core".into(),
-        template: format!("wasm:{}", module.display()),
+        template: "wasm:counter.wasm".into(),
         caps: vec![CapSpec {
             to: "core/wctr".into(),
             rights: vec!["send".into(), "call".into()],

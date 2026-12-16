@@ -24,7 +24,10 @@ pub use identity::{
     IDENTITY_FORMAT, IDENTITY_VERSION,
 };
 pub use mesh::{RouteAnnounce, RouteTable, POISON};
-pub use net::{connect_peer, frame, serve, unframe, LinkConfig, Network};
+pub use net::{
+    connect_peer, frame, serve, unframe, FrameLimits, LinkConfig, Network, PeerBudget,
+    DEFAULT_MAX_FRAME, DEFAULT_MAX_FRAME_VIOLATIONS, DEFAULT_PEER_INFLIGHT_BUDGET,
+};
 pub use peer_gate::PeerGate;
 pub use router::{Fabric, DEFAULT_MAX_BLOCKED_SENDERS, KIND_ROUTES};
 pub use secure::PROTOCOL;

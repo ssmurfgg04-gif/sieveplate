@@ -28,7 +28,8 @@ cp examples/wasm-cells/counter/target/wasm32-wasip1/release/wasm-counter-cell.wa
 [[cell]]
 name = "counter"
 vat = "core"
-template = "wasm:examples/cells/counter.wasm"   # or cas:<hash> of the module
+template = "wasm:counter.wasm"   # from an allowlisted module dir (<root>/modules or
+                                    # SIEVE_WASM_MODULE_DIRS), or wasm:sha256:<hash>
 isolation = "wasm"
 [[cell.caps]]
 to = "core/counter"
@@ -38,7 +39,7 @@ rights = ["send", "call"]
 Then:
 
 ```bash
-sieve run -f examples/system-wasm.toml
+SIEVE_WASM_MODULE_DIRS=examples/cells sieve run -f examples/system-wasm.toml
 ```
 
 ## Why wasm cells

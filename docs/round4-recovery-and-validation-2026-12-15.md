@@ -68,11 +68,12 @@ Measured or design limits that remain. Nothing below is hidden in the README.
 - **Dedup window** is 100k keys per vat; non-persisting cells keep it in
   memory only; call/reply envelopes are not deduplicated; the envelope gained
   a field, so mixed-version hosts must upgrade together.
-- **Security, open**: SA-12 (an authenticated peer can force 64 MiB frame
-  allocations, accepted), SA-15 (seccomp filters syscall numbers only; workers
-  share namespaces), SA-16 (`wasm:<path>` lets the cell creator load any host
-  file; operator-only today), SA-17 (corrupt identity file panics instead of
-  erroring). See `docs/security-audit-2026-12-15.md`.
+- **Security**: all 17 audit findings closed (SA-12/15/16/17 on branch
+  `validation-security-close`). Residual: worker namespaces depend on
+  unprivileged userns; where the host forbids it (stock Ubuntu 24.04
+  AppArmor) workers fall back to shared namespaces and the sandbox report
+  says why. Default sealed-frame limit is 4 MiB: larger single envelopes
+  need `LinkConfig::with_max_frame`. See `docs/security-audit-2026-12-15.md`.
 - **Background scrubber**: start/stop tested; detection is tested through
   `sieve store scrub`, not through the background thread.
 - **Event log with many writers**: 8 writers sharing one log were still below
