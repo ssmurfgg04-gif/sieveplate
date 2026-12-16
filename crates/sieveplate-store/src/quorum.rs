@@ -329,6 +329,22 @@ impl QuorumStore {
         self.crash_after_accept.store(n, Ordering::SeqCst);
     }
 
+    fn take_crash_token(&self) -> bool {
+        let mut n = self.crash_after_accept.load(Ordering::SeqCst);
+        while n > 0 {
+            match self.crash_after_accept.compare_exchange(
+                n,
+                n - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(cur) => n = cur,
+            }
+        }
+        false
+    }
+
     pub fn len(&self) -> usize {
         self.backends.len()
     }
@@ -554,12 +570,7 @@ impl QuorumStore {
                 if let Some(e) = fail {
                     return Err(e);
                 }
-                if !unchanged
-                    && self
-                        .crash_after_accept
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                        .is_ok()
-                {
+                if !unchanged && self.take_crash_token() {
                     return Err(ObjError::Io(
                         "quorum: injected crash after majority accept, before ack".into(),
                     ));
