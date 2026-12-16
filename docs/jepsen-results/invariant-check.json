@@ -1,0 +1,7 @@
+{
+ "acked_puts": 793,
+ "bad_reads": 0,
+ "last_acked_put": 2603,
+ "final_get": 2603,
+ "final_matches_last_acked": true
+}
