@@ -7,6 +7,7 @@ their named branches, which is most of the confusion in this list.
 | Workflow | Runs when | What it does |
 |---|---|---|
 | `ci` | Push to main, validation-* and security-* branches, and every PR | Format check, clippy with warnings as errors, full workspace tests, plus the sandbox job (jail and adversarial tests). This is the main gate. |
+| `release` | GitHub release published, or manual with a tag input | Builds `sieve` (sieveplate-ctl) on ubuntu-latest x86_64 and uploads `sieve-linux-x86_64.tar.gz` + sha256 to the release. Use this instead of local builds. |
 | `durability` | Push to main, durability-hardening, validation-*, security-*, PRs, manual | Crash harness across ext4/xfs/btrfs loop volumes, dm-flakey power-loss simulation on ext4, release store and core tests. |
 | `security` | Push to main, security-*, validation-*, PRs, manual, weekly Mondays | Cargo deny and audit checks (dependency licenses and advisories). |
 | `os` | Push to main on OS paths, manual | Boots the real OS image in QEMU and asserts the milestone chain (boot, cell created, restored after reboot, network, package install, app run, clean shutdown). |
