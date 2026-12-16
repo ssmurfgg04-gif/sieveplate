@@ -62,8 +62,9 @@ Closed in this merge, with tests on GitHub runners:
   coordinator, timed audit flush off the vat thread, ticketed content-store
   group commit. Durable 4-sender throughput now rises 1 → 2 → 4 vats
   (1,237 → 1,424 → 1,795 turns/s); no row worse than main beyond noise.
-- Delta commits for `builtin:kv` (durable put on a 10 MB cell 61.9 ms ->
-  0.36 ms p50).
+- Delta commits for `builtin:kv` (durable put on a 10 MB cell 118.9 ms ->
+  0.77 ms p50; YCSB A on one durable cell 44 -> 630 ops/s; same-runner
+  A/B against main).
 - Deterministic-replay wasm cells, and compaction now clamps to each replay
   cell's newest `cell.rckpt` (it used to be able to drop inputs a replay
   cell still needed).

@@ -137,7 +137,20 @@ per commit). Non-durable rows gain 25–74%.
 
 ### Delta commits
 
-DELTA_PLACEHOLDER
+Workflow `delta-ab`, run 49877861999, main `3d49057` vs integration
+`fee547a`, same runner:
+
+| row | main | integration |
+|---|---|---|
+| durable kv put p50, 1 KB / 100 KB / 1 MB / 10 MB cell | 0.87 / 3.2 / 13.8 / 118.9 ms | **0.75 / 0.74 / 0.75 / 0.77 ms** |
+| YCSB single cell, durable, A / B / C / F ops/s | 44 / 45 / 44 / 29 | **630 / 1,101 / 1,101 / 660** |
+| YCSB shard64, durable, A ops/s | 1,359 | **2,677** |
+| YCSB shard64, durability off, A ops/s | 52,056 | 52,025 (unchanged) |
+| durable turn, tiny counter cell (no delta support), p50 | 1,031 µs | 1,026 µs (unchanged) |
+
+A durable put now costs the same whatever the cell's size (deltas chained
+to a base snapshot; full checkpoint every 64 links or when deltas pass half
+the base). Only `builtin:kv` has deltas so far.
 
 ### Deterministic-replay wasm cells
 

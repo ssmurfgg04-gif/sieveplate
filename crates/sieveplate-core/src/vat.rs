@@ -62,7 +62,7 @@ pub struct CellStub {
 }
 
 enum VatEntry {
-    Live(CellEntry),
+    Live(Box<CellEntry>),
     Stub(CellStub),
 }
 
@@ -157,7 +157,7 @@ struct CellEntry {
     /// Delta-chain position of the committed (or staged) state, for cells
     /// with incremental state; `None` = the next durable turn writes a full
     /// checkpoint.
-    chain: Option<ChainPos>,
+    chain: Option<Box<ChainPos>>,
     last_activity: Instant,
     fail_count: u32,
     /// The idle deadline this cell currently has queued in the vat's
@@ -249,7 +249,7 @@ struct PendingTurn {
     env: Envelope,
     rollback_point: RollbackPoint,
     /// Chain position before this turn staged (restored on rollback).
-    prev_chain: Option<ChainPos>,
+    prev_chain: Option<Box<ChainPos>>,
     durable: Vec<Envelope>,
     snap: Hash,
     oseq: u64,
@@ -259,7 +259,7 @@ struct PendingTurn {
 
 /// (snapshot hash, outbox seq, `turn.ok` attributes, chain position before
 /// staging) of a staged turn.
-type StagedTurn = (Hash, u64, Vec<(String, String)>, Option<ChainPos>);
+type StagedTurn = (Hash, u64, Vec<(String, String)>, Option<Box<ChainPos>>);
 
 #[derive(Default)]
 struct TurnBatch {
@@ -567,7 +567,7 @@ impl Vat {
         };
         let entry = self.rebuild_from_stub(&stub)?;
         self.entries
-            .insert(cname.to_string(), VatEntry::Live(entry));
+            .insert(cname.to_string(), VatEntry::Live(Box::new(entry)));
         self.schedule(cname);
         Ok(WakeOutcome::Woke)
     }
@@ -936,7 +936,7 @@ impl Vat {
                 Some(VatEntry::Live(e)) => e,
                 _ => unreachable!("live entry invariant"),
             };
-            let CellEntry { cell, caps, .. } = &mut *entry;
+            let CellEntry { cell, caps, .. } = &mut **entry;
             let mut ctx = TurnCtx {
                 outbox: &mut outbox,
                 reply: &mut reply,
@@ -1185,13 +1185,13 @@ impl Vat {
                 self.metrics.bump("delta_bytes", redo.len() as u64);
                 Some((
                     Some(dh),
-                    ChainPos {
+                    Box::new(ChainPos {
                         base: c.base.clone(),
                         head: hh,
                         dseq: c.dseq + 1,
                         chain_bytes: c.chain_bytes + redo.len() as u64,
                         state_len: c.state_len,
-                    },
+                    }),
                 ))
             }
             _ => None,
@@ -1219,12 +1219,14 @@ impl Vat {
                     .bump("state_bytes_serialized", bytes.len() as u64);
                 let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
                     .map_err(CellError::from)?;
-                let pos = (redo.is_some() || rebase).then(|| ChainPos {
-                    base: h.clone(),
-                    head: h.clone(),
-                    dseq: 0,
-                    chain_bytes: 0,
-                    state_len: bytes.len() as u64,
+                let pos = (redo.is_some() || rebase).then(|| {
+                    Box::new(ChainPos {
+                        base: h.clone(),
+                        head: h.clone(),
+                        dseq: 0,
+                        chain_bytes: 0,
+                        state_len: bytes.len() as u64,
+                    })
                 });
                 if pos.is_some() {
                     self.metrics.count("delta_checkpoints");
@@ -1646,7 +1648,8 @@ impl Vat {
         let retry_at = Instant::now();
         let mut failed_live: Vec<(String, Duration)> = Vec::new();
         // (index, name, entry, hash, decoded hash)
-        let mut staged: Vec<(usize, String, CellEntry, Hash, [u8; 32])> = Vec::new();
+        type Staged = (usize, String, Box<CellEntry>, Hash, [u8; 32]);
+        let mut staged: Vec<Staged> = Vec::new();
         for (i, cname) in names.iter().enumerate() {
             let Some(removed) = self.entries.remove(cname) else {
                 results[i] = Some(Err(CellError::NotFound(cname.clone())));
@@ -1770,7 +1773,7 @@ impl Vat {
             crate::cell::restore_from_store(&mut cell, &self.store, &bytes_to_hex(&stub.snapshot))?
                 .ok_or_else(|| CellError::Store("snapshot object missing".into()))?;
         Ok(CellEntry {
-            chain: Some(ChainPos::from_restored(restored)),
+            chain: Some(Box::new(ChainPos::from_restored(restored))),
             cell,
             caps: (*stub.caps).clone(),
             policy: stub.policy.clone(),
@@ -1799,7 +1802,7 @@ impl Vat {
                 crate::cell::restore_from_store(&mut cell, &self.store, &bytes_to_hex(h))?
             {
                 last_snapshot_new = Some(*h);
-                chain = Some(ChainPos::from_restored(r));
+                chain = Some(Box::new(ChainPos::from_restored(r)));
             }
         }
         if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
@@ -1841,7 +1844,7 @@ impl Vat {
                 let existed = self.entries.remove(&name).is_some();
                 self.entries.insert(
                     name.clone(),
-                    VatEntry::Live(CellEntry {
+                    VatEntry::Live(Box::new(CellEntry {
                         cell,
                         caps,
                         policy,
@@ -1852,7 +1855,7 @@ impl Vat {
                         last_activity: Instant::now(),
                         fail_count: 0,
                         sched: None,
-                    }),
+                    })),
                 );
                 self.schedule(&name);
                 if !existed {
@@ -3843,5 +3846,18 @@ mod tests {
             .unwrap()
             .expect("committed snapshot is in the store");
         assert_eq!(bytes, 3u64.to_le_bytes().to_vec(), "recovers n = 3");
+    }
+}
+
+#[cfg(test)]
+mod entry_size_guard {
+    /// Every sleeping cell costs one `VatEntry` in the vat's hash map (times
+    /// the map's bucket overhead), so its size sets memory per cell at
+    /// millions of cells. Live cells are boxed to keep the enum small; this
+    /// guard stops a new inline field from quietly growing it again.
+    #[test]
+    fn vat_entry_stays_small() {
+        let size = std::mem::size_of::<super::VatEntry>();
+        assert!(size <= 128, "VatEntry grew to {size} bytes");
     }
 }

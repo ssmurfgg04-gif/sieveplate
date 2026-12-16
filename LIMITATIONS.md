@@ -68,7 +68,7 @@ true power-cut on NVMe/btrfs, performance-governor idle-machine absolutes,
 real solar-fleet ingest.
 Update, Dec 16 evening (all validation branches merged on main): the
 durable-cost-vs-state limit is closed for `builtin:kv` by delta commits
-(10 MB cell put 61.9 ms -> 0.36 ms p50); durable throughput now rises
+(10 MB cell put 118.9 ms -> 0.77 ms p50, same-runner A/B); durable throughput now rises
 1 -> 2 -> 4 vats at 4 senders (1,237 -> 1,424 -> 1,795 turns/s) but at 16
 senders 2+ vats are still below 1 vat; Savina is 1.0-1.6x Akka's time on
 PingPong and 4-35x on the other benches with audit on, and PingPong beats

@@ -84,7 +84,8 @@ section "Integration"):
 |---|---|---|
 | Non-durable turns/s, 8 vats x 16 senders (same-runner A/B) | 361,806 | **628,559** |
 | Durable turns/s, 1 / 2 / 4 vats x 4 senders (same-runner A/B) | 1,214 / 1,372 / 1,713 | **1,237 / 1,424 / 1,795** |
-| Durable kv put on a 10 MB cell, p50 (delta commits) | 61.9 ms | **0.36 ms** |
+| Durable kv put on a 10 MB cell, p50 (delta commits, same-runner A/B) | 118.9 ms | **0.77 ms** |
+| YCSB A, one cell, durable (same-runner A/B) | 44 ops/s | **630 ops/s** |
 | Savina PingPong vs Akka, same runner | 2.1× slower | **1.0–1.6× slower**; audit off: **0.4× (faster)** |
 | Savina Counting vs Akka, same runner | 29× slower | **8–9× slower**; audit off at x0.1: 4–5× |
 | Cells on one 16 GB runner (scale ladder) | — | **25M** created, slept, woken, destroyed; 383 B/cell |
