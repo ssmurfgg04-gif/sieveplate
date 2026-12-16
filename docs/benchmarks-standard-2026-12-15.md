@@ -189,8 +189,10 @@ before/after column below compares like with like (different VM instances).
   cells (shard64: 1,702 ops/s durable) or use `fast` for it.
 - **More vats lower durable throughput** (1 vat x 16 senders: 3,093/s;
   8 vats x 16: 1,543/s, p99 34 ms). Group commit batches within a vat; vats
-  sharing one host log each fsync it separately. This is the measured case
-  for the (not built) sharded / cross-vat group-committed log.
+  sharing one host log each fsync it separately. A sharded log with
+  cross-vat group commit is built; with it, 8x16 durable went 3,291 ->
+  3,929 turns/s on the A/B runner. At 16 senders, 2+ vats are still
+  below 1 vat. See round4 known limits for the table.
 - **Non-durable throughput tops out near 115k turns/s** on 4 vCPU; past
   2 vats, more vats add tail latency, not throughput.
 - **Wake cost does not depend on a 500 B state** (51.5 vs 53.1 µs p50); the

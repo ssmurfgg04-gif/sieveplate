@@ -39,7 +39,10 @@ pub use deltachain::{
 };
 pub use encrypted::{AtRestKey, EncryptedEnvelope, ENCRYPTED_OBJECT_VERSION};
 pub use error::StoreError;
-pub use eventlog::{facts_from_records, EventLog, EventRecord, LogGuard, SEGMENT_ROTATE_BYTES};
+pub use eventlog::{
+    facts_from_records, EventLog, EventRecord, FsyncStats, LogGuard, HOST_SHARD,
+    SEGMENT_ROTATE_BYTES,
+};
 pub use fencing::{CheckpointStore, FenceError, Held, LeaseConfig, LeaseManager};
 pub use objstore::{FsBucket, MemBucket, ObjError, ObjectStore, PutCond, S3Bucket, S3Config};
 pub use quorum::{FaultMode, FaultyBucket, QuorumConfig, QuorumStore};

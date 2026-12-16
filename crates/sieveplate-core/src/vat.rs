@@ -485,8 +485,6 @@ struct Vat {
     deadlines: BinaryHeap<Reverse<(Instant, String)>>,
     /// When pending audit-only records must be fsynced (None = nothing pending).
     audit_flush_at: Option<Instant>,
-    /// A background audit fsync is running (see `flush_audit_background`).
-    audit_flush_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Sampled-audit state per cell: (turn count, rolling digest).
     audit_digests: HashMap<String, (u64, [u8; 32])>,
     idle_hook: Option<Arc<dyn crate::cell::IdleHook>>,
@@ -525,7 +523,6 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         tx_stash: HashMap::new(),
         deadlines: BinaryHeap::new(),
         audit_flush_at: None,
-        audit_flush_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         audit_digests: HashMap::new(),
         idle_hook: deps.idle_hook,
         local: VecDeque::new(),
@@ -660,7 +657,7 @@ impl Vat {
                 // Timers still fire under a sustained same-vat stream.
                 let now = Instant::now();
                 if self.audit_flush_at.is_some_and(|t| t <= now) {
-                    self.flush_audit_background();
+                    self.flush_audit_async();
                 }
                 if self
                     .deadlines
@@ -692,7 +689,9 @@ impl Vat {
                 _ = sleep_until_opt(next) => {
                     let now = Instant::now();
                     if self.audit_flush_at.is_some_and(|t| t <= now) {
-                        self.flush_audit_background();
+                        // timed audit flush: handed to the log's fsync
+                        // coordinator, never blocks the vat thread
+                        self.flush_audit_async();
                     }
                     if idle.is_some_and(|t| t <= now) {
                         self.sweep().await;
@@ -755,41 +754,19 @@ impl Vat {
     /// are their replies / outbox sends released and their dedup keys
     /// marked seen. Protocol envelopes (ping, tx, replica, control) first
     /// commit everything staged so far, then run unchanged.
-    /// Fsync pending audit-only `turn.ok` records (see AUDIT_FLUSH_DELAY).
-    /// Timer path: the fsync runs off the vat task, so turns keep running
-    /// while the log writer catches up and syncs (the vat used to block here
-    /// until the writer had hashed and written every queued record, which
-    /// made the whole vat as slow as the writer). At most one is in flight;
-    /// a deadline that finds one running is re-armed. Durability is
-    /// unchanged: still at most AUDIT_FLUSH_DELAY (plus one in-flight sync)
-    /// of non-durable audit records at risk, and every durable commit,
-    /// settle and shutdown still flushes synchronously.
-    fn flush_audit_background(&mut self) {
-        if self
-            .audit_flush_busy
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            self.audit_flush_at = Some(Instant::now() + AUDIT_FLUSH_DELAY);
-            return;
-        }
+    /// Deadline path: queue the audit fsync on the log's coordinator thread
+    /// and return at once (audit records only; nothing waits on them).
+    fn flush_audit_async(&mut self) {
         self.audit_flush_at = None;
         #[cfg(test)]
         test_hooks::with(Arc::as_ptr(&self.store) as usize, |h| h.audit_flushes += 1);
-        let log = Arc::clone(&self.log);
-        let metrics = Arc::clone(&self.metrics);
-        let busy = Arc::clone(&self.audit_flush_busy);
-        tokio::task::spawn_blocking(move || {
-            if let Err(e) = log.flush() {
-                metrics.count("log_flush_failed");
-                tracing::error!(
-                    error = %e,
-                    "turn.ok flush failed (audit record may not be durable; turns already delivered, state not persisted by policy)"
-                );
-            }
-            busy.store(false, std::sync::atomic::Ordering::Release);
-        });
+        if let Err(e) = self.log.flush_async() {
+            self.metrics.count("log_flush_failed");
+            tracing::error!(error = %e, "turn.ok async flush could not be queued");
+        }
     }
 
+    /// Fsync pending audit-only `turn.ok` records synchronously (shutdown).
     fn flush_audit(&mut self) {
         self.audit_flush_at = None;
         #[cfg(test)]

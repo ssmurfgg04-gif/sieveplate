@@ -300,7 +300,9 @@ impl Host {
                 host: cfg.host.clone(),
                 name: name.clone(),
                 store: Arc::clone(&store),
-                log: Arc::clone(&log),
+                // per-vat log shard: own chain, own writer; durable
+                // flushes join the host-wide fsync coordinator's rounds
+                log: Arc::new(log.for_shard(name)?),
                 metrics: Arc::clone(&metrics),
                 fabric: Arc::new(fabric.clone()),
                 registry: Arc::clone(&registry),

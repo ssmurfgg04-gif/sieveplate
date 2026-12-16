@@ -50,8 +50,11 @@ blocked senders in wake storms (typed `Overloaded` shedding), cold bitrot
 
 Measured or design limits that remain. Nothing below is hidden in the README.
 
-- **No sharded event log.** One event log per host. *Consensus limit
-  closed (branch `validation-consensus`):* `QuorumStore` runs Paxos over N
+- **Sharded event log built** (branch `validation-sharded-log`): each vat
+  appends to its own hash-chained shard (`events.jsonl.shards/<vat>/`), host
+  records to the base file (`_host`); seqs are host-wide and causal; readers
+  verify each chain and merge by seq. *Consensus limit closed (branch
+  `validation-consensus`):* `QuorumStore` runs Paxos over N
   independent buckets (crash-stop, not Byzantine; safe under any timing;
   live with a majority), and `QuorumLog` adds ballot-fenced leader election
   and a replicated log. One bucket (minority) failing no longer stops
@@ -98,10 +101,17 @@ Measured or design limits that remain. Nothing below is hidden in the README.
   that do not implement `delta_begin/take_delta/apply_delta` (counter,
   wasm, process cells): they keep whole-state snapshots. See
   docs/durability-classes.md.
-- **Durable throughput falls with more vats on one host** (1 vat x 16
-  senders 3,093/s; 8 vats x 16 senders 1,543/s): group commit is per vat,
-  and all vats fsync the same host log. A cross-vat group commit or a
-  sharded log would address it; neither is built.
+- **Durable throughput with more vats: partly closed.** Built: per-vat
+  log shards, one writer thread, a host-wide fsync coordinator (inline
+  sync when no round runs, timed audit flushes off the vat thread) and
+  ticketed content-store group commit. A/B on one runner (sharded-log-ab
+  3a04016, median of 5, interleaved), durable turns/s main -> branch:
+  x4 senders 1/2/4 vats 2,467/2,772/2,575 -> 2,451/2,764/2,659;
+  x16 senders 1/2/4/8 vats 7,345/4,799/4,927/3,291 ->
+  7,256/4,938/5,317/3,929 (8x16 p99 16.4 -> 13.2 ms). Non-durable rows
+  are within noise of main; 8x1 p99 91 -> 62 us. Still open: at 16
+  senders, 2+ vats are slower than 1 vat. Each vat then batches fewer
+  turns per commit, and the per-turn snapshot cost does not shrink.
 - **Message throughput is below Akka/Erlang**: Savina PingPong 2.1x slower
   than Akka and 15x slower than Erlang; ThreadRing, Counting, Fork-Join,
   Chameneos 11-54x slower than Akka (same runner). Every message is a

@@ -173,19 +173,39 @@ impl ObjectTier {
         std::mem::take(&mut *self.errors.lock().unwrap())
     }
 
-    /// Upload event-log segment files (`events.jsonl`, `events.jsonl.seg-N`)
-    /// from a host root under `segments/<host_id>/`. Unchanged segments
+    /// Upload event-log segment files (`events.jsonl`, `events.jsonl.seg-N`,
+    /// and every vat shard's under `events.jsonl.shards/<vat>/`) from a host root under `segments/<host_id>/`. Unchanged segments
     /// (same ETag) are skipped. Returns the number uploaded.
     pub fn ship_event_log(&self, root: &Path, host_id: &str) -> Result<usize, CellError> {
         let bucket = self.ckpts.bucket();
         let mut n = 0;
+        let is_seg = |f: &str| f == "events.jsonl" || f.starts_with("events.jsonl.seg-");
+        // (relative key path, file): the `_host` shard at the top level,
+        // then each vat shard under `events.jsonl.shards/<vat>/`.
+        let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
         let rd = std::fs::read_dir(root).map_err(|e| CellError::Store(e.to_string()))?;
         for ent in rd.flatten() {
             let fname = ent.file_name().to_string_lossy().to_string();
-            if !(fname == "events.jsonl" || fname.starts_with("events.jsonl.seg-")) {
-                continue;
+            if is_seg(&fname) {
+                files.push((fname, ent.path()));
             }
-            let bytes = std::fs::read(ent.path()).map_err(|e| CellError::Store(e.to_string()))?;
+        }
+        if let Ok(rd) = std::fs::read_dir(root.join("events.jsonl.shards")) {
+            for vat in rd.flatten() {
+                let vname = vat.file_name().to_string_lossy().to_string();
+                let Ok(inner) = std::fs::read_dir(vat.path()) else {
+                    continue;
+                };
+                for ent in inner.flatten() {
+                    let fname = ent.file_name().to_string_lossy().to_string();
+                    if is_seg(&fname) {
+                        files.push((format!("events.jsonl.shards/{vname}/{fname}"), ent.path()));
+                    }
+                }
+            }
+        }
+        for (fname, path) in files {
+            let bytes = std::fs::read(&path).map_err(|e| CellError::Store(e.to_string()))?;
             let key = format!("segments/{host_id}/{fname}");
             let have = bucket
                 .get(&key)

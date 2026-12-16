@@ -82,8 +82,13 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async move {
+        // GAPS_MATRIX_ONLY=1: only the vats x senders matrix (A/B runs).
+        let matrix_only = std::env::var("GAPS_MATRIX_ONLY").is_ok_and(|v| v == "1");
         // 1. turn round trip: non-durable vs durable.
         for persist in [false, true] {
+            if matrix_only {
+                break;
+            }
             let h = start(&dir.join("gaps-turn"), 1)?;
             h.create_cell(&spec("c", "v0", "builtin:counter", persist)).await?;
             let p = Port::new("g", "v0", "c");
@@ -108,15 +113,23 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
             stop(h).await;
         }
 
-        // 2. vats x senders matrix (non-durable), plus durable at 1/8 vats.
+        // 2. vats x senders matrix (non-durable), plus durable at 1/2/4/8 vats.
         let mut cases: Vec<(usize, usize, bool)> = Vec::new();
         for v in [1usize, 2, 4, 8] {
             for s in [1usize, 4, 16] {
                 cases.push((v, s, false));
             }
         }
-        for v in [1usize, 8] {
+        for v in [1usize, 2, 4, 8] {
             cases.push((v, 16, true));
+        }
+        for v in [1usize, 2, 4] {
+            cases.push((v, 4, true));
+        }
+        // GAPS_CASES="8:16:1,8:4:0" (vats:senders:durable): only these rows.
+        if let Ok(sel) = std::env::var("GAPS_CASES") {
+            let want: Vec<String> = sel.split(',').map(str::to_string).collect();
+            cases.retain(|(v, s, d)| want.contains(&format!("{v}:{s}:{}", *d as u8)));
         }
         for (nv, ns, persist) in cases {
             let h = start(&dir.join("gaps-matrix"), nv)?;
@@ -169,6 +182,9 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
 
         // 3. wake: empty cell vs ~500 B of state (KV, persist_on_turn).
         for (label, bytes) in [("wake_empty", 0usize), ("wake_500b", 500)] {
+            if matrix_only {
+                break;
+            }
             let h = start(&dir.join("gaps-wake"), 1)?;
             h.create_cell(&spec("s", "v0", "builtin:kv", true)).await?;
             let p = Port::new("g", "v0", "s");
