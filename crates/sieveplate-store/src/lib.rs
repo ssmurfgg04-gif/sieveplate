@@ -29,8 +29,8 @@ pub mod scrub;
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
 pub use chunkdedup::{
     chunk_hashes, get_manifest, get_snapshot, materialize, put_chunks, put_manifest, put_snapshot,
-    put_snapshot_deferred, put_snapshot_deferred_with_base, snapshot_closure, ChunkManifest, DEFAULT_CHUNK_SIZE,
-    SNAPSHOT_CHUNK_THRESHOLD,
+    put_snapshot_deferred, put_snapshot_deferred_with_base, snapshot_closure, ChunkManifest,
+    DEFAULT_CHUNK_SIZE, SNAPSHOT_CHUNK_THRESHOLD,
 };
 pub use compress::{compress, decompress, DEFAULT_LEVEL};
 pub use datalog::{parse_program, query as datalog_query, Fact, Rule, Term};

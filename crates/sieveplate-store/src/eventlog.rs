@@ -1625,13 +1625,22 @@ impl EventLog {
         self.barrier_all()
     }
 
-    /// Total bytes across all segment files (active plus sealed).
-    /// Used by the host auto-compaction threshold check.
+    /// Total bytes across all segment files (active plus sealed) of the
+    /// host shard and every vat shard. Used by the host auto-compaction
+    /// threshold check.
     pub fn total_bytes(&self) -> u64 {
-        discover_segments(&self.path)
-            .iter()
-            .map(|(_, p)| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-            .sum()
+        let base = &self.inner.path;
+        let size = |b: &Path| -> u64 {
+            discover_segments(b)
+                .iter()
+                .map(|(_, p)| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .sum()
+        };
+        size(base)
+            + discover_shard_names(base)
+                .iter()
+                .map(|n| size(&shard_base(base, n)))
+                .sum::<u64>()
     }
 
     /// True when the log has no records.
@@ -1673,7 +1682,11 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
             match rec.kind.as_str() {
                 "cell.create" => facts.push(Fact {
                     pred: "create".into(),
-                    terms: vec![seq.clone(), Term::Sym(get("cell")), Term::Sym(get("template"))],
+                    terms: vec![
+                        seq.clone(),
+                        Term::Sym(get("cell")),
+                        Term::Sym(get("template")),
+                    ],
                 }),
                 "turn.ok" => facts.push(Fact {
                     pred: "turn_ok".into(),
@@ -1739,7 +1752,11 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                 }),
                 "sense.fire" => facts.push(Fact {
                     pred: "sense".into(),
-                    terms: vec![seq.clone(), Term::Sym(get("source")), Term::Sym(get("name"))],
+                    terms: vec![
+                        seq.clone(),
+                        Term::Sym(get("source")),
+                        Term::Sym(get("name")),
+                    ],
                 }),
                 _ => {}
             }

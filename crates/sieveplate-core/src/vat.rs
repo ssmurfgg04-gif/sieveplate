@@ -1661,7 +1661,7 @@ impl Vat {
                     continue;
                 }
             };
-            let base_hash = entry.last_snapshot.as_ref().map(|b| bytes_to_hex(b));
+            let base_hash = entry.last_snapshot.as_ref().map(bytes_to_hex);
             let staged_hash = entry
                 .cell
                 .snapshot()
