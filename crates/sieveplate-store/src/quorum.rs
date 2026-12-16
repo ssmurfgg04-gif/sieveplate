@@ -1,0 +1,891 @@
+//! Consensus over shared storage: [`QuorumStore`] is an [`ObjectStore`]
+//! replicated over N independent buckets (3 or 5 — fs dirs, MinIO/S3
+//! buckets), with every key a linearizable compare-and-swap register
+//! decided by single-decree Paxos run *over storage* (Disk Paxos / CASPaxos
+//! style: the acceptors are objects on the backends, and each acceptor
+//! step is one conditional write on its backend).
+//!
+//! Model (stated precisely, also in `docs/durability-tiers-and-fencing.md`):
+//!
+//! * **Faults: crash-stop / omission, not Byzantine.** A backend may be
+//!   down, slow, partitioned from some clients, lose a reply after
+//!   applying a write, or serve stale *reads* (its conditional writes are
+//!   still checked against its real state). A backend must not lose an
+//!   acknowledged write (no rollback to an old snapshot) and must not lie.
+//!   A backend restored from an old snapshot is a fault this module does
+//!   not tolerate: remove it from the set instead.
+//! * **Safety under any timing.** No two different values are ever decided
+//!   for one key version; an acknowledged write is never lost while the
+//!   backends obey the model, regardless of clock skew, pauses or message
+//!   delays. Safety does not depend on leases.
+//! * **Liveness needs a majority.** An operation completes iff a majority
+//!   (⌊N/2⌋+1) of backends answer; with a majority down every write fails
+//!   with `ObjError::Io` and is never acknowledged. Dueling proposers back
+//!   off randomly; an operation that cannot decide within
+//!   [`QuorumConfig::op_timeout`] fails with `Io` (outcome unknown if a
+//!   partial accept happened — never reported as success).
+//!
+//! Per-key protocol (ballot = `(counter, proposer)`):
+//! 1. *Prepare*: on each backend, CAS the acceptor record's `promised` to
+//!    `b` iff `b > promised`; the reply carries `(accepted_ballot, value)`.
+//!    Wait for a majority of promises; take the value with the highest
+//!    accepted ballot as the current state.
+//! 2. Evaluate the caller's condition (`IfAbsent` / `IfMatch(etag)` / none)
+//!    against that state. If it fails and the state was not already
+//!    accepted at the same ballot by a majority, the current state is
+//!    re-accepted unchanged (so a failure is never reported against a value
+//!    that could still vanish).
+//! 3. *Accept*: on each backend, CAS `(promised, accepted, value) = (b, b,
+//!    new)` iff `b >= promised`. A majority of accepts = decided.
+//!
+//! ETags are per-write ids (`q` + 128-bit random op id), stable across
+//! re-proposals, so `IfMatch` has no ABA. A proposer that sees its own op
+//! id decided after a lost round reports success exactly once.
+//!
+//! Reads run a prepare round with the identity change: the value with the
+//! highest accepted ballot among a majority of promises is the state. If
+//! that majority already holds it at one ballot it is decided and returned
+//! (one round); otherwise it is re-accepted on every reachable backend
+//! first (read repair of laggards, two rounds). Because every promise is a
+//! conditional write checked against the backend's real state, a backend
+//! serving stale GETs cannot make a read return an old value. An opt-in
+//! [`QuorumConfig::fast_reads`] answers from one parallel GET when a
+//! majority agree — valid only if backend GETs are linearizable.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::objstore::{validate_key, ObjError, ObjectStore, PutCond};
+
+/// `(counter, proposer id)`, totally ordered.
+pub type Ballot = (u64, u64);
+
+const MAGIC: &[u8; 4] = b"QRG1";
+
+/// A decided value: payload plus the write's id (the ETag).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QVal {
+    pub op: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Acceptor record stored at `<key>` on each backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Acceptor {
+    promised: Ballot,
+    accepted: Ballot,
+    /// `None` = absent (never written, or deleted).
+    value: Option<QVal>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    p: Ballot,
+    a: Ballot,
+    op: Option<String>,
+}
+
+impl Acceptor {
+    fn encode(&self) -> Vec<u8> {
+        let h = Header {
+            p: self.promised,
+            a: self.accepted,
+            op: self.value.as_ref().map(|v| v.op.clone()),
+        };
+        let hj = serde_json::to_vec(&h).expect("header encodes");
+        let body = self
+            .value
+            .as_ref()
+            .map(|v| v.bytes.as_slice())
+            .unwrap_or(&[]);
+        let mut out = Vec::with_capacity(8 + hj.len() + body.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&(hj.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hj);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn decode(b: &[u8]) -> Result<Self, ObjError> {
+        let bad = || ObjError::Io("quorum: corrupt acceptor record".into());
+        if b.len() < 8 || &b[..4] != MAGIC {
+            return Err(bad());
+        }
+        let n = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+        if b.len() < 8 + n {
+            return Err(bad());
+        }
+        let h: Header = serde_json::from_slice(&b[8..8 + n]).map_err(|_| bad())?;
+        Ok(Self {
+            promised: h.p,
+            accepted: h.a,
+            value: h.op.map(|op| QVal {
+                op,
+                bytes: b[8 + n..].to_vec(),
+            }),
+        })
+    }
+}
+
+/// Tunables.
+#[derive(Debug, Clone, Copy)]
+pub struct QuorumConfig {
+    /// Give up (Io) if no decision within this time.
+    pub op_timeout: Duration,
+    /// Conditional-write retries per acceptor step before counting that
+    /// backend as failed for this step (stale-read backends).
+    pub acceptor_retries: u32,
+    /// Answer reads from one parallel GET when a majority agree, without a
+    /// conditional write. Only safe when every backend's GET is
+    /// linearizable (fs, MinIO, AWS S3 are); a backend serving stale reads
+    /// (cache, lagging replica) breaks it. Off by default: reads then cost
+    /// one conditional-write round (two when repairing).
+    pub fast_reads: bool,
+}
+
+impl Default for QuorumConfig {
+    fn default() -> Self {
+        Self {
+            op_timeout: Duration::from_secs(10),
+            acceptor_retries: 6,
+            fast_reads: false,
+        }
+    }
+}
+
+/// Deliberately broken variants, used only to prove that the seeded
+/// fault tests detect protocol bugs (mutation check).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuorumMutation {
+    None,
+    /// Treat a single acceptor as a quorum.
+    QuorumOfOne,
+    /// Ignore previously accepted values in phase 1 (classic Paxos bug).
+    IgnoreAccepted,
+}
+
+struct Backend {
+    store: Arc<dyn ObjectStore>,
+    /// key → (acceptor, backend etag) last seen by this client.
+    cache: Mutex<HashMap<String, (Acceptor, String)>>,
+}
+
+impl Backend {
+    fn cached(&self, key: &str) -> Option<(Acceptor, String)> {
+        self.cache.lock().unwrap().get(key).cloned()
+    }
+    fn remember(&self, key: &str, a: Acceptor, etag: String) {
+        let mut c = self.cache.lock().unwrap();
+        if c.len() > 50_000 {
+            c.clear();
+        }
+        c.insert(key.to_string(), (a, etag));
+    }
+    fn forget(&self, key: &str) {
+        self.cache.lock().unwrap().remove(key);
+    }
+
+    fn read(&self, key: &str) -> Result<(Acceptor, Option<String>), ObjError> {
+        match self.store.get(key)? {
+            None => Ok((Acceptor::default(), None)),
+            Some((b, e)) => Ok((Acceptor::decode(&b)?, Some(e))),
+        }
+    }
+
+    /// Atomically transform this backend's acceptor record. `step` returns
+    /// `Err(higher)` to reject, `Ok(new)` to write. Returns the record as it
+    /// was before the step.
+    fn step(
+        &self,
+        key: &str,
+        retries: u32,
+        step: &dyn Fn(&Acceptor) -> Result<Acceptor, Ballot>,
+    ) -> Result<Result<Acceptor, Ballot>, ObjError> {
+        let mut cur = self.cached(key).map(|(a, e)| (a, Some(e)));
+        for _ in 0..=retries {
+            let (rec, etag) = match cur.take() {
+                Some(x) => x,
+                None => self.read(key)?,
+            };
+            let new = match step(&rec) {
+                Err(h) => {
+                    // Rejection from a cached record may be stale: re-read once.
+                    return Ok(Err(h));
+                }
+                Ok(n) => n,
+            };
+            let cond = match &etag {
+                Some(e) => PutCond::IfMatch(e.clone()),
+                None => PutCond::IfAbsent,
+            };
+            match self.store.put(key, &new.encode(), cond) {
+                Ok(e) => {
+                    self.remember(key, new, e);
+                    return Ok(Ok(rec));
+                }
+                Err(ObjError::PreconditionFailed) => {
+                    self.forget(key);
+                    continue;
+                }
+                Err(e) => {
+                    self.forget(key);
+                    return Err(e);
+                }
+            }
+        }
+        Err(ObjError::Io("quorum: acceptor contended".into()))
+    }
+}
+
+/// The caller's requested change.
+enum Change {
+    Put(PutCond, Vec<u8>),
+    Delete,
+    Identity,
+}
+
+/// An [`ObjectStore`] over N backends with majority-quorum consensus per key.
+pub struct QuorumStore {
+    backends: Vec<Arc<Backend>>,
+    cfg: QuorumConfig,
+    proposer: u64,
+    counter: AtomicU64,
+    rng: AtomicU64,
+    mutation: QuorumMutation,
+    /// Test hook: fail the next N writes AFTER a majority accepted (the
+    /// "crash between majority write and ack" window). The write is decided;
+    /// the caller sees an error.
+    crash_after_accept: AtomicU32,
+}
+
+fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("os entropy");
+    u64::from_le_bytes(b)
+}
+
+fn random_op() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("os entropy");
+    format!("q{}", hex::encode(b))
+}
+
+enum PhaseOut<T> {
+    Ok(T),
+    Rejected(Ballot),
+    Failed(ObjError),
+}
+
+impl QuorumStore {
+    /// Build over `backends` (an odd count ≥ 3 is required: an even count
+    /// adds a failure point without adding fault tolerance).
+    pub fn new(backends: Vec<Arc<dyn ObjectStore>>) -> Result<Self, ObjError> {
+        Self::with_config(backends, QuorumConfig::default())
+    }
+
+    pub fn with_config(
+        backends: Vec<Arc<dyn ObjectStore>>,
+        cfg: QuorumConfig,
+    ) -> Result<Self, ObjError> {
+        if backends.len() < 3 || backends.len().is_multiple_of(2) {
+            return Err(ObjError::Unsupported(format!(
+                "quorum needs an odd number >= 3 of backends, got {}",
+                backends.len()
+            )));
+        }
+        Ok(Self {
+            backends: backends
+                .into_iter()
+                .map(|store| {
+                    Arc::new(Backend {
+                        store,
+                        cache: Mutex::new(HashMap::new()),
+                    })
+                })
+                .collect(),
+            cfg,
+            proposer: random_u64() | 1,
+            counter: AtomicU64::new(0),
+            rng: AtomicU64::new(random_u64() | 1),
+            mutation: QuorumMutation::None,
+            crash_after_accept: AtomicU32::new(0),
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn with_mutation(mut self, m: QuorumMutation) -> Self {
+        self.mutation = m;
+        self
+    }
+
+    /// Test hook: the next `n` successful writes report an error after the
+    /// majority accepted (decided but unacknowledged).
+    pub fn crash_after_accept(&self, n: u32) {
+        self.crash_after_accept.store(n, Ordering::SeqCst);
+    }
+
+    fn take_crash_token(&self) -> bool {
+        let mut n = self.crash_after_accept.load(Ordering::SeqCst);
+        while n > 0 {
+            match self.crash_after_accept.compare_exchange(
+                n,
+                n - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(cur) => n = cur,
+            }
+        }
+        false
+    }
+
+    pub fn len(&self) -> usize {
+        self.backends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.backends.is_empty()
+    }
+
+    pub fn majority(&self) -> usize {
+        match self.mutation {
+            QuorumMutation::QuorumOfOne => 1,
+            _ => self.backends.len() / 2 + 1,
+        }
+    }
+
+    fn next_ballot(&self) -> Ballot {
+        (
+            self.counter.fetch_add(1, Ordering::SeqCst) + 1,
+            self.proposer,
+        )
+    }
+
+    fn observe(&self, b: Ballot) {
+        self.counter.fetch_max(b.0, Ordering::SeqCst);
+    }
+
+    fn backoff(&self, attempt: u32) {
+        // xorshift; jitter avoids dueling proposers in lockstep.
+        let mut x = self.rng.load(Ordering::Relaxed);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng.store(x, Ordering::Relaxed);
+        let cap_us = (200u64 << attempt.min(6)).min(20_000);
+        std::thread::sleep(Duration::from_micros(x % cap_us));
+    }
+
+    /// Run `f` on every backend in parallel; return as soon as `need`
+    /// successes arrived or `need` became impossible. Stragglers finish in
+    /// the background (their effects are valid protocol steps).
+    fn fanout<T: Send + 'static>(
+        &self,
+        need: usize,
+        f: impl Fn(&Backend) -> PhaseOut<T> + Send + Sync + 'static,
+    ) -> (Vec<(usize, T)>, Vec<Ballot>, Vec<ObjError>) {
+        let f = Arc::new(f);
+        let (tx, rx) = mpsc::channel();
+        for (i, b) in self.backends.iter().enumerate() {
+            let (f, b, tx) = (f.clone(), b.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send((i, f(&b)));
+            });
+        }
+        drop(tx);
+        let n = self.backends.len();
+        let (mut oks, mut rej, mut errs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut done = 0;
+        while let Ok((i, r)) = rx.recv() {
+            done += 1;
+            match r {
+                PhaseOut::Ok(t) => oks.push((i, t)),
+                PhaseOut::Rejected(b) => rej.push(b),
+                PhaseOut::Failed(e) => errs.push(e),
+            }
+            if oks.len() >= need || oks.len() + (n - done) < need {
+                break;
+            }
+        }
+        (oks, rej, errs)
+    }
+
+    fn unavailable(&self, errs: &[ObjError], what: &str) -> ObjError {
+        let first = errs.first().map(|e| e.to_string()).unwrap_or_default();
+        ObjError::Io(format!(
+            "quorum: {what}: fewer than {} of {} backends answered ({} failed; first: {first})",
+            self.majority(),
+            self.backends.len(),
+            errs.len()
+        ))
+    }
+
+    /// One consensus decision on `key`. Returns the decided state after the
+    /// change, or the condition failure.
+    fn decide(&self, key: &str, change: Change) -> Result<Option<QVal>, ObjError> {
+        let op = random_op();
+        let deadline = Instant::now() + self.cfg.op_timeout;
+        let need = self.majority();
+        let retries = self.cfg.acceptor_retries;
+        let mut maybe_applied = false;
+        let mut attempt = 0u32;
+        loop {
+            if Instant::now() > deadline {
+                return Err(ObjError::Io(format!(
+                    "quorum: no decision on {key} within {:?}{}",
+                    self.cfg.op_timeout,
+                    if maybe_applied {
+                        " (outcome unknown)"
+                    } else {
+                        ""
+                    }
+                )));
+            }
+            attempt += 1;
+            let b = self.next_ballot();
+
+            // ---- phase 1: prepare
+            let k = key.to_string();
+            let (promises, rej, errs) = self.fanout(need, move |be| {
+                match be.step(&k, retries, &|a: &Acceptor| {
+                    if b > a.promised {
+                        Ok(Acceptor {
+                            promised: b,
+                            ..a.clone()
+                        })
+                    } else {
+                        Err(a.promised)
+                    }
+                }) {
+                    Ok(Ok(prev)) => PhaseOut::Ok((prev.accepted, prev.value)),
+                    Ok(Err(h)) => {
+                        be.forget(&k);
+                        PhaseOut::Rejected(h)
+                    }
+                    Err(e) => PhaseOut::Failed(e),
+                }
+            });
+            if promises.len() < need {
+                if rej.is_empty() {
+                    return Err(self.unavailable(&errs, "prepare"));
+                }
+                for h in rej {
+                    self.observe(h);
+                }
+                self.backoff(attempt);
+                continue;
+            }
+            let (cur_ballot, cur) = if self.mutation == QuorumMutation::IgnoreAccepted {
+                ((0, 0), None)
+            } else {
+                promises
+                    .iter()
+                    .max_by_key(|(_, (ab, _))| *ab)
+                    .map(|(_, (ab, v))| (*ab, v.clone()))
+                    .unwrap()
+            };
+            let settled = promises.iter().all(|(_, (ab, _))| *ab == cur_ballot);
+
+            // Our own write already decided (a previous round's accept won).
+            let own = cur.as_ref().map(|v| v.op == op).unwrap_or(false);
+            let mut fail: Option<ObjError> = None;
+            let new: Option<QVal> = if own {
+                cur.clone()
+            } else {
+                match &change {
+                    Change::Identity => cur.clone(),
+                    Change::Delete => None,
+                    Change::Put(cond, bytes) => {
+                        let ok = match cond {
+                            PutCond::None => true,
+                            PutCond::IfAbsent => cur.is_none(),
+                            PutCond::IfMatch(e) => {
+                                cur.as_ref().map(|v| &v.op == e).unwrap_or(false)
+                            }
+                        };
+                        if ok {
+                            Some(QVal {
+                                op: op.clone(),
+                                bytes: bytes.clone(),
+                            })
+                        } else {
+                            fail = Some(if maybe_applied {
+                                ObjError::Io(format!(
+                                    "quorum: write to {key} outcome unknown (partially accepted, then superseded)"
+                                ))
+                            } else {
+                                ObjError::PreconditionFailed
+                            });
+                            cur.clone()
+                        }
+                    }
+                }
+            };
+            let unchanged = new == cur;
+            if unchanged && settled && cur_ballot != (0, 0) {
+                // Already decided by a majority at that ballot: nothing to write.
+                return match fail {
+                    Some(e) => Err(e),
+                    None => Ok(cur),
+                };
+            }
+            if unchanged && settled && cur.is_none() {
+                // Absent on a majority and never accepted: absent is decided.
+                return match fail {
+                    Some(e) => Err(e),
+                    None => Ok(None),
+                };
+            }
+
+            // ---- phase 2: accept
+            let (k, nv) = (key.to_string(), new.clone());
+            let (accepts, rej, errs) = self.fanout(need, move |be| {
+                let nv = nv.clone();
+                match be.step(&k, retries, &move |a: &Acceptor| {
+                    if b >= a.promised {
+                        Ok(Acceptor {
+                            promised: b,
+                            accepted: b,
+                            value: nv.clone(),
+                        })
+                    } else {
+                        Err(a.promised)
+                    }
+                }) {
+                    Ok(Ok(_)) => PhaseOut::Ok(()),
+                    Ok(Err(h)) => {
+                        be.forget(&k);
+                        PhaseOut::Rejected(h)
+                    }
+                    Err(e) => PhaseOut::Failed(e),
+                }
+            });
+            if accepts.len() >= need {
+                if let Some(e) = fail {
+                    return Err(e);
+                }
+                if !unchanged && self.take_crash_token() {
+                    return Err(ObjError::Io(
+                        "quorum: injected crash after majority accept, before ack".into(),
+                    ));
+                }
+                return Ok(new);
+            }
+            if !accepts.is_empty() && !unchanged {
+                maybe_applied = true;
+            }
+            if rej.is_empty() {
+                let mut e = self.unavailable(&errs, "accept");
+                if maybe_applied {
+                    if let ObjError::Io(s) = &mut e {
+                        s.push_str(" (outcome unknown)");
+                    }
+                }
+                return Err(e);
+            }
+            for h in rej {
+                self.observe(h);
+            }
+            self.backoff(attempt);
+        }
+    }
+
+    /// Linearizable read (fast path, or a repairing round).
+    fn read(&self, key: &str) -> Result<Option<QVal>, ObjError> {
+        if !self.cfg.fast_reads {
+            return self.decide(key, Change::Identity);
+        }
+        let need = self.majority();
+        let (tx, rx) = mpsc::channel();
+        for (i, b) in self.backends.iter().enumerate() {
+            let (b, tx, k) = (b.clone(), tx.clone(), key.to_string());
+            std::thread::spawn(move || {
+                let _ = tx.send((i, b.read(&k)));
+            });
+        }
+        drop(tx);
+        let n = self.backends.len();
+        let mut groups: HashMap<Ballot, (usize, Option<QVal>)> = HashMap::new();
+        let (mut done, mut answered, mut laggard) = (0, 0, false);
+        while let Ok((_, r)) = rx.recv() {
+            done += 1;
+            if let Ok((a, _)) = r {
+                answered += 1;
+                let g = groups.entry(a.accepted).or_insert((0, a.value.clone()));
+                g.0 += 1;
+                if groups.len() > 1 {
+                    laggard = true;
+                }
+                if !laggard && self.mutation != QuorumMutation::IgnoreAccepted {
+                    if let Some((_, (c, v))) = groups.iter().find(|(_, (c, _))| *c >= need) {
+                        let _ = c;
+                        return Ok(v.clone());
+                    }
+                }
+            }
+            if answered + (n - done) < need {
+                break;
+            }
+        }
+        if answered < need && !laggard {
+            return Err(ObjError::Io(format!(
+                "quorum: read {key}: fewer than {need} of {n} backends answered"
+            )));
+        }
+        // Disagreement: decide (and write back) through a full round.
+        self.decide(key, Change::Identity)
+    }
+
+    /// Number of backends currently answering a trivial list (diagnostics).
+    pub fn reachable(&self) -> usize {
+        self.backends
+            .iter()
+            .filter(|b| b.store.list("~probe/").is_ok())
+            .count()
+    }
+}
+
+impl ObjectStore for QuorumStore {
+    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
+        validate_key(key)?;
+        match self.decide(key, Change::Put(cond, bytes.to_vec()))? {
+            Some(v) => Ok(v.op),
+            None => Err(ObjError::Io("quorum: put decided absent".into())),
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
+        validate_key(key)?;
+        Ok(self.read(key)?.map(|v| (v.bytes, v.op)))
+    }
+
+    fn delete(&self, key: &str) -> Result<(), ObjError> {
+        validate_key(key)?;
+        self.decide(key, Change::Delete).map(|_| ())
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
+        // Union of keys from a majority of backends (any decided key was
+        // accepted by a majority, so it appears), then drop tombstones by a
+        // linearizable read of each candidate.
+        let need = self.majority();
+        let p = prefix.to_string();
+        let (oks, _, errs) = self.fanout(need, move |be| match be.store.list(&p) {
+            Ok(v) => PhaseOut::Ok(v),
+            Err(e) => PhaseOut::Failed(e),
+        });
+        if oks.len() < need {
+            return Err(self.unavailable(&errs, "list"));
+        }
+        let keys: BTreeSet<String> = oks.into_iter().flat_map(|(_, v)| v).collect();
+        let mut out = Vec::new();
+        for k in keys {
+            if validate_key(&k).is_ok() && self.read(&k)?.is_some() {
+                out.push(k);
+            }
+        }
+        Ok(out)
+    }
+
+    fn kind(&self) -> &'static str {
+        "quorum"
+    }
+
+    fn durability_boundary(&self) -> &'static str {
+        "put returns after a majority of backends durably accepted it (each backend's own boundary); survives loss of any minority of backends"
+    }
+}
+
+// ---------------------------------------------------------------- faults
+
+/// Fault-injection wrapper for tests and fault drills.
+///
+/// Modes: `Up`, `Down` (every call fails), `StaleReads` (GET serves a
+/// snapshot frozen when the mode was set; writes are still checked against
+/// the real state), plus a seeded random fault rate where a call either
+/// fails before reaching the backend or is applied and its reply lost.
+pub struct FaultyBucket {
+    inner: Arc<dyn ObjectStore>,
+    mode: AtomicU8,
+    snapshot: Mutex<HashMap<String, (Vec<u8>, String)>>,
+    /// Probability (per mille) of a fault per call.
+    fault_permille: AtomicU32,
+    rng: AtomicU64,
+    /// Extra latency per call (µs).
+    delay_us: AtomicU64,
+}
+
+/// [`FaultyBucket`] mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultMode {
+    Up = 0,
+    Down = 1,
+    StaleReads = 2,
+}
+
+impl FaultyBucket {
+    pub fn new(inner: Arc<dyn ObjectStore>, seed: u64) -> Self {
+        Self {
+            inner,
+            mode: AtomicU8::new(0),
+            snapshot: Mutex::new(HashMap::new()),
+            fault_permille: AtomicU32::new(0),
+            rng: AtomicU64::new(seed | 1),
+            delay_us: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_mode(&self, m: FaultMode) {
+        if m == FaultMode::StaleReads {
+            let mut snap = HashMap::new();
+            if let Ok(keys) = self.inner.list("") {
+                for k in keys {
+                    if let Ok(Some(v)) = self.inner.get(&k) {
+                        snap.insert(k, v);
+                    }
+                }
+            }
+            *self.snapshot.lock().unwrap() = snap;
+        }
+        self.mode.store(m as u8, Ordering::SeqCst);
+    }
+
+    pub fn mode(&self) -> FaultMode {
+        match self.mode.load(Ordering::SeqCst) {
+            1 => FaultMode::Down,
+            2 => FaultMode::StaleReads,
+            _ => FaultMode::Up,
+        }
+    }
+
+    pub fn set_fault_permille(&self, p: u32) {
+        self.fault_permille.store(p.min(1000), Ordering::SeqCst);
+    }
+
+    pub fn set_delay(&self, d: Duration) {
+        self.delay_us.store(d.as_micros() as u64, Ordering::SeqCst);
+    }
+
+    fn roll(&self) -> u64 {
+        let mut x = self.rng.load(Ordering::Relaxed);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng.store(x, Ordering::Relaxed);
+        x
+    }
+
+    /// `Some(before)` when a fault fires: `before=true` fails without
+    /// applying, `false` applies then loses the reply.
+    fn fault(&self) -> Result<Option<bool>, ObjError> {
+        let d = self.delay_us.load(Ordering::Relaxed);
+        if d > 0 {
+            std::thread::sleep(Duration::from_micros(d));
+        }
+        if self.mode() == FaultMode::Down {
+            return Err(ObjError::Io("faulty: backend down".into()));
+        }
+        let p = self.fault_permille.load(Ordering::Relaxed) as u64;
+        if p == 0 {
+            return Ok(None);
+        }
+        let x = self.roll();
+        if x % 1000 < p {
+            Ok(Some(x & (1 << 20) == 0))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl ObjectStore for FaultyBucket {
+    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
+        match self.fault()? {
+            Some(true) => Err(ObjError::Io("faulty: dropped request".into())),
+            Some(false) => {
+                let _ = self.inner.put(key, bytes, cond);
+                Err(ObjError::Io("faulty: lost reply".into()))
+            }
+            None => self.inner.put(key, bytes, cond),
+        }
+    }
+    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
+        if self.fault()?.is_some() {
+            return Err(ObjError::Io("faulty: dropped read".into()));
+        }
+        if self.mode() == FaultMode::StaleReads {
+            return Ok(self.snapshot.lock().unwrap().get(key).cloned());
+        }
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &str) -> Result<(), ObjError> {
+        match self.fault()? {
+            Some(true) => Err(ObjError::Io("faulty: dropped request".into())),
+            Some(false) => {
+                let _ = self.inner.delete(key);
+                Err(ObjError::Io("faulty: lost reply".into()))
+            }
+            None => self.inner.delete(key),
+        }
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
+        if self.fault()?.is_some() {
+            return Err(ObjError::Io("faulty: dropped list".into()));
+        }
+        if self.mode() == FaultMode::StaleReads {
+            let mut v: Vec<String> = self
+                .snapshot
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect();
+            v.sort();
+            return Ok(v);
+        }
+        self.inner.list(prefix)
+    }
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+    fn durability_boundary(&self) -> &'static str {
+        self.inner.durability_boundary()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objstore::MemBucket;
+
+    #[test]
+    fn acceptor_roundtrip() {
+        let a = Acceptor {
+            promised: (3, 7),
+            accepted: (2, 9),
+            value: Some(QVal {
+                op: "qabc".into(),
+                bytes: vec![0, 1, 2, 255],
+            }),
+        };
+        assert_eq!(Acceptor::decode(&a.encode()).unwrap(), a);
+        let e = Acceptor::default();
+        assert_eq!(Acceptor::decode(&e.encode()).unwrap(), e);
+        assert!(Acceptor::decode(b"junk").is_err());
+    }
+
+    #[test]
+    fn even_or_small_sets_refused() {
+        let m = || Arc::new(MemBucket::new()) as Arc<dyn ObjectStore>;
+        assert!(QuorumStore::new(vec![m(), m()]).is_err());
+        assert!(QuorumStore::new(vec![m(), m(), m(), m()]).is_err());
+        assert!(QuorumStore::new(vec![m(), m(), m()]).is_ok());
+    }
+}

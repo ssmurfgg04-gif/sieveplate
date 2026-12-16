@@ -565,7 +565,10 @@ impl S3Bucket {
             "authorization: {auth}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
         ));
-        let mut s = TcpStream::connect(&self.hostport)?;
+        let addr = std::net::ToSocketAddrs::to_socket_addrs(&self.hostport.as_str())?
+            .next()
+            .ok_or_else(|| ObjError::Io(format!("cannot resolve {}", self.hostport)))?;
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
         s.set_read_timeout(Some(Duration::from_secs(30)))?;
         s.set_nodelay(true)?;
         s.write_all(req.as_bytes())?;

@@ -22,6 +22,8 @@ pub mod failpoint;
 pub mod fencing;
 pub mod gcroots;
 pub mod objstore;
+pub mod quorum;
+pub mod replog;
 pub mod scrub;
 
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
@@ -40,3 +42,5 @@ pub use error::StoreError;
 pub use eventlog::{facts_from_records, EventLog, EventRecord, LogGuard, SEGMENT_ROTATE_BYTES};
 pub use fencing::{CheckpointStore, FenceError, Held, LeaseConfig, LeaseManager};
 pub use objstore::{FsBucket, MemBucket, ObjError, ObjectStore, PutCond, S3Bucket, S3Config};
+pub use quorum::{FaultMode, FaultyBucket, QuorumConfig, QuorumStore};
+pub use replog::{LogEntry, LogError, LogLeader, QuorumLog};

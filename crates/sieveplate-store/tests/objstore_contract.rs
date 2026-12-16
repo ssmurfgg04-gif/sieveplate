@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use sieveplate_store::fencing::FenceError;
 use sieveplate_store::{
-    CheckpointStore, FsBucket, LeaseConfig, LeaseManager, MemBucket, ObjError, ObjectStore,
-    PutCond, S3Bucket, S3Config,
+    CheckpointStore, FaultMode, FaultyBucket, FsBucket, LeaseConfig, LeaseManager, MemBucket,
+    ObjError, ObjectStore, PutCond, QuorumStore, S3Bucket, S3Config,
 };
 
 fn tmpdir(tag: &str) -> std::path::PathBuf {
@@ -29,6 +29,65 @@ fn backends(tag: &str) -> Vec<Arc<dyn ObjectStore>> {
         Arc::new(MemBucket::new()),
         Arc::new(FsBucket::open(tmpdir(tag)).unwrap()),
     ];
+    // QuorumStore over 3 fs dirs, one of them DOWN for the whole test.
+    let fs3: Vec<Arc<dyn ObjectStore>> = (0..3)
+        .map(|i| {
+            let f = FaultyBucket::new(
+                Arc::new(FsBucket::open(tmpdir(&format!("{tag}-q{i}"))).unwrap()),
+                i + 1,
+            );
+            if i == 1 {
+                f.set_mode(FaultMode::Down);
+            }
+            Arc::new(f) as Arc<dyn ObjectStore>
+        })
+        .collect();
+    v.push(Arc::new(QuorumStore::new(fs3).unwrap()));
+    // QuorumStore over 3 mem buckets, one serving STALE reads.
+    let mem3: Vec<Arc<dyn ObjectStore>> = (0..3)
+        .map(|i| {
+            let f = FaultyBucket::new(Arc::new(MemBucket::new()), i + 7);
+            if i == 2 {
+                f.set_mode(FaultMode::StaleReads);
+            }
+            Arc::new(f) as Arc<dyn ObjectStore>
+        })
+        .collect();
+    v.push(Arc::new(QuorumStore::new(mem3).unwrap()));
+    // QuorumStore over 5: one down AND one stale at once.
+    let mem5: Vec<Arc<dyn ObjectStore>> = (0..5)
+        .map(|i| {
+            let f = FaultyBucket::new(Arc::new(MemBucket::new()), i + 11);
+            match i {
+                0 => f.set_mode(FaultMode::Down),
+                3 => f.set_mode(FaultMode::StaleReads),
+                _ => {}
+            }
+            Arc::new(f) as Arc<dyn ObjectStore>
+        })
+        .collect();
+    v.push(Arc::new(QuorumStore::new(mem5).unwrap()));
+    // QuorumStore over 3 MinIO endpoints (objstore-fencing workflow).
+    if let (Ok(eps), Some(base)) = (
+        std::env::var("SIEVE_QUORUM_S3_ENDPOINTS"),
+        S3Config::from_env(),
+    ) {
+        let prefix = format!(
+            "qcontract-{tag}-{}-{}",
+            std::process::id(),
+            sieveplate_store::fencing::wall_ms()
+        );
+        let bs: Vec<Arc<dyn ObjectStore>> = eps
+            .split(',')
+            .map(|ep| {
+                let mut c = base.clone();
+                c.endpoint = ep.trim().to_string();
+                Arc::new(S3Bucket::open(c, &prefix).expect("open quorum S3 member"))
+                    as Arc<dyn ObjectStore>
+            })
+            .collect();
+        v.push(Arc::new(QuorumStore::new(bs).unwrap()));
+    }
     match S3Config::from_env() {
         Some(cfg) => {
             let prefix = format!(
