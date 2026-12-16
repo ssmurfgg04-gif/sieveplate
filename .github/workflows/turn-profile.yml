@@ -26,7 +26,9 @@ jobs:
           sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r) || sudo apt-get install -y -q linux-tools-azure || sudo apt-get install -y -q linux-tools-generic
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           ls /usr/lib/linux-tools*/ || true
-          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1); echo "PERF=$PERF" >> $GITHUB_ENV
+          PERF=$(find /usr/lib /usr/bin -name 'perf*' -type f -perm -u+x 2>/dev/null | grep -v '\.so' | head -1)
+          [ -n "$PERF" ] || PERF=$(command -v perf)
+          echo "PERF=$PERF" >> $GITHUB_ENV
           $PERF --version
       - name: build base (3d49057) and head
         run: |
