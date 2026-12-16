@@ -201,6 +201,48 @@ pub fn put_snapshot_deferred(store: &ContentStore, state: &[u8]) -> Result<Hash,
     store.put_deferred(&serde_json::to_vec(&m)?)
 }
 
+/// [`put_snapshot_deferred`] with an explicit base snapshot.
+///
+/// Chunked path (states at or over the chunk threshold): chunks the
+/// store already holds (verified by content hash name) are referenced
+/// from the new manifest without rewriting, so storing a mostly
+/// unchanged successor snapshot only writes the changed chunks plus
+/// the manifest. This is the delta path used by vat eviction when a
+/// live entry knows its last snapshot hash: unchanged regions cost
+/// zero new bytes, changed regions cost their chunks. Small states
+/// keep the plain whole-object path (a manifest would cost more than
+/// it saves). The manifest format is identical, so restore, closure
+/// and GC treat the result exactly like a normal chunked snapshot.
+pub fn put_snapshot_deferred_with_base(
+    store: &ContentStore,
+    state: &[u8],
+    base: Option<&str>,
+) -> Result<Hash, StoreError> {
+    let Some(_base) = base else {
+        return put_snapshot_deferred(store, state);
+    };
+    let looks_like_manifest = parse_snapshot_manifest(state).is_some();
+    if state.len() < SNAPSHOT_CHUNK_THRESHOLD && !looks_like_manifest {
+        return store.put_deferred(state);
+    }
+    let refs = chunk_hashes(state, DEFAULT_CHUNK_SIZE);
+    for (hash, range) in &refs {
+        if !store.has(hash) {
+            let stored = store.put_deferred(&state[range.clone()])?;
+            debug_assert_eq!(stored, *hash);
+        }
+    }
+    let m = SnapshotManifest {
+        magic: SNAPSHOT_MAGIC.into(),
+        manifest: ChunkManifest {
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            total_len: state.len() as u64,
+            chunk_hashes: refs.into_iter().map(|(h, _)| h).collect(),
+        },
+    };
+    store.put_deferred(&serde_json::to_vec(&m)?)
+}
+
 /// [`put_snapshot_deferred`] + flush: durable on return.
 pub fn put_snapshot(store: &ContentStore, state: &[u8]) -> Result<Hash, StoreError> {
     let h = put_snapshot_deferred(store, state)?;
@@ -294,6 +336,29 @@ mod tests {
         assert_eq!(get_snapshot(&store, &h2).unwrap().unwrap(), state);
         // Old revision still readable.
         assert_eq!(get_snapshot(&store, &h1).unwrap().unwrap().len(), 64 * 1024);
+    }
+
+    #[test]
+    fn with_base_skips_existing_chunks_and_round_trips() {
+        let (store, _root) = test_store();
+        let mut state = vec![0u8; 64 * 1024];
+        getrandom::fill(&mut state).unwrap();
+        let h1 = put_snapshot(&store, &state).unwrap();
+        let before = store.stats().unwrap().bytes;
+        state[5000..5100].fill(7);
+        let h2 = put_snapshot_deferred_with_base(&store, &state, Some(&h1)).unwrap();
+        store.flush().unwrap();
+        assert_ne!(h1, h2);
+        let added = store.stats().unwrap().bytes - before;
+        assert!(
+            added < 8 * 1024,
+            "delta cost {added} B should be ~1 chunk + manifest"
+        );
+        assert_eq!(get_snapshot(&store, &h2).unwrap().unwrap(), state);
+        // No base behaves like the plain deferred path.
+        let hs = put_snapshot_deferred_with_base(&store, b"tiny", None).unwrap();
+        store.flush().unwrap();
+        assert_eq!(hs, content_hash(b"tiny"));
     }
 
     #[test]

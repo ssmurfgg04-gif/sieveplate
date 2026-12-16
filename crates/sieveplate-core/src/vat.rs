@@ -51,7 +51,10 @@ use crate::route::Route;
 #[derive(Debug, Clone)]
 pub struct CellStub {
     pub template: String,
-    pub caps: CapTable,
+    /// Shared capability table: sleeping stubs of identical cells share
+    /// one allocation. Live entries own a clone (grants are mutable
+    /// while running), rebuilt from this snapshot on wake.
+    pub caps: std::sync::Arc<CapTable>,
     pub policy: SleepPolicy,
     /// Snapshot digest bytes (CAS hash decoded from hex).
     pub snapshot: [u8; 32],
@@ -292,6 +295,13 @@ pub enum VatCtrl {
     EvictMany {
         names: Vec<String>,
         reply: oneshot::Sender<Vec<Result<Hash, CellError>>>,
+    },
+    /// Wake many sleeping cells in one control step (no per-cell
+    /// fabric round trip). Results are wake latencies in microseconds
+    /// (0 = already live), in input order.
+    WakeMany {
+        names: Vec<String>,
+        reply: oneshot::Sender<Vec<Result<u64, CellError>>>,
     },
     /// Restart recovery: re-register a cell that existed before the host
     /// restarted as a sleeping stub pointing at its last committed
@@ -1651,12 +1661,17 @@ impl Vat {
                     continue;
                 }
             };
+            let base_hash = entry.last_snapshot.as_ref().map(|b| bytes_to_hex(b));
             let staged_hash = entry
                 .cell
                 .snapshot()
                 .and_then(|bytes| {
-                    sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
-                        .map_err(CellError::from)
+                    sieveplate_store::put_snapshot_deferred_with_base(
+                        &self.store,
+                        &bytes,
+                        base_hash.as_deref(),
+                    )
+                    .map_err(CellError::from)
                 })
                 .and_then(|h| match hex_to_bytes32(&h) {
                     Some(b) => Ok((h, b)),
@@ -1687,27 +1702,42 @@ impl Vat {
                 }
                 Ok(_) => {
                     let n = staged.len() as u64;
+                    let mut packed: Vec<String> = Vec::with_capacity(staged.len());
                     for (i, cname, entry, h, snap) in staged {
                         self.entries.insert(
                             cname.clone(),
                             VatEntry::Stub(CellStub {
                                 template: entry.template,
-                                caps: entry.caps,
+                                caps: std::sync::Arc::new(entry.caps),
                                 policy: entry.policy,
                                 snapshot: snap,
                                 last_activity: entry.last_activity,
                             }),
                         );
-                        let _ = self.log.append(
-                            "cell.evict",
-                            vec![
-                                ("cell".into(), cname.clone()),
-                                ("vat".into(), self.name.clone()),
-                                ("snap".into(), h.clone()),
-                            ],
-                        );
+                        packed.push(format!("{cname}={h}"));
                         tracing::debug!(cell = %cname, hash = %h, "cell evicted to store");
                         results[i] = Some(Ok(h));
+                    }
+                    if packed.len() > 1 {
+                        let _ = self.log.append(
+                            "cell.evict_batch",
+                            vec![
+                                ("vat".into(), self.name.clone()),
+                                ("n".into(), packed.len().to_string()),
+                                ("cells".into(), packed.join(";")),
+                            ],
+                        );
+                    } else if let Some(one) = packed.first() {
+                        if let Some((cname, h)) = one.split_once('=') {
+                            let _ = self.log.append(
+                                "cell.evict",
+                                vec![
+                                    ("cell".into(), cname.to_string()),
+                                    ("vat".into(), self.name.clone()),
+                                    ("snap".into(), h.to_string()),
+                                ],
+                            );
+                        }
                     }
                     self.metrics.bump("evictions", n);
                     self.metrics.count("evict_batches");
@@ -1742,7 +1772,7 @@ impl Vat {
         Ok(CellEntry {
             chain: Some(ChainPos::from_restored(restored)),
             cell,
-            caps: stub.caps.clone(),
+            caps: (*stub.caps).clone(),
             policy: stub.policy.clone(),
             restart: RestartPolicy::default(),
             template: stub.template.clone(),
@@ -1851,7 +1881,7 @@ impl Vat {
                             name,
                             VatEntry::Stub(CellStub {
                                 template,
-                                caps,
+                                caps: std::sync::Arc::new(caps),
                                 policy,
                                 snapshot: snap,
                                 last_activity: Instant::now(),
@@ -1890,6 +1920,48 @@ impl Vat {
             }
             VatCtrl::EvictMany { names, reply } => {
                 let _ = reply.send(self.evict_batch(&names).await);
+                false
+            }
+            VatCtrl::WakeMany { names, reply } => {
+                let mut out = Vec::with_capacity(names.len());
+                let mut packed: Vec<String> = Vec::new();
+                for name in &names {
+                    let started = Instant::now();
+                    match self.wake_if_sleeping(name) {
+                        Ok(WakeOutcome::Woke) => {
+                            let us = started.elapsed().as_micros() as u64;
+                            self.metrics.record_us("wake_us", us);
+                            packed.push(format!("{name}={us}"));
+                            out.push(Ok(us));
+                        }
+                        Ok(WakeOutcome::AlreadyLive) => out.push(Ok(0)),
+                        Ok(WakeOutcome::Unknown) => {
+                            out.push(Err(CellError::NotFound(name.clone())))
+                        }
+                        Err(e) => out.push(Err(e)),
+                    }
+                }
+                if packed.len() > 1 {
+                    let _ = self.log.append(
+                        "cell.wake_batch",
+                        vec![
+                            ("vat".into(), self.name.clone()),
+                            ("n".into(), packed.len().to_string()),
+                            ("cells".into(), packed.join(";")),
+                        ],
+                    );
+                } else if let Some(one) = packed.first() {
+                    if let Some((cname, us)) = one.split_once('=') {
+                        let _ = self.log.append(
+                            "cell.wake",
+                            vec![
+                                ("cell".into(), cname.to_string()),
+                                ("us".into(), us.to_string()),
+                            ],
+                        );
+                    }
+                }
+                let _ = reply.send(out);
                 false
             }
             VatCtrl::Destroy { name, reply } => {

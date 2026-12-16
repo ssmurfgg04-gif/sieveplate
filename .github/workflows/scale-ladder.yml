@@ -23,21 +23,27 @@ jobs:
         include:
           - scale: 100000
             mode: single
+            vats: 1
             timeout: 60
           - scale: 1000000
             mode: single
+            vats: 1
             timeout: 180
           - scale: 1000000
             mode: bulk
+            vats: 4
             timeout: 180
           - scale: 5000000
             mode: bulk
+            vats: 4
             timeout: 300
           - scale: 10000000
             mode: bulk
+            vats: 4
             timeout: 360
           - scale: 25000000
             mode: bulk
+            vats: 4
             timeout: 360
     steps:
       - uses: actions/checkout@v4
@@ -80,7 +86,7 @@ jobs:
       - name: Run ladder scale ${{ matrix.scale }}
         run: |
           set +e
-          /usr/bin/time -v -o time.txt /tmp/million_cells_bin ${{ matrix.scale }} ${{ matrix.mode }} > out.json 2> err.log
+          /usr/bin/time -v -o time.txt /tmp/million_cells_bin ${{ matrix.scale }} ${{ matrix.mode }} ${{ matrix.vats }} > out.json 2> err.log
           echo "example_exit=$?" | tee -a stamp.txt
           tail -n 15 err.log
           {
@@ -92,7 +98,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "## scale ${{ matrix.scale }} mode ${{ matrix.mode }}"
+            echo "## scale ${{ matrix.scale }} mode ${{ matrix.mode }} vats ${{ matrix.vats }}"
             echo '```'
             cat stamp.txt
             echo '--- stderr tail ---'
@@ -108,7 +114,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: scale-${{ matrix.scale }}-${{ matrix.mode }}
+          name: scale-${{ matrix.scale }}-${{ matrix.mode }}-v${{ matrix.vats }}
           path: |
             out.json
             err.log

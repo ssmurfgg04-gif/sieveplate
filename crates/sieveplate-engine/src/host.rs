@@ -242,6 +242,7 @@ pub struct Host {
     drain_on_shutdown: bool,
     vats: Vec<(String, VatHandle)>,
     scrubber: Mutex<Option<ScrubberHandle>>,
+    compactor: Mutex<Option<ScrubberHandle>>,
 }
 
 impl Host {
@@ -423,6 +424,7 @@ impl Host {
             drain_on_shutdown: cfg.drain_on_shutdown,
             vats,
             scrubber: Mutex::new(None),
+            compactor: Mutex::new(None),
         })
     }
 
@@ -953,6 +955,84 @@ impl Host {
             "event log compacted"
         );
         Ok(report)
+    }
+
+    /// Start background auto-compaction (off by default, mirrors the
+    /// scrubber): every `interval`, if the event log exceeds
+    /// `threshold_bytes`, run one safe compaction pass (checkpoint and
+    /// clamp rules in [`crate::compaction`] still bound what may be
+    /// deleted). Stops on shutdown.
+    pub fn start_auto_compaction(&self, interval: Duration, threshold_bytes: u64) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        self.stop_auto_compaction();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let (log, store, relay) = (
+            Arc::clone(&self.log),
+            Arc::clone(&self.store),
+            Arc::clone(&self.relay),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("log-compactor".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    let until = Instant::now() + interval;
+                    while Instant::now() < until && !flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    if flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if log.total_bytes() > threshold_bytes {
+                        let pending = relay.pending_outboxes();
+                        match crate::compaction::compact_safely(&log, &store, u64::MAX, &pending) {
+                            Ok(r) => tracing::info!(
+                                deleted = r.segments_deleted,
+                                keep_from_seq = r.plan.keep_from_seq,
+                                reason = %r.plan.reason(),
+                                "auto compaction done"
+                            ),
+                            Err(e) => tracing::warn!(error = %e, "auto compaction failed"),
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(h) => {
+                *self.compactor.lock().unwrap_or_else(|p| p.into_inner()) = Some((stop, h));
+            }
+            Err(e) => tracing::warn!(error = %e, "could not start auto compaction"),
+        }
+    }
+
+    /// Stop background auto-compaction, if running, and wait for it.
+    pub fn stop_auto_compaction(&self) {
+        let taken = self
+            .compactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some((stop, h)) = taken {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
+
+    /// One synchronous auto-compaction decision: compact now iff the
+    /// log exceeds `threshold_bytes`. Returns whether a pass ran.
+    /// (The background task is a loop of this check on an interval.)
+    pub fn maybe_auto_compact_once(&self, threshold_bytes: u64) -> bool {
+        if self.log.total_bytes() > threshold_bytes {
+            match self.compact_log(u64::MAX) {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "auto compaction pass failed");
+                    false
+                }
+            }
+        } else {
+            false
+        }
     }
 
     /// Rebuild a process or wasm cell from its logged `CellSpec`, seeding it
@@ -1678,6 +1758,7 @@ impl Host {
                 results[slot] = Some(r);
             }
         }
+        self.trim_allocator();
         Ok(results
             .into_iter()
             .map(|r| r.unwrap_or_else(|| Err(CellError::NotFound("unresolved".into()))))
@@ -1708,6 +1789,59 @@ impl Host {
             return Err(CellError::Other("unexpected ping reply".into()));
         }
         Ok(start.elapsed().as_micros() as u64)
+    }
+
+    /// Wake many cells in one vat control step (thread cells) or one
+    /// by one (wasm/process cells). Returns per-cell wake latencies
+    /// in microseconds (0 = already live), in input order.
+    pub async fn wake_many(
+        &self,
+        vat: &str,
+        names: &[String],
+    ) -> Result<Vec<Result<u64, CellError>>, CellError> {
+        let mut results: Vec<Option<Result<u64, CellError>>> =
+            (0..names.len()).map(|_| None).collect();
+        let mut thread_idx: Vec<usize> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            if self.wasms.is_wasm_cell(vat, name) || self.procs.is_proc_cell(vat, name) {
+                results[i] = Some(self.wake(vat, name).await);
+            } else {
+                thread_idx.push(i);
+            }
+        }
+        if !thread_idx.is_empty() {
+            let batch: Vec<String> = thread_idx.iter().map(|&i| names[i].clone()).collect();
+            let (tx, rx) = oneshot::channel();
+            self.vat_handle(vat)?
+                .ctrl(VatCtrl::WakeMany { names: batch, reply: tx })
+                .await?;
+            let batch_results = rx
+                .await
+                .map_err(|_| CellError::VatClosed(vat.to_string()))?;
+            for (slot, r) in thread_idx.into_iter().zip(batch_results) {
+                results[slot] = Some(r);
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(CellError::NotFound("unresolved".into()))))
+            .collect())
+    }
+
+    /// Return free heap pages to the OS (Linux/glibc malloc_trim).
+    /// After a mass eviction the allocator typically retains arenas
+    /// that RSS accounting would otherwise charge to sleeping stubs.
+    /// No-op on non-glibc targets.
+    pub fn trim_allocator(&self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            unsafe {
+                malloc_trim(0);
+            }
+        }
     }
 
     /// Status of all vats + metrics snapshot.
@@ -1753,6 +1887,7 @@ impl Host {
     /// with `drain_on_shutdown = false` vats are aborted mid-turn — the
     /// crash semantics the adversarial tests rely on.
     pub async fn shutdown(&self) {
+        self.stop_auto_compaction();
         self.stop_scrubber();
         // Stop the relay first: its task pins the event log flock, and no
         // delivery may race the durability drain below. Aborting mid-tick
