@@ -36,7 +36,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install filesystem tools
-        run: sudo apt-get update && sudo apt-get install -y xfsprogs btrfs-progs
+        run: sudo apt-get update || true && sudo apt-get install -y xfsprogs btrfs-progs
       - run: cargo build --release -p sieveplate-validate
       - name: Mount ${{ matrix.fs }} loop volume
         run: |
@@ -85,7 +85,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y strace
+      - run: sudo apt-get update || true && sudo apt-get install -y strace
       - run: cargo build --release -p sieveplate-validate
       - name: Trace durability-relevant syscalls and audit their order
         run: |

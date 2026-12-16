@@ -41,7 +41,7 @@ jobs:
           cache: maven
           cache-dependency-path: bench/savina-akka/pom.xml
       - name: install erlang
-        run: sudo apt-get update -q && sudo apt-get install -y -q erlang-nox
+        run: sudo apt-get update -q || true && sudo apt-get install -y -q erlang-nox
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -98,7 +98,7 @@ jobs:
           cache: maven
           cache-dependency-path: bench/savina-akka/pom.xml
       - name: install erlang
-        run: sudo apt-get update -q && sudo apt-get install -y -q erlang-nox
+        run: sudo apt-get update -q || true && sudo apt-get install -y -q erlang-nox
       - uses: actions/setup-node@v4
         with:
           node-version: "20"

@@ -29,7 +29,7 @@ jobs:
 
       - name: Install musl toolchain + QEMU
         run: |
-          sudo apt-get update
+          sudo apt-get update || true
           sudo apt-get install -y musl-tools qemu-system-x86
 
       - name: Build static sieve-os (PID 1 + spore + mkimage)

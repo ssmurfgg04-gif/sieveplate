@@ -37,7 +37,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install filesystem tools
-        run: sudo apt-get update && sudo apt-get install -y xfsprogs btrfs-progs
+        run: sudo apt-get update || true && sudo apt-get install -y xfsprogs btrfs-progs
       - name: Build crash harness
         run: cargo build --release -p sieveplate-store --example crash_harness
       - name: Prepare loop-mounted ${{ matrix.fs }} volume

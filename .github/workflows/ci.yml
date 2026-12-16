@@ -100,7 +100,7 @@ jobs:
       # Actually BUILD a seL4 (Microkit) system and BOOT it under QEMU.
       - name: Install QEMU + LLVM toolchain (aarch64)
         run: |
-          sudo apt-get update
+          sudo apt-get update || true
           sudo apt-get install -y qemu-system-arm clang lld
 
       - name: Install Microkit SDK

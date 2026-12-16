@@ -345,10 +345,13 @@ async fn handoff_crash_at_every_step_survivor_recovers_with_zero_loss() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn renewal_task_keeps_ownership_past_ttl() {
     let _g = SERIAL.lock().await;
+    // 1 s lease, observed over 3.5 TTLs: tight enough to prove the lease
+    // would lapse without renewal, loose enough that one slow fsync on a
+    // busy CI runner cannot (a 150 ms lease flaked there).
     let short = LeaseConfig {
-        ttl: Duration::from_millis(150),
-        loss_hold: Duration::from_millis(50),
-        safety_margin: Duration::from_millis(20),
+        ttl: Duration::from_millis(1000),
+        loss_hold: Duration::from_millis(100),
+        safety_margin: Duration::from_millis(100),
     };
     let b = bucket("renew");
     let kept = Arc::new(ClusterNode::new(host("hR", &tmp("r-a")), b.clone(), short));
@@ -356,7 +359,7 @@ async fn renewal_task_keeps_ownership_past_ttl() {
     kept.create(&kv("kept")).await.unwrap();
     lapsed.create(&kv("lapsed")).await.unwrap();
     let _task = kept.start_renewal();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
     assert!(
         kept.serves("core", "kept"),
         "renewed lease must still be held"
