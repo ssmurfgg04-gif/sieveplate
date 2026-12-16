@@ -1,0 +1,45 @@
+# perf profile of the Savina turn hot path (counting, threadring x0.1).
+# Artifact `turn-profile`: perf stat + flat/caller reports per benchmark.
+name: turn-profile
+
+on:
+  push:
+    branches: ["validation-turn-throughput"]
+  workflow_dispatch:
+
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C force-frame-pointers=yes"
+      CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: install perf
+        run: |
+          sudo apt-get update -q || true
+          sudo apt-get install -y -q linux-tools-common linux-tools-generic linux-tools-$(uname -r) || sudo apt-get install -y -q linux-tools-generic
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          PERF=$(ls /usr/lib/linux-tools/*/perf | head -1); echo "PERF=$PERF" >> $GITHUB_ENV
+      - run: cargo build --release -p sieveplate-validate --features cells
+      - name: profile
+        run: |
+          mkdir -p out
+          lscpu > out/lscpu.txt
+          for b in counting threadring chameneos fjthrput; do
+            ./target/release/sieveplate-validate savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 3 --warmup 1 --only $b 2>/dev/null | tee out/$b.plain.log
+            $PERF stat -d -o out/$b.stat.txt ./target/release/sieveplate-validate savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>&1 || true
+            $PERF record -F 4999 -g -o /tmp/$b.data ./target/release/sieveplate-validate savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>&1 || true
+            $PERF report -i /tmp/$b.data --no-children --sort symbol --percent-limit 0.3 --stdio -g none > out/$b.self.txt 2>/dev/null || true
+            $PERF report -i /tmp/$b.data --children --sort symbol --percent-limit 1 --stdio -g none > out/$b.children.txt 2>/dev/null || true
+            $PERF report -i /tmp/$b.data --no-children --sort comm --stdio -g none > out/$b.threads.txt 2>/dev/null || true
+            echo "## $b" >> $GITHUB_STEP_SUMMARY; head -60 out/$b.self.txt | grep -v '^#' | grep -v '^$' | head -40 | sed 's/^/    /' >> $GITHUB_STEP_SUMMARY
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: turn-profile
+          path: out/
