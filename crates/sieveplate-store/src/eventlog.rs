@@ -504,10 +504,6 @@ struct Writer {
     threshold: u64,
     /// Seal segments with compression (see module docs).
     compress_sealed: bool,
-    /// Host shard only: the shared exclusive-lock fd on segment 0.
-    /// Sealing segment 0 renames a pre-flocked temp file over it and
-    /// swaps this handle to the temp fd, so the lock never lapses.
-    lock: Option<Arc<Mutex<fs::File>>>,
     /// Highest seq written to this shard.
     seq: u64,
     head: [u8; 32],
@@ -1444,7 +1440,6 @@ fn new_writer(base: PathBuf, threshold: u64) -> Result<Writer, StoreError> {
         seg_bytes,
         threshold,
         compress_sealed: false,
-        lock: None,
         seq,
         head: head.unwrap_or(GENESIS_RAW),
     })

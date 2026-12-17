@@ -135,7 +135,7 @@ pub fn parse_read_holding_response(
         return Err(ModbusError::UnexpectedFunction(function));
     }
     let byte_count = frame[8];
-    if byte_count % 2 != 0 {
+    if !byte_count.is_multiple_of(2) {
         return Err(ModbusError::OddByteCount(byte_count));
     }
     if frame.len() < 9 + byte_count as usize {

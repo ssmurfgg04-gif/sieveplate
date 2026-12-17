@@ -1811,8 +1811,8 @@ impl Vat {
                 .map(|(n, t, _)| {
                     format!(
                         "{}={}",
-                        sieveplate_store::escape_turn_batch_value(&n),
-                        sieveplate_store::escape_turn_batch_value(&t)
+                        sieveplate_store::escape_turn_batch_value(n),
+                        sieveplate_store::escape_turn_batch_value(t)
                     )
                 })
                 .collect();
@@ -2233,7 +2233,7 @@ impl Vat {
                                 self.metrics.sample(crate::metrics::Ser::WakeUs, us);
                                 packed.push(format!(
                                     "{}={us}",
-                                    sieveplate_store::escape_turn_batch_value(&name)
+                                    sieveplate_store::escape_turn_batch_value(name)
                                 ));
                                 out.push(Ok(us));
                             }

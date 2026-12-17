@@ -158,7 +158,7 @@ fn main() {
         // some of them, which the JSON labels honestly.
         let t2 = Instant::now();
         for i in 0..n {
-            let port = Port::new("probe", &vat_of(i), &format!("r{i}"));
+            let port = Port::new("probe", vat_of(i), format!("r{i}"));
             for k in 0..BACKLOG_PER_CELL {
                 host.fabric
                     .deliver(Envelope::new(
