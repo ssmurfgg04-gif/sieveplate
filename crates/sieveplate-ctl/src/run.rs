@@ -246,6 +246,17 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                 std::path::PathBuf::from(s.path.as_deref().unwrap_or("./events.in")),
                 tx.clone(),
             )),
+            "modbus" => handles.push(sieveplate_senses::spawn_modbus_tcp(
+                &s.name,
+                sieveplate_senses::ModbusConfig {
+                    addr: s.listen.clone().unwrap_or_default(),
+                    unit_id: s.unit_id.unwrap_or(1),
+                    address: s.address.unwrap_or(0),
+                    count: s.registers.unwrap_or(1),
+                    period_ms: s.period_ms.unwrap_or(1000),
+                },
+                tx.clone(),
+            )),
             other => return Err(anyhow!("unknown sense kind '{other}'")),
         }
     }
