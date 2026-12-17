@@ -43,6 +43,27 @@ Harness: `crates/sieveplate-ctl/examples/solar.rs` run mode with checkpoints, ha
 - 200 assets, 30 days, checkpoint every 5: recovered with mismatches=0 (run 50026900361).
 - 1000 assets, 30 days, checkpoint every 5: `SOLAR-RECOVERED assets=1000 restored=1000 checkpoint_day=5 mismatches=0` (run 50027613590, checkpoint wall 2.06s, 125292 turns).
 
+## Throughput ceiling follow-up (run 50036116848, 10k devices, 4 vats)
+
+The earlier 1k msg/s number came from one message in flight at a time with `persist_on_turn=true` (one durable commit per awaited call).
+
+| persist_on_turn | concurrency | msg/s |
+|---|---:|---:|
+| true | 1 | 1,488 |
+| true | 32 | 6,098 |
+| true | 128 | 9,017 |
+| true | 256 | 10,417 |
+| false | 1 | 43,290 |
+| false | 32 | 357,143 |
+| false | 128 | 416,667 |
+| false | 256 | 434,783 |
+
+Read:
+- Pipelining/concurrency is the main fix. With durable persistence still on, throughput reached 10.4k msg/s at concurrency 256.
+- That clears the rough 250k devices every minute target (about 4,167 msg/s) and is far above every 5 minutes (about 833 msg/s).
+-  is much faster but weaker durability (telemetry fast path). Use only when that tradeoff is acceptable.
+- No engine rewrite was needed; the existing group commit path benefits when multiple turns are in flight.
+
 ## Rough baseline (not a fairness match)
 
 10k devices (run 50027073906):
