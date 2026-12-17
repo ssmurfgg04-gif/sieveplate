@@ -116,13 +116,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match r {
                 Ok(bytes) => {
                     let s = String::from_utf8_lossy(&bytes).trim().to_string();
-                    match s.parse::<i64>() {
-                        Ok(v) if v >= 0 => {
+                    let parsed = s.parse::<i64>().ok().or_else(|| {
+                        if bytes.len() == 8 {
+                            Some(u64::from_le_bytes(bytes.clone().try_into().ok()?) as i64)
+                        } else {
+                            None
+                        }
+                    });
+                    match parsed {
+                        Some(v) if v >= 0 => {
                             ok += 1;
                             total += v;
                         }
                         _ => {
-                            eprintln!("BAD cell=c{i} value={s:?}");
+                            eprintln!("BAD cell=c{i} value={s:?} bytes={bytes:?}");
                             bad += 1;
                         }
                     }
