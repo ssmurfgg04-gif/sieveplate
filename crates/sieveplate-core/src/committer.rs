@@ -91,26 +91,25 @@ impl Committer {
     }
 }
 
-/// Longest a round waits for the batches it expects (see [`gather`]).
-const GATHER_MAX: Duration = Duration::from_micros(200);
+/// Bounds on how long a round waits for the batches it expects: half of
+/// the previous round's commit time, clamped to this range.
+const GATHER_MIN: Duration = Duration::from_micros(100);
+const GATHER_MAX: Duration = Duration::from_millis(2);
 /// Rounds remembered when estimating how many batches a round should get.
 const GATHER_HISTORY: usize = 8;
+/// Longest pause of the vat-pairing guess after it waited in vain, in rounds.
+const PAIRING_BACKOFF_MAX: u32 = 64;
 
-fn gather_max() -> Duration {
+/// `SIEVE_COMMIT_GATHER_US` pins the wait (0 turns gathering off).
+fn gather_override() -> Option<Duration> {
     std::env::var("SIEVE_COMMIT_GATHER_US")
         .ok()
         .and_then(|v| v.parse().ok())
         .map(Duration::from_micros)
-        .unwrap_or(GATHER_MAX)
 }
 
-/// Collect a round's batches. A round finishing releases every waiting vat
-/// at once; each runs its next turns in microseconds and queues a batch,
-/// but the first batch would start the next round alone and the rest would
-/// wait a whole round for the one after. So once the first batch is in, the
-/// round waits (at most `max`, a small fraction of an fsync round) until as
-/// many batches arrived as recent rounds carried. With one busy vat that is
-/// one batch, so it never waits.
+/// Collect a round's batches: everything already queued, then (until
+/// `want` batches or the deadline) whatever arrives.
 fn gather(
     rx: &mpsc::Receiver<CommitReq>,
     first: CommitReq,
@@ -140,58 +139,221 @@ fn gather(
     reqs
 }
 
+/// How many batches the next round should wait for, and how long.
+///
+/// A round finishing releases its vats at once; each runs its next turns
+/// and queues a batch, but the first batch would start the next round
+/// alone and the rest would wait a whole round for the one after. Two
+/// signals say more batches are coming:
+///
+/// * recent rounds carried several batches (`history`), and
+/// * the round that just finished held other vats than the batch that
+///   opens this one. Two busy vats otherwise settle into strict
+///   alternation, A's round then B's round, each with half the turns, and
+///   the history never shows more than one batch per round. A guess that
+///   waits in vain (one caller hopping between vats, nothing else queued)
+///   pauses this signal for exponentially more rounds, so a lone caller
+///   pays the wait rarely.
+///
+/// The wait is bounded by half of the last round's commit time: a batch
+/// that misses the round waits a whole round for the next one.
+struct GatherPolicy {
+    history: [usize; GATHER_HISTORY],
+    round: usize,
+    prev_vats: Vec<usize>,
+    pairing_off: u32,
+    backoff: u32,
+    last_commit: Duration,
+    fixed: Option<Duration>,
+}
+
+impl GatherPolicy {
+    fn new(fixed: Option<Duration>) -> Self {
+        Self {
+            history: [1; GATHER_HISTORY],
+            round: 0,
+            prev_vats: Vec::new(),
+            pairing_off: 0,
+            backoff: 0,
+            last_commit: GATHER_MIN * 2,
+            fixed,
+        }
+    }
+
+    /// (want, max wait, whether `want` came from the pairing guess).
+    fn plan(&mut self, first_vat: usize) -> (usize, Duration, bool) {
+        let max = self
+            .fixed
+            .unwrap_or_else(|| (self.last_commit / 2).clamp(GATHER_MIN, GATHER_MAX));
+        let hist = self.history.iter().copied().max().unwrap_or(1);
+        let mut want = hist;
+        let mut paired = false;
+        if self.pairing_off > 0 {
+            self.pairing_off -= 1;
+        } else {
+            let mut vats = self.prev_vats.clone();
+            if !vats.contains(&first_vat) {
+                vats.push(first_vat);
+            }
+            if vats.len() > want {
+                want = vats.len();
+                paired = true;
+            }
+        }
+        (want, max, paired)
+    }
+
+    fn done(&mut self, vats: Vec<usize>, want: usize, paired: bool, commit: Duration) {
+        let got = vats.len();
+        self.history[self.round % GATHER_HISTORY] = got;
+        self.round += 1;
+        if paired {
+            if got < want {
+                self.backoff = (self.backoff.max(1) * 2).min(PAIRING_BACKOFF_MAX);
+                self.pairing_off = self.backoff;
+            } else {
+                self.backoff = 0;
+            }
+        }
+        self.prev_vats = vats;
+        self.last_commit = commit;
+    }
+}
+
 fn run(store: Arc<ContentStore>, rx: mpsc::Receiver<CommitReq>) {
-    let max = gather_max();
-    let mut history = [1usize; GATHER_HISTORY];
-    let mut round = 0usize;
+    let mut policy = GatherPolicy::new(gather_override());
     while let Ok(first) = rx.recv() {
-        let want = history.iter().copied().max().unwrap_or(1);
+        let (want, max, paired) = policy.plan(vat_key(&first));
         let reqs = gather(&rx, first, want, max);
-        history[round % GATHER_HISTORY] = reqs.len();
-        round += 1;
-        // Every request was queued after its vat staged its objects, so
-        // this flush (which begins now) covers all of them.
-        if let Err(e) = store.flush() {
-            let msg = e.to_string();
-            for r in reqs {
-                let _ = r.reply.send(Err(CellError::Store(msg.clone())));
+        let mut vats: Vec<usize> = Vec::with_capacity(reqs.len());
+        for r in &reqs {
+            let k = vat_key(r);
+            if !vats.contains(&k) {
+                vats.push(k);
             }
-            continue;
         }
-        let mut appended = Vec::with_capacity(reqs.len());
+        let t0 = Instant::now();
+        commit_round(&store, reqs);
+        policy.done(vats, want, paired, t0.elapsed());
+    }
+}
+
+/// Identity of the vat that queued `r` (each vat has its own log handle).
+fn vat_key(r: &CommitReq) -> usize {
+    Arc::as_ptr(&r.log) as usize
+}
+
+fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
+    // Every request was queued after its vat staged its objects, so
+    // this flush (which begins now) covers all of them.
+    if let Err(e) = store.flush() {
+        let msg = e.to_string();
         for r in reqs {
-            // Crash-model injection site: state objects (snapshots, delta
-            // links, outboxes) are durable, no `turn.ok` names them yet.
-            // One hit fails one vat's group commit, as before.
-            if let Err(m) = sieveplate_store::failpoint::check("vat.commit.before_turn_ok") {
-                let _ = r.reply.send(Err(CellError::Store(m)));
-                continue;
-            }
-            let mut err = None;
-            for a in &r.turn_ok {
-                if let Err(e) = r.log.append("turn.ok", a.clone()) {
-                    err = Some(CellError::from(e));
-                    break;
-                }
-            }
-            match err {
-                Some(e) => {
-                    let _ = r.reply.send(Err(e));
-                }
-                None => appended.push(r),
+            let _ = r.reply.send(Err(CellError::Store(msg.clone())));
+        }
+        return;
+    }
+    let mut appended = Vec::with_capacity(reqs.len());
+    for r in reqs {
+        // Crash-model injection site: state objects (snapshots, delta
+        // links, outboxes) are durable, no `turn.ok` names them yet.
+        // One hit fails one vat's group commit, as before.
+        if let Err(m) = sieveplate_store::failpoint::check("vat.commit.before_turn_ok") {
+            let _ = r.reply.send(Err(CellError::Store(m)));
+            return;
+        }
+        let mut err = None;
+        for a in &r.turn_ok {
+            if let Err(e) = r.log.append("turn.ok", a.clone()) {
+                err = Some(CellError::from(e));
+                break;
             }
         }
-        if appended.is_empty() {
-            continue;
+        match err {
+            Some(e) => {
+                let _ = r.reply.send(Err(e));
+            }
+            None => appended.push(r),
         }
-        let logs: Vec<&EventLog> = appended.iter().map(|r| r.log.as_ref()).collect();
-        let res = EventLog::flush_many(&logs).map_err(|e| e.to_string());
-        drop(logs);
-        for r in appended {
-            let _ = r.reply.send(match &res {
-                Ok(()) => Ok(()),
-                Err(m) => Err(CellError::Store(m.clone())),
-            });
+    }
+    if appended.is_empty() {
+        return;
+    }
+    let logs: Vec<&EventLog> = appended.iter().map(|r| r.log.as_ref()).collect();
+    let res = EventLog::flush_many(&logs).map_err(|e| e.to_string());
+    drop(logs);
+    for r in appended {
+        let _ = r.reply.send(match &res {
+            Ok(()) => Ok(()),
+            Err(m) => Err(CellError::Store(m.clone())),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn one_vat_never_waits() {
+        let mut p = GatherPolicy::new(None);
+        for _ in 0..20 {
+            let (want, _, paired) = p.plan(1);
+            assert_eq!(want, 1);
+            assert!(!paired);
+            p.done(vec![1], want, paired, MS);
         }
+    }
+
+    #[test]
+    fn alternating_vats_are_paired_and_stay_paired() {
+        let mut p = GatherPolicy::new(None);
+        p.done(vec![1], 1, false, MS);
+        // B opens the next round right after A's: expect A back.
+        let (want, max, paired) = p.plan(2);
+        assert_eq!(want, 2);
+        assert!(paired);
+        assert_eq!(max, MS / 2);
+        p.done(vec![2, 1], want, paired, MS);
+        // From now on the history alone asks for both.
+        for _ in 0..20 {
+            let (want, _, _) = p.plan(1);
+            assert_eq!(want, 2);
+            p.done(vec![1, 2], want, false, MS);
+        }
+    }
+
+    #[test]
+    fn a_lone_caller_hopping_between_vats_backs_off() {
+        let mut p = GatherPolicy::new(None);
+        let mut waits = 0;
+        let mut prev = 0usize;
+        for i in 0..400usize {
+            let vat = i % 8 + 1;
+            let (want, _, paired) = p.plan(vat);
+            if want > 1 {
+                waits += 1;
+            }
+            // Nobody else ever shows up.
+            p.done(vec![vat], want, paired, MS);
+            prev = vat;
+        }
+        assert!(prev > 0);
+        // Backoff doubles up to 64 rounds: a handful of vain waits, not 400.
+        assert!(waits <= 12, "waited in {waits} of 400 rounds");
+    }
+
+    #[test]
+    fn wait_is_half_the_last_commit_clamped() {
+        let mut p = GatherPolicy::new(None);
+        p.done(vec![1], 1, false, Duration::from_micros(50));
+        assert_eq!(p.plan(1).1, GATHER_MIN);
+        p.done(vec![1], 1, false, Duration::from_millis(30));
+        assert_eq!(p.plan(1).1, GATHER_MAX);
+        let mut f = GatherPolicy::new(Some(Duration::ZERO));
+        f.done(vec![1], 1, false, MS);
+        assert_eq!(f.plan(2).1, Duration::ZERO);
     }
 }

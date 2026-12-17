@@ -123,8 +123,13 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
         for v in [1usize, 2, 4, 8] {
             cases.push((v, 16, true));
         }
-        for v in [1usize, 2, 4] {
+        for v in [1usize, 2, 4, 8] {
             cases.push((v, 4, true));
+        }
+        // One caller hopping between vats: the commit gather must not
+        // make a lone durable caller wait for batches that never come.
+        for v in [1usize, 2, 8] {
+            cases.push((v, 1, true));
         }
         // GAPS_CASES="8:16:1,8:4:0" (vats:senders:durable): only these rows.
         if let Ok(sel) = std::env::var("GAPS_CASES") {

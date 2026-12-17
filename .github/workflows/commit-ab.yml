@@ -27,24 +27,25 @@ jobs:
           cd /tmp/before-src
           CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells
           cp $GITHUB_WORKSPACE/target-before/release/sieveplate-validate /tmp/before
-      - name: build par (perf-parflush 1457a85, concurrent flush syncs only)
+      - name: build prev (a5b33fc, the first gather: batch-count history only)
         run: |
-          git worktree add /tmp/par-src 1457a85
+          git worktree add /tmp/par-src a5b33fc
           cp crates/sieveplate-validate/src/gaps.rs /tmp/par-src/crates/sieveplate-validate/src/gaps.rs
           cd /tmp/par-src
           CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-par cargo build --release -p sieveplate-validate --features cells
           cp $GITHUB_WORKSPACE/target-par/release/sieveplate-validate /tmp/par
-      - name: run interleaved (5 x before/par/after-nogather/after)
+      - name: run interleaved (5 x before/prev/after-nogather/after)
         env:
           GAPS_MATRIX_ONLY: "1"
-          GAPS_CASES: "1:4:1,2:4:1,4:4:1,8:4:1,1:16:1,2:16:1,4:16:1,8:16:1,8:16:0"
+          GAPS_CASES: "1:1:1,2:1:1,8:1:1,1:4:1,2:4:1,4:4:1,8:4:1,1:16:1,2:16:1,4:16:1,8:16:1,8:16:0"
         run: |
           mkdir -p out; nproc | tee out/nproc.txt
           for i in 1 2 3 4 5; do
             for v in before par after-nogather after; do
               rm -rf /tmp/sv-$v; mkdir -p /tmp/sv-$v
-              bin=/tmp/${v%-nogather}; g=200; [ "$v" = after-nogather ] && g=0
-              SIEVE_COMMIT_GATHER_US=$g $bin gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^RESULT //" | sed "s/^/$v run$i /" | tee -a out/ab.log
+              bin=/tmp/${v%-nogather}
+              if [ "$v" = after-nogather ]; then export SIEVE_COMMIT_GATHER_US=0; else unset SIEVE_COMMIT_GATHER_US; fi
+              $bin gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^RESULT //" | sed "s/^/$v run$i /" | tee -a out/ab.log
             done
           done
       - name: summary (median of 5)
