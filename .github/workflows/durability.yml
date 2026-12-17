@@ -4,12 +4,14 @@
 #  - crash-harness-fs-matrix: SIGKILL-based recovery of acknowledged operations
 #    on ext4 / xfs / btrfs loop-mounted volumes. SIGKILL approximates but does
 #    NOT equal power loss - page cache still survives.
-#  - power-loss-ext4: dm-flakey `drop_writes` windows simulate a power cut at
-#    the device layer (writes dropped while fsync reports success). The
-#    invariants asserted: the store must open and verify (never silently
-#    corrupt), and acknowledged writes may only vanish inside the drop window
-#    (reported, never asserted away). This is the closest a VM CI can get to
-#    true power-loss without hardware.
+#  - power-loss-ext4 / power-loss-btrfs: dm-flakey `drop_writes` windows
+#    simulate a power cut at the device layer (writes dropped while fsync
+#    reports success). The invariants asserted: the store must open and
+#    verify (never silently corrupt), and acknowledged writes may only
+#    vanish inside the drop window (reported, never asserted away). This is
+#    the closest a VM CI can get to true power-loss without hardware. The
+#    btrfs job mirrors the ext4 setup on a btrfs loop image; recovery differs
+#    (btrfs check --repair before mount, where ext4 uses fsck.ext4 -y -f).
 #  - store-tests: fast release-mode store unit tests incl. GC concurrency,
 #    repair-on-put, rotation/compaction durability.
 
@@ -51,7 +53,7 @@ jobs:
           esac
           sudo mkdir -p /mnt/plvol
           sudo mount /dev/loop7 /mnt/plvol
-          sudo chown $(id -u):$(id -g) /mnt/plvol
+          sudo chown "$(id -u):$(id -g)" /mnt/plvol
       - name: Run SIGKILL crash harness (8 iterations)
         run: |
           ./target/release/examples/crash_harness 8 /mnt/plvol | tee harness.log
@@ -83,7 +85,7 @@ jobs:
           sudo mkfs.ext4 -F /dev/mapper/pl0
           sudo mkdir -p /mnt/pl
           sudo mount /dev/mapper/pl0 /mnt/pl
-          sudo chown $(id -u):$(id -g) /mnt/pl
+          sudo chown "$(id -u):$(id -g)" /mnt/pl
       - name: Write acknowledged data across two drop windows
         run: |
           ./target/release/examples/powerloss_ci write /mnt/pl/store /mnt/pl/journal.log 28 1610612736
@@ -103,13 +105,13 @@ jobs:
           # fails and ext4 aborts (all reads then return EIO).
           sudo fsck.ext4 -y -f /dev/loop8 | tail -8
           sudo mount /dev/loop8 /mnt/pl
-          sudo chown $(id -u):$(id -g) /mnt/pl
+          sudo chown "$(id -u):$(id -g)" /mnt/pl
       - name: Kernel + fs diagnostics (for the record)
         if: always()
         run: |
           sudo dmesg | grep -iE "ext4|jbd2|dm-|loop" | tail -25 || true
           mount | grep /mnt/pl || true
-          ls -la /mnt/pl/store 2>&1 | head -25 || true
+          find /mnt/pl/store -maxdepth 1 -printf '%M %10s %p\n' 2>&1 | head -25 || true
       - name: Verify durability invariants after power loss
         run: |
           ./target/release/examples/powerloss_ci verify /mnt/pl/store /mnt/pl/journal.log | tee powerloss.log
@@ -120,6 +122,69 @@ jobs:
         with:
           name: powerloss-ext4
           path: powerloss.log
+
+  power-loss-btrfs:
+    name: dm-flakey power-loss simulation (btrfs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install btrfs tools
+        run: sudo apt-get update || true && sudo apt-get install -y btrfs-progs
+      - name: Build power-loss probe
+        run: cargo build --release -p sieveplate-store --example powerloss_ci
+      - name: Create flakey volume (10 s writes pass, 3 s writes dropped)
+        run: |
+          sudo modprobe dm_flakey || true
+          sudo truncate -s 2G /tmp/pl.img
+          sudo losetup /dev/loop8 /tmp/pl.img
+          SECTORS=$(sudo blockdev --getsize /dev/loop8)
+          # flakey: up 10 s (normal), down 3 s with drop_writes (power cut)
+          sudo dmsetup create pl0 --table "0 ${SECTORS} flakey /dev/loop8 0 10 3 1 drop_writes"
+          sudo mkfs.btrfs -f /dev/mapper/pl0
+          sudo mkdir -p /mnt/pl
+          sudo mount /dev/mapper/pl0 /mnt/pl
+          sudo chown "$(id -u):$(id -g)" /mnt/pl
+      - name: Write acknowledged data across two drop windows
+        run: |
+          ./target/release/examples/powerloss_ci write /mnt/pl/store /mnt/pl/journal.log 28 1610612736
+          sync || true   # best effort only: sync does NOT defeat drop_writes
+      - name: Cut power (kill writer, detach device)
+        run: |
+          sudo pkill -9 -f powerloss_ci || true
+          sleep 1
+          sudo umount -f /mnt/pl || sudo umount -l /mnt/pl
+          sudo dmsetup remove pl0
+      - name: Power restored - btrfs check and remount fresh volume
+        run: |
+          # btrfs has no fsck.ext4-style journal replay step: `btrfs check
+          # --repair` rebuilds a torn log tree / chunk tree on the raw loop
+          # device BEFORE mount, so mount-time log replay does not have to
+          # trust metadata the lying device may have dropped. The volume is
+          # ephemeral CI scratch, so --repair is safe here. Check output is
+          # logged for the record and never trusted: the mount below (plain
+          # first, recovery mode as fallback) must still succeed.
+          sudo btrfs check --repair /dev/loop8 2>&1 | tail -30 || true
+          sudo mount /dev/loop8 /mnt/pl || sudo mount -o recovery /dev/loop8 /mnt/pl
+          sudo chown "$(id -u):$(id -g)" /mnt/pl
+      - name: Kernel + fs diagnostics (for the record)
+        if: always()
+        run: |
+          sudo dmesg | grep -iE "btrfs|dm-|loop" | tail -25 || true
+          mount | grep /mnt/pl || true
+          sudo btrfs filesystem usage /mnt/pl 2>&1 | head -25 || true
+          find /mnt/pl/store -maxdepth 1 -printf '%M %10s %p\n' 2>&1 | head -25 || true
+      - name: Verify durability invariants after power loss
+        run: |
+          ./target/release/examples/powerloss_ci verify /mnt/pl/store /mnt/pl/journal.log | tee powerloss-btrfs.log
+          grep -q "POWERLOSS_OK" powerloss-btrfs.log || { echo "power-loss invariants violated"; exit 1; }
+      - name: Upload power-loss log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: powerloss-btrfs
+          path: powerloss-btrfs.log
 
   store-tests:
     name: store unit tests (release)

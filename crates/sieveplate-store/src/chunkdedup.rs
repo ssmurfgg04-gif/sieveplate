@@ -98,7 +98,13 @@ pub fn put_chunks(
 /// Errors if any chunk object is missing from the store, fails its hash
 /// check, or if the concatenated length does not match `total_len`.
 pub fn materialize(store: &ContentStore, manifest: &ChunkManifest) -> Result<Vec<u8>, StoreError> {
-    let mut out = Vec::with_capacity(manifest.total_len.min(usize::MAX as u64) as usize);
+    // Cap the preallocation: total_len comes from a stored manifest, so a
+    // hostile or corrupt manifest can claim u64::MAX and a naive capacity
+    // would panic (capacity overflow) instead of returning an error. The
+    // exact-length check after the loop still rejects a wrong total_len;
+    // growth beyond the cap just reallocates for honest large manifests.
+    let cap = manifest.total_len.min(64 << 20) as usize;
+    let mut out = Vec::with_capacity(cap);
     for hash in &manifest.chunk_hashes {
         let chunk = store.get(hash)?.ok_or_else(|| {
             StoreError::Io(std::io::Error::new(
