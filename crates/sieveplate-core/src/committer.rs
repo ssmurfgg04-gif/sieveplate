@@ -10,12 +10,14 @@
 //!
 //! Now a vat hands its staged batch to ONE committer thread per content
 //! store and awaits the reply without holding a worker. The one exception
-//! is a single busy vat: while recent rounds held only that vat, it
-//! commits inline as before (no thread hand-off per commit, which cost a
-//! lone vat 6-13% on 4-core runners), as long as no round is running and
-//! nothing is queued. Inline commits block the vat while they sync, so
-//! with two or more busy vats they would stop each vat staging its next
-//! batch; then every batch goes to the thread. The thread takes
+//! is an uncontended committer: while recent commits never met a running
+//! round or a queued batch (one busy vat, or one caller hopping between
+//! vats), a vat commits inline as before, with no thread hand-off per
+//! commit (the hop cost such callers 6-22% on 4-core runners). Inline
+//! commits block the vat while they sync, so as soon as a batch finds a
+//! round running or another batch queued, every batch goes to the thread
+//! until it has seen [`QUIET_ROUNDS`] single-batch rounds again. The
+//! thread takes
 //! every batch queued since its last round and commits them together: one
 //! store flush (it covers every object staged before any of the batches
 //! was queued), every batch's `turn.ok` appends, one log flush over the
@@ -57,10 +59,23 @@ struct Shared {
     round: Mutex<()>,
     /// Batches sent to the thread and not yet taken by it.
     queued: AtomicUsize,
-    /// The vat allowed to commit inline ([`vat_key`]), or 0 for none: set
-    /// by the thread after two rounds in a row held only that vat, cleared
-    /// when a round holds another vat or several.
-    solo: AtomicUsize,
+    /// Uncontended commits in a row (see [`next_quiet`]); inline commits
+    /// are allowed from [`QUIET_ROUNDS`] on.
+    quiet: AtomicUsize,
+}
+
+/// Single-batch, uncontended rounds in a row after which vats commit inline.
+const QUIET_ROUNDS: usize = 2;
+
+/// The quiet count after a thread round of `batches` batches that left
+/// `queued` batches waiting: a lone batch with nothing behind it extends the
+/// run, anything else (a gathered round, a queue) ends it.
+fn next_quiet(prev: usize, batches: usize, queued: usize) -> usize {
+    if batches == 1 && queued == 0 {
+        prev.saturating_add(1)
+    } else {
+        0
+    }
 }
 
 fn registry() -> &'static Mutex<HashMap<usize, Weak<Committer>>> {
@@ -84,7 +99,7 @@ impl Committer {
             store: Arc::clone(store),
             round: Mutex::new(()),
             queued: AtomicUsize::new(0),
-            solo: AtomicUsize::new(0),
+            quiet: AtomicUsize::new(0),
         });
         let sh = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -102,10 +117,10 @@ impl Committer {
     /// Commit one vat's staged batch: returns once its objects are durable
     /// and its `turn.ok` records are fdatasynced (or the round failed).
     ///
-    /// A vat that has been the only committer lately commits its batch
-    /// itself, inline, when no round is running and nothing is queued, as
-    /// it did before the committer existed. Every other batch goes to the
-    /// thread and is committed with the others queued with it.
+    /// While commits are uncontended, a vat commits its batch itself,
+    /// inline, as it did before the committer existed. A batch that finds a
+    /// round running or a batch queued ends that, and goes to the thread to
+    /// be committed with the others queued with it.
     pub(crate) async fn commit(
         &self,
         log: Arc<EventLog>,
@@ -120,20 +135,23 @@ impl Committer {
         let sh = &self.shared;
         // Scoped so no guard is held across the await below.
         let req = {
-            let me = vat_key(&req);
-            let inline = if sh.solo.load(Ordering::Acquire) == me
-                && sh.queued.load(Ordering::Acquire) == 0
-            {
+            let guard = if sh.queued.load(Ordering::Acquire) == 0 {
                 sh.round.try_lock().ok()
             } else {
                 None
             };
-            match inline {
-                Some(_round) => {
+            match guard {
+                Some(_round) if sh.quiet.load(Ordering::Acquire) >= QUIET_ROUNDS => {
                     commit_round(&sh.store, vec![req]);
                     None
                 }
-                None => Some(req),
+                // Uncontended but not quiet long enough yet: the thread's
+                // single-batch rounds build the quiet count.
+                Some(_) => Some(req),
+                None => {
+                    sh.quiet.store(0, Ordering::Release);
+                    Some(req)
+                }
             }
         };
         if let Some(req) = req {
@@ -288,6 +306,7 @@ fn run(sh: Arc<Shared>, rx: mpsc::Receiver<CommitReq>) {
         sh.queued.fetch_sub(1, Ordering::AcqRel);
         let (want, max, paired) = policy.plan(vat_key(&first));
         let reqs = gather(&rx, &sh.queued, first, want, max);
+        let batches = reqs.len();
         let mut vats: Vec<usize> = Vec::with_capacity(reqs.len());
         for r in &reqs {
             let k = vat_key(r);
@@ -300,19 +319,13 @@ fn run(sh: Arc<Shared>, rx: mpsc::Receiver<CommitReq>) {
         commit_round(&sh.store, reqs);
         let took = t0.elapsed();
         drop(round);
-        sh.solo
-            .store(solo_vat(&vats, &policy.prev_vats), Ordering::Release);
+        let q = next_quiet(
+            sh.quiet.load(Ordering::Acquire),
+            batches,
+            sh.queued.load(Ordering::Acquire),
+        );
+        sh.quiet.store(q, Ordering::Release);
         policy.done(vats, want, paired, took);
-    }
-}
-
-/// The vat that may commit inline after a round of `vats` that followed a
-/// round of `prev`: the lone vat of two single-vat rounds in a row, else
-/// none (0).
-fn solo_vat(vats: &[usize], prev: &[usize]) -> usize {
-    match (vats, prev) {
-        ([v], [p]) if v == p => *v,
-        _ => 0,
     }
 }
 
@@ -375,12 +388,15 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     #[test]
-    fn only_a_lone_busy_vat_commits_inline() {
-        assert_eq!(solo_vat(&[7], &[7]), 7);
-        assert_eq!(solo_vat(&[7], &[]), 0, "one round is not enough");
-        assert_eq!(solo_vat(&[7], &[8]), 0, "alternating vats");
-        assert_eq!(solo_vat(&[7, 8], &[7]), 0, "several vats in a round");
-        assert_eq!(solo_vat(&[7], &[7, 8]), 0);
+    fn only_uncontended_commits_go_inline() {
+        assert_eq!(next_quiet(0, 1, 0), 1);
+        assert!(
+            next_quiet(1, 1, 0) >= QUIET_ROUNDS,
+            "two quiet rounds allow inline"
+        );
+        assert_eq!(next_quiet(5, 2, 0), 0, "a gathered round ends it");
+        assert_eq!(next_quiet(5, 1, 1), 0, "a queued batch ends it");
+        assert_eq!(next_quiet(usize::MAX, 1, 0), usize::MAX);
     }
 
     #[test]

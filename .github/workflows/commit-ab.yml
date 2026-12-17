@@ -34,9 +34,9 @@ jobs:
           cd /tmp/par-src
           CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-par cargo build --release -p sieveplate-validate --features cells
           cp $GITHUB_WORKSPACE/target-par/release/sieveplate-validate /tmp/par
-      - name: build x (experiment b666df8, serial syncs for few files)
+      - name: build x (b6de04e, inline only for one busy vat)
         run: |
-          git worktree add /tmp/x-src b666df8
+          git worktree add /tmp/x-src b6de04e
           cp crates/sieveplate-validate/src/gaps.rs /tmp/x-src/crates/sieveplate-validate/src/gaps.rs
           cd /tmp/x-src
           CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-x cargo build --release -p sieveplate-validate --features cells
