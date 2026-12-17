@@ -99,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     } else if mode == "verify" {
         let host = make_host(&root).await?;
+        let _ = host.recover_cells().await?;
         let mut bad = 0usize;
         let mut ok = 0usize;
         let mut total = 0i64;
