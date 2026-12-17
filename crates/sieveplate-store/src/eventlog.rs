@@ -421,6 +421,11 @@ impl Writer {
         if compressed.len() >= plain.len() {
             return Ok(());
         }
+        // Segment 0 is the flock anchor for the host log; renaming a temp
+        // file over it would move the lock to a stale inode. Never compress it.
+        if self.seg_idx == 0 {
+            return Ok(());
+        }
         let mut tmp_os = path.as_os_str().to_owned();
         tmp_os.push(".zst-tmp");
         let tmp = PathBuf::from(tmp_os);
@@ -432,29 +437,7 @@ impl Writer {
             .map_err(|e| capture(&e))?;
         tmp_file.write_all(&compressed).map_err(|e| capture(&e))?;
         tmp_file.sync_all().map_err(|e| capture(&e))?;
-        // Host segment 0 is the file the exclusive lock is held on.
-        // Flock the temp inode BEFORE renaming it over segment 0, so
-        // the lock on the path never lapses (a second opener racing
-        // the rename still gets AlreadyOpen), then swap the shared
-        // lock handle to the temp fd once it owns the path. Other
-        // segments are not lock files and need no such care.
-        let lock = if self.seg_idx == 0 {
-            self.lock.clone()
-        } else {
-            None
-        };
-        if lock.is_some() {
-            // SAFETY: flock on a valid fd owned by `tmp_file`.
-            let rc = unsafe { libc::flock(tmp_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 {
-                let _ = fs::remove_file(&tmp);
-                return Err(capture(&io::Error::last_os_error()));
-            }
-        }
         fs::rename(&tmp, &path).map_err(|e| capture(&e))?;
-        if let Some(lock) = &lock {
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = tmp_file;
-        }
         Ok(())
     }
 

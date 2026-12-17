@@ -1797,24 +1797,32 @@ impl Vat {
                 ("n".into(), packed.len().to_string()),
                 ("cells".into(), packed_cells.join(";")),
             ];
-            let specs: Vec<&str> = packed
-                .iter()
-                .map(|(_, _, s)| s.as_str())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !specs.is_empty() {
+            let specs: Vec<&str> = packed.iter().map(|(_, _, s)| s.as_str()).collect();
+            let specs_nonempty = specs.iter().filter(|s| !s.is_empty()).count();
+            if specs_nonempty == specs.len() {
                 attrs.push(("specs".into(), format!("[{}]", specs.join(","))));
-            }
-            let _ = self.log.append("cell.create_batch", attrs);
-            let n = packed.len() as u64;
-            self.metrics.bump("creates", n);
-            self.metrics.count("create_batches");
-            if let Err(e) = self.log.flush() {
-                self.metrics.count("log_flush_failed");
-                tracing::error!(
-                    error = %e,
-                    "cell.create_batch log flush failed (batch specs may not be durable)"
+            } else if specs_nonempty != 0 {
+                tracing::warn!(
+                    vat = %self.name,
+                    total = specs.len(),
+                    specs = specs_nonempty,
+                    "cell.create_batch mixed spec/non-spec cells; omitting specs (recovery will skip this batch)"
                 );
+            }
+            if let Err(e) = self.log.append("cell.create_batch", attrs) {
+                self.metrics.count("log_flush_failed");
+                tracing::error!(error = %e, "cell.create_batch append failed (batch specs may not be durable)");
+            } else {
+                let n = packed.len() as u64;
+                self.metrics.bump("creates", n);
+                self.metrics.count("create_batches");
+                if let Err(e) = self.log.flush() {
+                    self.metrics.count("log_flush_failed");
+                    tracing::error!(
+                        error = %e,
+                        "cell.create_batch log flush failed (batch specs may not be durable)"
+                    );
+                }
             }
         }
         results
@@ -1836,7 +1844,7 @@ impl Vat {
             }
         }
         if !removed.is_empty() {
-            let _ = self.log.append(
+            let append = self.log.append(
                 "cell.destroy_batch",
                 vec![
                     ("vat".into(), self.name.clone()),
@@ -1844,14 +1852,19 @@ impl Vat {
                     ("cells".into(), removed.join(";")),
                 ],
             );
-            self.metrics.bump("destroys", removed.len() as u64);
-            self.metrics.count("destroy_batches");
-            if let Err(e) = self.log.flush() {
+            if let Err(e) = append {
                 self.metrics.count("log_flush_failed");
-                tracing::error!(
-                    error = %e,
-                    "cell.destroy_batch log flush failed (removals may not be durable)"
-                );
+                tracing::error!(error = %e, "cell.destroy_batch append failed (removals may not be durable)");
+            } else {
+                self.metrics.bump("destroys", removed.len() as u64);
+                self.metrics.count("destroy_batches");
+                if let Err(e) = self.log.flush() {
+                    self.metrics.count("log_flush_failed");
+                    tracing::error!(
+                        error = %e,
+                        "cell.destroy_batch log flush failed (removals may not be durable)"
+                    );
+                }
             }
         }
         results
