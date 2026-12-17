@@ -1,0 +1,31 @@
+name: Fuzz smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: Seconds to run each fuzz target
+        required: true
+        default: "30"
+        type: string
+
+jobs:
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz smoke
+        run: |
+          set -euo pipefail
+          SECS="${{ inputs.seconds_per_target }}"
+          cd fuzz
+          for t in eventlog_segment snapshot_manifest compress_framing; do
+            echo "== fuzz target $t =="
+            cargo +nightly fuzz run "$t" -- -max_total_time="$SECS" -runs=0
+          done
