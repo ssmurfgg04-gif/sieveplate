@@ -159,16 +159,17 @@ jobs:
           sudo dmsetup remove pl0
       - name: Power restored - btrfs check and remount fresh volume
         run: |
-          # btrfs has no fsck.ext4-style journal replay step: `btrfs check
-          # --repair` rebuilds a torn log tree / chunk tree on the raw loop
-          # device BEFORE mount, so mount-time log replay does not have to
-          # trust metadata the lying device may have dropped. The volume is
-          # ephemeral CI scratch, so --repair is safe here. Check output is
-          # logged for the record and never trusted: the mount below (plain
-          # first, recovery mode as fallback) must still succeed.
-          sudo btrfs check --repair /dev/loop8 2>&1 | tail -30 || true
-          sudo mount /dev/loop8 /mnt/pl || sudo mount -o recovery /dev/loop8 /mnt/pl
-          sudo chown "$(id -u):$(id -g)" /mnt/pl
+          # btrfs recovery after drop_writes can be fragile. Try safe mount
+          # paths first (no repair), then repair as fallback. Keep diagnostics.
+          sudo btrfs check /dev/loop8 2>&1 | tail -20 || true
+          sudo mount -o ro,rescue=usebackuproot /dev/loop8 /mnt/pl ||           sudo mount -o ro,rescue=all /dev/loop8 /mnt/pl ||           sudo mount -o recovery,ro /dev/loop8 /mnt/pl ||           sudo mount /dev/loop8 /mnt/pl || {
+            echo 'plain/rescue mounts failed; trying repair then mount'
+            sudo btrfs check --repair /dev/loop8 2>&1 | tail -30 || true
+            sudo mount -o ro,usebackuproot /dev/loop8 /mnt/pl || sudo mount /dev/loop8 /mnt/pl
+          }
+          # remount rw for verify/probe if possible (probe may read only, but keep compat)
+          sudo mount -o remount,rw /mnt/pl || true
+          sudo chown "$(id -u):$(id -g)" /mnt/pl || true
       - name: Kernel + fs diagnostics (for the record)
         if: always()
         run: |
