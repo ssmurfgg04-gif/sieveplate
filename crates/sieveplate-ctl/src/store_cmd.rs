@@ -188,6 +188,25 @@ pub fn scrub(root: &str, quarantine: bool, all: bool, rate: u64) -> Result<()> {
     Ok(())
 }
 
+/// `sieve store log`: the event log as JSON lines (read-only, no lock).
+pub fn log_dump(root: &str, kind: Option<&str>, last: Option<usize>) -> Result<()> {
+    let path = format!("{root}/events.jsonl");
+    if !Path::new(&path).exists() {
+        return Err(anyhow!("no event log at {path}"));
+    }
+    let mut recs = EventLog::read_records(&path)?;
+    if let Some(k) = kind {
+        recs.retain(|r| r.kind == k);
+    }
+    let skip = last.map_or(0, |n| recs.len().saturating_sub(n));
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for r in recs.iter().skip(skip) {
+        use std::io::Write as _;
+        writeln!(out, "{}", serde_json::to_string(r)?)?;
+    }
+    Ok(())
+}
+
 pub fn verify(root: &str) -> Result<()> {
     // Read-only: never takes the log lock, never repairs, never creates —
     // so it is safe beside a running host and cannot alter what it inspects.

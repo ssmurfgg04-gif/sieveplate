@@ -203,29 +203,28 @@ fn forged_event_is_rejected_on_open() {
 
     // Attack A: forge a NEW record claiming a huge old sequence (replay with
     // different content). It cannot produce a valid hash tying to head.
-    let mut lines: Vec<String> = std::fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(String::from)
-        .collect();
+    let honest = std::fs::read(&path).unwrap();
     let forged = r#"{"seq":9,"ts_ms":0,"kind":"turn.ok","attrs":[["cell","admin"]],"prev":"deadbeef","hash":"deadbeef"}"#;
-    lines.push(forged.to_string());
-    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let mut bytes = honest.clone();
+    bytes.extend_from_slice(forged.as_bytes());
+    bytes.push(b'\n');
+    std::fs::write(&path, &bytes).unwrap();
     assert!(
         EventLog::open(&path).is_err(),
         "forged appended record must break verification"
     );
 
     // Attack B: rewrite an EXISTING record's attributes in place (replay a
-    // fake history). Hash mismatch catches it.
-    let mut lines: Vec<String> = std::fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .take(3)
-        .map(String::from)
-        .collect();
-    lines[1] = lines[1].replace("[[\"cell\",\"b\"]]", "[[\"cell\",\"attacker\"]]");
-    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    // fake history). Hash mismatch catches it. The value "b" is stored as
+    // a length-prefixed string (u32 LE 1, then the byte).
+    let mut bytes = honest.clone();
+    let pat = [b'c', b'e', b'l', b'l', 1, 0, 0, 0, b'b'];
+    let pos = bytes
+        .windows(pat.len())
+        .position(|w| w == pat)
+        .expect("cell=b attribute present");
+    bytes[pos + pat.len() - 1] = b'X';
+    std::fs::write(&path, &bytes).unwrap();
     assert!(
         EventLog::open(&path).is_err(),
         "rewritten record must fail hash verification"

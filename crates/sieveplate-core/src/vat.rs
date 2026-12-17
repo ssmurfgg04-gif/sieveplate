@@ -28,6 +28,10 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+
+/// String-keyed maps on the turn path: foldhash (randomly seeded per
+/// process) instead of SipHash.
+type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -470,7 +474,7 @@ pub struct VatDeps {
 struct Vat {
     host: String,
     name: String,
-    entries: HashMap<String, VatEntry>,
+    entries: FastMap<String, VatEntry>,
     store: Arc<ContentStore>,
     log: Arc<EventLog>,
     /// Host-wide group committer shared with the store's other vats.
@@ -500,7 +504,7 @@ struct Vat {
     /// When pending audit-only records must be fsynced (None = nothing pending).
     audit_flush_at: Option<Instant>,
     /// Sampled-audit state per cell: (turn count, rolling digest).
-    audit_digests: HashMap<String, (u64, [u8; 32])>,
+    audit_digests: FastMap<String, (u64, [u8; 32])>,
     idle_hook: Option<Arc<dyn crate::cell::IdleHook>>,
     /// Same-vat fast path: envelopes released by a committed turn of this
     /// vat to a cell of this vat. They are run before any new mailbox input
@@ -516,7 +520,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
     let vat = Vat {
         host: deps.host,
         name: deps.name.clone(),
-        entries: HashMap::new(),
+        entries: FastMap::default(),
         committer: crate::committer::Committer::for_store(&deps.store),
         store: deps.store,
         log: deps.log,
@@ -538,7 +542,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         tx_stash: HashMap::new(),
         deadlines: BinaryHeap::new(),
         audit_flush_at: None,
-        audit_digests: HashMap::new(),
+        audit_digests: FastMap::default(),
         idle_hook: deps.idle_hook,
         local: VecDeque::new(),
     };
@@ -886,7 +890,8 @@ impl Vat {
             if self.seen.contains(k) || tb.dedup.contains(k) {
                 // Second delivery of a send we already applied (relay
                 // redelivery after a crash between apply and delivery mark).
-                self.metrics.count("duplicate_delivery_dropped");
+                self.metrics
+                    .inc(crate::metrics::Ctr::DuplicateDeliveryDropped, 1);
                 return;
             }
         }
@@ -934,7 +939,8 @@ impl Vat {
             } else {
                 let snap = entry.cell.snapshot();
                 if let Ok(b) = &snap {
-                    self.metrics.bump("state_bytes_serialized", b.len() as u64);
+                    self.metrics
+                        .inc(crate::metrics::Ctr::StateBytesSerialized, b.len() as u64);
                 }
                 RollbackPoint::Full(snap)
             }
@@ -1194,8 +1200,9 @@ impl Vat {
                     redo,
                 )
                 .map_err(CellError::from)?;
-                self.metrics.count("delta_commits");
-                self.metrics.bump("delta_bytes", redo.len() as u64);
+                self.metrics.inc(crate::metrics::Ctr::DeltaCommits, 1);
+                self.metrics
+                    .inc(crate::metrics::Ctr::DeltaBytes, redo.len() as u64);
                 Some((
                     Some(dh),
                     Box::new(ChainPos {
@@ -1327,7 +1334,7 @@ impl Vat {
                 }
             }
             Ok(()) => {
-                self.metrics.count("group_commits");
+                self.metrics.inc(crate::metrics::Ctr::GroupCommits, 1);
                 self.metrics
                     .bump("group_commit_turns", pending.len() as u64);
                 for p in pending {
@@ -1384,8 +1391,8 @@ impl Vat {
                 // (the equivalent of the fabric accepting it into this
                 // vat's mailbox, without the round trip).
                 self.local.push_back(item);
-                self.metrics.count("outbox_delivered");
-                self.metrics.count("local_fast_path");
+                self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
+                self.metrics.inc(crate::metrics::Ctr::LocalFastPath, 1);
                 if let Some(oseq) = committed_oseq {
                     let _ = self.log.append(
                         "outbox.del",
@@ -1400,7 +1407,7 @@ impl Vat {
             }
             match self.fabric.deliver(item.clone()).await {
                 Ok(()) => {
-                    self.metrics.count("outbox_delivered");
+                    self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
                     if let Some(oseq) = committed_oseq {
                         let _ = self.log.append(
                             "outbox.del",
@@ -1426,7 +1433,7 @@ impl Vat {
                                     envelope: item,
                                 })
                                 .await;
-                            self.metrics.count("outbox_relayed");
+                            self.metrics.inc(crate::metrics::Ctr::OutboxRelayed, 1);
                         }
                         _ => {
                             // Nothing durable to recover from — the message
@@ -1437,8 +1444,8 @@ impl Vat {
                 }
             }
         }
-        self.metrics.count("turns_ok");
-        self.metrics.record_us("turn_us", elapsed_us);
+        self.metrics.inc(crate::metrics::Ctr::TurnsOk, 1);
+        self.metrics.sample(crate::metrics::Ser::TurnUs, elapsed_us);
     }
 
     /// An envelope the fast path may keep inside this vat: a plain message
@@ -1495,8 +1502,8 @@ impl Vat {
         if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
             entry.fail_count += 1;
         }
-        self.metrics.count("turns_failed");
-        self.metrics.count("turns_rolled_back");
+        self.metrics.inc(crate::metrics::Ctr::TurnsFailed, 1);
+        self.metrics.inc(crate::metrics::Ctr::TurnsRolledBack, 1);
         let _ = self.log.append(
             "turn.fail",
             vec![
@@ -1596,7 +1603,7 @@ impl Vat {
             }
         }
         if visited > 0 {
-            self.metrics.bump("sweep_visits", visited);
+            self.metrics.inc(crate::metrics::Ctr::SweepVisits, visited);
         }
         if !due.is_empty() {
             self.passivate(&due).await;
@@ -1749,7 +1756,7 @@ impl Vat {
                             );
                         }
                     }
-                    self.metrics.bump("evictions", n);
+                    self.metrics.inc(crate::metrics::Ctr::Evictions, n);
                     self.metrics.count("evict_batches");
                     // The evictions are already durable (store flush above)
                     // and the stubs — the commit pointers — are published,
@@ -1945,7 +1952,7 @@ impl Vat {
                     match self.wake_if_sleeping(name) {
                         Ok(WakeOutcome::Woke) => {
                             let us = started.elapsed().as_micros() as u64;
-                            self.metrics.record_us("wake_us", us);
+                            self.metrics.sample(crate::metrics::Ser::WakeUs, us);
                             packed.push(format!("{name}={us}"));
                             out.push(Ok(us));
                         }
@@ -2525,7 +2532,7 @@ struct RestartCheck {
     exceeded: bool,
 }
 
-fn entry_restart(entries: &mut HashMap<String, VatEntry>, cname: &str) -> RestartCheck {
+fn entry_restart(entries: &mut FastMap<String, VatEntry>, cname: &str) -> RestartCheck {
     let e = match entries.get(cname) {
         Some(VatEntry::Live(e)) => e,
         _ => return RestartCheck { exceeded: false },
