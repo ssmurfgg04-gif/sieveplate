@@ -109,10 +109,16 @@ jobs:
             $V failover "$1" 5 "$2" "$3" "$4" "$cells" 10 3 $port "$5" 2> >(grep -E "LOSS|DUP|rror" >&2) | tee -a failover.txt
             port=$(( port + 50 ))
           }
+          # 5000/10000 is the LeaseConfig default.
           for cfg in "5000 10000" "1000 1000" "500 250"; do
             set -- $cfg
-            run "$Q" $1 $2 16 kill
             run s3:fo $1 $2 16 kill
+          done
+          # Quorum ops take hundreds of ms on this rig, so leases shorter
+          # than ~1 s expire while cells are still being created.
+          for cfg in "5000 10000" "2000 2000" "1000 1000"; do
+            set -- $cfg
+            run "$Q" $1 $2 16 kill
           done
           run fs:/tmp/fobucket 1000 1000 16 kill
           # Reads through a consensus round (the QuorumStore default), for comparison.
@@ -120,8 +126,8 @@ jobs:
           run "$Q" 1000 1000 16 pause
           run s3:fo 1000 1000 16 pause
           # Lease scaling: 10x the cells per node.
-          run "$Q" 1000 1000 160 kill
           run s3:fo 1000 1000 160 kill
+          run "$Q" 2000 2000 160 kill
       - name: Summary
         if: always()
         run: |

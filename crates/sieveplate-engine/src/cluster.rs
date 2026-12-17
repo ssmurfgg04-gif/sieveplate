@@ -72,6 +72,8 @@ pub struct ClusterNode {
 /// Upper bound on concurrent lease renewals in [`ClusterNode::renew_all`].
 pub const RENEW_PARALLEL: usize = 16;
 /// Back-off before an orphan whose adoption failed is tried again.
+/// Most lease reads one orphan scan runs at once.
+const SCAN_READERS: usize = 32;
 const ORPHAN_RETRY_MS: u64 = 5_000;
 
 fn fp(name: &str) -> Result<(), CellError> {
@@ -412,7 +414,7 @@ impl ClusterNode {
             .map_err(|e| CellError::Store(e.to_string()))?;
         let now = sieveplate_store::fencing::wall_ms();
         let owned: HashSet<String> = self.owned.lock().unwrap().keys().cloned().collect();
-        let mut out = Vec::new();
+        let mut todo = Vec::new();
         for k in keys {
             let Some(id) = k.strip_prefix("lease/") else {
                 continue;
@@ -429,16 +431,51 @@ impl ClusterNode {
             {
                 continue;
             }
-            match self.leases.read(id) {
-                Ok(Some((r, _))) if !r.released && r.expires_wall_ms > now => {
-                    self.seen_valid
-                        .lock()
-                        .unwrap()
-                        .insert(id.to_string(), r.expires_wall_ms);
+            todo.push(id.to_string());
+        }
+        // Read the remaining leases concurrently: live owners keep pushing
+        // their expiry forward, so nearly every foreign lease is re-read on
+        // every scan, and one-by-one reads made a scan of a few hundred
+        // leases on a loaded bucket take seconds -- all of it added to the
+        // takeover time.
+        let workers = todo.len().div_ceil(8).clamp(1, SCAN_READERS);
+        let mut buckets: Vec<Vec<String>> = vec![Vec::new(); workers];
+        for (i, id) in todo.into_iter().enumerate() {
+            buckets[i % workers].push(id);
+        }
+        let mut out = Vec::new();
+        let read_bucket = |ids: Vec<String>| {
+            let mut expired = Vec::new();
+            for id in ids {
+                match self.leases.read(&id) {
+                    Ok(Some((r, _))) if !r.released && r.expires_wall_ms > now => {
+                        self.seen_valid
+                            .lock()
+                            .unwrap()
+                            .insert(id, r.expires_wall_ms);
+                    }
+                    Ok(Some(_)) => expired.push(id),
+                    Ok(None) | Err(_) => {}
                 }
-                Ok(Some(_)) => out.push(id.to_string()),
-                Ok(None) | Err(_) => {}
             }
+            expired
+        };
+        if workers == 1 {
+            for b in buckets {
+                out.extend(read_bucket(b));
+            }
+        } else {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = buckets
+                    .into_iter()
+                    .map(|b| sc.spawn(|| read_bucket(b)))
+                    .collect();
+                for h in hs {
+                    if let Ok(v) = h.join() {
+                        out.extend(v);
+                    }
+                }
+            });
         }
         Ok(out)
     }
