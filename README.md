@@ -295,6 +295,10 @@ deduplicated in the CAS. Wake-all at 100k measured p50 18 µs
 current-thread / 29 µs multi-thread (p99 47/86 µs). Eight-vat throughput
 was about 2.7× sequential: the dedicated event-log writer is still a
 cross-vat serialization ceiling, not a global event-log mutex.
+A 2026-12-17 GitHub runner limit hunt (80 GiB disk cap, 90% RAM soft cap)
+hit RAM at 50,000,000 simultaneous cells before completion (287.6s, peak RSS
+14.07 GiB, peak store 19.15 GiB, exit -15). Batch-and-clear runs are the
+larger cumulative path.
 Per-object costs scale with each cell's own state size; the floor above is
 the governed-environment overhead itself.
 
