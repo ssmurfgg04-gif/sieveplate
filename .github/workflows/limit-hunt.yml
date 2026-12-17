@@ -1,0 +1,238 @@
+name: limit-hunt
+
+# Find the breaking limit on free GitHub runners, starting at 50M cells.
+#
+# Parallel by design, nothing waits on Stage A:
+# - plan: tiny job that turns the start input into the doubling sequence
+#   50M, 100M, 200M, ... up to 1.6B.
+# - simultaneous: one matrix leg per rung, each on its own runner, store
+#   deleted after its rung. All legs run at once, so the RAM ceiling rung
+#   is found in minutes instead of after every smaller rung.
+# - batch: starts immediately (no needs), runs batch-and-clear cycles via
+#   tools/limit_hunt.py, deleting the store after every batch and counting
+#   cumulatively toward the max cumulative target.
+#
+# Storage safety: clearing happens between runs (a live store cannot be
+# deleted safely while the probe writes to it). The disk cap (default
+# 15 GiB) is an emergency kill mid-run, the probe is stopped gracefully
+# at 90% of runner RAM instead of waiting for a kernel OOM, stale stores
+# are cleared before each run, and each rung has its own timeout.
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_cells:
+        description: First simultaneous rung cell count
+        required: true
+        default: "50000000"
+        type: string
+      disk_cap_gb:
+        description: Max store size per run in GiB (safety cap)
+        required: true
+        default: "15"
+        type: string
+      rung_timeout_minutes:
+        description: Timeout per rung in minutes
+        required: true
+        default: "45"
+        type: string
+      batch_cells:
+        description: Batch stage cells per batch (store cleared after each)
+        required: true
+        default: "5000000"
+        type: string
+      max_cumulative:
+        description: Batch stage cumulative cell target
+        required: true
+        default: "1000000000"
+        type: string
+      overall_timeout_minutes:
+        description: Batch stage overall wall-clock budget in minutes
+        required: true
+        default: "300"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: plan simultaneous rungs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.make.outputs.matrix }}
+    steps:
+      - id: make
+        env:
+          START_CELLS: ${{ inputs.start_cells }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          start = int(os.environ["START_CELLS"])
+          cap = 1_600_000_000
+          cells = []
+          n = start
+          while n <= cap:
+              cells.append(n)
+              n *= 2
+          if not cells:
+              cells = [start]
+          matrix = {"include": [{"cells": c} for c in cells]}
+          print("rungs:", cells)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps(matrix)}\n")
+          PY
+
+  simultaneous:
+    name: simultaneous ${{ matrix.cells }} cells
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Stamp machine state (before)
+        run: |
+          {
+            echo "date: $(date -u +%FT%TZ)"
+            echo "runner: $RUNNER_NAME"
+            uname -a
+            grep -m1 "model name" /proc/cpuinfo || true
+            echo "nproc: $(nproc)"
+            grep -E "MemTotal|MemAvailable" /proc/meminfo || true
+            free -h
+            df -h / /tmp . | head -n 6
+            rustc --version; cargo --version
+            git rev-parse HEAD
+          } | tee stamp.txt
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /opt/google /usr/share/swift 2>/dev/null || true
+          df -h / | tail -n 1
+      - name: Build million_cells example
+        run: |
+          cargo build -p sieveplate-engine --release --example million_cells
+          cp target/release/examples/million_cells /tmp/million_cells_bin
+          chmod +x /tmp/million_cells_bin
+          df -h / | tail -n 1
+      - name: Run simultaneous rung ${{ matrix.cells }}
+        run: |
+          set -o pipefail
+          python3 tools/limit_hunt.py \
+            --bin /tmp/million_cells_bin \
+            --stage simultaneous \
+            --start "${{ matrix.cells }}" \
+            --max-cells "${{ matrix.cells }}" \
+            --disk-cap-gb "${{ inputs.disk_cap_gb }}" \
+            --rung-timeout-minutes "${{ inputs.rung_timeout_minutes }}" \
+            --mode bulk --vats 4 \
+            --out hunt-results 2>&1 | tee hunt.log
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## limit hunt simultaneous ${{ matrix.cells }} cells (disk cap ${{ inputs.disk_cap_gb }} GiB)"
+            echo '```'
+            cat stamp.txt
+            echo '--- after ---'
+            free -h
+            df -h / /tmp . | head -n 6
+            echo '--- hunt results ---'
+            cat hunt-results/results.jsonl 2>/dev/null || echo "(no results: hunt did not finish a rung, see hunt.log)"
+            echo '--- summary ---'
+            cat hunt-results/summary.md 2>/dev/null || true
+            echo '--- hunt log tail ---'
+            tail -n 20 hunt.log 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload hunt artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: limit-hunt-sim-${{ matrix.cells }}
+          path: |
+            hunt-results/**
+            hunt.log
+            stamp.txt
+          retention-days: 30
+          if-no-files-found: warn
+
+  batch:
+    name: batch-and-clear to ${{ inputs.max_cumulative }} cumulative
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Stamp machine state (before)
+        run: |
+          {
+            echo "date: $(date -u +%FT%TZ)"
+            echo "runner: $RUNNER_NAME"
+            uname -a
+            grep -m1 "model name" /proc/cpuinfo || true
+            echo "nproc: $(nproc)"
+            grep -E "MemTotal|MemAvailable" /proc/meminfo || true
+            free -h
+            df -h / /tmp . | head -n 6
+            rustc --version; cargo --version
+            git rev-parse HEAD
+          } | tee stamp.txt
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /opt/google /usr/share/swift 2>/dev/null || true
+          df -h / | tail -n 1
+      - name: Build million_cells example
+        run: |
+          cargo build -p sieveplate-engine --release --example million_cells
+          cp target/release/examples/million_cells /tmp/million_cells_bin
+          chmod +x /tmp/million_cells_bin
+          df -h / | tail -n 1
+      - name: Run batch-and-clear stage
+        run: |
+          set -o pipefail
+          python3 tools/limit_hunt.py \
+            --bin /tmp/million_cells_bin \
+            --stage batch \
+            --batch-cells "${{ inputs.batch_cells }}" \
+            --max-cumulative "${{ inputs.max_cumulative }}" \
+            --disk-cap-gb "${{ inputs.disk_cap_gb }}" \
+            --rung-timeout-minutes "${{ inputs.rung_timeout_minutes }}" \
+            --overall-timeout-minutes "${{ inputs.overall_timeout_minutes }}" \
+            --mode bulk --vats 4 \
+            --out hunt-results 2>&1 | tee hunt.log
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## limit hunt batch-and-clear (batch ${{ inputs.batch_cells }}, target ${{ inputs.max_cumulative }} cumulative, disk cap ${{ inputs.disk_cap_gb }} GiB)"
+            echo '```'
+            cat stamp.txt
+            echo '--- after ---'
+            free -h
+            df -h / /tmp . | head -n 6
+            echo '--- hunt results tail ---'
+            tail -n 5 hunt-results/results.jsonl 2>/dev/null || echo "(no results so far, see hunt.log)"
+            echo '--- summary ---'
+            cat hunt-results/summary.md 2>/dev/null || true
+            echo '--- hunt log tail ---'
+            tail -n 20 hunt.log 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload hunt artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: limit-hunt-batch
+          path: |
+            hunt-results/**
+            hunt.log
+            stamp.txt
+          retention-days: 30
+          if-no-files-found: warn

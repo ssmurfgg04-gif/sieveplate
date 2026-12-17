@@ -26,6 +26,7 @@ their named branches, which is most of the confusion in this list.
 | `turn-profile` | Push to validation-turn-throughput and validation-integration* branches, manual | Savina at audit full / none vs a main build, plus a perf profile of where turn time goes. |
 | `replay-bench` | Push to validation-wasm-replay and validation-integration* branches, manual | Deterministic-replay wasm cells: turns/s vs snapshot per turn, and recovery time by inputs since the last checkpoint. |
 | `scale-ladder` | Manual only | Breaking-point ladder: 100k to 25M cells, single and bulk sleep paths, isolated jobs per scale with artifacts. Added Dec 2026. |
+| `limit-hunt` | Manual only (inputs: start cells, disk cap GiB, rung timeout, batch cells, max cumulative, overall timeout) | Parallel jobs via `tools/limit_hunt.py`, nothing waits on Stage A. A tiny plan job generates the doubling sequence from 50M (100M, 200M, ...); one simultaneous rung per runner in a matrix job (store deleted after its rung); a separate batch job starts immediately and runs batch-and-clear cycles counting cumulatively toward 1B (store deleted after every batch). The 15 GiB disk cap is an emergency kill mid-run, RAM soft cap is 90% of MemTotal, per-rung and overall timeouts apply. Added Dec 2026. |
 
 ## Consolidation candidates (noted Dec 2026, not yet done)
 
