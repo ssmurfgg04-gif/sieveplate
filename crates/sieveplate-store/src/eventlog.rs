@@ -1754,11 +1754,9 @@ impl EventLog {
             }
             return Ok(());
         }
-        // Same-log handles share one writer thread/channel, so one barrier
-        // drains all appends enqueued before this call across all shards.
-        first.shard.barrier()?;
         let mut shards: Vec<Arc<ShardSync>> = Vec::new();
         for l in logs {
+            l.shard.barrier()?;
             for s in l.sync_set() {
                 if !shards.iter().any(|u| Arc::ptr_eq(u, &s)) {
                     shards.push(s);
