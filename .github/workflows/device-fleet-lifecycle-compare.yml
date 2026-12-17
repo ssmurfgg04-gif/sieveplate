@@ -80,7 +80,6 @@ jobs:
           t1=time.time()
           for i in range(MSG_N):
               active[i].add(1,i)
-          con.commitless = None
           # persist message results
           con.executemany('UPDATE devices SET counter=?,updated_at=? WHERE id=?', [(active[i].counter,active[i].updated_at,i) for i in range(MSG_N)])
           con.commit()
