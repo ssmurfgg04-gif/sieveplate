@@ -1,0 +1,56 @@
+# H. Device Fleet / Recovery Proof (2026-12-17)
+
+Scope: one cell per device (builtin:counter), per-device state, telemetry messages, sleep (scale_to_zero), wake, and crash recovery. Heavy runs executed on GitHub Actions runners.
+
+## Runs
+
+- Device fleet scaling: https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/50026501966 (success)
+- Solar crash recovery (200 assets): https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/50026900361 (success)
+- Solar crash recovery scale (1000 assets): https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/50027613590 (success)
+- Rough SQL baseline (10k): https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/50027073906 (success)
+- Lifecycle compare 10k rerun: https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/50030517815 (in progress at time of writing)
+- Lifecycle compare 100k rerun: https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/50030518584 (in progress at time of writing)
+
+## Device fleet scaling (GitHub runner)
+
+Harness: `crates/sieveplate-engine/examples/device_fleet.rs`. Message/wake load is capped at 100k operations per run by the harness.
+
+| devices | vats | create/s | msg/s (100k ops) | evict ms | wake/s (100k ops) | RSS asleep | RSS asleep/cell | store after evict |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 1 | 25,000 | 1,016 | 13 | 90,909 | 8.8 MB | 9,056 B | 1.58 MB |
+| 1,000 | 4 | 26,316 | 1,121 | 13 | 83,333 | 8.3 MB | 8,536 B | 1.58 MB |
+| 1,000 | 8 | 25,000 | 1,121 | 14 | 83,333 | 8.7 MB | 8,929 B | 1.59 MB |
+| 10,000 | 1 | 26,316 | 1,118 | 108 | 96,154 | 18.1 MB | 1,849 B | 15.96 MB |
+| 10,000 | 4 | 25,641 | 1,158 | 111 | 103,093 | 14.0 MB | 1,434 B | 15.95 MB |
+| 10,000 | 8 | 25,974 | 1,190 | 116 | 96,154 | 13.8 MB | 1,412 B | 15.95 MB |
+| 100,000 | 1 | 25,920 | 1,011 | 1,094 | 96,712 | 106.9 MB | 1,094 B | 160.8 MB |
+| 100,000 | 4 | 25,927 | 988 | 1,085 | 107,875 | 63.5 MB | 650 B | 160.7 MB |
+| 100,000 | 8 | 26,532 | 1,063 | 1,087 | 108,578 | 57.3 MB | 586 B | 160.6 MB |
+| 250,000 | 1 | 25,853 | 1,089 | 2,548 | 97,371 | 258.4 MB | 1,058 B | 279.9 MB |
+| 250,000 | 4 | 26,263 | 1,062 | 2,499 | 110,865 | 184.6 MB | 756 B | 279.8 MB |
+| 250,000 | 8 | 26,093 | 1,091 | 2,550 | 114,025 | 169.7 MB | 695 B | 279.8 MB |
+
+Notes:
+- Create rate stays roughly flat around 25k to 26k cells/s in this harness.
+- More vats reduced sleeping RSS per cell at 100k and 250k (for example 100k: 1,094 B/cell at 1 vat vs 586 B/cell at 8 vats).
+- Message throughput in this harness is much lower than raw DB row updates and does not scale up with more vats in this test. This is consistent with the known cross-vat/shared write bottleneck area and needs profiling before claims.
+- This is not a 1M device run yet.
+
+## Crash recovery (solar fleet, existing solar.rs)
+
+Harness: `crates/sieveplate-ctl/examples/solar.rs` run mode with checkpoints, hard kill (`kill -9`), then recover mode.
+
+- 200 assets, 30 days, checkpoint every 5: recovered with mismatches=0 (run 50026900361).
+- 1000 assets, 30 days, checkpoint every 5: `SOLAR-RECOVERED assets=1000 restored=1000 checkpoint_day=5 mismatches=0` (run 50027613590, checkpoint wall 2.06s, 125292 turns).
+
+## Rough baseline (not a fairness match)
+
+10k devices (run 50027073906):
+
+| engine | create/s | state updates/s | read/wake/s | notes |
+|---|---:|---:|---:|---|
+| SQLite (raw rows) | 2,000,000 | 909,091 | 227,273 | No per-device actor isolation/lifecycle |
+| Postgres (raw rows) | 47,847 | 8,389 | 9,625 | No per-device actor isolation/lifecycle |
+| Sieveplate (4 vats) | 35,336 | 999 | 133,333 | Per-device cell lifecycle, sleep/wake, isolation/caps model |
+
+Honest read: Sieveplate is not a faster database for plain row updates. The case for Sieveplate is many small stateful actors that need isolation, sleep/wake, and crash recovery.
