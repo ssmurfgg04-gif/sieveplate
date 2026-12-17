@@ -159,6 +159,41 @@ impl PendingFile {
     }
 }
 
+/// Most worker threads one flush phase spawns. Sync workers spend their time
+/// blocked in the kernel, so this oversubscribes cores on purpose.
+const MAX_SYNC_WORKERS: usize = 32;
+
+/// Split `items` round-robin into at most `max` buckets and run `f` on each
+/// bucket on its own scoped thread; a single bucket runs inline.
+fn par_buckets<T: Send, R: Send>(
+    items: Vec<T>,
+    max: usize,
+    f: impl Fn(Vec<T>) -> R + Sync,
+) -> Vec<R> {
+    let n = items.len().min(max).max(1);
+    if n == 1 {
+        return vec![f(items)];
+    }
+    let mut buckets: Vec<Vec<T>> = (0..n).map(|_| Vec::new()).collect();
+    for (i, it) in items.into_iter().enumerate() {
+        buckets[i % n].push(it);
+    }
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = buckets
+            .into_iter()
+            .map(|b| scope.spawn(move || f(b)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(r) => r,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    })
+}
+
 /// fsync a handle, then read the content BACK through it and hash-compare.
 /// A device that acks the sync but drops the write — a lying device — is
 /// caught at ack time instead of at the next read. On mismatch the original
@@ -625,73 +660,56 @@ impl ContentStore {
         let mut retry: Vec<PendingFile> = Vec::new();
         let mut first_err: Option<StoreError> = None;
         let mut synced = 0usize;
-        // Sync workers are mostly blocked in the kernel, and btrfs coalesces
-        // concurrent commits — oversubscribing cores (up to 32) measured
-        // better than one worker per core for batch flushes.
-        let nthreads = (pending.len() / 4).clamp(1, 32).min(pending.len().max(1));
-        if pending.len() < 16 || nthreads == 1 {
-            for p in pending {
-                match p.sync_and_verify(&self.counters) {
-                    Ok(()) => synced += 1,
+        // Sync workers are mostly blocked in the kernel, and the journal
+        // (ext4's jbd2, btrfs's log tree) folds concurrent fsyncs into one
+        // commit while serial fsyncs each wait for their own. So every
+        // pending file is synced concurrently (one worker per file up to
+        // 32), then every touched directory is synced concurrently. A
+        // durable group commit with a dozen turns used to issue ~30 serial
+        // fsyncs here; the round now costs about two journal commits.
+        let counters = &self.counters;
+        let results: Vec<SyncOutcome> = par_buckets(pending, MAX_SYNC_WORKERS, |bucket| {
+            let mut ok = 0usize;
+            let mut failed: Vec<PendingFile> = Vec::new();
+            let mut err: Option<(std::io::ErrorKind, String)> = None;
+            for p in bucket {
+                match p.sync_and_verify(counters) {
+                    Ok(()) => ok += 1,
                     Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e.into());
+                        if err.is_none() {
+                            err = Some((e.kind(), e.to_string()));
                         }
-                        retry.push(p);
+                        failed.push(p);
                     }
                 }
             }
-        } else {
-            // Round-robin split (shard dirs differ per file; any split is
-            // fine, balance matters more than locality).
-            let counters = &self.counters;
-            let mut buckets: Vec<Vec<PendingFile>> = (0..nthreads).map(|_| Vec::new()).collect();
-            for (i, p) in pending.into_iter().enumerate() {
-                buckets[i % nthreads].push(p);
-            }
-            let results: Vec<SyncOutcome> = std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for bucket in buckets {
-                    handles.push(scope.spawn(move || {
-                        let mut ok = 0usize;
-                        let mut failed: Vec<PendingFile> = Vec::new();
-                        let mut err: Option<(std::io::ErrorKind, String)> = None;
-                        for p in bucket {
-                            match p.sync_and_verify(counters) {
-                                Ok(()) => ok += 1,
-                                Err(e) => {
-                                    if err.is_none() {
-                                        err = Some((e.kind(), e.to_string()));
-                                    }
-                                    failed.push(p);
-                                }
-                            }
-                        }
-                        (ok, failed, err)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or((0, Vec::new(), None)))
-                    .collect()
-            });
-            for (ok, failed, err) in results {
-                synced += ok;
-                retry.extend(failed);
-                if first_err.is_none() {
-                    if let Some((kind, msg)) = err {
-                        first_err = Some(StoreError::Io(std::io::Error::new(kind, msg)));
-                    }
+            (ok, failed, err)
+        });
+        for (ok, failed, err) in results {
+            synced += ok;
+            retry.extend(failed);
+            if first_err.is_none() {
+                if let Some((kind, msg)) = err {
+                    first_err = Some(StoreError::Io(std::io::Error::new(kind, msg)));
                 }
             }
         }
-        for d in &dirs {
-            if d.exists() {
-                if let Err(e) = sync_dir(d) {
-                    if first_err.is_none() {
-                        first_err = Some(e.into());
+        let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| d.exists()).collect();
+        let dir_errs: Vec<Option<(std::io::ErrorKind, String)>> =
+            par_buckets(dirs, MAX_SYNC_WORKERS, |bucket| {
+                let mut err = None;
+                for d in bucket {
+                    if let Err(e) = sync_dir(&d) {
+                        if err.is_none() {
+                            err = Some((e.kind(), e.to_string()));
+                        }
                     }
                 }
+                err
+            });
+        if first_err.is_none() {
+            if let Some((kind, msg)) = dir_errs.into_iter().flatten().next() {
+                first_err = Some(StoreError::Io(std::io::Error::new(kind, msg)));
             }
         }
         if !retry.is_empty() {
