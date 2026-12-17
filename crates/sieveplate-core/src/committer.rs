@@ -337,7 +337,17 @@ fn vat_key(r: &CommitReq) -> usize {
 fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
     // Every request was queued after its vat staged its objects, so
     // this flush (which begins now) covers all of them.
-    if let Err(e) = store.flush() {
+    // A round of several vats' batches syncs its many files concurrently
+    // (they share journal commits); one vat's batch lets the store choose
+    // by the disk's measured latency, since thread spawns cost a lone
+    // turn as much as they save on a fast disk.
+    let several = reqs.iter().skip(1).any(|r| vat_key(r) != vat_key(&reqs[0]));
+    let flushed = if several {
+        store.flush_spread()
+    } else {
+        store.flush()
+    };
+    if let Err(e) = flushed {
         let msg = e.to_string();
         for r in reqs {
             let _ = r.reply.send(Err(CellError::Store(msg.clone())));

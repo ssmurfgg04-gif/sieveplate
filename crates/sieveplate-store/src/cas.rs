@@ -685,6 +685,18 @@ impl ContentStore {
     /// On error, files that failed to sync are re-queued and the
     /// first error is returned; files that did sync stay durable.
     pub fn flush(&self) -> Result<usize, StoreError> {
+        self.flush_mode(false)
+    }
+
+    /// [`ContentStore::flush`] that syncs every file and directory on its
+    /// own thread whatever the disk's measured latency: for a group commit
+    /// that covers several vats' turns, where the files are many and the
+    /// concurrent syncs share journal commits even on a fast disk.
+    pub fn flush_spread(&self) -> Result<usize, StoreError> {
+        self.flush_mode(true)
+    }
+
+    fn flush_mode(&self, spread: bool) -> Result<usize, StoreError> {
         // Serialize flushes (see the doc above): two concurrent flushes
         // would otherwise each take part of the pending list and the later
         // caller's flush could return while the earlier one's syncs are
@@ -736,7 +748,11 @@ impl ContentStore {
         // `PARALLEL_SYNC_MIN`); the measured serial latency picks the mode.
         let counters = &self.counters;
         let nth = self.sync_phases.fetch_add(1, Ordering::Relaxed);
-        let workers = sync_workers(&self.sync_avg_ns, nth);
+        let workers = if spread {
+            MAX_SYNC_WORKERS
+        } else {
+            sync_workers(&self.sync_avg_ns, nth)
+        };
         // Measure serial syncs only (see `sync_workers`).
         let avg = (workers == 1).then_some(&*self.sync_avg_ns);
         let file_workers = if workers == 1 {
