@@ -117,3 +117,19 @@ Finding: 4/8 vats are below 1/2 vats at 16 synchronous senders. Main cause is in
 | Sieveplate (4 vats) | 35,336 | 999 | 133,333 | Per-device cell lifecycle, sleep/wake, isolation/caps model |
 
 Honest read: Sieveplate is not a faster database for plain row updates. The case for Sieveplate is many small stateful actors that need isolation, sleep/wake, and crash recovery.
+
+
+## 1M lifecycle run 50102123880 (success)
+
+- 1M 1 vat: create 43,281/s, msg 1,328/s (p99 1.3ms), evict 6.85s, wake 165,017/s, asleep RSS 847.7 B/cell
+- 1M 4 vats: create 43,020/s, msg 1,337/s (p99 1.1ms), evict 7.12s, wake 159,236/s, asleep RSS 717.5 B/cell
+- 1M 8 vats: create 43,486/s, msg 1,346/s (p99 1.1ms), evict 7.02s, wake 158,479/s, asleep RSS 662.7 B/cell
+
+## 250k throughput matrix 50097332176 (success, 4 vats)
+
+- durable persist=true: conc1 1,040/s p99 2.0ms; conc32 4,249/s p99 11.4ms; conc128 6,657/s p99 31.3ms; conc256 7,247/s p99 56.2ms
+- fast persist=false: conc1 28,209/s p99 0.03ms; conc32 266,667/s; conc128 308,642/s; conc256 327,869/s
+
+## Limit hunt rerun
+
+- 50102124895 in progress (RAM soft cap removed by default in tools/limit_hunt.py).
