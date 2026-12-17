@@ -148,8 +148,8 @@ pub fn parse_read_holding_response(
         });
     }
     let mut values = Vec::with_capacity(byte_count as usize / 2);
-    for pair in frame[9..].chunks_exact(2) {
-        values.push(u16::from_be_bytes([pair[0], pair[1]]));
+    for pair in frame[9..].as_chunks::<2>().0 {
+        values.push(u16::from_be_bytes(*pair));
     }
     Ok(values)
 }
