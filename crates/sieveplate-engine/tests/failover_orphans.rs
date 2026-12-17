@@ -1,0 +1,158 @@
+//! Automatic failover: survivors adopt a crashed node's cells.
+//!
+//! Three nodes share one bucket. Every write goes through `call_durable`
+//! (reply only after the bucket acked the checkpoint). One node crashes
+//! without releasing its leases; the other two run `start_failover` and
+//! must take every orphan over exactly once, with every acknowledged write
+//! intact, while leaving cells that are still renewed alone.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sieveplate_engine::{CellSpec, ClusterNode, Host, HostConfig, Isolation};
+use sieveplate_store::{FsBucket, LeaseConfig, ObjectStore};
+
+fn tmp(tag: &str) -> std::path::PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "sp-failover-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn kv(name: &str) -> CellSpec {
+    CellSpec {
+        name: name.into(),
+        vat: "core".into(),
+        template: "builtin:kv".into(),
+        caps: vec![],
+        sleep_after_ms: None,
+        persist_on_turn: true,
+        max_restarts: 3,
+        isolation: Isolation::Thread,
+        sandbox: Default::default(),
+        audit: Default::default(),
+    }
+}
+
+fn node(name: &str, b: &Arc<dyn ObjectStore>, cfg: LeaseConfig) -> Arc<ClusterNode> {
+    let h = Arc::new(
+        Host::start(
+            HostConfig {
+                host: name.into(),
+                vats: vec!["core".into()],
+                mailbox_capacity: 1024,
+                worker_exe: None,
+                drain_on_shutdown: true,
+                max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
+            },
+            tmp(name),
+        )
+        .unwrap(),
+    );
+    Arc::new(ClusterNode::new(h, b.clone(), cfg))
+}
+
+async fn put(n: &ClusterNode, cell: &str, k: &str, v: &str) -> Result<(), String> {
+    n.call_durable(
+        "core",
+        cell,
+        "put",
+        serde_json::to_vec(&serde_json::json!({"k": k, "v": v})).unwrap(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+async fn get(n: &ClusterNode, cell: &str, k: &str) -> Result<String, String> {
+    n.call("core", cell, "get", k.as_bytes().to_vec())
+        .await
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .map_err(|e| e.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn survivors_adopt_a_crashed_nodes_cells() {
+    let cfg = LeaseConfig {
+        ttl: Duration::from_millis(1000),
+        loss_hold: Duration::from_millis(300),
+        safety_margin: Duration::from_millis(100),
+    };
+    let b: Arc<dyn ObjectStore> = Arc::new(FsBucket::open(tmp("bucket")).unwrap());
+    let a = node("fa", &b, cfg);
+    let bn = node("fb", &b, cfg);
+    let c = node("fc", &b, cfg);
+    let mine: Vec<String> = (0..6).map(|i| format!("t-a{i}")).collect();
+    for cell in &mine {
+        a.create(&kv(cell)).await.unwrap();
+    }
+    bn.create(&kv("t-b0")).await.unwrap();
+    c.create(&kv("t-c0")).await.unwrap();
+    let _ra = a.start_renewal();
+    let _rb = bn.start_renewal();
+    let _rc = c.start_renewal();
+    let _fb = bn.start_failover("core/t-", Duration::from_millis(100), 8);
+    let _fc = c.start_failover("core/t-", Duration::from_millis(100), 8);
+
+    for cell in &mine {
+        put(&a, cell, "k", &format!("v-{cell}")).await.unwrap();
+    }
+    put(&bn, "t-b0", "k", "vb").await.unwrap();
+    // A non-owner refuses (redirect), and nothing is applied there.
+    let refused = put(&c, "t-b0", "k", "nope").await.unwrap_err();
+    assert!(refused.contains("redirect"), "{refused}");
+
+    // Survivors must not adopt cells whose owner keeps renewing.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for cell in &mine {
+        assert!(a.serves("core", cell), "{cell} taken from a live owner");
+    }
+    assert!(bn.serves("core", "t-b0") && !c.serves("core", "t-b0"));
+
+    let crash = Instant::now();
+    a.crash().await;
+    let deadline = Duration::from_secs(20);
+    loop {
+        let all = mine.iter().all(|cell| {
+            [bn.as_ref(), c.as_ref()]
+                .iter()
+                .filter(|n| n.serves("core", cell))
+                .count()
+                == 1
+        });
+        if all {
+            break;
+        }
+        assert!(
+            crash.elapsed() < deadline,
+            "orphans not adopted in {deadline:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let took = crash.elapsed();
+    // Never sooner than lease expiry + confirmed-loss hold.
+    assert!(
+        took >= cfg.ttl,
+        "adopted before the lease could expire: {took:?}"
+    );
+    for cell in &mine {
+        let owner = if bn.serves("core", cell) { &bn } else { &c };
+        assert_eq!(get(owner, cell, "k").await.unwrap(), format!("v-{cell}"));
+        put(owner, cell, "k2", "after").await.unwrap();
+        assert_eq!(get(owner, cell, "k2").await.unwrap(), "after");
+    }
+    // Live cells kept their owners throughout.
+    assert!(bn.serves("core", "t-b0") && c.serves("core", "t-c0"));
+    assert_eq!(get(&bn, "t-b0", "k").await.unwrap(), "vb");
+    eprintln!(
+        "failover: {} cells adopted {took:?} after the crash",
+        mine.len()
+    );
+    bn.host.shutdown().await;
+    c.host.shutdown().await;
+}

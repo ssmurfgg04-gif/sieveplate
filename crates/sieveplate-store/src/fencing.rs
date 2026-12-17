@@ -24,7 +24,7 @@
 //!   writer cannot resurrect a deleted checkpoint.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -310,8 +310,18 @@ pub struct CkptMeta {
 }
 
 /// Incarnation-fenced checkpoint store over a bucket.
+///
+/// Data objects are immutable and sequence-named, so they are written with
+/// [`ObjectStore::put_blob`] (no consensus round on a quorum bucket); only
+/// the meta record goes through a conditional write. The meta record this
+/// store last wrote or read is cached with its ETag, so a writer that keeps
+/// ownership skips re-reading it: a stale cache only costs one failed
+/// conditional write and a re-read.
 pub struct CheckpointStore {
     store: Arc<dyn ObjectStore>,
+    cache: Mutex<HashMap<String, (CkptMeta, String)>>,
+    /// When set, superseded data objects are deleted off the caller's path.
+    deleter: Option<Mutex<mpsc::Sender<String>>>,
 }
 
 fn meta_key(id: &str) -> String {
@@ -320,7 +330,57 @@ fn meta_key(id: &str) -> String {
 
 impl CheckpointStore {
     pub fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            cache: Mutex::new(HashMap::new()),
+            deleter: None,
+        }
+    }
+
+    /// Like [`CheckpointStore::new`], but superseded data objects are deleted
+    /// by a background thread instead of before `put` returns. A crash can
+    /// leave one superseded object behind, as a crash between the meta write
+    /// and the delete always could.
+    pub fn with_background_deletes(store: Arc<dyn ObjectStore>) -> Self {
+        let (tx, rx) = mpsc::channel::<String>();
+        let bucket = store.clone();
+        let _ = std::thread::Builder::new()
+            .name("sieve-ckpt-gc".into())
+            .spawn(move || {
+                while let Ok(k) = rx.recv() {
+                    let _ = bucket.delete_blob(&k);
+                }
+            });
+        Self {
+            store,
+            cache: Mutex::new(HashMap::new()),
+            deleter: Some(Mutex::new(tx)),
+        }
+    }
+
+    fn drop_data(&self, key: String) {
+        match &self.deleter {
+            Some(tx) => {
+                let _ = tx.lock().unwrap_or_else(|p| p.into_inner()).send(key);
+            }
+            None => {
+                let _ = self.store.delete_blob(&key);
+            }
+        }
+    }
+
+    /// Meta for a write: the cached copy if there is one.
+    fn meta_for_write(&self, id: &str) -> Result<Option<(CkptMeta, String)>, FenceError> {
+        if let Some(c) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .cloned()
+        {
+            return Ok(Some(c));
+        }
+        self.meta(id)
     }
 
     pub fn bucket(&self) -> &Arc<dyn ObjectStore> {
@@ -328,13 +388,27 @@ impl CheckpointStore {
     }
 
     pub fn meta(&self, id: &str) -> Result<Option<(CkptMeta, String)>, FenceError> {
-        match self.store.get(&meta_key(id))? {
-            None => Ok(None),
-            Some((b, e)) => Ok(Some((
-                serde_json::from_slice(&b).map_err(|e| FenceError::Codec(e.to_string()))?,
+        let m = match self.store.get(&meta_key(id))? {
+            None => None,
+            Some((b, e)) => Some((
+                serde_json::from_slice::<CkptMeta>(&b)
+                    .map_err(|e| FenceError::Codec(e.to_string()))?,
                 e,
-            ))),
+            )),
+        };
+        let mut c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        match &m {
+            Some(x) => {
+                if c.len() > 100_000 {
+                    c.clear();
+                }
+                c.insert(id.to_string(), x.clone());
+            }
+            None => {
+                c.remove(id);
+            }
         }
+        Ok(m)
     }
 
     fn cas_meta(&self, id: &str, m: &CkptMeta, prev: Option<&str>) -> Result<bool, FenceError> {
@@ -343,23 +417,45 @@ impl CheckpointStore {
             None => PutCond::IfAbsent,
             Some(e) => PutCond::IfMatch(e.to_string()),
         };
-        match self.store.put(&meta_key(id), &body, cond) {
-            Ok(_) => Ok(true),
-            Err(ObjError::PreconditionFailed) => Ok(false),
-            Err(e) => Err(e.into()),
+        let r = self.store.put(&meta_key(id), &body, cond);
+        let mut c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        match r {
+            Ok(etag) => {
+                c.insert(id.to_string(), (m.clone(), etag));
+                Ok(true)
+            }
+            Err(ObjError::PreconditionFailed) => {
+                c.remove(id);
+                Ok(false)
+            }
+            Err(e) => {
+                // Outcome unknown (a quorum write may have landed).
+                c.remove(id);
+                Err(e.into())
+            }
         }
     }
 
     /// Write a checkpoint under `incarnation`. Rejects with
     /// `StaleIncarnation` if the HWM is higher. Returns the new seq.
     pub fn put(&self, id: &str, incarnation: u64, bytes: &[u8]) -> Result<u64, FenceError> {
+        let mut fresh = false;
         loop {
-            let cur = self.meta(id)?;
+            let cur = if fresh {
+                self.meta(id)?
+            } else {
+                self.meta_for_write(id)?
+            };
             let (hwm, seq, old_key) = match &cur {
                 Some((m, _)) => (m.incarnation, m.seq, m.data_key.clone()),
                 None => (0, 0, None),
             };
             if incarnation < hwm {
+                // The cache may be behind: only a fresh read can refuse.
+                if !fresh {
+                    fresh = true;
+                    continue;
+                }
                 return Err(FenceError::StaleIncarnation {
                     id: id.into(),
                     wrote: incarnation,
@@ -367,7 +463,7 @@ impl CheckpointStore {
                 });
             }
             let data_key = format!("ckpt/{id}/d-{incarnation:016x}-{:016x}", seq + 1);
-            self.store.put(&data_key, bytes, PutCond::None)?;
+            self.store.put_blob(&data_key, bytes)?;
             let m = CkptMeta {
                 incarnation,
                 seq: seq + 1,
@@ -377,13 +473,13 @@ impl CheckpointStore {
             if self.cas_meta(id, &m, cur.as_ref().map(|(_, e)| e.as_str()))? {
                 if let Some(k) = old_key {
                     if k != data_key {
-                        let _ = self.store.delete(&k);
+                        self.drop_data(k);
                     }
                 }
                 return Ok(seq + 1);
             }
             // Lost the race: drop our orphan and re-evaluate.
-            let _ = self.store.delete(&data_key);
+            let _ = self.store.delete_blob(&data_key);
         }
     }
 
@@ -426,8 +522,8 @@ impl CheckpointStore {
         let Some(k) = m.data_key else {
             return Ok(None);
         };
-        match self.store.get(&k)? {
-            Some((b, _)) => Ok(Some((m.incarnation, m.seq, b))),
+        match self.store.get_blob(&k)? {
+            Some(b) => Ok(Some((m.incarnation, m.seq, b))),
             None => Err(FenceError::Obj(ObjError::Io(format!(
                 "checkpoint {id} meta points at missing {k}"
             )))),
@@ -455,7 +551,7 @@ impl CheckpointStore {
             };
             if self.cas_meta(id, &t, Some(&etag))? {
                 if let Some(k) = m.data_key {
-                    self.store.delete(&k)?;
+                    self.store.delete_blob(&k)?;
                 }
                 return Ok(());
             }
