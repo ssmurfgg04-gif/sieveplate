@@ -69,7 +69,8 @@ the laptop numbers above; compare within a row.
 | Event log, 4 writers, fully written | ~310k rec/s | **~1.6M rec/s** |
 | Capabilities after restore | lost | **kept**, also across restart |
 | Wake storm | unbounded blocked senders | **bounded** (65,536/vat default), typed `Overloaded`, relay retries |
-| Lease takeover (holder killed) | — | **10.8 s** p50 at default 10 s hold; **320 ms** at 250/100 ms leases |
+| Lease takeover (holder killed) | — | **10.8 s** p50 at default 10 s hold; **320 ms** at 250/100 ms leases (two processes, no load) |
+| Multi-node failover under durable load (3 nodes, one killed, 5 trials) | not measured | takeover **14.2 s** p50 at default leases, **2.3 s** at 1 s / 1 s, **1.1 s** at 500 / 250 ms; **0** acked writes lost, **0** duplicates; 750–910 bucket-acked writes/s |
 
 Full list, with the limits that are still open:
 [LIMITATIONS.md](docs/LIMITATIONS.md) (status update section) and
@@ -91,6 +92,16 @@ section "Integration"):
 | Cells on one 16 GB runner (scale ladder, 4 vats) | 25M; wake-all 80k cells/s | **25M** created, slept, woken, destroyed; 382 B/cell (same as main); wake-all **93k cells/s** |
 | Bytes per sleeping cell, THP never / always | — | 544 / 543 (no effect) |
 
+Dec 17, same-job A/B against main `7c385dc` (details: section "Dec 17" of
+the benchmarks doc):
+
+| Row | Main | Now |
+|---|---|---|
+| Durable turns/s, 1 / 2 / 4 / 8 vats x 16 senders (runner A) | 3,868 / 2,741 / 2,762 / 2,842 | **4,048 / 3,753 / 4,152 / 4,833** |
+| Durable turns/s, 8 vats x 16 senders, p99 (runner A) | 18.6 ms | **6.2 ms** |
+| Savina, audit full, 5 of 6 benches (PingPong unchanged) | — | **+10–22%** msgs/s |
+| Savina, audit none, all 6 benches | — | **+11–23%** msgs/s |
+
 Economics at 1M assets (10 durable changes/day): **$17–$1,173/month total**
 ($0.00002–$0.00117 per asset) vs ~$40,000/month for a conventional
 per-site MQTT+TSDB shape — model-estimated, assumptions in ECONOMICS.md.
@@ -110,7 +121,9 @@ wake, no rollback/capability/datalog story). Honest matrix, gaps included:
 [docs/benchmarks-standard-2026-12-15.md](docs/benchmarks-standard-2026-12-15.md)):
 on two runners Sieveplate was **1.0–1.6× Akka's time** and about 10× Erlang/OTP's
 on PingPong, and 4–35× slower than Akka on ThreadRing, Counting, Fork-Join
-and Chameneos. Every Sieveplate message is a transactional turn (rollback
+and Chameneos. After the Dec 17 audit-path changes (binary records, raw
+hashes, fixed counters) it is 0.9× Akka on PingPong and 3.8–38× behind on
+the rest with audit on (run 50012217528). Every Sieveplate message is a transactional turn (rollback
 snapshot, capability-checked sends, hash-chained audit record); Akka and
 Erlang messages are not. Cells that do not need the per-message audit
 record can set `audit: none` (or `sampled:N`): PingPong then runs in 0.4× of

@@ -3,9 +3,14 @@
 Who else does something like this, where each one is better, and where
 Sieveplate is different. Numbers are linked to their source measurement;
 hardware differs between studies, so treat cross-project numbers as
-orders of magnitude. Sieveplate numbers: [FINAL-BENCHMARK-REPORT.md](FINAL-BENCHMARK-REPORT.md)
-(commit `4e05ce9`, i5-8350U laptop, powersave governor, contended box —
-conservative by construction).
+orders of magnitude. Sieveplate numbers are current main measured on
+GitHub `ubuntu-latest` runners (4 vCPU, ext4), from
+[benchmarks-standard-2026-12-15.md](benchmarks-standard-2026-12-15.md)
+(sections "Dec 17" and "Integration"), the README tables "Fixed since the
+sprint" and "Standard suites", and the status table in
+[LIMITATIONS.md](LIMITATIONS.md). The Dec 2026 sprint numbers
+([FINAL-BENCHMARK-REPORT.md](FINAL-BENCHMARK-REPORT.md), commit `4e05ce9`,
+i5-8350U laptop) are kept there as history; several were fixed since.
 
 ## The closest twin: Agoric SwingSet
 
@@ -33,13 +38,13 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
 | Datalog policy/query in the runtime | ● | ○ | ○ | ○ | ○ | ○ | ○ |
 | Reboot persistence of live objects | ● (sprint-verified @100k) | ● (managed) | ◐ (opt-in persistence) | ◐ (Mnesia disc_copies, opt-in) | ● (kernel) | ● (bucket replication) | ● (bucket LTX) |
 | Self-hostable on one cheap box | ● | ○ (Cloudflare only) | ● | ● | ● | ● | ● |
-| Multi-node failover, measured | ◐ (mesh exists; takeover unmeasured at scale) | ● (managed) | ● | ● (clusters) | ◐ (blockchain consensus above) | ● (measured 9–16s takeover) | ● (measured 9–10s) |
+| Multi-node failover, measured | ● (3 nodes, kill under durable load: 14.2 s p50 default leases, 1.1–2.3 s short leases, zero acked loss) | ● (managed) | ● | ● (clusters) | ◐ (blockchain consensus above) | ● (measured 9–16s takeover) | ● (measured 9–10s) |
 
 ## Where each one is better than Sieveplate today
 
 - **Cloudflare Durable Objects** — managed multi-node operation, ecosystem,
   and storage transactions out of the box. Sieveplate is self-hosted and
-  single-node-proven; DO is a cloud you rent.
+  failover-measured on one runner only; DO is a cloud you rent.
 - **Orleans / Erlang / Akka** — twenty-plus years of production hardening,
   clustering, hot code loading (Erlang), and ecosystems. Sieveplate's
   comparable paths are tested but young.
@@ -50,8 +55,14 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
   first request to a new actor 0.49ms p50 (Rust, Ryzen 7950X, tmpfs
   counter), resident read 61µs p50 over HTTP, 250KB per resident actor,
   bucket-ack durable write 2.31ms median / ~1,710 writes/s on three
-  nodes, dead-node takeover 15–16s. Sieveplate wakes in µs and sleeps
-  at 2,253 B/cell, but has no measured multi-node takeover yet.
+  nodes, dead-node takeover 15–16s. Sieveplate's three-node rig on one
+  GitHub runner (one MinIO bucket) takes over a killed node's cells in
+  14.2 s p50 at default leases (5 s TTL, 10 s confirmed-loss hold) and
+  1.1–2.3 s with short leases, with zero acknowledged-write loss and zero
+  duplicates in 55 trials, at 750–910 bucket-acked durable writes/s
+  across the three nodes. WasmKeep's rate (~1,710/s) is higher, and
+  WasmKeep's numbers come from separate machines; ours share one runner
+  and one MinIO, so compare the shape, not the absolute.
 - **celld (and the dvse/candensa forks)** — runs real Workers/Durable
   Objects code unchanged; capability RPC with pipelined promises across
   processes is its specialty (the dvse patch series ports workerd's
@@ -72,23 +83,33 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
 
 ## Where Sieveplate is different (measured)
 
-- **Wake:** 55µs p50 wake cycle (powersave, contended) and 124µs
-  scale-flat sequential wake — µs-class because native cells don't
+- **Wake:** 51.5µs p50 for a cell with 500 B of state (53.1µs empty,
+  gap rows; the sprint measured 55µs p50 and 124µs scale-flat sequential
+  wake) — µs-class because native cells don't
   spin up a Wasm instance or open a database per wake. (Empty-cell
   29–43µs claims did not reproduce with realistic 500B state:
   210–305µs same-cell baseline. We publish both.)
-- **Sleeping footprint:** 2,253 B/cell resident at 1M cells
-  (2.11 GiB total), 1,765 B/cell on disk, 0 errors — vs ~250KB for a
-  resident WasmKeep actor. Different accounting (stub vs instance),
-  but the order of magnitude is the point.
+- **Sleeping footprint:** 382–544 B per cell resident in the scale
+  ladder (100k to 25M cells, 4 vats, one 16 GB runner), ~1,030–1,520 B/cell
+  on disk; the 184-byte map slot is held by a unit test. The sprint's
+  2,253 B/cell included 500 B snapshots, 2 caps and pending timers per
+  cell and is not comparable. Either way it is three orders of magnitude
+  below ~250KB for a resident WasmKeep actor (different accounting: stub
+  vs instance).
 - **Rollback:** a failed turn (Err *or panic*) restores the pre-turn
   snapshot inside the vat — whole-turn atomicity, not storage-only
   transactions.
-- **Durable write honesty:** per-object fsync p50 15–22ms on btrfs
-  (363 ops/s @8 writers) is *worse* than WasmKeep/celld's ~2.3–2.7ms
-  bucket-ack medians; batched group commit reaches 442 obj/s at
-  2.3ms/obj. Sleep-to-btrfs at 35.1/s is our weakest measured number
-  and is listed as such in LIMITATIONS.md.
+- **Durable write honesty:** on local disk a lone durable turn takes
+  1.2 ms p50 (gap rows, ext4 runner), and group commit reaches
+  3,300–4,800 turns/s at 8 vats × 16 senders
+  on two quiet runners (+42–70% over main in the same job). Replicated through a bucket (three nodes, one
+  MinIO on the same runner), a durable write is acknowledged in ~45–70 ms
+  p50 at 750–910 writes/s, below WasmKeep's 2.31 ms / ~1,710 writes/s
+  and celld's ~1,857 writes/s: each write is two bucket requests on a
+  fresh connection, and the rig shares one runner. Quorum mode (Paxos
+  over three buckets) is slower still: 95–160 writes/s. The sprint's
+  15–22 ms btrfs fsync and 35 sleeps/s are fixed (README, "Fixed since
+  the sprint": 16,047 cells/s to sleep).
 
 ## What we borrowed / would borrow
 
@@ -114,7 +135,9 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
 
 ## What we deliberately do not claim
 
-Multi-node failover timing, EventLog scaling ceiling (matrix built,
-runs pending on a quiet performance-governor machine), hardware
-power-loss durability (proxy-tested only), and any number measured on
-tmpfs as if it were disk. See [LIMITATIONS.md](LIMITATIONS.md).
+Failover numbers from separate machines (ours are three processes and
+one MinIO on one runner), quotable absolutes from a quiet
+performance-governor machine (all current numbers are shared GitHub
+runners; compare within a run), hardware power-loss durability
+(dm-flakey in CI only), and any number measured on tmpfs as if it were
+disk. See [LIMITATIONS.md](LIMITATIONS.md).

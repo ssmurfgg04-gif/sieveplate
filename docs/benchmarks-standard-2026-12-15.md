@@ -36,6 +36,220 @@ by itself establish a regression. Compare runs inside one job.
   record per message. The numbers say what that costs; they do not say the
   features are worth it.
 
+## Dec 17: multi-node failover, durable scaling at 16 senders, cheap audit wins
+
+Code: branch `validation-failover-durable-savina` (branches
+`failover-rig`, `perf-group-committer` and `savina-wins` on main
+`7c385dc`). All runs on GitHub `ubuntu-latest` runners (4 vCPU); every
+before/after pair ran in the same job.
+
+### Multi-node failover under durable write load
+
+Workflow `failover` (`.github/workflows/failover.yml`), run 49978657127,
+branch `failover-rig` at `a402e19`, one `ubuntu-latest` runner. Three node
+processes share one bucket; each owns 16 counter cells (160 in the scale
+row). One client task per cell sends durable increments; a write is
+acknowledged only after the bucket confirmed the cell's checkpoint. After
+10 s of load one node is SIGKILLed (or SIGSTOPped, then resumed, for
+"pause"); the survivors adopt its cells automatically (lease lapse,
+confirmed-loss hold, claim, fence, import from the bucket). Five trials per
+row.
+
+- **Takeover** = kill to the first acknowledged write on the new owner, per
+  victim cell, p50/p95 over all victim cells of all trials.
+- **Loss / duplicates**: every counter is read back at the end. With
+  `acked` writes acknowledged and `uncertain` writes whose outcome the client
+  could not know (sent to the node that died), the value must lie in
+  `[acked, acked + uncertain]`. Below is acknowledged-write loss, above is a
+  write applied twice. The client never retries an unknown write.
+- **Writes/s** = acknowledged durable writes per second over all nodes
+  before the kill, median of the trials.
+
+| bucket | lease ttl / hold | cells | event | durable writes/s | takeover p50 | p95 | max | acked | lost | dup |
+|---|---|---|---|---|---|---|---|---|---|---|
+| MinIO (1 node) | 5000 / 10000 ms (default) | 48 | kill | 911 | 14.2 s | 14.4 s | 14.5 s | 117,415 | 0 | 0 |
+| MinIO (1 node) | 1000 / 1000 ms | 48 | kill | 756 | 2.35 s | 2.49 s | 2.57 s | 55,523 | 0 | 0 |
+| MinIO (1 node) | 500 / 250 ms | 48 | kill | 765 | 1.15 s | 1.65 s | 1.67 s | 48,902 | 0 | 0 |
+| MinIO (1 node) | 1000 / 1000 ms | 48 | pause | 769 | 3.23 s | 3.39 s | 3.42 s | 67,469 | 0 | 0 |
+| MinIO (1 node) | 1000 / 1000 ms | 480 | kill | 516 | 5.0 s | 6.9 s | 11.9 s | 57,757 | 0 | 0 |
+| local fs dir | 1000 / 1000 ms | 48 | kill | 593 | 1.98 s | 2.39 s | 2.44 s | 42,911 | 0 | 0 |
+| 3x MinIO quorum, one-round reads | 5000 / 10000 ms | 48 | kill | 158 | 16.6 s | 17.5 s | 18.3 s | 20,579 | 0 | 0 |
+| 3x MinIO quorum, one-round reads | 2000 / 2000 ms | 48 | kill | 134 | 5.9 s | 6.7 s | 6.7 s | 11,502 | 0 | 0 |
+| 3x MinIO quorum, one-round reads | 1000 / 1000 ms | 48 | kill | 94 | 4.5 s | 5.5 s | 5.6 s | 7,891 | 0 | 0 |
+| 3x MinIO quorum, one-round reads | 1000 / 1000 ms | 48 | pause | 99 | 3.5 s | 4.2 s | 5.6 s | 9,733 | 0 | 0 |
+| 3x MinIO quorum, consensus reads | 1000 / 1000 ms | 48 | kill | 49 | 15.2 s | 17.0 s | 17.2 s | 8,353 | 0 | 0 |
+
+Zero acknowledged-write loss and zero duplicates in every trial of every
+row (55 trials, 448,035 acknowledged writes). In the pause rows the
+frozen node wakes up with requests in flight and expired leases; none of
+its stale checkpoints landed and none of its answers was counted.
+
+Reading:
+
+- **Takeover is the lease, by design.** It is about the remaining lease TTL
+  plus the confirmed-loss hold plus one scan: ~14 s at the default
+  5 s / 10 s, ~2.3 s at 1 s / 1 s, ~1.1 s at 500 / 250 ms. The hold is
+  what keeps a slow but alive owner from being replaced; shorter leases cost
+  renew traffic (one conditional write per cell every ttl/3).
+- **Pause is slower than kill** (3.2 vs 2.3 s at 1 s / 1 s): a stopped
+  process keeps its TCP connections open, so the client only learns after
+  its 1 s reply timeout.
+- **Quorum mode is slow on this rig.** Three MinIO servers in Docker on one
+  4-vCPU runner, every write a Paxos round of conditional writes on each:
+  acknowledgement p50 ~290–390 ms, ~95–160 writes/s. Leases shorter than
+  ~1 s expire while cells are still being created, and at 160 cells per
+  node (2 s / 2 s) a cell stayed unreachable for 30 s during read-back,
+  so that row did not complete (no loss was detected; the trial stopped).
+  One-round reads (`quorum-fast:` spec, valid on S3/MinIO where a GET
+  after a successful PUT is consistent) cut takeover from 15.2 s to 4.5 s
+  and doubled throughput versus reads through a consensus round.
+- **Single runner.** All processes, MinIO and the client share one
+  4-vCPU runner and one disk, so this measures the protocol, not network
+  latency between machines.
+
+What changed to get here (same rig, before → after):
+
+| row (run 49967329616 at `fce84aa` → run 49978657127 at `a402e19`) | before | after |
+|---|---|---|
+| MinIO 5 s / 10 s, durable writes/s | 528 | 911 |
+| MinIO 1 s / 1 s, durable writes/s | 460 | 756 |
+| MinIO 500 / 250 ms, durable writes/s | 428 | 765 |
+| MinIO 1 s / 1 s, 480 cells, takeover p50 / p95 | 19.6 s / 22.5 s | 5.0 s / 6.9 s |
+| quorum 5 s / 10 s, writes/s and takeover p50 | 37, 31.6 s, one cell never came back in one trial | 158, 16.6 s, every cell back (one-round reads) |
+
+- A durable write used to be four bucket operations: read the checkpoint
+  pointer, write the data, compare-and-swap the pointer, delete the old
+  data. Checkpoint data now goes to a write-once key (`put_blob`; in quorum
+  mode a plain write to a majority, no consensus round, since only the
+  pointer written after it makes it reachable), the pointer is cached by
+  its owner (re-read once on a conflict), and old data is deleted on a
+  background thread. Two operations per write remain: data, then pointer.
+- The orphan scan read every foreign lease one by one. Live owners keep
+  extending their leases, so nearly every lease was re-read on every scan;
+  at 480 cells a scan took seconds on a loaded bucket, all of it added to
+  takeover. Up to 32 reads now run at once.
+- `quorum-fast:<buckets>` opens a QuorumStore whose reads take one GET round
+  when a majority agree (falling back to a consensus round otherwise).
+
+### Durable turns at 16 senders (host-wide group committer)
+
+Problem: on main, durable turns stopped scaling with vats at 16 senders
+(1 vat 4,027 turns/s; 2, 4, 8 vats 2,766 / 2,746 / 2,583). Each vat
+committed its own batches, so with several busy vats the host ran several
+small fsync rounds instead of one large one, and two busy vats took turns
+waiting on each other.
+
+What changed (branch `perf-group-committer`, merged here):
+
+- **One committer per content store.** Durable batches from every vat on
+  the host go to one "sieve-commit" thread, which syncs them as one round:
+  one CAS flush, one `turn.ok` append, one log flush across the touched
+  shards. A short gather window (half the last commit time, 100 µs to 2 ms,
+  `SIEVE_COMMIT_GATHER_US` to override) lets a second vat's batch join a
+  round instead of starting the next one.
+- **Inline commit when uncontended.** A lone busy vat commits on its own
+  thread (no hop) once two rounds in a row held one batch with nothing
+  queued; any contention sends it back through the committer.
+- **Sync strategy follows the disk.** The content store keeps a running
+  average of serial file-sync time. Below 250 µs (fast disks) it keeps
+  main's rule (serial under 16 files); on slower disks each file and
+  directory syncs on its own thread, re-measuring serially every 16th flush.
+  A round that holds batches from more than one vat always spreads its syncs
+  over threads. Without this, the first committer build lost 11–32% on
+  1-sender rows on a fast runner: strace showed about seven thread spawns per
+  durable turn.
+
+Same-runner A/B, `commit-ab.yml`: 4,000 durable turns per row, one counter
+cell per vat, 5 interleaved runs, median turns/s. "before" is main
+(7c385dc) with the same harness; "after" is 4be143d.
+
+| vats × senders | runner A before | runner A after | change | runner B before | runner B after | change | runner C before | runner C after | change |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 × 1 | 1,051 | 1,066 | +1% | 970 | 953 | −2% | 666 | 759 | +14% |
+| 2 × 1 | 1,228 | 1,235 | +1% | 1,120 | 1,093 | −2% | 641 | 732 | +14% |
+| 8 × 1 | 1,368 | 1,404 | +3% | 1,263 | 1,242 | −2% | 860 | 933 | +8% |
+| 1 × 4 | 1,264 | 1,250 | −1% | 1,123 | 1,123 | 0% | 681 | 806 | +18% |
+| 2 × 4 | 1,455 | 1,397 | −4% | 1,377 | 1,275 | −7% | 866 | 987 | +14% |
+| 4 × 4 | 1,928 | 2,368 | +23% | 1,700 | 1,977 | +16% | 1,318 | 1,047 | −21% |
+| 8 × 4 | 2,293 | 2,643 | +15% | 1,997 | 2,057 | +3% | 1,453 | 1,389 | −4% |
+| 1 × 16 | 3,868 | 4,048 | +5% | 3,146 | 3,096 | −2% | 2,258 | 2,512 | +11% |
+| 2 × 16 | 2,741 | 3,753 | +37% | 2,271 | 2,637 | +16% | 1,642 | 2,192 | +33% |
+| 4 × 16 | 2,762 | 4,152 | +50% | 2,432 | 2,981 | +23% | 1,360 | 2,207 | +62% |
+| 8 × 16 | 2,842 | 4,833 | +70% | 2,335 | 3,322 | +42% | 1,521 | 2,714 | +78% |
+| 8 × 16, durable off | 600,562 | 612,090 | +2% | 320,849 | 315,634 | −2% | 440,593 | 460,992 | +5% |
+
+Runs: A = 50006901174, B = 50006904029, C = 50006858970. Runner C had a
+slow, noisy disk (per-run spread ±40%); its 4 × 4 and 8 × 4 drops are inside
+that spread. p99 at 8 × 16 fell from 18.6 ms to 6.2 ms on runner A and from
+20.9 ms to 7.9 ms on runner B.
+
+Reading:
+
+- At 16 senders throughput now rises from 2 to 8 vats, and 8 vats beats
+  1 vat (runner A 4,833 vs 4,048; runner B 3,322 vs 3,096). On main it fell.
+- 2 vats at 16 senders is still 7–15% below 1 vat: a single vat gets all 16
+  senders' turns into one batch of up to 64, which is the best case for one
+  fsync. That is the gap left open.
+- 1-sender rows are within −2% to +14% of main. 2 × 4 is 4–7% lower on the
+  two quiet runners.
+- On a very fast local disk (about 66 µs per fdatasync, 4 cores) 1-sender
+  rows match main and 8 × 16 is about equal to main: there is little sync
+  time to share, so the gain comes from slower disks like the runners'.
+
+### Savina x0.1 after the cheap wins (binary audit records, raw hashes, fixed counters)
+
+What changed (branch `savina-wins`, merged here):
+
+- **Binary audit records.** Event log records are written as format 2:
+  `0xB1`, length, sequence, timestamp, payload, previous hash and hash as
+  raw 32-byte values, then a newline. The SHA-256 chain covers the same
+  fields as before. Old JSON records stay readable, a log can hold both
+  kinds (old segments JSON, new ones binary), and `sieve` verify and
+  inspect read both. Downgrading to a build that only reads JSON is not
+  supported. Format and migration: `docs/event-log-format.md`.
+- **Raw hash bytes** instead of hex strings in records and in the chain.
+- **Fixed metric counters** instead of `String`-keyed maps hashed with
+  SipHash on every turn.
+
+Same-runner run, `savina-ab.yml` (run 50012217528): Savina x0.1, Akka
+measured in the same job, median msgs/s. "before" is main (7c385dc),
+"after" is this branch. The last two columns are Akka's msgs/s divided by
+ours (lower is better; below 1× means faster than Akka).
+
+| bench | Akka | before, audit full | after, audit full | change | before, audit none | after, audit none | change | Akka ÷ ours, full | Akka ÷ ours, none |
+|---|---|---|---|---|---|---|---|---|---|
+| PingPong | 373,651 | 430,188 | 408,952 | −5% | 1,007,697 | 1,226,005 | +22% | 0.9× → 0.9× | 0.4× → 0.3× |
+| ThreadRing | 1,668,138 | 361,086 | 442,257 | +22% | 954,273 | 1,144,160 | +20% | 4.6× → 3.8× | 1.7× → 1.5× |
+| Counting | 5,959,634 | 591,801 | 720,672 | +22% | 1,167,325 | 1,435,374 | +23% | 10.1× → 8.3× | 5.1× → 4.2× |
+| ForkJoin throughput | 9,399,016 | 457,739 | 522,179 | +14% | 611,201 | 680,703 | +11% | 20.5× → 18.0× | 15.4× → 13.8× |
+| Chameneos | 5,611,510 | 360,852 | 411,714 | +14% | 725,099 | 861,401 | +19% | 15.6× → 13.6× | 7.7× → 6.5× |
+| Big | 12,653,302 | 300,756 | 330,554 | +10% | 563,907 | 634,389 | +12% | 42.1× → 38.3× | 22.4× → 19.9× |
+
+Two earlier same-runner runs on this branch (49976424939, 50003675053) gave
++8–25% and +3–18% with audit full, +7–23% and +9–22% with audit none.
+PingPong with audit full moved between −5% and +8% across the three runs:
+its samples are bimodal on shared runners in both builds, so treat that
+row as unchanged. Every other bench gained in every run.
+
+Durable matrix in the same job (no regression check; 5 interleaved runs,
+median turns/s, main vs this branch, which includes the committer):
+
+| vats × senders | before | after | change |
+|---|---|---|---|
+| 1 × 4 | 1,119 | 1,127 | +1% |
+| 2 × 4 | 1,350 | 1,282 | −5% |
+| 4 × 4 | 1,669 | 1,987 | +19% |
+| 8 × 4 | 1,961 | 2,069 | +6% |
+| 1 × 16 | 3,142 | 3,153 | 0% |
+| 2 × 16 | 2,320 | 2,667 | +15% |
+| 4 × 16 | 2,378 | 3,059 | +29% |
+| 8 × 16 | 2,160 | 3,383 | +57% |
+| 8 × 16, durable off | 326,818 | 341,646 | +5% |
+
+Still open: with audit on, every message is a transactional turn with a
+chained SHA-256 record, so Savina remains 4–38× behind Akka on every bench
+but PingPong.
+
 ## Integration (Dec 16, evening): all validation branches merged on main
 
 Code: branch `validation-integration-1216` (security-close, delta commits,

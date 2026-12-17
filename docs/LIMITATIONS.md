@@ -61,6 +61,7 @@ so compare ratios within a run, not absolutes across machines.
 | Migration crash-window atomicity | **Tested**: failpoint + crash at every handoff step, zero loss, never two owners | `fencing_cluster.rs` |
 | Savina/DeathStarBench: no Sieveplate numbers anywhere | **Measured** natively on cells vs Akka and Erlang on one runner — see below | `docs/benchmarks-standard-2026-12-15.md` |
 | EventLog vats × senders matrix not measured | **Measured** (1/2/4/8 vats × 1/4/16 senders) | same |
+| Multi-node failover timing not measured ("any multi-process/multi-host durability claim") | **Measured** (Dec 17): 3 nodes on one runner, node killed under durable load, 5 trials per row. Takeover p50 14.2 s at default leases, 2.3 s at 1 s / 1 s, 1.1 s at 500 / 250 ms; 0 acked writes lost, 0 duplicates in 55 trials; 750–910 bucket-acked writes/s. Separate machines not measured | `failover` workflow; `docs/benchmarks-standard-2026-12-15.md` "Dec 17" |
 
 Still open: see "Known limits (still open)" in
 `docs/round4-recovery-and-validation-2026-12-15.md`. Still requires hardware:
@@ -75,3 +76,10 @@ PingPong and 4-35x on the other benches with audit on, and PingPong beats
 Akka with `audit: none`. 25M cells ran on one 16 GB runner. Details:
 `docs/benchmarks-standard-2026-12-15.md` (section "Integration") and the
 known-limits list in `docs/round4-recovery-and-validation-2026-12-15.md`.
+Update, Dec 17: multi-node failover is measured (row above); durable
+turns at 16 senders now rise from 2 to 8 vats and 8 vats beats 1 vat
+(+42–78% at 8 vats vs main on three runners; 2 vats is still 7–15% below
+1 vat); audit records are binary with raw hashes and metrics are fixed
+counters: Savina +10–23% (PingPong with audit full unchanged), still 3.8–38× behind
+Akka with audit on.
+Details: `docs/benchmarks-standard-2026-12-15.md` (section "Dec 17").

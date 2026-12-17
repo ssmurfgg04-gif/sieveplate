@@ -138,6 +138,26 @@ taking over from a holder that is merely slow. Lowering TTL below a few
 hundred ms makes renew traffic and GC/pause sensitivity the risk instead.
 With 20 trials, p95 is the 19th sample — treat it as indicative.
 
+### Takeover under load, three nodes (Dec 17)
+
+Workflow `failover`: three node processes share one bucket, each owns 16
+counter cells with a client sending durable increments, and one node is
+SIGKILLed (or SIGSTOPped) after 10 s; survivors adopt its cells through the
+orphan scan (`cluster.rs`). Five trials per row, all on one runner:
+
+| bucket | lease TTL / hold | takeover p50 | p95 | durable writes/s | acked lost / dup |
+|---|---|---|---|---|---|
+| MinIO | 5000 / 10000 ms (default) | 14.2 s | 14.4 s | 911 | 0 / 0 |
+| MinIO | 1000 / 1000 ms | 2.35 s | 2.49 s | 756 | 0 / 0 |
+| MinIO | 500 / 250 ms | 1.15 s | 1.65 s | 765 | 0 / 0 |
+| fs | 1000 / 1000 ms | 1.98 s | 2.39 s | 593 | 0 / 0 |
+| quorum over 3 MinIO, one-round reads | 1000 / 1000 ms | 4.5 s | 5.5 s | 94 | 0 / 0 |
+
+Under load, takeover adds one orphan scan (in this rig the survivors look
+for lapsed leases every min(TTL, hold)/5, at most 500 ms) to the formula
+above. Full table, pause rows and the 480-cell row:
+`docs/benchmarks-standard-2026-12-15.md`, section "Dec 17".
+
 ## Quorum mode (consensus over shared storage)
 
 `QuorumStore` (`crates/sieveplate-store/src/quorum.rs`) is an `ObjectStore`
