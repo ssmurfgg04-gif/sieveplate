@@ -140,6 +140,20 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         });
     }
 
+    if let Some(cc) = &spec.compaction {
+        host.start_auto_compaction(
+            std::time::Duration::from_secs(cc.interval_s),
+            cc.threshold_bytes,
+        );
+    }
+
+    if let Some(gc) = &spec.gc {
+        host.start_gc(sieveplate_engine::GcConfig {
+            interval_s: gc.interval_s,
+            keep_snapshots: gc.keep_snapshots,
+        });
+    }
+
     // Restart recovery: cells committed by a previous run come back at
     // their last durable snapshot. A missing snapshot is fatal — silently
     // recreating the cell empty would lose state without telling anyone.
