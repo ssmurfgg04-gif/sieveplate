@@ -1935,6 +1935,11 @@ impl Vat {
                 .cell
                 .snapshot()
                 .and_then(|bytes| {
+                    let h = sieveplate_store::content_hash(&bytes);
+                    if base_hash.as_deref() == Some(h.as_str()) {
+                        // Snapshot unchanged since last persisted commit; no CAS write needed.
+                        return Ok(h);
+                    }
                     sieveplate_store::put_snapshot_deferred_with_base(
                         &self.store,
                         &bytes,
