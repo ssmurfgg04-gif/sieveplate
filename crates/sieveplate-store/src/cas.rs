@@ -59,6 +59,7 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -162,6 +163,61 @@ impl PendingFile {
 /// Most worker threads one flush phase spawns. Sync workers spend their time
 /// blocked in the kernel, so this oversubscribes cores on purpose.
 const MAX_SYNC_WORKERS: usize = 32;
+
+/// Typical sync latency above which a flush syncs its files (and then its
+/// directories) on concurrent threads. Below it, spawning a thread per sync
+/// costs about as much as the sync itself (fast NVMe: ~50-100 us per
+/// fsync, ~7 syncs per durable turn), and the syncs run serially.
+const PARALLEL_SYNC_MIN: Duration = Duration::from_micros(250);
+
+/// Fold one sync's latency into the running average (1/8 weight).
+fn note_sync(avg_ns: &AtomicU64, took: Duration) {
+    let new = took.as_nanos().min(u64::MAX as u128) as u64;
+    let old = avg_ns.load(Ordering::Relaxed);
+    let next = if old == 0 {
+        new
+    } else {
+        old - old / 8 + new / 8
+    };
+    avg_ns.store(next, Ordering::Relaxed);
+}
+
+/// Every this many flushes, a flush whose syncs would run concurrently runs
+/// them serially instead, to measure the disk again.
+const SERIAL_PROBE_EVERY: u64 = 16;
+
+/// Workers for flush number `nth`: one per sync (up to [`MAX_SYNC_WORKERS`])
+/// when serial syncs on this disk are slow, else one (serial, inline).
+///
+/// Only serial syncs are measured: concurrent ones all wait for the same
+/// journal commit, so their latency says nothing about one sync, and
+/// counting it would keep a fast disk in concurrent mode for good. While
+/// concurrent, every [`SERIAL_PROBE_EVERY`]th flush runs serially to keep
+/// the average current.
+fn sync_workers(avg_ns: &AtomicU64, nth: u64) -> usize {
+    let slow = Duration::from_nanos(avg_ns.load(Ordering::Relaxed)) >= PARALLEL_SYNC_MIN;
+    if slow && !nth.is_multiple_of(SERIAL_PROBE_EVERY) {
+        MAX_SYNC_WORKERS
+    } else {
+        1
+    }
+}
+
+/// Files one worker syncs in a large flush on a fast disk, and the flush
+/// size from which a fast disk's file syncs are split at all (the rule the
+/// store used before syncs adapted to the disk).
+const FILES_PER_FAST_WORKER: usize = 4;
+const FAST_SPLIT_MIN: usize = 16;
+
+/// Workers for the file phase on a fast disk: large flushes split over a
+/// few threads, four files each; smaller ones run serially.
+fn fast_disk_file_workers(files: usize) -> usize {
+    if files < FAST_SPLIT_MIN {
+        1
+    } else {
+        (files / FILES_PER_FAST_WORKER).clamp(1, MAX_SYNC_WORKERS)
+    }
+}
 
 /// Split `items` round-robin into at most `max` buckets and run `f` on each
 /// bucket on its own scoped thread; a single bucket runs inline.
@@ -283,6 +339,11 @@ pub struct ContentStore {
     /// the single-process caveat.
     maintenance: Arc<RwLock<()>>,
     counters: Arc<Counters>,
+    /// Running average of one file or directory sync, in ns (0 = none
+    /// measured yet); picks serial or concurrent syncs in `flush`.
+    sync_avg_ns: Arc<AtomicU64>,
+    /// Flushes that synced anything, for the serial probes.
+    sync_phases: Arc<AtomicU64>,
 }
 
 impl ContentStore {
@@ -300,6 +361,8 @@ impl ContentStore {
             flush_done: Arc::new(AtomicU64::new(0)),
             maintenance: Arc::new(RwLock::new(())),
             counters: Arc::new(Counters::default()),
+            sync_avg_ns: Arc::new(AtomicU64::new(0)),
+            sync_phases: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -604,8 +667,9 @@ impl ContentStore {
     /// linked — whichever rename won — is among the synced ones. A repeated
     /// `sync_all` of an already-stable inode is cheap.
     ///
-    /// Files are synced in parallel (scoped threads, up to 32 workers):
-    /// on btrfs a sequential fdatasync/sync_all
+    /// Files are synced in parallel (scoped threads, up to 32 workers)
+    /// when syncs on this disk are slow (average >= 250 us), serially
+    /// otherwise: on btrfs a sequential fdatasync/sync_all
     /// per file forces one transaction commit per file (~5ms each), while
     /// concurrent syncs coalesce into shared commits — measured raw
     /// fdatasync vs sync_all also showed no fdatasync advantage
@@ -662,18 +726,35 @@ impl ContentStore {
         let mut synced = 0usize;
         // Sync workers are mostly blocked in the kernel, and the journal
         // (ext4's jbd2, btrfs's log tree) folds concurrent fsyncs into one
-        // commit while serial fsyncs each wait for their own. So every
-        // pending file is synced concurrently (one worker per file up to
-        // 32), then every touched directory is synced concurrently. A
-        // durable group commit with a dozen turns used to issue ~30 serial
-        // fsyncs here; the round now costs about two journal commits.
+        // commit while serial fsyncs each wait for their own. So on a disk
+        // where a sync is slow every pending file is synced concurrently
+        // (one worker per file up to 32), then every touched directory is
+        // synced concurrently: a durable group commit with a dozen turns
+        // used to issue ~30 serial fsyncs, and now costs about two journal
+        // commits. Where a sync is fast the thread spawns would cost as
+        // much as they save, so the syncs run serially (see
+        // `PARALLEL_SYNC_MIN`); the measured serial latency picks the mode.
         let counters = &self.counters;
-        let results: Vec<SyncOutcome> = par_buckets(pending, MAX_SYNC_WORKERS, |bucket| {
+        let nth = self.sync_phases.fetch_add(1, Ordering::Relaxed);
+        let workers = sync_workers(&self.sync_avg_ns, nth);
+        // Measure serial syncs only (see `sync_workers`).
+        let avg = (workers == 1).then_some(&*self.sync_avg_ns);
+        let file_workers = if workers == 1 {
+            fast_disk_file_workers(pending.len())
+        } else {
+            workers
+        };
+        let results: Vec<SyncOutcome> = par_buckets(pending, file_workers, |bucket| {
             let mut ok = 0usize;
             let mut failed: Vec<PendingFile> = Vec::new();
             let mut err: Option<(std::io::ErrorKind, String)> = None;
             for p in bucket {
-                match p.sync_and_verify(counters) {
+                let t0 = Instant::now();
+                let r = p.sync_and_verify(counters);
+                if let (Some(avg), 1) = (avg, file_workers) {
+                    note_sync(avg, t0.elapsed());
+                }
+                match r {
                     Ok(()) => ok += 1,
                     Err(e) => {
                         if err.is_none() {
@@ -696,10 +777,15 @@ impl ContentStore {
         }
         let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| d.exists()).collect();
         let dir_errs: Vec<Option<(std::io::ErrorKind, String)>> =
-            par_buckets(dirs, MAX_SYNC_WORKERS, |bucket| {
+            par_buckets(dirs, workers, |bucket| {
                 let mut err = None;
                 for d in bucket {
-                    if let Err(e) = sync_dir(&d) {
+                    let t0 = Instant::now();
+                    let r = sync_dir(&d);
+                    if let Some(avg) = avg {
+                        note_sync(avg, t0.elapsed());
+                    }
+                    if let Err(e) = r {
                         if err.is_none() {
                             err = Some((e.kind(), e.to_string()));
                         }
@@ -1015,6 +1101,30 @@ fn walk_objects(dir: &Path) -> Result<Vec<(String, PathBuf)>, StoreError> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn sync_mode_follows_serial_latency() {
+        let avg = AtomicU64::new(0);
+        assert_eq!(sync_workers(&avg, 1), 1, "unmeasured disk starts serial");
+        note_sync(&avg, Duration::from_micros(60));
+        assert_eq!(sync_workers(&avg, 1), 1, "fast disk stays serial");
+        for _ in 0..40 {
+            note_sync(&avg, Duration::from_millis(2));
+        }
+        assert_eq!(
+            sync_workers(&avg, 1),
+            MAX_SYNC_WORKERS,
+            "slow disk goes concurrent"
+        );
+        assert_eq!(
+            sync_workers(&avg, SERIAL_PROBE_EVERY),
+            1,
+            "with serial probes"
+        );
+        assert_eq!(fast_disk_file_workers(4), 1);
+        assert_eq!(fast_disk_file_workers(16), 4);
+        assert_eq!(fast_disk_file_workers(1000), MAX_SYNC_WORKERS);
+    }
 
     #[test]
     fn put_get_roundtrip_and_verify() {
