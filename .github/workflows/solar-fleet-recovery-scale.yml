@@ -1,0 +1,88 @@
+name: solar-fleet-recovery-scale
+
+on:
+  workflow_dispatch:
+    inputs:
+      assets:
+        description: "Number of assets"
+        required: false
+        default: "1000"
+      days:
+        description: "Days to simulate"
+        required: false
+        default: "30"
+      checkpoint_every:
+        description: "Checkpoint every N days"
+        required: false
+        default: "5"
+
+permissions:
+  contents: read
+
+jobs:
+  recover-scale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System info
+        run: |
+          uname -a
+          nproc
+          free -h
+          df -h /
+      - name: Build solar example
+        run: cargo build --release -p sieveplate-ctl --example solar
+      - name: Kill mid run then recover and verify totals
+        env:
+          ASSETS: ${{ inputs.assets }}
+          DAYS: ${{ inputs.days }}
+          EVERY: ${{ inputs.checkpoint_every }}
+        run: |
+          set -euo pipefail
+          ROOT=/tmp/solar-fleet
+          rm -rf "$ROOT"
+          mkdir -p /tmp/fleet-recovery
+          ASSETS="${ASSETS:-1000}"
+          DAYS="${DAYS:-30}"
+          EVERY="${EVERY:-5}"
+          echo "assets=$ASSETS days=$DAYS every=$EVERY" | tee /tmp/fleet-recovery/config.txt
+          echo "=== start solar run (will be killed) ===" | tee -a /tmp/fleet-recovery/log.txt
+          ./target/release/examples/solar run "$ROOT" "$ASSETS" "$DAYS" "$EVERY" > /tmp/fleet-recovery/run.log 2>&1 &
+          PID=$!
+          echo "pid=$PID" | tee -a /tmp/fleet-recovery/log.txt
+          for i in $(seq 1 300); do
+            if [ -f "$ROOT/checkpoint.json" ]; then
+              echo "checkpoint seen at loop $i" | tee -a /tmp/fleet-recovery/log.txt
+              sleep 2
+              kill -9 "$PID" 2>/dev/null || true
+              wait "$PID" 2>/dev/null || true
+              echo "killed" | tee -a /tmp/fleet-recovery/log.txt
+              break
+            fi
+            if ! kill -0 "$PID" 2>/dev/null; then
+              echo "process exited early" | tee -a /tmp/fleet-recovery/log.txt
+              wait "$PID" || true
+              break
+            fi
+            sleep 1
+          done
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "still running after wait window; killing" | tee -a /tmp/fleet-recovery/log.txt
+            kill -9 "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+          fi
+          echo "=== checkpoint ===" | tee -a /tmp/fleet-recovery/log.txt
+          cat "$ROOT/checkpoint.json" 2>&1 | tail -5 | tee -a /tmp/fleet-recovery/log.txt || true
+          echo "=== recover ===" | tee -a /tmp/fleet-recovery/log.txt
+          ./target/release/examples/solar recover "$ROOT" "$ASSETS" 2>&1 | tee -a /tmp/fleet-recovery/log.txt
+          echo "=== run log tail ===" | tee -a /tmp/fleet-recovery/log.txt
+          tail -60 /tmp/fleet-recovery/run.log | tee -a /tmp/fleet-recovery/log.txt || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: solar-fleet-recovery-scale-${{ inputs.assets }}
+          path: /tmp/fleet-recovery/
+          if-no-files-found: warn

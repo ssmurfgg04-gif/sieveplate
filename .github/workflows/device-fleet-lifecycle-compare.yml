@@ -1,0 +1,122 @@
+name: device-fleet-lifecycle-compare
+
+on:
+  workflow_dispatch:
+    inputs:
+      devices:
+        description: "Number of devices"
+        required: false
+        default: "10000"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: System info
+        run: |
+          uname -a
+          nproc
+          free -h
+      - name: Build Sieveplate fleet example
+        run: cargo build --release -p sieveplate-engine --example device_fleet
+      - name: Run lifecycle comparison
+        env:
+          N: ${{ inputs.devices }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/compare
+          N="${N:-10000}"
+          cat > /tmp/compare/lifecycle_baseline.py << 'PY'
+          import os, sqlite3, time, json, tempfile, shutil, pathlib
+
+          N = int(os.environ.get('N','10000'))
+          MSG_N = min(N, 100000)
+
+          def rss_kb():
+              try:
+                  for line in open('/proc/self/status'):
+                      if line.startswith('VmRSS:'):
+                          return int(line.split()[1])
+              except: pass
+              return 0
+
+          def dir_bytes(p):
+              root=pathlib.Path(p)
+              return sum(f.stat().st_size for f in root.rglob('*') if f.is_file())
+
+          # Baseline: in-memory Python objects per device, persisted to SQLite on sleep, reloaded on wake.
+          # This is closer to actor lifecycle than raw SQL updates, but has no isolation/capabilities.
+          class Dev:
+              __slots__=('counter','updated_at')
+              def __init__(self): self.counter=0; self.updated_at=0
+              def add(self,v,t): self.counter+=v; self.updated_at=t
+
+          d=tempfile.mkdtemp(prefix='py-fleet-')
+          path=os.path.join(d,'fleet.db')
+          con=sqlite3.connect(path)
+          con.execute('PRAGMA journal_mode=WAL')
+          con.execute('PRAGMA synchronous=NORMAL')
+          con.execute('CREATE TABLE devices(id INTEGER PRIMARY KEY, counter INTEGER NOT NULL, updated_at INTEGER NOT NULL)')
+          con.commit()
+
+          t0=time.time()
+          active={}
+          for i in range(N):
+              active[i]=Dev()
+              con.execute('INSERT INTO devices(id,counter,updated_at) VALUES(?,0,0)', (i,))
+          con.commit()
+          create_ms=int((time.time()-t0)*1000)
+          rss_create=rss_kb(); store_create=dir_bytes(d)
+
+          t1=time.time()
+          for i in range(MSG_N):
+              active[i].add(1,i)
+          con.commitless = None
+          # persist message results
+          con.executemany('UPDATE devices SET counter=?,updated_at=? WHERE id=?', [(active[i].counter,active[i].updated_at,i) for i in range(MSG_N)])
+          con.commit()
+          msg_ms=int((time.time()-t1)*1000)
+
+          # sleep: persist all active state and drop objects
+          t2=time.time()
+          con.executemany('INSERT OR REPLACE INTO devices(id,counter,updated_at) VALUES(?,?,?)', [(i,d.counter,d.updated_at) for i,d in active.items()])
+          con.commit()
+          active.clear()
+          con.close()
+          evict_ms=int((time.time()-t2)*1000)
+          rss_sleep=rss_kb(); store_sleep=dir_bytes(d)
+
+          # wake: reload objects from SQLite
+          t3=time.time()
+          con=sqlite3.connect(path)
+          active={}
+          for i in range(MSG_N):
+              row=con.execute('SELECT counter,updated_at FROM devices WHERE id=?',(i,)).fetchone()
+              dev=Dev(); dev.counter=row[0]; dev.updated_at=row[1]; active[i]=dev
+          wake_ms=int((time.time()-t3)*1000)
+          rss_wake=rss_kb()
+          con.close()
+          shutil.rmtree(d, ignore_errors=True)
+          print('RESULT '+json.dumps({"engine":"python_actor_sqlite","n":N,"create_ms":create_ms,"create_per_s":N*1000/max(create_ms,1),"msg_n":MSG_N,"msg_ms":msg_ms,"msg_per_s":MSG_N*1000/max(msg_ms,1),"evict_ms":evict_ms,"wake_n":MSG_N,"wake_ms":wake_ms,"wake_per_s":MSG_N*1000/max(wake_ms,1),"rss_create_kb":rss_create,"rss_sleep_kb":rss_sleep,"rss_wake_kb":rss_wake,"store_create_bytes":store_create,"store_evict_bytes":store_sleep,"note":"in-memory Python objects + SQLite persistence; no isolation/caps/scheduler"}))
+          PY
+          python /tmp/compare/lifecycle_baseline.py | tee /tmp/compare/baseline.txt
+          echo "=== Sieveplate ===" | tee -a /tmp/compare/sieveplate.txt
+          ./target/release/examples/device_fleet "$N" 4 1 2>&1 | tee -a /tmp/compare/sieveplate.txt
+          echo "=== SUMMARY ==="
+          grep "RESULT " /tmp/compare/baseline.txt /tmp/compare/sieveplate.txt || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-fleet-lifecycle-compare-${{ inputs.devices }}
+          path: /tmp/compare/
+          if-no-files-found: warn
