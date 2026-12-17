@@ -54,20 +54,19 @@
 //! complete well-formed records (hash or chain mismatch) remains fatal.
 //!
 //! Sealed-segment compression: the active segment stays plain and
-//! appendable. When a segment seals at rotation it is replaced, by a
-//! durable temp file plus rename, with a zstd-compressed form behind
-//! [`crate::compress::SEGMENT_MAGIC`] (see [`EventLogConfig`]; on by
-//! default, disable with `compress_sealed_segments: false`). Readers
-//! detect the magic per segment, so compressed sealed segments and
-//! legacy plain segments (written before this existed, or with
-//! compression disabled) read transparently in any mix. A sealed
-//! segment that no longer compresses smaller stays plain. Damage to a
-//! compressed sealed segment is segment-granular: it cannot be decoded
-//! partly, so power-loss repair rolls back to the start of that segment
-//! (plain segments still repair to their last valid record). The
-//! rotation threshold is measured on the plain active segment; sealed
-//! segments count at their on-disk (compressed) size in accounting
-//! such as [`EventLog::total_bytes`].
+//! appendable. The code can replace a sealed segment with a durable
+//! temp file plus rename into a zstd-compressed form behind
+//! [`crate::compress::SEGMENT_MAGIC`], but this is currently not wired
+//! into event log configuration (default off). Readers still detect the
+//! magic per segment, so compressed sealed segments and legacy plain
+//! segments read transparently in any mix. A sealed segment that no
+//! longer compresses smaller stays plain. Damage to a compressed sealed
+//! segment is segment-granular: it cannot be decoded partly, so
+//! power-loss repair rolls back to the start of that segment (plain
+//! segments still repair to their last valid record). Segment 0 is never
+//! compressed because it is the flock anchor. The rotation threshold is
+//! measured on the plain active segment; sealed segments count at their
+//! on-disk (compressed) size in accounting such as [`EventLog::total_bytes`].
 //!
 //! Compaction: [`EventLog::compact`] deletes whole segments whose records
 //! are all before `keep_from_seq` (segment-granular — the active segment is
@@ -1825,8 +1824,8 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                                     pred: "create".into(),
                                     terms: vec![
                                         seq.clone(),
-                                        Term::Sym(cell.to_string()),
-                                        Term::Sym(template.to_string()),
+                                        Term::Sym(unescape_turn_batch_value(cell)),
+                                        Term::Sym(unescape_turn_batch_value(template)),
                                     ],
                                 });
                             }
@@ -1862,7 +1861,7 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                         if !name.is_empty() {
                             facts.push(Fact {
                                 pred: "destroy".into(),
-                                terms: vec![seq.clone(), Term::Sym(name.to_string())],
+                                terms: vec![seq.clone(), Term::Sym(unescape_turn_batch_value(name))],
                             });
                         }
                     }
@@ -1912,7 +1911,7 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                                 pred: "wake".into(),
                                 terms: vec![
                                     seq.clone(),
-                                    Term::Sym(cell.to_string()),
+                                    Term::Sym(unescape_turn_batch_value(cell)),
                                     Term::Int(us.parse::<i64>().unwrap_or(0)),
                                 ],
                             });
@@ -1968,7 +1967,7 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
 /// [`pack_turn_batch_entries`]). Mirrors `cell.wake_batch` / `cell.evict_batch`.
 pub const TURN_BATCH_KIND: &str = "turn_batch";
 
-fn escape_turn_batch_value(v: &str) -> String {
+pub fn escape_turn_batch_value(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     for c in v.chars() {
         match c {
@@ -1982,7 +1981,7 @@ fn escape_turn_batch_value(v: &str) -> String {
     out
 }
 
-fn unescape_turn_batch_value(v: &str) -> String {
+pub fn unescape_turn_batch_value(v: &str) -> String {
     let bytes = v.as_bytes();
     let mut out = String::with_capacity(v.len());
     let mut i = 0;

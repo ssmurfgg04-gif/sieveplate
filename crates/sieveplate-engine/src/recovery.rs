@@ -130,7 +130,8 @@ impl CellTable {
                 if let (Some(vat), Some(packed)) = (attr(r, "vat"), attr(r, "cells")) {
                     for name in packed.split(';') {
                         if !name.is_empty() {
-                            self.cells.remove(&key(vat, name));
+                            let name = sieveplate_store::unescape_turn_batch_value(name);
+                            self.cells.remove(&key(vat, &name));
                         }
                     }
                 }
@@ -140,7 +141,8 @@ impl CellTable {
                 if let (Some(vat), Some(packed)) = (attr(r, "vat"), attr(r, "cells")) {
                     for pair in packed.split(';') {
                         if let Some((cell, h)) = pair.split_once('=') {
-                            let k = key(vat, cell);
+                            let cell = sieveplate_store::unescape_turn_batch_value(cell);
+                            let k = key(vat, &cell);
                             if let Some(e) = self.cells.get_mut(&k) {
                                 e.snap = Some(h.to_string());
                                 if !e.spec.caps.is_empty() {

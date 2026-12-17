@@ -40,6 +40,7 @@ pub use deltachain::{
 pub use encrypted::{AtRestKey, EncryptedEnvelope, ENCRYPTED_OBJECT_VERSION};
 pub use error::StoreError;
 pub use eventlog::{
+    escape_turn_batch_value, unescape_turn_batch_value,
     expand_turn_batch, expand_turn_batches, facts_from_records, pack_turn_batch_entries,
     EventLog, EventRecord, FsyncStats, LogGuard, HOST_SHARD, SEGMENT_ROTATE_BYTES,
     TURN_BATCH_KIND,

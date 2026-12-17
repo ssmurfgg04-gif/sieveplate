@@ -1053,10 +1053,13 @@ impl Host {
     /// stopped, so its reachability snapshot cannot go stale. A running
     /// host cannot offer that barrier, so this pass confirms across two
     /// consecutive passes: objects found unreachable are recorded, and a
-    /// later pass deletes only objects still unreachable then. An object
-    /// whose committing turn flushed it but has not yet appended the
-    /// record naming it is reachable again by the next pass and is never
-    /// deleted. Deferred (pending) objects are additionally skipped by
+    /// later pass deletes only objects still unreachable then. This
+    /// greatly reduces risk, but it is not a perfect crash-window proof:
+    /// if a turn's bytes were flushed to the store but its naming log
+    /// record is still missing on the confirming pass (crash between store
+    /// flush and log append, or pause/manual short-interval GC), the
+    /// object could still be deleted. Default 24h interval makes this
+    /// unlikely. Deferred (pending) objects are additionally skipped by
     /// the store's own `gc`.
     pub fn gc_now(
         &self,

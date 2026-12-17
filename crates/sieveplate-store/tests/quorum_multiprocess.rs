@@ -1,3 +1,7 @@
+// Narrow multi-process proof: 3 OS processes (2 children + parent) on one
+// machine, shared local FS buckets. Proves basic cross-process quorum
+// put/get visibility. Does not prove partition, rollback/stale-copy,
+// network fault, or physical multi-machine behavior.
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -111,5 +115,10 @@ fn multiprocess_quorum_put_get_shared_fs_buckets() {
         let (got, _) = q2.get(&key).unwrap().unwrap();
         assert_eq!(got, key.as_bytes());
     }
+    // overwrite from a fresh store (cross-process visibility after write)
+    let q3 = qstore(&roots);
+    q3.put("p0-0", b"updated", PutCond::None).unwrap();
+    let (got, _) = qstore(&roots).get("p0-0").unwrap().unwrap();
+    assert_eq!(got, b"updated");
     let _ = std::fs::remove_dir_all(&base);
 }

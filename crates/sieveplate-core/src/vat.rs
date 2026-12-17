@@ -841,9 +841,9 @@ impl Vat {
             return;
         }
         let pending = std::mem::take(&mut self.audit_pending);
-        let mut batches = 0u64;
+        let mut ok_batches = 0u64;
+        let mut ok_records = 0u64;
         for chunk in pending.chunks(AUDIT_RECORD_MAX_ENTRIES) {
-            batches += 1;
             let packed = sieveplate_store::pack_turn_batch_entries(chunk);
             let attrs = vec![
                 ("vat".into(), self.name.clone()),
@@ -852,16 +852,21 @@ impl Vat {
             ];
             if let Err(e) = self.log.append(sieveplate_store::TURN_BATCH_KIND, attrs) {
                 self.metrics.count("log_flush_failed");
+                self.metrics.count("audit_turn_batch_dropped");
                 tracing::error!(
                     entries = chunk.len(),
                     error = %e,
                     "turn_batch append failed (audit records lost; turns already delivered, state not persisted by policy)"
                 );
+            } else {
+                ok_batches += 1;
+                ok_records += chunk.len() as u64;
             }
         }
-        self.metrics.bump("audit_turn_batches", batches);
-        self.metrics
-            .bump("audit_turn_records_batched", pending.len() as u64);
+        if ok_batches > 0 {
+            self.metrics.bump("audit_turn_batches", ok_batches);
+            self.metrics.bump("audit_turn_records_batched", ok_records);
+        }
     }
 
     fn flush_audit_async(&mut self) {
@@ -1790,7 +1795,13 @@ impl Vat {
         if !packed.is_empty() {
             let packed_cells: Vec<String> = packed
                 .iter()
-                .map(|(n, t, _)| format!("{n}={t}"))
+                .map(|(n, t, _)| {
+                    format!(
+                        "{}={}",
+                        sieveplate_store::escape_turn_batch_value(&n),
+                        sieveplate_store::escape_turn_batch_value(&t)
+                    )
+                })
                 .collect();
             let mut attrs = vec![
                 ("vat".into(), self.name.clone()),
@@ -1844,12 +1855,16 @@ impl Vat {
             }
         }
         if !removed.is_empty() {
+            let packed_cells: Vec<String> = removed
+                .iter()
+                .map(|n| sieveplate_store::escape_turn_batch_value(n))
+                .collect();
             let append = self.log.append(
                 "cell.destroy_batch",
                 vec![
                     ("vat".into(), self.name.clone()),
                     ("n".into(), removed.len().to_string()),
-                    ("cells".into(), removed.join(";")),
+                    ("cells".into(), packed_cells.join(";")),
                 ],
             );
             if let Err(e) = append {
@@ -1955,7 +1970,7 @@ impl Vat {
                                 last_activity: entry.last_activity,
                             }),
                         );
-                        packed.push(format!("{cname}={h}"));
+                        packed.push(format!("{}={h}", sieveplate_store::escape_turn_batch_value(&cname)));
                         tracing::debug!(cell = %cname, hash = %h, "cell evicted to store");
                         results[i] = Some(Ok(h));
                     }
@@ -2200,7 +2215,7 @@ impl Vat {
                             Ok(WakeOutcome::Woke) => {
                                 let us = started.elapsed().as_micros() as u64;
                                 self.metrics.record_us("wake_us", us);
-                                packed.push(format!("{name}={us}"));
+                                packed.push(format!("{}={us}", sieveplate_store::escape_turn_batch_value(&name)));
                                 out.push(Ok(us));
                             }
                             Ok(WakeOutcome::AlreadyLive) => out.push(Ok(0)),
@@ -2294,7 +2309,7 @@ impl Vat {
                                 self.schedule(&cname);
                                 let us = us as u64;
                                 self.metrics.record_us("wake_us", us);
-                                packed.push(format!("{cname}={us}"));
+                                packed.push(format!("{}={us}", sieveplate_store::escape_turn_batch_value(&cname)));
                                 apply.insert(idx, Ok(us));
                             }
                             Err(e) => {
