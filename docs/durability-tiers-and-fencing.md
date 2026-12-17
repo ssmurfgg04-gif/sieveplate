@@ -206,6 +206,12 @@ are non-decreasing. A write with unknown outcome poisons the handle until
   requests and lost replies, 2–5 ms leases): no index acked twice, every ack
   in the final log, ballots non-decreasing, no payload twice. The harness is
   mutation-checked: `QuorumOfOne` and `IgnoreAccepted` are caught on seed 1.
+* `quorum_rollback.rs`: characterization (not tolerance) for a backend rolled
+  back to an old snapshot — an out-of-contract fault. Rollback alone is masked
+  by the intact majority + read repair; rollback plus loss of the other witness
+  that held the acked write silently resurrects the pre-write value (no error,
+  no fencing). Confirms the contract: remove a restored-from-snapshot backend
+  from the set.
 * `sieveplate-engine/tests/quorum_cluster.rs`: ClusterNode durable acks and
   takeover with one of 3 fs buckets down; majority down → durable tier
   errors, restore sees only the acked value.
