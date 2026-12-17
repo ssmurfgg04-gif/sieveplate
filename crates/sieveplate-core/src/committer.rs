@@ -144,9 +144,22 @@ fn run(store: Arc<ContentStore>, rx: mpsc::Receiver<CommitReq>) {
     let max = gather_max();
     let mut history = [1usize; GATHER_HISTORY];
     let mut round = 0usize;
+    let stats = std::env::var("SIEVE_COMMIT_STATS").is_ok();
+    let (mut n_b, mut n_t, mut wait_us, mut flush_us, mut log_us, mut short) =
+        (0u64, 0u64, 0u128, 0u128, 0u128, 0u64);
+    let mut hist = [0u64; 10];
     while let Ok(first) = rx.recv() {
+        let tg = Instant::now();
         let want = history.iter().copied().max().unwrap_or(1);
         let reqs = gather(&rx, first, want, max);
+        wait_us += tg.elapsed().as_micros();
+        if reqs.len() < want {
+            short += 1;
+        }
+        n_b += reqs.len() as u64;
+        hist[reqs.len().min(9)] += 1;
+        n_t += reqs.iter().map(|r| r.turn_ok.len() as u64).sum::<u64>();
+        let tf = Instant::now();
         history[round % GATHER_HISTORY] = reqs.len();
         round += 1;
         // Every request was queued after its vat staged its objects, so
@@ -158,6 +171,8 @@ fn run(store: Arc<ContentStore>, rx: mpsc::Receiver<CommitReq>) {
             }
             continue;
         }
+        flush_us += tf.elapsed().as_micros();
+        let tl = Instant::now();
         let mut appended = Vec::with_capacity(reqs.len());
         for r in reqs {
             // Crash-model injection site: state objects (snapshots, delta
@@ -187,11 +202,17 @@ fn run(store: Arc<ContentStore>, rx: mpsc::Receiver<CommitReq>) {
         let logs: Vec<&EventLog> = appended.iter().map(|r| r.log.as_ref()).collect();
         let res = EventLog::flush_many(&logs).map_err(|e| e.to_string());
         drop(logs);
+        log_us += tl.elapsed().as_micros();
         for r in appended {
             let _ = r.reply.send(match &res {
                 Ok(()) => Ok(()),
                 Err(m) => Err(CellError::Store(m.clone())),
             });
         }
+    }
+    if stats && round > 0 {
+        let r = round as f64;
+        eprintln!("COMMITSTATS rounds={round} batches/round={:.2} turns/round={:.2} short={short} wait_us/round={:.0} flush_us/round={:.0} log_us/round={:.0} hist={:?}",
+            n_b as f64 / r, n_t as f64 / r, wait_us as f64 / r, flush_us as f64 / r, log_us as f64 / r, hist);
     }
 }
