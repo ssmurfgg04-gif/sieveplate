@@ -1277,6 +1277,25 @@ impl Vat {
         Ok((h, oseq, attrs, prev_chain))
     }
 
+    fn commit_io(&self, pending: &[PendingTurn]) -> Result<(), CellError> {
+        let t0 = Instant::now();
+        self.store_flush()?;
+        self.metrics.record_us("probe_store_flush_us", t0.elapsed().as_micros() as u64);
+        // Crash-model injection site: state objects (snapshots, delta
+        // links, outboxes) are durable, no `turn.ok` names them yet.
+        sieveplate_store::failpoint::check("vat.commit.before_turn_ok")
+            .map_err(CellError::Store)?;
+        for p in pending {
+            self.log
+                .append("turn.ok", p.attrs.clone())
+                .map_err(CellError::from)?;
+        }
+        let t1 = Instant::now();
+        let r = self.group_log_flush(pending.len());
+        self.metrics.record_us("probe_log_flush_us", t1.elapsed().as_micros() as u64);
+        r
+    }
+
     /// Group commit of every staged turn: ONE store flush (fsync all staged
     /// snapshot + outbox objects), append every `turn.ok`, ONE log flush —
     /// the commit point. Only after it succeeds are dedup keys marked seen
@@ -1290,19 +1309,13 @@ impl Vat {
         }
         let pending = std::mem::take(&mut tb.pending);
         tb.dedup.clear();
-        let res = (|| -> Result<(), CellError> {
-            self.store_flush()?;
-            // Crash-model injection site: state objects (snapshots, delta
-            // links, outboxes) are durable, no `turn.ok` names them yet.
-            sieveplate_store::failpoint::check("vat.commit.before_turn_ok")
-                .map_err(CellError::Store)?;
-            for p in &pending {
-                self.log
-                    .append("turn.ok", p.attrs.clone())
-                    .map_err(CellError::from)?;
-            }
-            self.group_log_flush(pending.len())
-        })();
+        let probe_t0 = Instant::now();
+        let res = if std::env::var("SIEVE_EXP_BIP").is_ok_and(|v| v == "1") {
+            tokio::task::block_in_place(|| self.commit_io(&pending))
+        } else {
+            self.commit_io(&pending)
+        };
+        self.metrics.record_us("probe_commit_us", probe_t0.elapsed().as_micros() as u64);
         match res {
             Err(e) => {
                 self.metrics

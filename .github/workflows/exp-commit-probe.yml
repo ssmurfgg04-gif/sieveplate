@@ -1,0 +1,43 @@
+name: exp-commit-probe
+# Temporary probe: where does a durable group commit spend its time at
+# 1/2/4/8 vats x 16 senders (counters + flush timings), with and without
+# block_in_place around the commit.
+on:
+  push:
+    branches: ["exp-commit-probe"]
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sieveplate-validate --features cells
+      - name: probe
+        env:
+          GAPS_MATRIX_ONLY: "1"
+          GAPS_CASES: "1:16:1,2:16:1,4:16:1,8:16:1,1:4:1,4:4:1"
+        run: |
+          mkdir -p out; nproc | tee out/nproc.txt
+          for i in 1 2 3; do for bip in 0 1; do
+            rm -rf /tmp/sv; mkdir -p /tmp/sv
+            SIEVE_EXP_BIP=$bip ./target/release/sieveplate-validate gaps /tmp/sv 2>>out/err.txt | sed "s/^/bip$bip run$i /" | tee -a out/probe.log
+          done; done
+      - name: summary
+        run: |
+          grep -E "RESULT|PROBE" out/probe.log | python3 -c '
+          import sys,json
+          for l in sys.stdin:
+              tag,run,kind,js=l.split(" ",3)
+              j=json.loads(js)
+              if kind=="RESULT": print(tag,run,"v=%d s=%d turns/s=%s p99=%s"%(j["vats"],j["senders"],j["turns_s"],round(j["p99_us"])))
+              else:
+                  sf=j["store_flush"] or {}; lf=j["log_flush"] or {}; cf=j.get("commit") or {}
+                  print(tag,run,"   commits=%d turns/commit=%.1f commit_mean=%s store_p50=%s mean=%s log_p50=%s mean=%s cas_calls=%d coal=%d log_rounds=%d req=%d files=%d"%(j["group_commits"],j["group_commit_turns"]/max(1,j["group_commits"]),cf.get("mean_us"),sf.get("p50_us"),sf.get("mean_us"),lf.get("p50_us"),lf.get("mean_us"),j["cas_flush_calls"],j["cas_flush_coalesced"],j["log_rounds"],j["log_requests"],j["log_files_synced"]))
+          ' | tee out/summary.txt
+          cat out/summary.txt >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: probe, path: out/}

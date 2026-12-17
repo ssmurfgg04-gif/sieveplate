@@ -169,6 +169,16 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
             }
             let el = t0.elapsed().as_secs_f64();
             let rec = h.log.len()? - rec0;
+            {
+                let m = &h.metrics;
+                let st = h.store.stats()?;
+                let fs = h.log.fsync_stats();
+                println!("PROBE {}", serde_json::json!({"vats":nv,"senders":ns,"persist":persist,
+                    "group_commits":m.counter("group_commits"),"group_commit_turns":m.counter("group_commit_turns"),
+                    "store_flush":m.summarize("probe_store_flush_us"),"commit":m.summarize("probe_commit_us"),"log_flush":m.summarize("probe_log_flush_us"),
+                    "cas_flush_calls":st.flush_calls,"cas_flush_coalesced":st.flush_coalesced,
+                    "log_rounds":fs.rounds,"log_requests":fs.requests,"log_files_synced":fs.files_synced}));
+            }
             lat(
                 "vats_x_senders",
                 serde_json::json!({"vats":nv,"senders":ns,"persist_on_turn":persist,
