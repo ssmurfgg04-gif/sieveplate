@@ -198,6 +198,24 @@ fn default_scrub_rate() -> u64 {
     8 << 20
 }
 
+/// Periodic garbage-collection settings (off unless [`Host::start_gc`] is
+/// called, e.g. from a spec's `[gc]` table).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GcConfig {
+    /// Seconds between the end of one pass and the start of the next.
+    #[serde(default = "default_gc_interval")]
+    pub interval_s: u64,
+    /// Keep only the newest N snapshot revisions per cell in the log
+    /// reachability scan (same meaning as `sieve store gc
+    /// --keep-snapshots`); `None` keeps every revision the log names.
+    #[serde(default)]
+    pub keep_snapshots: Option<usize>,
+}
+
+fn default_gc_interval() -> u64 {
+    86400
+}
+
 type ScrubberHandle = (
     Arc<std::sync::atomic::AtomicBool>,
     std::thread::JoinHandle<()>,
@@ -243,6 +261,10 @@ pub struct Host {
     vats: Vec<(String, VatHandle)>,
     scrubber: Mutex<Option<ScrubberHandle>>,
     compactor: Mutex<Option<ScrubberHandle>>,
+    gc_worker: Mutex<Option<ScrubberHandle>>,
+    /// Objects found unreachable by the last GC pass; a later pass deletes
+    /// only objects still unreachable then (see `gc_pass`).
+    gc_candidates: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl Host {
@@ -425,6 +447,8 @@ impl Host {
             vats,
             scrubber: Mutex::new(None),
             compactor: Mutex::new(None),
+            gc_worker: Mutex::new(None),
+            gc_candidates: Arc::new(Mutex::new(std::collections::HashSet::new())),
         })
     }
 
@@ -1011,6 +1035,96 @@ impl Host {
     pub fn stop_auto_compaction(&self) {
         let taken = self
             .compactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some((stop, h)) = taken {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
+
+    /// One garbage-collection pass now, using the same reachability
+    /// rules as `sieve store gc` (log, sidecars, closure, plus the
+    /// current cell table). Returns `(objects removed, bytes freed)` for
+    /// objects this pass deleted.
+    ///
+    /// Live-host safety: the CLI form holds the log flock with the host
+    /// stopped, so its reachability snapshot cannot go stale. A running
+    /// host cannot offer that barrier, so this pass confirms across two
+    /// consecutive passes: objects found unreachable are recorded, and a
+    /// later pass deletes only objects still unreachable then. An object
+    /// whose committing turn flushed it but has not yet appended the
+    /// record naming it is reachable again by the next pass and is never
+    /// deleted. Deferred (pending) objects are additionally skipped by
+    /// the store's own `gc`.
+    pub fn gc_now(
+        &self,
+        keep_snapshots: Option<usize>,
+    ) -> Result<(usize, u64), CellError> {
+        gc_pass(
+            &self.runtime_root(),
+            &self.store,
+            &self.log,
+            &self.metrics,
+            &self.gc_candidates,
+            keep_snapshots,
+        )
+    }
+
+    /// Start periodic garbage collection (off by default, mirrors the
+    /// scrubber and the auto-compactor): one `gc_now` pass every
+    /// `cfg.interval_s` seconds. Stops on shutdown.
+    pub fn start_gc(&self, cfg: GcConfig) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        self.stop_gc();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let (store, log, metrics, root, candidates) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.log),
+            Arc::clone(&self.metrics),
+            self.runtime_root(),
+            Arc::clone(&self.gc_candidates),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("store-gc".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    match gc_pass(
+                        &root,
+                        &store,
+                        &log,
+                        &metrics,
+                        &candidates,
+                        cfg.keep_snapshots,
+                    ) {
+                        Ok((removed, freed)) if removed > 0 => tracing::info!(
+                            removed,
+                            freed,
+                            "gc pass deleted unreachable objects"
+                        ),
+                        Ok(_) => tracing::debug!("gc pass clean"),
+                        Err(e) => tracing::warn!(error = %e, "gc pass failed"),
+                    }
+                    let until = Instant::now() + Duration::from_secs(cfg.interval_s);
+                    while Instant::now() < until && !flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            });
+        match spawned {
+            Ok(h) => {
+                *self.gc_worker.lock().unwrap_or_else(|p| p.into_inner()) = Some((stop, h));
+            }
+            Err(e) => tracing::warn!(error = %e, "could not start gc"),
+        }
+    }
+
+    /// Stop periodic garbage collection, if running, and wait for it.
+    pub fn stop_gc(&self) {
+        let taken = self
+            .gc_worker
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
@@ -1897,6 +2011,7 @@ impl Host {
     /// with `drain_on_shutdown = false` vats are aborted mid-turn — the
     /// crash semantics the adversarial tests rely on.
     pub async fn shutdown(&self) {
+        self.stop_gc();
         self.stop_auto_compaction();
         self.stop_scrubber();
         // Stop the relay first: its task pins the event log flock, and no
@@ -2019,6 +2134,78 @@ fn scrub_pass(
         metrics.count("scrub_corrupt");
     }
     Ok(r)
+}
+
+/// One GC pass over a live host, mirroring `sieve store gc`: verify the
+/// log, replay the cell table, compute the reachable set with
+/// `gcroots::compute_roots`, refuse when a root is unreadable, then hand
+/// the set to `ContentStore::gc`. The difference from the CLI form is
+/// the two-pass confirmation described on [`Host::gc_now`]: only objects
+/// already recorded unreachable by an earlier pass (candidate set shared
+/// through `candidates`) and still unreachable now are deleted, so an
+/// object named by a record appended after the reachability snapshot is
+/// kept. Returns `(objects removed, bytes freed)` deleted by this pass.
+#[allow(clippy::too_many_arguments)]
+fn gc_pass(
+    root: &Path,
+    store: &ContentStore,
+    log: &EventLog,
+    metrics: &Metrics,
+    candidates: &Mutex<std::collections::HashSet<String>>,
+    keep_snapshots: Option<usize>,
+) -> Result<(usize, u64), CellError> {
+    log.verify()?;
+    let records = log.records()?;
+    let table = crate::recovery::table_from_records(&records, store)?;
+    let mut current: Vec<String> = table
+        .cells
+        .values()
+        .filter_map(|e| e.snap.clone())
+        .collect();
+    current.extend(table.prepared.values().cloned());
+    let rs = sieveplate_store::gcroots::compute_roots(
+        root,
+        store,
+        &records,
+        keep_snapshots,
+        &current,
+    )?;
+    if !rs.unreadable_roots.is_empty() {
+        return Err(CellError::Store(format!(
+            "refusing to gc: {} root object(s) unreadable/corrupt (first: {})",
+            rs.unreadable_roots.len(),
+            rs.unreadable_roots[0]
+        )));
+    }
+    let all = store.list()?;
+    let unreachable: std::collections::HashSet<String> = all
+        .into_iter()
+        .filter(|h| !rs.reachable.contains(h))
+        .collect();
+    let confirmed: std::collections::HashSet<String> = {
+        let mut seen = candidates.lock().unwrap_or_else(|p| p.into_inner());
+        let confirmed: std::collections::HashSet<String> =
+            seen.intersection(&unreachable).cloned().collect();
+        *seen = unreachable;
+        confirmed
+    };
+    // Delete exactly the confirmed set: everything else stays reachable
+    // for this pass by adding it to the keep set.
+    let mut keep = rs.reachable;
+    for h in store.list()? {
+        if !confirmed.contains(&h) {
+            keep.insert(h);
+        }
+    }
+    metrics.count("gc_pass");
+    // Fast path: nothing confirmed, skip the delete walk entirely.
+    if confirmed.is_empty() {
+        return Ok((0, 0));
+    }
+    let (removed, freed) = store.gc(&keep)?;
+    metrics.bump("gc_removed", removed as u64);
+    metrics.bump("gc_freed_bytes", freed);
+    Ok((removed, freed))
 }
 
 fn dedup_seed(log: &EventLog, store: &ContentStore, vat: &str) -> Vec<String> {

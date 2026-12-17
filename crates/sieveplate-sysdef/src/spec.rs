@@ -51,6 +51,14 @@ pub struct SystemSpec {
     /// absent so existing specs keep their closure hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrub: Option<ScrubCfg>,
+    /// Optional background log auto-compaction (off when absent). Skipped
+    /// when absent so existing specs keep their closure hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionCfg>,
+    /// Optional periodic store garbage collection (off when absent).
+    /// Skipped when absent so existing specs keep their closure hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc: Option<GcCfg>,
 }
 
 /// `[scrub]`: periodic re-hash of every reachable object (bitrot finder).
@@ -71,6 +79,42 @@ fn default_scrub_interval_s() -> u64 {
 
 fn default_scrub_bytes_per_sec() -> u64 {
     8 << 20
+}
+
+/// `[compaction]`: periodic safe compaction of the event log once it
+/// exceeds `threshold_bytes`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactionCfg {
+    #[serde(default = "default_compaction_interval_s")]
+    pub interval_s: u64,
+    /// Compact only when the log is larger than this (0 = whenever checked).
+    #[serde(default = "default_compaction_threshold_bytes")]
+    pub threshold_bytes: u64,
+}
+
+fn default_compaction_interval_s() -> u64 {
+    3600
+}
+
+fn default_compaction_threshold_bytes() -> u64 {
+    64 << 20
+}
+
+/// `[gc]`: periodic collection of objects nothing reachable references,
+/// using the same reachability rules as `sieve store gc`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GcCfg {
+    #[serde(default = "default_gc_interval_s")]
+    pub interval_s: u64,
+    /// Keep only the newest N snapshot revisions per cell in the log
+    /// reachability scan (same meaning as `sieve store gc
+    /// --keep-snapshots`); absent keeps every revision the log names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_snapshots: Option<usize>,
+}
+
+fn default_gc_interval_s() -> u64 {
+    86400
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -182,6 +226,18 @@ impl SystemSpec {
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.system.name.trim().is_empty() {
             return Err(SpecError::Validation("system.name must be set".into()));
+        }
+        if let Some(c) = &self.compaction {
+            if c.interval_s == 0 {
+                return Err(SpecError::Validation(
+                    "compaction.interval_s must be > 0".into(),
+                ));
+            }
+        }
+        if let Some(g) = &self.gc {
+            if g.interval_s == 0 {
+                return Err(SpecError::Validation("gc.interval_s must be > 0".into()));
+            }
         }
         for c in &self.cells {
             if let Some(d) = &c.durability {
@@ -382,6 +438,76 @@ name = "add"
                 &format!("sleep_after_ms = 250\naudit = \"{bad}\""),
             );
             assert!(SystemSpec::from_toml(&src).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn maintenance_tables_absent_by_default() {
+        let spec = SystemSpec::from_toml(DEMO).unwrap();
+        assert_eq!(spec.compaction, None);
+        assert_eq!(spec.gc, None);
+        // Absent tables stay out of the canonical JSON, so existing specs
+        // keep their closure hash (same rule as `[scrub]`).
+        let json = spec.canonical_json();
+        assert!(!json.contains("compaction"), "{json}");
+        assert!(!json.contains("\"gc\""), "{json}");
+        // Round-trip through the canonical JSON preserves absence.
+        let back: SystemSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.compaction, None);
+        assert_eq!(back.gc, None);
+    }
+
+    #[test]
+    fn maintenance_tables_parse_with_defaults_and_round_trip() {
+        let src = format!(
+            "{DEMO}\n[compaction]\ninterval_s = 60\nthreshold_bytes = 1024\n[gc]\ninterval_s = 120\nkeep_snapshots = 3\n"
+        );
+        let spec = SystemSpec::from_toml(&src).unwrap();
+        assert_eq!(
+            spec.compaction,
+            Some(CompactionCfg {
+                interval_s: 60,
+                threshold_bytes: 1024,
+            })
+        );
+        assert_eq!(
+            spec.gc,
+            Some(GcCfg {
+                interval_s: 120,
+                keep_snapshots: Some(3),
+            })
+        );
+        let back: SystemSpec = serde_json::from_str(&spec.canonical_json()).unwrap();
+        assert_eq!(back.compaction, spec.compaction);
+        assert_eq!(back.gc, spec.gc);
+
+        // Present but empty tables take the field defaults.
+        let src = format!("{DEMO}\n[compaction]\n[gc]\n");
+        let spec = SystemSpec::from_toml(&src).unwrap();
+        assert_eq!(
+            spec.compaction,
+            Some(CompactionCfg {
+                interval_s: 3600,
+                threshold_bytes: 64 << 20,
+            })
+        );
+        assert_eq!(
+            spec.gc,
+            Some(GcCfg {
+                interval_s: 86400,
+                keep_snapshots: None,
+            })
+        );
+    }
+
+    #[test]
+    fn maintenance_tables_reject_zero_interval() {
+        for extra in [
+            "[compaction]\ninterval_s = 0\n",
+            "[gc]\ninterval_s = 0\n",
+        ] {
+            let src = format!("{DEMO}\n{extra}");
+            assert!(SystemSpec::from_toml(&src).is_err(), "{extra}");
         }
     }
 }
