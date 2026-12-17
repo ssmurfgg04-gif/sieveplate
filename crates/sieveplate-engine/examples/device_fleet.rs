@@ -66,10 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(4)
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    let persist_on_turn: bool = std::env::args()
-        .nth(5)
-        .map(|v| v != "0")
-        .unwrap_or(true);
+    let persist_on_turn: bool = std::env::args().nth(5).map(|v| v != "0").unwrap_or(true);
 
     let store_dir =
         std::env::temp_dir().join(format!("sp-fleet-{n}-{vats_n}-{}", std::process::id()));
@@ -115,7 +112,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let msg_n = n.min(100_000) * rounds;
     let t1 = Instant::now();
     let host = std::sync::Arc::new(host);
-    let mut set: tokio::task::JoinSet<Result<u128, Box<dyn std::error::Error + Send + Sync>>> = tokio::task::JoinSet::new();
+    let mut set: tokio::task::JoinSet<Result<u128, Box<dyn std::error::Error + Send + Sync>>> =
+        tokio::task::JoinSet::new();
     let mut sent = 0usize;
     let mut lat_us: Vec<u128> = Vec::with_capacity(msg_n);
     for r in 0..rounds {
@@ -125,7 +123,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             set.spawn(async move {
                 let t = Instant::now();
                 host.fabric
-                    .call(port(&vat, &format!("dev{i}")), "add", b"1".to_vec(), std::time::Duration::from_secs(30))
+                    .call(
+                        port(&vat, &format!("dev{i}")),
+                        "add",
+                        b"1".to_vec(),
+                        std::time::Duration::from_secs(30),
+                    )
                     .await
                     .map(|_| t.elapsed().as_micros())
                     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })
@@ -133,19 +136,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             sent += 1;
             if set.len() >= concurrency {
                 if let Some(r) = set.join_next().await {
-                    lat_us.push(r.map_err(|e| format!("join: {e}"))?.map_err(|e| e.to_string())?);
+                    lat_us.push(
+                        r.map_err(|e| format!("join: {e}"))?
+                            .map_err(|e| e.to_string())?,
+                    );
                 }
             }
         }
         eprintln!("msg round {}/{rounds} sent={sent}", r + 1);
     }
     while let Some(r) = set.join_next().await {
-        lat_us.push(r.map_err(|e| format!("join: {e}"))?.map_err(|e| e.to_string())?);
+        lat_us.push(
+            r.map_err(|e| format!("join: {e}"))?
+                .map_err(|e| e.to_string())?,
+        );
     }
     let msg_ms = t1.elapsed().as_millis();
     lat_us.sort_unstable();
-    let p50 = *lat_us.get(lat_us.len()/2).unwrap_or(&0);
-    let p99 = *lat_us.get(lat_us.len()*99/100).unwrap_or(&0);
+    let p50 = *lat_us.get(lat_us.len() / 2).unwrap_or(&0);
+    let p99 = *lat_us.get(lat_us.len() * 99 / 100).unwrap_or(&0);
     let pmax = *lat_us.last().unwrap_or(&0);
     let host = std::sync::Arc::try_unwrap(host).map_err(|_| "host still in use")?;
 
