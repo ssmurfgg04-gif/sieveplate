@@ -49,10 +49,10 @@ pub async fn export(file: &str, root: &str, format: &str, out: Option<&str>) -> 
     // Validate the format before paying for a boot.
     let _ = render(&MetricsSnapshot::default(), format)?;
 
-    let src = std::fs::read_to_string(file)
-        .with_context(|| format!("cannot read spec '{file}'"))?;
-    let spec = sieveplate_sysdef::SystemSpec::from_toml(&src)
-        .map_err(|e| anyhow!("spec error: {e}"))?;
+    let src =
+        std::fs::read_to_string(file).with_context(|| format!("cannot read spec '{file}'"))?;
+    let spec =
+        sieveplate_sysdef::SystemSpec::from_toml(&src).map_err(|e| anyhow!("spec error: {e}"))?;
 
     let booted = run::boot_from_spec(&spec, root).await?;
     let snapshot = booted.host.metrics_snapshot();

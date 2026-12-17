@@ -1061,10 +1061,7 @@ impl Host {
     /// object could still be deleted. Default 24h interval makes this
     /// unlikely. Deferred (pending) objects are additionally skipped by
     /// the store's own `gc`.
-    pub fn gc_now(
-        &self,
-        keep_snapshots: Option<usize>,
-    ) -> Result<(usize, u64), CellError> {
+    pub fn gc_now(&self, keep_snapshots: Option<usize>) -> Result<(usize, u64), CellError> {
         gc_pass(
             &self.runtime_root(),
             &self.store,
@@ -1102,11 +1099,9 @@ impl Host {
                         &candidates,
                         cfg.keep_snapshots,
                     ) {
-                        Ok((removed, freed)) if removed > 0 => tracing::info!(
-                            removed,
-                            freed,
-                            "gc pass deleted unreachable objects"
-                        ),
+                        Ok((removed, freed)) if removed > 0 => {
+                            tracing::info!(removed, freed, "gc pass deleted unreachable objects")
+                        }
                         Ok(_) => tracing::debug!("gc pass clean"),
                         Err(e) => tracing::warn!(error = %e, "gc pass failed"),
                     }
@@ -2176,13 +2171,8 @@ fn gc_pass(
         .filter_map(|e| e.snap.clone())
         .collect();
     current.extend(table.prepared.values().cloned());
-    let rs = sieveplate_store::gcroots::compute_roots(
-        root,
-        store,
-        &records,
-        keep_snapshots,
-        &current,
-    )?;
+    let rs =
+        sieveplate_store::gcroots::compute_roots(root, store, &records, keep_snapshots, &current)?;
     if !rs.unreadable_roots.is_empty() {
         return Err(CellError::Store(format!(
             "refusing to gc: {} root object(s) unreadable/corrupt (first: {})",

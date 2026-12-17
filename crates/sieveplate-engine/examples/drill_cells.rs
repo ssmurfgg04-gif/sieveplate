@@ -54,7 +54,9 @@ fn populate(root: &std::path::Path, n: u64) -> Result<(), Box<dyn std::error::Er
     if root.exists() {
         let nonempty = std::fs::read_dir(root)?.next().is_some();
         if nonempty {
-            return Err(format!("populate: root {} exists and is not empty", root.display()).into());
+            return Err(
+                format!("populate: root {} exists and is not empty", root.display()).into(),
+            );
         }
     }
     let rt = runtime();
@@ -110,11 +112,7 @@ fn sample_indices(n: u64, sample: u64) -> Vec<u64> {
     (0..sample).map(|k| k * (n - 1) / (sample - 1)).collect()
 }
 
-fn verify(
-    root: &std::path::Path,
-    n: u64,
-    sample: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn verify(root: &std::path::Path, n: u64, sample: u64) -> Result<(), Box<dyn std::error::Error>> {
     let rt = runtime();
     let (count_ok, woke, status_count) = rt.block_on(async {
         let host = Host::start(host_config(), root)?;

@@ -1755,7 +1755,8 @@ impl Vat {
         let mut results = Vec::with_capacity(cells.len());
         // (name, template, spec) in first-seen order, plus a name index.
         let mut packed: Vec<(String, String, String)> = Vec::new();
-        let mut packed_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut packed_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         for item in cells {
             let InjectCell {
                 name,
@@ -1970,7 +1971,10 @@ impl Vat {
                                 last_activity: entry.last_activity,
                             }),
                         );
-                        packed.push(format!("{}={h}", sieveplate_store::escape_turn_batch_value(&cname)));
+                        packed.push(format!(
+                            "{}={h}",
+                            sieveplate_store::escape_turn_batch_value(&cname)
+                        ));
                         tracing::debug!(cell = %cname, hash = %h, "cell evicted to store");
                         results[i] = Some(Ok(h));
                     }
@@ -2215,7 +2219,10 @@ impl Vat {
                             Ok(WakeOutcome::Woke) => {
                                 let us = started.elapsed().as_micros() as u64;
                                 self.metrics.record_us("wake_us", us);
-                                packed.push(format!("{}={us}", sieveplate_store::escape_turn_batch_value(&name)));
+                                packed.push(format!(
+                                    "{}={us}",
+                                    sieveplate_store::escape_turn_batch_value(&name)
+                                ));
                                 out.push(Ok(us));
                             }
                             Ok(WakeOutcome::AlreadyLive) => out.push(Ok(0)),
@@ -2309,7 +2316,10 @@ impl Vat {
                                 self.schedule(&cname);
                                 let us = us as u64;
                                 self.metrics.record_us("wake_us", us);
-                                packed.push(format!("{}={us}", sieveplate_store::escape_turn_batch_value(&cname)));
+                                packed.push(format!(
+                                    "{}={us}",
+                                    sieveplate_store::escape_turn_batch_value(&cname)
+                                ));
                                 apply.insert(idx, Ok(us));
                             }
                             Err(e) => {
@@ -2322,7 +2332,9 @@ impl Vat {
                     for (i, slot) in slots.iter().enumerate() {
                         match slot {
                             WakeSlot::AlreadyLive => out.push(Ok(0)),
-                            WakeSlot::Unknown(name) => out.push(Err(CellError::NotFound(name.clone()))),
+                            WakeSlot::Unknown(name) => {
+                                out.push(Err(CellError::NotFound(name.clone())))
+                            }
                             WakeSlot::Stub(_, _) => {
                                 out.push(apply.remove(&i).unwrap_or_else(|| {
                                     Err(CellError::Store("wake rebuild missing result".into()))
@@ -3439,7 +3451,8 @@ mod tests {
         let recs = tv.log.records().unwrap();
         let expanded = sieveplate_store::expand_turn_batches(&recs);
         assert!(
-            expanded.iter()
+            expanded
+                .iter()
                 .any(|r| r.kind == "turn.ok"
                     && r.attrs.iter().any(|(k, v)| k == "cell" && v == "ctr"))
         );

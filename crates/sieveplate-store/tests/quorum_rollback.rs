@@ -136,13 +136,16 @@ fn fixture(tag: &str) -> Fixture {
         .collect();
     let mut backends: Vec<Arc<dyn ObjectStore>> = vec![rolled.clone()];
     backends.extend(others.iter().map(|w| w.clone() as Arc<dyn ObjectStore>));
-    let q = Arc::new(QuorumStore::with_config(
-        backends,
-        sieveplate_store::QuorumConfig {
-            op_timeout: Duration::from_secs(5),
-            ..Default::default()
-        },
-    ).unwrap());
+    let q = Arc::new(
+        QuorumStore::with_config(
+            backends,
+            sieveplate_store::QuorumConfig {
+                op_timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     Fixture {
         q,
         rolled,

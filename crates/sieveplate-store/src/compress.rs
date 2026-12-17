@@ -160,8 +160,14 @@ mod tests {
         let plain = b"{\"seq\":1,\"kind\":\"cell.create\"}\n{\"seq\":2}\n".repeat(16);
         let framed = compress_segment(&plain);
         assert!(is_compressed_segment(&framed), "magic must be present");
-        assert!(!is_compressed_segment(&plain), "plain JSONL is not compressed");
-        assert!(!is_compressed_segment(&framed[..4]), "short prefix is not a segment");
+        assert!(
+            !is_compressed_segment(&plain),
+            "plain JSONL is not compressed"
+        );
+        assert!(
+            !is_compressed_segment(&framed[..4]),
+            "short prefix is not a segment"
+        );
         assert_eq!(
             decompress_segment(&framed).expect("segment round trip"),
             Some(plain.clone())

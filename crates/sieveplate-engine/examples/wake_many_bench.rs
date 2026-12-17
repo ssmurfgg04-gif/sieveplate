@@ -14,8 +14,13 @@ fn rss_kb() -> u64 {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let n: usize = std::env::args().nth(1).and_then(|v| v.parse().ok()).unwrap_or(500);
-    let mode = std::env::args().nth(2).unwrap_or_else(|| "many".to_string());
+    let n: usize = std::env::args()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500);
+    let mode = std::env::args()
+        .nth(2)
+        .unwrap_or_else(|| "many".to_string());
     let store_dir = std::env::temp_dir().join(format!("sp-wakebench-{}-{}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&store_dir);
     std::fs::create_dir_all(&store_dir)?;

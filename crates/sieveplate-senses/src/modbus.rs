@@ -68,7 +68,9 @@ pub enum ModbusError {
     OddByteCount(u8),
     #[error("modbus byte count mismatch: expected {expected}, got {got}")]
     ByteCountMismatch { expected: u16, got: u8 },
-    #[error("modbus length field mismatch: declared {expected} following bytes, frame carries {got}")]
+    #[error(
+        "modbus length field mismatch: declared {expected} following bytes, frame carries {got}"
+    )]
     LengthMismatch { expected: usize, got: usize },
     #[error("modbus io error: {0}")]
     Io(String),
@@ -77,12 +79,7 @@ pub enum ModbusError {
 /// Build an MBAP-framed `Read Holding Registers` (0x03) request:
 /// transaction id, protocol id 0, length 6, unit id, function, address,
 /// count. All multi-byte fields are big-endian.
-pub fn build_read_holding_request(
-    tid: u16,
-    unit_id: u8,
-    address: u16,
-    count: u16,
-) -> Vec<u8> {
+pub fn build_read_holding_request(tid: u16, unit_id: u8, address: u16, count: u16) -> Vec<u8> {
     let mut frame = Vec::with_capacity(12);
     frame.extend_from_slice(&tid.to_be_bytes());
     frame.extend_from_slice(&0u16.to_be_bytes()); // protocol id
@@ -302,7 +299,10 @@ mod tests {
     #[test]
     fn parses_response_registers() {
         let frame = response_frame(9, 7, &[0x1234, 0x00FF]);
-        assert_eq!(parse_read_holding_response(&frame, 9, 7).unwrap(), vec![0x1234, 0x00FF]);
+        assert_eq!(
+            parse_read_holding_response(&frame, 9, 7).unwrap(),
+            vec![0x1234, 0x00FF]
+        );
     }
 
     #[test]
@@ -310,16 +310,25 @@ mod tests {
         let frame = response_frame(9, 7, &[1]);
         assert_eq!(
             parse_read_holding_response(&frame, 8, 7),
-            Err(ModbusError::TransactionMismatch { expected: 8, got: 9 })
+            Err(ModbusError::TransactionMismatch {
+                expected: 8,
+                got: 9
+            })
         );
-        assert_eq!(parse_read_holding_response(&[0, 1], 1, 7), Err(ModbusError::TooShort(2)));
+        assert_eq!(
+            parse_read_holding_response(&[0, 1], 1, 7),
+            Err(ModbusError::TooShort(2))
+        );
     }
 
     #[test]
     fn device_exception_becomes_typed_error() {
         // tid 3, proto 0, length 3 (unit + func + code), unit 7, 0x83, code 2.
         let frame = vec![0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x07, 0x83, 0x02];
-        assert_eq!(parse_read_holding_response(&frame, 3, 7), Err(ModbusError::Exception(2)));
+        assert_eq!(
+            parse_read_holding_response(&frame, 3, 7),
+            Err(ModbusError::Exception(2))
+        );
     }
 
     #[test]
@@ -327,7 +336,10 @@ mod tests {
         let frame = response_frame(1, 8, &[1]);
         assert_eq!(
             parse_read_holding_response(&frame, 1, 7),
-            Err(ModbusError::UnitMismatch { expected: 7, got: 8 })
+            Err(ModbusError::UnitMismatch {
+                expected: 7,
+                got: 8
+            })
         );
         let mut bad = response_frame(1, 7, &[1]);
         bad[5] = 99; // declared length lies about the frame size

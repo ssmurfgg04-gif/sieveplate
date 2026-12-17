@@ -298,10 +298,19 @@ mod tests {
         m.record_us("turn latency", 100);
         m.record_us("turn latency", 300);
         let text = m.snapshot().to_prometheus_text();
-        assert!(text.contains("# TYPE sieveplate_tx_committed__total counter\n"), "{text}");
-        assert!(text.contains("sieveplate_tx_committed__total 1\n"), "{text}");
+        assert!(
+            text.contains("# TYPE sieveplate_tx_committed__total counter\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sieveplate_tx_committed__total 1\n"),
+            "{text}"
+        );
         assert!(text.contains("sieveplate_turn_latency_p50_us "), "{text}");
-        assert!(text.contains("sieveplate_turn_latency_samples 2\n"), "{text}");
+        assert!(
+            text.contains("sieveplate_turn_latency_samples 2\n"),
+            "{text}"
+        );
         // No raw unsanitized name leaks into a metric line.
         assert!(!text.contains("sieveplate_tx committed"), "{text}");
         assert_eq!(sanitize_prometheus_name(""), "unnamed");
@@ -325,6 +334,9 @@ mod tests {
     fn prometheus_empty_snapshot_is_a_comment() {
         let snap = Metrics::new().snapshot();
         assert!(snap.is_empty());
-        assert_eq!(snap.to_prometheus_text(), "# sieveplate: no metrics recorded yet\n");
+        assert_eq!(
+            snap.to_prometheus_text(),
+            "# sieveplate: no metrics recorded yet\n"
+        );
     }
 }

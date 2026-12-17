@@ -89,11 +89,7 @@ async fn fairness_neighbour_completes_under_flood() {
             let target = Port::new("fair-host", "core", "noisy");
             let (mut sent, mut shed) = (0u64, 0u64);
             while !stop.load(Ordering::Relaxed) {
-                let env = Envelope::new(
-                    target.clone(),
-                    "add",
-                    1u64.to_le_bytes().to_vec(),
-                );
+                let env = Envelope::new(target.clone(), "add", 1u64.to_le_bytes().to_vec());
                 match fabric.try_deliver(env).await {
                     Ok(()) => sent += 1,
                     Err(sieveplate_core::CellError::Overloaded { .. }) => shed += 1,

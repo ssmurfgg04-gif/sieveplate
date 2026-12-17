@@ -231,7 +231,10 @@ mod tests {
             seq: 0,
             ts_ms: 0,
             kind: kind.into(),
-            attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            attrs: attrs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
             prev: String::new(),
             hash: String::new(),
         };
@@ -245,7 +248,10 @@ mod tests {
             ),
             rec(
                 "cell.destroy_batch",
-                &[("vat", "core".to_string()), ("cells", "wasmcell".to_string())],
+                &[
+                    ("vat", "core".to_string()),
+                    ("cells", "wasmcell".to_string()),
+                ],
             ),
         ];
         let rs = compute_roots(&dir, &store, &records, Some(2), &[]).unwrap();

@@ -222,7 +222,10 @@ mod tests {
         let ids: std::collections::HashSet<&str> = due.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids.len(), n, "each timer appears exactly once");
         for i in 0..n {
-            assert!(ids.contains(format!("herd-{i}").as_str()), "missing herd-{i}");
+            assert!(
+                ids.contains(format!("herd-{i}").as_str()),
+                "missing herd-{i}"
+            );
         }
         let t1 = std::time::Instant::now();
         for t in &due {

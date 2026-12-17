@@ -444,7 +444,9 @@ name = "add"
         // Out-of-range register counts and a missing device address fail.
         assert!(SystemSpec::from_toml(&src.replace("registers = 4", "registers = 0")).is_err());
         assert!(SystemSpec::from_toml(&src.replace("registers = 4", "registers = 126")).is_err());
-        assert!(SystemSpec::from_toml(&src.replace("listen = \"192.168.1.20:502\"\n", "")).is_err());
+        assert!(
+            SystemSpec::from_toml(&src.replace("listen = \"192.168.1.20:502\"\n", "")).is_err()
+        );
     }
 
     #[test]
@@ -547,10 +549,7 @@ name = "add"
 
     #[test]
     fn maintenance_tables_reject_zero_interval() {
-        for extra in [
-            "[compaction]\ninterval_s = 0\n",
-            "[gc]\ninterval_s = 0\n",
-        ] {
+        for extra in ["[compaction]\ninterval_s = 0\n", "[gc]\ninterval_s = 0\n"] {
             let src = format!("{DEMO}\n{extra}");
             assert!(SystemSpec::from_toml(&src).is_err(), "{extra}");
         }

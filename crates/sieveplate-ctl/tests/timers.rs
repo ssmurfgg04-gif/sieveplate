@@ -215,10 +215,12 @@ async fn timer_herd_all_due_same_second_fires_exactly_once() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(host.timer_service.pending(), 0, "herd leaves an empty queue");
-    eprintln!(
-        "timer_herd_e2e n={n} schedule_s={schedule_s:.3} fire_wait_s={fire_s:.3}"
+    assert_eq!(
+        host.timer_service.pending(),
+        0,
+        "herd leaves an empty queue"
     );
+    eprintln!("timer_herd_e2e n={n} schedule_s={schedule_s:.3} fire_wait_s={fire_s:.3}");
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -70,7 +70,13 @@ fn main() {
 
     let ev = rt.block_on(async {
         let vat_names: Vec<String> = (0..nvats.max(1))
-            .map(|i| if i == 0 { "core".to_string() } else { format!("v{i}") })
+            .map(|i| {
+                if i == 0 {
+                    "core".to_string()
+                } else {
+                    format!("v{i}")
+                }
+            })
             .collect();
         let host = Host::start(
             HostConfig {
@@ -143,7 +149,9 @@ fn main() {
         }
         let timer_total = t1.elapsed();
         let timers_path = root.join("timers.json");
-        let timer_file_bytes = std::fs::metadata(&timers_path).map(|m| m.len()).unwrap_or(0);
+        let timer_file_bytes = std::fs::metadata(&timers_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
 
         // Queued backlog: fire-and-forget echo envelopes per cell. RSS is
         // sampled right after enqueue; turns may already have drained
@@ -170,7 +178,9 @@ fn main() {
         // mirroring million_cells phases.
         let t3 = Instant::now();
         for i in 0..n {
-            host.scale_to_zero(&vat_of(i), &format!("r{i}")).await.unwrap();
+            host.scale_to_zero(&vat_of(i), &format!("r{i}"))
+                .await
+                .unwrap();
         }
         let evict_total = t3.elapsed();
         host.trim_allocator();
@@ -186,7 +196,9 @@ fn main() {
 
         let t5 = Instant::now();
         for i in 0..n {
-            host.destroy_cell(&vat_of(i), &format!("r{i}")).await.unwrap();
+            host.destroy_cell(&vat_of(i), &format!("r{i}"))
+                .await
+                .unwrap();
         }
         let destroy_total = t5.elapsed();
         host.trim_allocator();

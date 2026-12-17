@@ -106,7 +106,10 @@ fn multiprocess_quorum_put_get_shared_fs_buckets() {
     for id in 0..2u32 {
         for i in 0..50u32 {
             let key = format!("p{id}-{i}");
-            let (got, _) = q2.get(&key).unwrap().unwrap_or_else(|| panic!("missing {key}"));
+            let (got, _) = q2
+                .get(&key)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing {key}"));
             assert_eq!(got, key.as_bytes());
         }
     }
