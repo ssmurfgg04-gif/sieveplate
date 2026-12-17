@@ -163,6 +163,18 @@ impl PendingFile {
 /// blocked in the kernel, so this oversubscribes cores on purpose.
 const MAX_SYNC_WORKERS: usize = 32;
 
+/// EXPERIMENT knob: 0 par, 1 serial files under 16, 2 first file inline,
+/// 3 serial files under 16 and serial dirs (main).
+fn flush_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("SIEVE_FLUSH_MODE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// Split `items` round-robin into at most `max` buckets and run `f` on each
 /// bucket on its own scoped thread; a single bucket runs inline.
 fn par_buckets<T: Send, R: Send>(
@@ -668,7 +680,17 @@ impl ContentStore {
         // durable group commit with a dozen turns used to issue ~30 serial
         // fsyncs here; the round now costs about two journal commits.
         let counters = &self.counters;
-        let results: Vec<SyncOutcome> = par_buckets(pending, MAX_SYNC_WORKERS, |bucket| {
+        let mode = flush_mode();
+        let file_workers = match mode {
+            1 | 3 if pending.len() < 16 => 1,
+            _ => MAX_SYNC_WORKERS,
+        };
+        let mut pending = pending;
+        let mut head: Vec<PendingFile> = Vec::new();
+        if mode == 2 && !pending.is_empty() {
+            head.push(pending.remove(0));
+        }
+        let mut results: Vec<SyncOutcome> = par_buckets(head, 1, |bucket| {
             let mut ok = 0usize;
             let mut failed: Vec<PendingFile> = Vec::new();
             let mut err: Option<(std::io::ErrorKind, String)> = None;
@@ -685,6 +707,23 @@ impl ContentStore {
             }
             (ok, failed, err)
         });
+        results.extend(par_buckets(pending, file_workers, |bucket| {
+            let mut ok = 0usize;
+            let mut failed: Vec<PendingFile> = Vec::new();
+            let mut err: Option<(std::io::ErrorKind, String)> = None;
+            for p in bucket {
+                match p.sync_and_verify(counters) {
+                    Ok(()) => ok += 1,
+                    Err(e) => {
+                        if err.is_none() {
+                            err = Some((e.kind(), e.to_string()));
+                        }
+                        failed.push(p);
+                    }
+                }
+            }
+            (ok, failed, err)
+        }));
         for (ok, failed, err) in results {
             synced += ok;
             retry.extend(failed);
@@ -695,8 +734,9 @@ impl ContentStore {
             }
         }
         let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| d.exists()).collect();
+        let dir_workers = if mode == 3 { 1 } else { MAX_SYNC_WORKERS };
         let dir_errs: Vec<Option<(std::io::ErrorKind, String)>> =
-            par_buckets(dirs, MAX_SYNC_WORKERS, |bucket| {
+            par_buckets(dirs, dir_workers, |bucket| {
                 let mut err = None;
                 for d in bucket {
                     if let Err(e) = sync_dir(&d) {
