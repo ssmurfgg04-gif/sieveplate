@@ -1,0 +1,56 @@
+name: device-fleet-bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_devices:
+        description: "Max devices to test (1000,10000,100000,250000,1000000)"
+        required: false
+        default: "250000"
+
+permissions:
+  contents: read
+
+jobs:
+  fleet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System info
+        run: |
+          uname -a
+          nproc
+          free -h
+          df -h /
+      - name: Build
+        run: cargo build --release -p sieveplate-engine --example device_fleet
+      - name: Run fleet scaling
+        env:
+          MAX_DEVICES: ${{ inputs.max_devices }}
+        run: |
+          set -euo pipefail
+          MAX="${MAX_DEVICES:-250000}"
+          mkdir -p /tmp/fleet-results
+          for N in 1000 10000 100000 250000 1000000; do
+            if [ "$N" -gt "$MAX" ]; then
+              echo "skip N=$N > MAX=$MAX"
+              continue
+            fi
+            for VATS in 1 4 8; do
+              echo "=== N=$N VATS=$VATS ===" | tee -a /tmp/fleet-results/log.txt
+              timeout 20m ./target/release/examples/device_fleet "$N" "$VATS" 1 2>&1 | tee -a /tmp/fleet-results/log.txt || echo "RUN_FAILED N=$N VATS=$VATS exit=$?" | tee -a /tmp/fleet-results/log.txt
+              echo "---" | tee -a /tmp/fleet-results/log.txt
+            done
+          done
+          grep "RESULT " /tmp/fleet-results/log.txt > /tmp/fleet-results/results.txt || true
+          echo "=== RESULTS ==="
+          cat /tmp/fleet-results/results.txt || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-fleet-results
+          path: /tmp/fleet-results/
+          if-no-files-found: warn
