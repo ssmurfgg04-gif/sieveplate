@@ -7,6 +7,10 @@ on:
   push:
     branches: ["savina-*"]
   workflow_dispatch:
+    inputs:
+      before_ref:
+        description: "commit to compare against"
+        default: "7c385dc"
 jobs:
   ab:
     runs-on: ubuntu-latest
@@ -27,9 +31,9 @@ jobs:
         run: |
           cargo build --release -p sieveplate-validate --features cells
           cp target/release/sieveplate-validate /tmp/after
-      - name: build before (main 7c385dc, same gaps harness)
+      - name: build before (main, same gaps harness)
         run: |
-          git worktree add /tmp/before-src 7c385dc
+          git worktree add /tmp/before-src "${{ inputs.before_ref || '7c385dc' }}"
           cp crates/sieveplate-validate/src/gaps.rs /tmp/before-src/crates/sieveplate-validate/src/gaps.rs
           cd /tmp/before-src
           CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells
