@@ -97,7 +97,7 @@ Measured with sieveplate-validate gaps (durable, 16 senders, 4000 turns):
 - 4 vats: 1,064 turns/s (p99 25.9ms)
 - 8 vats: 1,158 turns/s (p99 27.2ms)
 
-Finding: 4/8 vats are below 1/2 vats at 16 senders. Likely cause is small per-vat batches (only 2-4 senders per vat) plus per-shard commit/flush overhead; committer gather window tuning (100us->500us, min 1ms for multi-vat) did not help and was reverted. Not a blind fix. Next fix path: reduce per-shard flush overhead in flush_many / log commit path, or increase effective batch size without adding latency for low-vat cases.
+Finding: 4/8 vats are below 1/2 vats at 16 synchronous senders. Main cause is in-flight limit: each sender waits for reply before next turn, so 8 vats x 2 senders gives only 2 in-flight turns per vat (small commit batches), while 1 vat x 16 senders has 16 in flight. Gather-window tuning (100us->500us, min 1ms for multi-vat) did not help and was reverted. Fix is workload shape: use pipelined/concurrent callers (already proven 8k-10k msg/s durable) or keep enough senders per vat. Per-shard flush overhead may still matter; profile flush_many under real multi-vat load before deeper changes.
 
 ## Limit hunt (run 50002580764)
 
