@@ -1841,6 +1841,26 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                         Term::Int(get("us").parse::<i64>().unwrap_or(0)),
                     ],
                 }),
+                "turn_batch" => {
+                    for syn in expand_turn_batch(rec) {
+                        let get_syn = |k: &str| -> String {
+                            syn.attrs
+                                .iter()
+                                .find(|(a, _)| a == k)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default()
+                        };
+                        facts.push(Fact {
+                            pred: "turn_ok".into(),
+                            terms: vec![
+                                seq.clone(),
+                                Term::Sym(get_syn("cell")),
+                                Term::Sym(get_syn("msg")),
+                                Term::Int(get_syn("us").parse::<i64>().unwrap_or(0)),
+                            ],
+                        });
+                    }
+                }
                 "turn.fail" => facts.push(Fact {
                     pred: "turn_fail".into(),
                     terms: vec![
@@ -1907,6 +1927,152 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
         }
         facts
     }
+}
+
+/// Log kind of one batched audit-only turn record (see
+/// [`pack_turn_batch_entries`]). Mirrors `cell.wake_batch` / `cell.evict_batch`.
+pub const TURN_BATCH_KIND: &str = "turn_batch";
+
+fn escape_turn_batch_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ',' => out.push_str("%2C"),
+            ';' => out.push_str("%3B"),
+            '=' => out.push_str("%3D"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_turn_batch_value(v: &str) -> String {
+    let bytes = v.as_bytes();
+    let mut out = String::with_capacity(v.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match &v[i + 1..i + 3] {
+                "25" => {
+                    out.push('%');
+                    i += 3;
+                    continue;
+                }
+                "2C" => {
+                    out.push(',');
+                    i += 3;
+                    continue;
+                }
+                "3B" => {
+                    out.push(';');
+                    i += 3;
+                    continue;
+                }
+                "3D" => {
+                    out.push('=');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Copy one UTF-8 char through unchanged.
+        let ch_len = utf8_len(bytes[i]);
+        let end = (i + ch_len).min(bytes.len());
+        out.push_str(&v[i..end]);
+        i = end.max(i + 1);
+    }
+    out
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >= 0xF0 {
+        4
+    } else if first >= 0xE0 {
+        3
+    } else if first >= 0xC0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Pack audit-only `turn.ok` attribute sets into the `turns` attr value of
+/// one `turn_batch` record: entries joined by `;`, fields by `,`, each field
+/// `key=value` with separator characters in values percent-escaped. Expansion
+/// ([`expand_turn_batch`]) reconstructs the original per-turn records.
+pub fn pack_turn_batch_entries(entries: &[Vec<(String, String)>]) -> String {
+    entries
+        .iter()
+        .map(|attrs| {
+            attrs
+                .iter()
+                .map(|(k, v)| format!("{k}={}", escape_turn_batch_value(v)))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Expand one record: a `turn_batch` record becomes one synthetic `turn.ok`
+/// record per packed entry (same `seq`/`ts_ms`, empty chain fields, attrs
+/// unescaped), mirroring how `cell.wake_batch` expands to `wake` facts. Any
+/// other record expands to itself.
+pub fn expand_turn_batch(record: &EventRecord) -> Vec<EventRecord> {
+    if record.kind != TURN_BATCH_KIND {
+        return vec![record.clone()];
+    }
+    let Some(packed) = record
+        .attrs
+        .iter()
+        .find(|(k, _)| k == "turns")
+        .map(|(_, v)| v.as_str())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if packed.is_empty() {
+        return out;
+    }
+    for entry in packed.split(';') {
+        if entry.is_empty() {
+            continue;
+        }
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        for field in entry.split(',') {
+            if let Some((k, v)) = field.split_once('=') {
+                attrs.push((k.to_string(), unescape_turn_batch_value(v)));
+            }
+        }
+        if attrs.is_empty() {
+            continue;
+        }
+        out.push(EventRecord {
+            seq: record.seq,
+            ts_ms: record.ts_ms,
+            kind: "turn.ok".into(),
+            attrs,
+            prev: String::new(),
+            hash: String::new(),
+        });
+    }
+    out
+}
+
+/// Expand every `turn_batch` record in `records` into synthetic `turn.ok`
+/// records (see [`expand_turn_batch`]); all other records pass through
+/// unchanged, in order. Readers of audit `turn.ok` records consume this so
+/// batched and unbatched histories read identically.
+pub fn expand_turn_batches(records: &[EventRecord]) -> Vec<EventRecord> {
+    let mut out = Vec::with_capacity(records.len());
+    for r in records {
+        out.extend(expand_turn_batch(r));
+    }
+    out
 }
 
 #[cfg(test)]

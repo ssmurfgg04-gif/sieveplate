@@ -40,8 +40,9 @@ pub use deltachain::{
 pub use encrypted::{AtRestKey, EncryptedEnvelope, ENCRYPTED_OBJECT_VERSION};
 pub use error::StoreError;
 pub use eventlog::{
-    facts_from_records, EventLog, EventRecord, FsyncStats, LogGuard, HOST_SHARD,
-    SEGMENT_ROTATE_BYTES,
+    expand_turn_batch, expand_turn_batches, facts_from_records, pack_turn_batch_entries,
+    EventLog, EventRecord, FsyncStats, LogGuard, HOST_SHARD, SEGMENT_ROTATE_BYTES,
+    TURN_BATCH_KIND,
 };
 pub use fencing::{CheckpointStore, FenceError, Held, LeaseConfig, LeaseManager};
 pub use objstore::{FsBucket, MemBucket, ObjError, ObjectStore, PutCond, S3Bucket, S3Config};

@@ -100,7 +100,11 @@ fn attr<'a>(r: &'a EventRecord, k: &str) -> Option<&'a str> {
 impl CellTable {
     /// Apply records in order on top of this table.
     pub fn apply(&mut self, records: &[EventRecord]) {
-        for r in records {
+        // Batched audit-only turn records expand to synthetic `turn.ok`
+        // records; they carry no `snap`, so they never move a snapshot
+        // pointer, exactly as their unbatched forms did not.
+        let expanded = sieveplate_store::expand_turn_batches(records);
+        for r in &expanded {
             if r.kind == "cell.evict_batch" {
                 if let (Some(vat), Some(packed)) = (attr(r, "vat"), attr(r, "cells")) {
                     for pair in packed.split(';') {

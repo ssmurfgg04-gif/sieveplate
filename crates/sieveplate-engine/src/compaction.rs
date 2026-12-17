@@ -71,7 +71,11 @@ impl CompactionPlan {
 pub fn unacked_outboxes(records: &[EventRecord]) -> BTreeMap<(String, u64), u64> {
     let mut outbox: BTreeMap<(String, u64), (u64, u32)> = BTreeMap::new();
     let mut marks: HashMap<(String, u64), BTreeSet<u32>> = HashMap::new();
-    for r in records {
+    // Audit-only `turn_batch` records expand to synthetic `turn.ok` records
+    // with no outbox attrs, so they contribute nothing here (as unbatched
+    // audit records never did).
+    let expanded = sieveplate_store::expand_turn_batches(records);
+    for r in &expanded {
         match r.kind.as_str() {
             "turn.ok" => {
                 if let (Some(vat), Some(_), Some(oseq)) = (
@@ -142,9 +146,10 @@ pub fn plan(
             oldest_send = Some((*seq, vat.clone(), *oseq));
         }
     }
+    let expanded = sieveplate_store::expand_turn_batches(records);
     for (vat, oseq) in extra_pending {
         // in-memory pending whose turn.ok we cannot see: keep everything
-        let seq = records
+        let seq = expanded
             .iter()
             .find(|r| {
                 r.kind == "turn.ok"

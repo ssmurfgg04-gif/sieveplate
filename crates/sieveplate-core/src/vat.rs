@@ -109,7 +109,8 @@ pub fn verify_sampled_audit(
 ) -> Result<usize, String> {
     let mut last: Option<u64> = None;
     let mut n_checked = 0;
-    for r in records.iter().filter(|r| r.kind == "turn.ok") {
+    let expanded = sieveplate_store::expand_turn_batches(records);
+    for r in expanded.iter().filter(|r| r.kind == "turn.ok") {
         let get = |k: &str| {
             r.attrs
                 .iter()
@@ -232,7 +233,32 @@ fn is_special(env: &Envelope) -> bool {
 /// sooner, by any durable commit, eviction, settle or shutdown, which all
 /// fsync the same log). Their turns made no durability claim, so an
 /// fdatasync per message would only cost latency.
+///
+/// Audit-only records are also coalesced in memory and appended as ONE
+/// `turn_batch` log record per flush (mirroring `cell.wake_batch` packing,
+/// see `sieveplate_store::pack_turn_batch_entries`), instead of one log
+/// record per turn forever. Readers expand them back to synthetic `turn.ok`
+/// records (`sieveplate_store::expand_turn_batches`): datalog facts,
+/// sampled-audit verification, recovery, compaction and relay rebuild.
+///
+/// Durable (`persist_on_turn = true`) `turn.ok` records deliberately stay
+/// one per turn. Each is a commit pointer, not audit: recovery takes the
+/// latest `snap` per cell in log order, the relay rebuild keys committed
+/// outboxes by `(vat, oseq)`, compaction clamps to the seq of the `turn.ok`
+/// naming an unacked outbox and seeds dedup keys from `dk` attrs in log
+/// order, and host boot seeds idempotency keys the same way. Those readers
+/// interpret one record as exactly one cell's commit (snapshot/outbox
+/// hashes, delta-chain head, dedup key); batching them would rewrite
+/// crash-recovery semantics for every reader for a record-size saving that
+/// is small next to the snapshot/outbox bytes the turn already writes and
+/// whose fsyncs are already group-committed.
 const AUDIT_FLUSH_DELAY: Duration = Duration::from_millis(5);
+/// Drain the in-memory audit buffer into packed records at this many
+/// pending entries even if the flush deadline has not passed (bounds memory
+/// and single-record size under a sustained non-durable flood).
+const AUDIT_PENDING_DRAIN_AT: usize = 1024;
+/// Entries per packed `turn_batch` record.
+const AUDIT_RECORD_MAX_ENTRIES: usize = 256;
 /// Upper bound on cells evicted by one sweep (one store flush).
 const MAX_EVICT_BATCH: usize = 4096;
 /// Bounds for re-trying an eviction whose snapshot could not be made
@@ -271,7 +297,8 @@ struct TurnBatch {
     touched: Vec<String>,
     /// Dedup keys staged in this batch but not yet marked seen.
     dedup: HashSet<String>,
-    /// A non-durable turn.ok audit record was appended; flush once at the end.
+    /// A non-durable audit entry was buffered this batch; schedule the lazy
+    /// audit flush once at the end.
     audit_dirty: bool,
 }
 
@@ -499,6 +526,10 @@ struct Vat {
     audit_flush_at: Option<Instant>,
     /// Sampled-audit state per cell: (turn count, rolling digest).
     audit_digests: HashMap<String, (u64, [u8; 32])>,
+    /// Buffered audit-only `turn.ok` attribute sets not yet appended to the
+    /// log; drained as packed `turn_batch` records on flush (see
+    /// `AUDIT_FLUSH_DELAY`).
+    audit_pending: Vec<Vec<(String, String)>>,
     idle_hook: Option<Arc<dyn crate::cell::IdleHook>>,
     /// Same-vat fast path: envelopes released by a committed turn of this
     /// vat to a cell of this vat. They are run before any new mailbox input
@@ -536,6 +567,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         deadlines: BinaryHeap::new(),
         audit_flush_at: None,
         audit_digests: HashMap::new(),
+        audit_pending: Vec::new(),
         idle_hook: deps.idle_hook,
         local: VecDeque::new(),
     };
@@ -745,7 +777,7 @@ impl Vat {
             }
         }
         tracing::debug!(vat = %self.name, "vat loop exited");
-        if self.audit_flush_at.is_some() {
+        if self.audit_flush_at.is_some() || !self.audit_pending.is_empty() {
             self.flush_audit();
         }
         // Ack only once every resource (event log flock included) is gone,
@@ -768,8 +800,41 @@ impl Vat {
     /// commit everything staged so far, then run unchanged.
     /// Deadline path: queue the audit fsync on the log's coordinator thread
     /// and return at once (audit records only; nothing waits on them).
+    /// Append buffered audit-only entries as packed `turn_batch` records
+    /// (one per `AUDIT_RECORD_MAX_ENTRIES` entries). Append failures lose
+    /// that chunk's audit (deliveries already escaped; same policy as the
+    /// previous per-turn append) but are metered and logged, never silent.
+    fn drain_audit_pending(&mut self) {
+        if self.audit_pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.audit_pending);
+        let mut batches = 0u64;
+        for chunk in pending.chunks(AUDIT_RECORD_MAX_ENTRIES) {
+            batches += 1;
+            let packed = sieveplate_store::pack_turn_batch_entries(chunk);
+            let attrs = vec![
+                ("vat".into(), self.name.clone()),
+                ("n".into(), chunk.len().to_string()),
+                ("turns".into(), packed),
+            ];
+            if let Err(e) = self.log.append(sieveplate_store::TURN_BATCH_KIND, attrs) {
+                self.metrics.count("log_flush_failed");
+                tracing::error!(
+                    entries = chunk.len(),
+                    error = %e,
+                    "turn_batch append failed (audit records lost; turns already delivered, state not persisted by policy)"
+                );
+            }
+        }
+        self.metrics.bump("audit_turn_batches", batches);
+        self.metrics
+            .bump("audit_turn_records_batched", pending.len() as u64);
+    }
+
     fn flush_audit_async(&mut self) {
         self.audit_flush_at = None;
+        self.drain_audit_pending();
         #[cfg(test)]
         test_hooks::with(Arc::as_ptr(&self.store) as usize, |h| h.audit_flushes += 1);
         if let Err(e) = self.log.flush_async() {
@@ -781,6 +846,7 @@ impl Vat {
     /// Fsync pending audit-only `turn.ok` records synchronously (shutdown).
     fn flush_audit(&mut self) {
         self.audit_flush_at = None;
+        self.drain_audit_pending();
         #[cfg(test)]
         test_hooks::with(Arc::as_ptr(&self.store) as usize, |h| h.audit_flushes += 1);
         if let Err(e) = self.log.flush() {
@@ -1115,13 +1181,16 @@ impl Vat {
                             }
                         }
                     };
-                    if let Some(Err(e)) = attrs.map(|a| self.log.append("turn.ok", a)) {
-                        self.metrics.count("log_flush_failed");
-                        tracing::error!(
-                            cell = %cname,
-                            error = %e,
-                            "turn.ok append failed (audit record lost; turn already delivered, state not persisted by policy)"
-                        );
+                    // Buffer instead of appending one log record per turn:
+                    // drained as packed `turn_batch` records on the lazy
+                    // audit flush (see AUDIT_FLUSH_DELAY). The push cannot
+                    // fail; append errors surface at drain time.
+                    if let Some(a) = attrs {
+                        self.audit_pending.push(a);
+                        tb.audit_dirty = true;
+                        if self.audit_pending.len() >= AUDIT_PENDING_DRAIN_AT {
+                            self.drain_audit_pending();
+                        }
                     } else if audit != AuditLevel::None {
                         tb.audit_dirty = true;
                     }
@@ -1621,7 +1690,8 @@ impl Vat {
     /// and fsync the event log. Because the vat is a single task, a reply
     /// to this means every earlier turn, eviction and checkpoint of this vat
     /// has settled.
-    fn settle(&self) -> Result<(), CellError> {
+    fn settle(&mut self) -> Result<(), CellError> {
+        self.drain_audit_pending();
         self.store.flush().map_err(CellError::from)?;
         self.log.flush().map_err(CellError::from)
     }
@@ -2995,13 +3065,14 @@ mod tests {
         // Audit log matches reality: exactly one turn.ok (turn 1) and a
         // turn.fail carrying the durability reason for turn 2.
         let recs = tv.log.records().unwrap();
-        let ok = recs
+        let expanded = sieveplate_store::expand_turn_batches(&recs);
+        let ok = expanded
             .iter()
             .filter(|r| r.kind == "turn.ok")
             .filter(|r| r.attrs.iter().any(|(k, v)| k == "cell" && v == "ctr"))
             .count();
         assert_eq!(ok, 1, "exactly the committed turn may log turn.ok");
-        assert!(recs.iter().any(|r| r.kind == "turn.fail"
+        assert!(expanded.iter().any(|r| r.kind == "turn.fail"
             && r.attrs
                 .iter()
                 .any(|(k, v)| k == "reason" && v.contains("durable persistence failed"))));
@@ -3047,8 +3118,9 @@ mod tests {
 
         // The turn.ok audit record is part of the commit.
         let recs = tv.log.records().unwrap();
+        let expanded = sieveplate_store::expand_turn_batches(&recs);
         assert!(
-            recs.iter()
+            expanded.iter()
                 .any(|r| r.kind == "turn.ok"
                     && r.attrs.iter().any(|(k, v)| k == "cell" && v == "ctr"))
         );
@@ -3212,7 +3284,8 @@ mod tests {
 
         // The delivery set is durable and pinned by the turn.ok record.
         let recs = tv.log.records().unwrap();
-        let rec = recs.iter().rev().find(|r| r.kind == "turn.ok").unwrap();
+        let expanded = sieveplate_store::expand_turn_batches(&recs);
+        let rec = expanded.iter().rev().find(|r| r.kind == "turn.ok").unwrap();
         let attr = |k: &str| {
             rec.attrs
                 .iter()
@@ -3264,7 +3337,8 @@ mod tests {
         assert_eq!(r.unwrap(), 1u64.to_le_bytes().to_vec());
 
         let recs = tv.log.records().unwrap();
-        let rec = recs.iter().rev().find(|r| r.kind == "turn.ok").unwrap();
+        let expanded = sieveplate_store::expand_turn_batches(&recs);
+        let rec = expanded.iter().rev().find(|r| r.kind == "turn.ok").unwrap();
         let oseq = rec
             .attrs
             .iter()
@@ -3404,7 +3478,8 @@ mod tests {
             "one flush for 10 turns, 0 deliveries before it"
         );
         let recs = tv.log.records().unwrap();
-        assert_eq!(recs.iter().filter(|r| r.kind == "turn.ok").count(), 10);
+        let expanded = sieveplate_store::expand_turn_batches(&recs);
+        assert_eq!(expanded.iter().filter(|r| r.kind == "turn.ok").count(), 10);
         assert_eq!(tv.store.flush().unwrap(), 0);
 
         // A failing group flush fails every turn of the burst and releases
@@ -3463,7 +3538,7 @@ mod tests {
         let after = test_hooks::with(key, |h| h.audit_flushes) - base;
         assert!(after >= 1, "pending audit records were never flushed");
         let recs = tv.log.records().unwrap();
-        let ok = recs
+        let ok = sieveplate_store::expand_turn_batches(&recs)
             .iter()
             .filter(|r| {
                 r.kind == "turn.ok" && r.attrs.iter().any(|(k, v)| k == "cell" && v == "np")
@@ -3675,7 +3750,7 @@ mod tests {
             assert_eq!(tv.metrics.counter("local_fast_path"), 300);
             tokio::time::sleep(AUDIT_FLUSH_DELAY * 4).await;
             let recs = tv.log.records().unwrap();
-            let ok_b = recs
+            let ok_b = sieveplate_store::expand_turn_batches(&recs)
                 .iter()
                 .filter(|r| {
                     r.kind == "turn.ok" && r.attrs.iter().any(|(k, v)| k == "cell" && v == "b")
@@ -3782,9 +3857,8 @@ mod tests {
     }
 
     fn turn_oks(tv: &TestVat, name: &str) -> Vec<sieveplate_store::EventRecord> {
-        tv.log
-            .records()
-            .unwrap()
+        let recs = tv.log.records().unwrap();
+        sieveplate_store::expand_turn_batches(&recs)
             .into_iter()
             .filter(|r| {
                 r.kind == "turn.ok" && r.attrs.iter().any(|(k, v)| k == "cell" && v == name)
