@@ -38,8 +38,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(2)
             .unwrap_or_else(|| "/tmp/sp-gateway".into()),
     );
-    let devices: usize = std::env::args().nth(3).and_then(|v| v.parse().ok()).unwrap_or(1000);
-    let messages: usize = std::env::args().nth(4).and_then(|v| v.parse().ok()).unwrap_or(1000);
+    let devices: usize = std::env::args()
+        .nth(3)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let messages: usize = std::env::args()
+        .nth(4)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
 
     if mode == "run" {
         std::fs::create_dir_all(&root)?;
@@ -109,13 +115,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     } else if mode == "verify" {
         let host = make_host(&root).await?;
-        let expected_total: i64 = std::env::args().nth(4).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let expected_total: i64 = std::env::args()
+            .nth(4)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let mut total = 0i64;
         for i in 0..devices {
             host.wake(VAT, &format!("dev{i}")).await?;
             let v = host
                 .fabric
-                .call(port(&format!("dev{i}")), "get", b"".to_vec(), Duration::from_secs(10))
+                .call(
+                    port(&format!("dev{i}")),
+                    "get",
+                    b"".to_vec(),
+                    Duration::from_secs(10),
+                )
                 .await?;
             let n: i64 = String::from_utf8_lossy(&v).trim().parse().unwrap_or(-1);
             if n < 0 {
