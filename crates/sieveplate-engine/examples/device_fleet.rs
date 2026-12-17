@@ -3,8 +3,8 @@
 //! Measures create, telemetry messages, sleep (scale_to_zero), wake,
 //! RSS and store size. Heavy runs should go to Kaggle or GitHub runners.
 //!
-//! Usage: device_fleet <devices> <vats> <msg_rounds>
-//! Example: device_fleet 100000 4 1
+//! Usage: device_fleet <devices> <vats> <msg_rounds> <concurrency> <persist_on_turn:1|0>
+//! Example: device_fleet 100000 4 1 256 1
 
 use sieveplate_engine::{CellSpec, Host, HostConfig, Isolation};
 use std::time::Instant;
@@ -62,6 +62,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(3)
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
+    let concurrency: usize = std::env::args()
+        .nth(4)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let persist_on_turn: bool = std::env::args()
+        .nth(5)
+        .map(|v| v != "0")
+        .unwrap_or(true);
 
     let store_dir =
         std::env::temp_dir().join(format!("sp-fleet-{n}-{vats_n}-{}", std::process::id()));
@@ -89,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             template: TEMPLATE.into(),
             caps: vec![],
             sleep_after_ms: None,
-            persist_on_turn: true,
+            persist_on_turn,
             max_restarts: 3,
             isolation: Isolation::Thread,
             sandbox: Default::default(),
@@ -106,21 +114,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let msg_n = n.min(100_000) * rounds;
     let t1 = Instant::now();
+    let host = std::sync::Arc::new(host);
+    let mut set: tokio::task::JoinSet<Result<(), Box<dyn std::error::Error + Send + Sync>>> = tokio::task::JoinSet::new();
+    let mut sent = 0usize;
     for r in 0..rounds {
         for i in 0..n.min(100_000) {
-            let vat = &vats[i % vats_n];
-            host.fabric
-                .call(
-                    port(vat, &format!("dev{i}")),
-                    "add",
-                    b"1".to_vec(),
-                    std::time::Duration::from_secs(10),
-                )
-                .await?;
+            let vat = vats[i % vats_n].clone();
+            let host = host.clone();
+            set.spawn(async move {
+                host.fabric
+                    .call(port(&vat, &format!("dev{i}")), "add", b"1".to_vec(), std::time::Duration::from_secs(30))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })
+            });
+            sent += 1;
+            if set.len() >= concurrency {
+                if let Some(r) = set.join_next().await {
+                    r.map_err(|e| format!("join: {e}"))?.map_err(|e| e.to_string())?;
+                }
+            }
         }
-        eprintln!("msg round {}/{rounds}", r + 1);
+        eprintln!("msg round {}/{rounds} sent={sent}", r + 1);
+    }
+    while let Some(r) = set.join_next().await {
+        r.map_err(|e| format!("join: {e}"))?.map_err(|e| e.to_string())?;
     }
     let msg_ms = t1.elapsed().as_millis();
+    let host = std::sync::Arc::try_unwrap(host).map_err(|_| "host still in use")?;
 
     let t2 = Instant::now();
     for (vi, vat) in vats.iter().enumerate() {
@@ -147,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rss_wake_kb = rss_kb();
 
     println!(
-        "RESULT {{\"n\":{n},\"vats\":{vats_n},\"rounds\":{rounds},\"create_ms\":{create_ms},\"create_per_s\":{:.1},\"msg_n\":{msg_n},\"msg_ms\":{msg_ms},\"msg_per_s\":{:.1},\"evict_ms\":{evict_ms},\"wake_n\":{wake_n},\"wake_ms\":{wake_ms},\"wake_per_s\":{:.1},\"rss_create_kb\":{rss_create_kb},\"rss_sleep_kb\":{rss_sleep_kb},\"rss_wake_kb\":{rss_wake_kb},\"store_create_bytes\":{store_create_bytes},\"store_evict_bytes\":{store_evict_bytes},\"rss_per_cell_create_bytes\":{:.1},\"rss_per_cell_sleep_bytes\":{:.1}}}",
+        "RESULT {{\"n\":{n},\"vats\":{vats_n},\"rounds\":{rounds},\"concurrency\":{concurrency},\"persist_on_turn\":{persist_on_turn},\"create_ms\":{create_ms},\"create_per_s\":{:.1},\"msg_n\":{msg_n},\"msg_ms\":{msg_ms},\"msg_per_s\":{:.1},\"evict_ms\":{evict_ms},\"wake_n\":{wake_n},\"wake_ms\":{wake_ms},\"wake_per_s\":{:.1},\"rss_create_kb\":{rss_create_kb},\"rss_sleep_kb\":{rss_sleep_kb},\"rss_wake_kb\":{rss_wake_kb},\"store_create_bytes\":{store_create_bytes},\"store_evict_bytes\":{store_evict_bytes},\"rss_per_cell_create_bytes\":{:.1},\"rss_per_cell_sleep_bytes\":{:.1}}}",
         (n as f64) * 1000.0 / (create_ms.max(1) as f64),
         (msg_n as f64) * 1000.0 / (msg_ms.max(1) as f64),
         (wake_n as f64) * 1000.0 / (wake_ms.max(1) as f64),
