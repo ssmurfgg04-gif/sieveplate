@@ -272,7 +272,8 @@ with main merged in:
 | 8 × 16, durable off | 301,922 | 324,234 | +7% |
 
 On this runner 2 vats at 16 senders matched 1 vat and 8 vats beat it by 20%.
-With audit on, Akka is 0.7× (PingPong) to 18× (Big) our time after the change.
+With audit on, Akka now does 0.7× our msgs/s on PingPong (we are faster) and
+2.7–18× on the other five benches.
 
 Still open: with audit on, every message is a transactional turn with a
 chained SHA-256 record, so Savina remains 4–38× behind Akka on every bench
