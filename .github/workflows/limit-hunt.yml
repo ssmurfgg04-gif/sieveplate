@@ -2,15 +2,13 @@ name: limit-hunt
 
 # Find the breaking limit on free GitHub runners, starting at 50M cells.
 #
-# Parallel by design, nothing waits on Stage A:
-# - plan: tiny job that turns the start input into the doubling sequence
-#   50M, 100M, 200M, ... up to 1.6B.
-# - simultaneous: one matrix leg per rung, each on its own runner, store
-#   deleted after its rung. All legs run at once, so the RAM ceiling rung
-#   is found in minutes instead of after every smaller rung.
-# - batch: starts immediately (no needs), runs batch-and-clear cycles via
+# - simultaneous: one job, doubling rungs (50M,100M,200M,...) on its own
+#   runner, store deleted after each rung, stops at the first cap/failure.
+# - batch: starts immediately in parallel, runs batch-and-clear cycles via
 #   tools/limit_hunt.py, deleting the store after every batch and counting
 #   cumulatively toward the max cumulative target.
+#
+# Both jobs start at the same time. No job waits on the other.
 #
 # Storage safety: clearing happens between runs (a live store cannot be
 # deleted safely while the probe writes to it). The disk cap (default
@@ -25,6 +23,11 @@ on:
         description: First simultaneous rung cell count
         required: true
         default: "50000000"
+        type: string
+      max_cells:
+        description: Largest simultaneous rung cell count
+        required: true
+        default: "1600000000"
         type: string
       disk_cap_gb:
         description: Max store size per run in GiB (safety cap)
@@ -56,42 +59,10 @@ permissions:
   contents: read
 
 jobs:
-  plan:
-    name: plan simultaneous rungs
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.make.outputs.matrix }}
-    steps:
-      - id: make
-        env:
-          START_CELLS: ${{ inputs.start_cells }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-          start = int(os.environ["START_CELLS"])
-          cap = 1_600_000_000
-          cells = []
-          n = start
-          while n <= cap:
-              cells.append(n)
-              n *= 2
-          if not cells:
-              cells = [start]
-          matrix = {"include": [{"cells": c} for c in cells]}
-          print("rungs:", cells)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"matrix={json.dumps(matrix)}\n")
-          PY
-
   simultaneous:
-    name: simultaneous ${{ matrix.cells }} cells
-    needs: plan
+    name: simultaneous progressive (doubling from ${{ inputs.start_cells }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -120,14 +91,15 @@ jobs:
           cp target/release/examples/million_cells /tmp/million_cells_bin
           chmod +x /tmp/million_cells_bin
           df -h / | tail -n 1
-      - name: Run simultaneous rung ${{ matrix.cells }}
+      - name: Run simultaneous progressive stage
         run: |
           set -o pipefail
           python3 tools/limit_hunt.py \
             --bin /tmp/million_cells_bin \
             --stage simultaneous \
-            --start "${{ matrix.cells }}" \
-            --max-cells "${{ matrix.cells }}" \
+            --start "${{ inputs.start_cells }}" \
+            --max-cells "${{ inputs.max_cells }}" \
+            --factor 2 \
             --disk-cap-gb "${{ inputs.disk_cap_gb }}" \
             --rung-timeout-minutes "${{ inputs.rung_timeout_minutes }}" \
             --mode bulk --vats 4 \
@@ -136,7 +108,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "## limit hunt simultaneous ${{ matrix.cells }} cells (disk cap ${{ inputs.disk_cap_gb }} GiB)"
+            echo "## limit hunt simultaneous progressive (start ${{ inputs.start_cells }}, max ${{ inputs.max_cells }}, disk cap ${{ inputs.disk_cap_gb }} GiB)"
             echo '```'
             cat stamp.txt
             echo '--- after ---'
@@ -154,7 +126,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: limit-hunt-sim-${{ matrix.cells }}
+          name: limit-hunt-simultaneous
           path: |
             hunt-results/**
             hunt.log

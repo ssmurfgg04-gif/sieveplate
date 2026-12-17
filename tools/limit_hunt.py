@@ -308,9 +308,14 @@ def write_summary(out_dir: Path, results: list, args) -> None:
     cumulative = sum(r["cells_target"] for r in batch_done)
     has_sim = any(r["stage"] == "simultaneous" for r in results)
     if sim_failed is not None:
+        completed = "completed" if sim_failed.get("probe") else "no completion result (killed before finishing)"
         lines.append(
-            f"Limit found in Stage A at {sim_failed['cells_target']:,} "
-            f"simultaneous cells: **{sim_failed['bottleneck']}**."
+            f"Stage A stopped at target {sim_failed['cells_target']:,} "
+            f"simultaneous cells: **{sim_failed['bottleneck']}** "
+            f"after {sim_failed.get('elapsed_s', '?')}s "
+            f"(peak RSS {sim_failed.get('peak_rss_bytes', 0) / GIB:.2f} GiB, "
+            f"peak disk {sim_failed.get('peak_disk_bytes', 0) / GIB:.2f} GiB, "
+            f"{completed})."
             + ("" if has_sim and args.stage == "batch" else
                " Stage B was not run by this invocation.")
         )
