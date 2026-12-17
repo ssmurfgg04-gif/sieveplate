@@ -98,7 +98,13 @@ pub fn put_chunks(
 /// Errors if any chunk object is missing from the store, fails its hash
 /// check, or if the concatenated length does not match `total_len`.
 pub fn materialize(store: &ContentStore, manifest: &ChunkManifest) -> Result<Vec<u8>, StoreError> {
-    let mut out = Vec::with_capacity(manifest.total_len.min(usize::MAX as u64) as usize);
+    // Cap the preallocation: total_len comes from a stored manifest, so a
+    // hostile or corrupt manifest can claim u64::MAX and a naive capacity
+    // would panic (capacity overflow) instead of returning an error. The
+    // exact-length check after the loop still rejects a wrong total_len;
+    // growth beyond the cap just reallocates for honest large manifests.
+    let cap = manifest.total_len.min(64 << 20) as usize;
+    let mut out = Vec::with_capacity(cap);
     for hash in &manifest.chunk_hashes {
         let chunk = store.get(hash)?.ok_or_else(|| {
             StoreError::Io(std::io::Error::new(
@@ -145,9 +151,34 @@ pub fn get_manifest(store: &ContentStore, hash: &str) -> Result<ChunkManifest, S
 // Snapshot layer: what the engine uses for cell state.
 // ---------------------------------------------------------------------
 
-/// States at or above this size are stored chunked; smaller ones stay one
-/// plain object (a manifest would cost more than it saves).
-pub const SNAPSHOT_CHUNK_THRESHOLD: usize = 4096;
+/// States at or above this size are candidates for chunked storage;
+/// smaller ones stay one plain object. Chunking is still skipped when
+/// it cannot pay for its manifest (see `worth_chunking`), so this is a
+/// floor, not a guarantee: at exactly one chunk the manifest is pure
+/// overhead, since a single-chunk state is rewritten whole either way.
+pub const SNAPSHOT_CHUNK_THRESHOLD: usize = DEFAULT_CHUNK_SIZE;
+
+/// Whether storing `len` bytes chunked can beat storing them whole.
+///
+/// A chunked revision with a small edit costs one changed chunk plus a
+/// JSON manifest (roughly `128 + 70 * n_chunks` bytes: fixed fields plus
+/// a 64-char hash per chunk). Chunking therefore only wins when the
+/// state is larger than the worst-case edit it can save, one full chunk,
+/// plus that manifest: `len > chunk_size + manifest_estimate`. At the
+/// old 4 KiB cliff a 2 KiB state with a 100-byte edit was stored whole
+/// (2 KiB new bytes); with this rule it is chunked (1 KiB changed chunk
+/// plus manifest), while states up to roughly 1.3 KiB stay plain because
+/// a manifest would cost more than the dedup could ever save on them.
+/// The delta-chain budget in the vat (`DELTA_MIN_BUDGET`) is separate:
+/// delta links carry only redo bytes and have no manifest, so its floor
+/// does not need to move with this threshold.
+fn worth_chunking(len: usize) -> bool {
+    if len < SNAPSHOT_CHUNK_THRESHOLD {
+        return false;
+    }
+    let n_chunks = len.div_ceil(DEFAULT_CHUNK_SIZE);
+    len > DEFAULT_CHUNK_SIZE + (128 + 70 * n_chunks)
+}
 
 const SNAPSHOT_MAGIC: &str = "sieveplate-chunked-snapshot-v1";
 
@@ -182,7 +213,7 @@ pub fn put_snapshot_deferred(store: &ContentStore, state: &[u8]) -> Result<Hash,
     // on the way back; chunk it so it is stored as bytes inside chunks.
     let looks_like_manifest = parse_snapshot_manifest(state).is_some()
         || crate::deltachain::parse_delta_head(state).is_some();
-    if state.len() < SNAPSHOT_CHUNK_THRESHOLD && !looks_like_manifest {
+    if !worth_chunking(state.len()) && !looks_like_manifest {
         return store.put_deferred(state);
     }
     let refs = chunk_hashes(state, DEFAULT_CHUNK_SIZE);
@@ -203,7 +234,7 @@ pub fn put_snapshot_deferred(store: &ContentStore, state: &[u8]) -> Result<Hash,
 
 /// [`put_snapshot_deferred`] with an explicit base snapshot.
 ///
-/// Chunked path (states at or over the chunk threshold): chunks the
+/// Chunked path (states worth chunking, see `worth_chunking`): chunks the
 /// store already holds (verified by content hash name) are referenced
 /// from the new manifest without rewriting, so storing a mostly
 /// unchanged successor snapshot only writes the changed chunks plus
@@ -213,6 +244,7 @@ pub fn put_snapshot_deferred(store: &ContentStore, state: &[u8]) -> Result<Hash,
 /// keep the plain whole-object path (a manifest would cost more than
 /// it saves). The manifest format is identical, so restore, closure
 /// and GC treat the result exactly like a normal chunked snapshot.
+/// (States too small to chunk profitably keep the plain path below.)
 pub fn put_snapshot_deferred_with_base(
     store: &ContentStore,
     state: &[u8],
@@ -222,7 +254,7 @@ pub fn put_snapshot_deferred_with_base(
         return put_snapshot_deferred(store, state);
     };
     let looks_like_manifest = parse_snapshot_manifest(state).is_some();
-    if state.len() < SNAPSHOT_CHUNK_THRESHOLD && !looks_like_manifest {
+    if !worth_chunking(state.len()) && !looks_like_manifest {
         return store.put_deferred(state);
     }
     let refs = chunk_hashes(state, DEFAULT_CHUNK_SIZE);
@@ -359,6 +391,71 @@ mod tests {
         let hs = put_snapshot_deferred_with_base(&store, b"tiny", None).unwrap();
         store.flush().unwrap();
         assert_eq!(hs, content_hash(b"tiny"));
+    }
+
+    #[test]
+    fn two_kib_state_with_small_edit_dedups_instead_of_storing_whole() {
+        let (store, _root) = test_store();
+        let mut state: Vec<u8> = (0..2048).map(|i| (i % 251) as u8).collect();
+        let original = state.clone();
+        let h1 = put_snapshot(&store, &state).unwrap();
+        assert_ne!(
+            h1,
+            content_hash(&state),
+            "a 2 KiB state must be chunked (manifest hash), not stored whole"
+        );
+        assert_eq!(get_snapshot(&store, &h1).unwrap().unwrap(), original);
+
+        // Small edit strictly inside chunk 0: chunk 1 is reused via the base.
+        state[100..200].fill(7);
+        let before = store.stats().unwrap().bytes;
+        let h2 = put_snapshot_deferred_with_base(&store, &state, Some(&h1)).unwrap();
+        store.flush().unwrap();
+        let added = store.stats().unwrap().bytes - before;
+        eprintln!(
+            "2 KiB state, 100-byte edit: incremental cost {added} B \
+             (whole rewrite would be 2048 B; manifest included)"
+        );
+        assert_ne!(h1, h2);
+        assert!(
+            added < 2048,
+            "incremental cost {added} B must beat storing the 2 KiB state whole"
+        );
+        assert_eq!(get_snapshot(&store, &h2).unwrap().unwrap(), state);
+        assert_eq!(
+            get_snapshot(&store, &h1).unwrap().unwrap(),
+            original,
+            "previous revision must still round-trip"
+        );
+    }
+
+    #[test]
+    fn tiny_and_single_chunk_states_stay_plain_and_round_trip() {
+        let (store, _root) = test_store();
+        // Empty, tiny, exactly one chunk, and a two-chunk state too small
+        // for chunking to beat its manifest all stay plain whole objects.
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"tiny".to_vec(),
+            (0..DEFAULT_CHUNK_SIZE).map(|i| (i % 251) as u8).collect(),
+            (0..1200).map(|i| (i % 251) as u8).collect(),
+        ];
+        for state in &cases {
+            let h = put_snapshot(&store, state).unwrap();
+            assert_eq!(
+                h,
+                content_hash(state),
+                "{}-byte state must stay a plain object",
+                state.len()
+            );
+            assert_eq!(get_snapshot(&store, &h).unwrap().unwrap(), *state);
+        }
+        // Just under 2 KiB is already worth chunking: manifest hash, and
+        // the bytes still round-trip exactly.
+        let state: Vec<u8> = (0..2047).map(|i| (i % 251) as u8).collect();
+        let h = put_snapshot(&store, &state).unwrap();
+        assert_ne!(h, content_hash(&state), "2047-byte state must be chunked");
+        assert_eq!(get_snapshot(&store, &h).unwrap().unwrap(), state);
     }
 
     #[test]

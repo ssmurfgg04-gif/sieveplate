@@ -165,3 +165,62 @@ async fn timer_survives_restart_and_refires() {
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Backlog item 11, end to end: a herd of timers sharing one deadline all
+/// fire through the fabric exactly once (the counter sees each +1 once;
+/// any duplicate or lost firing shows up as a wrong total). Default herd
+/// is CI-small; scale it with `SP_TIMER_HERD_E2E_N`. The million-scale
+/// queue-level version is `timer_herd_million_same_deadline` in
+/// sieveplate-core (ignored; today's persist-per-schedule queue makes
+/// its wall time roughly quadratic, which this probe exists to expose).
+#[tokio::test]
+async fn timer_herd_all_due_same_second_fires_exactly_once() {
+    let n: u64 = std::env::var("SP_TIMER_HERD_E2E_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50);
+    let root = std::env::temp_dir().join(format!("sp-timer-herd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let host = mk_host("node-a", &root);
+    host.create_cell(&counter_spec()).await.unwrap();
+    let deadline = sieveplate_core::now_ms() + 1500;
+    let t0 = std::time::Instant::now();
+    for i in 0..n {
+        host.schedule_timer(sieveplate_core::DurableTimer {
+            id: format!("herd-{i}"),
+            deadline_ms: deadline,
+            target: "node-a/core/ctr".into(),
+            kind: "add".into(),
+            payload: 1u64.to_le_bytes().to_vec(),
+            idempotency_key: format!("herd-{i}"),
+            firing_epoch: 0,
+        })
+        .unwrap();
+    }
+    let schedule_s = t0.elapsed().as_secs_f64();
+    assert_eq!(host.timer_service.pending() as u64, n);
+    let t1 = std::time::Instant::now();
+    wait_count(&host, n).await;
+    let fire_s = t1.elapsed().as_secs_f64();
+    // Give any erroneous duplicate firing a chance to land, then re-check.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        count(&host).await,
+        n,
+        "herd must fire exactly once per timer (no lost or duplicate deliveries)"
+    );
+    for _ in 0..50 {
+        if host.timer_service.pending() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        host.timer_service.pending(),
+        0,
+        "herd leaves an empty queue"
+    );
+    eprintln!("timer_herd_e2e n={n} schedule_s={schedule_s:.3} fire_wait_s={fire_s:.3}");
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

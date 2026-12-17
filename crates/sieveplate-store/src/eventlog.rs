@@ -53,6 +53,21 @@
 //! may be lost, never silently corrupted. Deliberate tampering that leaves
 //! complete well-formed records (hash or chain mismatch) remains fatal.
 //!
+//! Sealed-segment compression: the active segment stays plain and
+//! appendable. The code can replace a sealed segment with a durable
+//! temp file plus rename into a zstd-compressed form behind
+//! [`crate::compress::SEGMENT_MAGIC`], but this is currently not wired
+//! into event log configuration (default off). Readers still detect the
+//! magic per segment, so compressed sealed segments and legacy plain
+//! segments read transparently in any mix. A sealed segment that no
+//! longer compresses smaller stays plain. Damage to a compressed sealed
+//! segment is segment-granular: it cannot be decoded partly, so
+//! power-loss repair rolls back to the start of that segment (plain
+//! segments still repair to their last valid record). Segment 0 is never
+//! compressed because it is the flock anchor. The rotation threshold is
+//! measured on the plain active segment; sealed segments count at their
+//! on-disk (compressed) size in accounting such as [`EventLog::total_bytes`].
+//!
 //! Compaction: [`EventLog::compact`] deletes whole segments whose records
 //! are all before `keep_from_seq` (segment-granular — the active segment is
 //! never deleted). Events before the boundary are gone by design, and
@@ -73,6 +88,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::cas::content_hash;
+use crate::compress::{compress_segment, decompress_segment, is_compressed_segment};
 use crate::datalog::{Fact, Term};
 use crate::error::StoreError;
 
@@ -486,6 +502,12 @@ struct Writer {
     seg_idx: u64,
     seg_bytes: u64,
     threshold: u64,
+    /// Seal segments with compression (see module docs).
+    compress_sealed: bool,
+    /// Host shard only: the shared exclusive-lock fd on segment 0.
+    /// Sealing segment 0 renames a pre-flocked temp file over it and
+    /// swaps this handle to the temp fd, so the lock never lapses.
+    lock: Option<Arc<Mutex<fs::File>>>,
     /// Highest seq written to this shard.
     seq: u64,
     head: [u8; 32],
@@ -512,13 +534,29 @@ impl Writer {
     /// segment file is sync_all'ed (its inode exists) and the containing
     /// directory is fsynced (its entry exists). A later `flush()` only
     /// fdatasyncs the active file, which cannot recreate a lost creation
-    /// — so the creation must already be on disk by then.
+    /// — so the creation must already be on disk by then. The sealed
+    /// segment's compression rename (if any) happens before the new
+    /// segment is created, so this same directory fsync also makes the
+    /// rename durable before rotation returns.
     fn rotate(&mut self, buf: &mut Vec<u8>, seq: u64) -> Result<(), CapturedErr> {
         if !buf.is_empty() {
             self.file.write_all(buf).map_err(|e| capture(&e))?;
             buf.clear();
         }
         self.file.sync_data().map_err(|e| capture(&e))?;
+        // Best-effort seal compression: a failure leaves the plain
+        // segment sealed and rotation continues (never lose records
+        // to an optimization). No directory fsync here: the rename is
+        // covered by the rotation fsync after the new segment opens.
+        if self.compress_sealed {
+            if let Err(e) = self.compress_sealed_segment() {
+                eprintln!(
+                    "eventlog: sealing segment {} uncompressed ({:?}: {}); \
+                     rotation continues with the plain segment",
+                    self.seg_idx, e.kind, e.msg
+                );
+            }
+        }
         self.seg_idx += 1;
         let path = segment_path(&self.base, self.seg_idx);
         self.file = OpenOptions::new()
@@ -537,6 +575,42 @@ impl Writer {
             ("prev_segment".into(), prev_seg.to_string()),
         ];
         self.push_frag(seq, &record_fragment("log.rotate", &attrs), buf);
+        Ok(())
+    }
+
+    /// Replace the just-sealed (already fdatasynced) segment file with
+    /// its compressed form, via a synced temp file renamed over it.
+    /// Segments that would not shrink, empty segments and segments
+    /// already compressed are left untouched. The rename is made
+    /// durable by the caller's rotation directory fsync, completing
+    /// before any record in the new segment is acknowledged.
+    fn compress_sealed_segment(&self) -> Result<(), CapturedErr> {
+        let path = segment_path(&self.base, self.seg_idx);
+        let plain = fs::read(&path).map_err(|e| capture(&e))?;
+        if plain.is_empty() || is_compressed_segment(&plain) {
+            return Ok(());
+        }
+        let compressed = compress_segment(&plain);
+        if compressed.len() >= plain.len() {
+            return Ok(());
+        }
+        // Segment 0 is the flock anchor for the host log; renaming a temp
+        // file over it would move the lock to a stale inode. Never compress it.
+        if self.seg_idx == 0 {
+            return Ok(());
+        }
+        let mut tmp_os = path.as_os_str().to_owned();
+        tmp_os.push(".zst-tmp");
+        let tmp = PathBuf::from(tmp_os);
+        let mut tmp_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| capture(&e))?;
+        tmp_file.write_all(&compressed).map_err(|e| capture(&e))?;
+        tmp_file.sync_all().map_err(|e| capture(&e))?;
+        fs::rename(&tmp, &path).map_err(|e| capture(&e))?;
         Ok(())
     }
 
@@ -759,8 +833,19 @@ fn discover_segments(base: &Path) -> Vec<(u64, PathBuf)> {
     out
 }
 
+/// Plain bytes of one segment file: transparently decompressing a
+/// compressed sealed segment, returning legacy plain bytes as-is. An
+/// error means the segment claims compression but does not decode.
+fn segment_plain_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
+    let raw = fs::read(path)?;
+    match decompress_segment(&raw)? {
+        Some(plain) => Ok(plain),
+        None => Ok(raw),
+    }
+}
+
 fn segment_max_seq(path: &Path) -> Result<Option<u64>, StoreError> {
-    let bytes = fs::read(path)?;
+    let bytes = segment_plain_bytes(path)?;
     let mut max: Option<u64> = None;
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -878,7 +963,7 @@ fn read_one_shard(base: &Path) -> Result<Vec<EventRecord>, StoreError> {
     let mut out: Vec<EventRecord> = Vec::new();
     for (i, (_, path)) in segs.iter().enumerate() {
         let is_last = i + 1 == n;
-        let bytes = fs::read(path)?;
+        let bytes = segment_plain_bytes(path)?;
         let mut pos = 0usize;
         while pos < bytes.len() {
             let corrupt = |out: &Vec<EventRecord>, why: &str| StoreError::Corrupt {
@@ -1004,6 +1089,17 @@ fn verify_all(base: &Path) -> Result<u64, StoreError> {
     Ok(n)
 }
 
+/// Rewrite `path` as exactly `prefix` (plain bytes), synced. Used when
+/// power-loss repair truncates a compressed segment: the repaired
+/// prefix becomes a plain segment again, so it stays appendable.
+fn rewrite_plain_prefix(path: &Path, prefix: &[u8]) -> Result<(), StoreError> {
+    let mut f = OpenOptions::new().write(true).open(path)?;
+    f.write_all(prefix)?;
+    f.set_len(prefix.len() as u64)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 /// Replay one shard (all its segments) for writing: torn-tail truncation of
 /// the last segment, power-loss repair of sealed ones (see module docs).
 /// Returns `(active segment idx, active file, max seq, head)`.
@@ -1029,13 +1125,37 @@ fn replay_shard(path: &Path) -> Result<ReplayedShard, StoreError> {
     // lies. Hash/chain mismatches on complete records stay fatal.
     let mut repaired_at: Option<u64> = None;
     for (pos, (idx, segpath)) in segs.iter().enumerate() {
-        let bytes = fs::read(segpath)?;
-        match replay_segment(&bytes, &mut seq, &mut head, pos + 1 == n)? {
+        let raw = fs::read(segpath)?;
+        // A compressed segment decodes whole or not at all: an
+        // undecodable one is sealed damage at offset 0 (rollback to
+        // the consistent prefix before it), never a partial decode.
+        let (bytes, decoded_compressed, outcome) = match decompress_segment(&raw) {
+            Ok(Some(plain)) => {
+                let o = replay_segment(&plain, &mut seq, &mut head, pos + 1 == n)?;
+                (plain, true, o)
+            }
+            Ok(None) => {
+                let o = replay_segment(&raw, &mut seq, &mut head, pos + 1 == n)?;
+                (raw, false, o)
+            }
+            Err(e) => {
+                eprintln!(
+                    "eventlog: compressed segment {} does not decode ({e}): power-loss repair",
+                    segpath.display()
+                );
+                (Vec::new(), true, ReplayOutcome::SealedDamage(0))
+            }
+        };
+        match outcome {
             ReplayOutcome::Clean => {}
             ReplayOutcome::Torn(at) => {
-                let f = OpenOptions::new().write(true).open(segpath)?;
-                f.set_len(at as u64)?;
-                f.sync_all()?;
+                if decoded_compressed {
+                    rewrite_plain_prefix(segpath, &bytes[..at])?;
+                } else {
+                    let f = OpenOptions::new().write(true).open(segpath)?;
+                    f.set_len(at as u64)?;
+                    f.sync_all()?;
+                }
                 eprintln!(
                     "eventlog: truncated torn tail at offset {at} in {} (crash mid-append); replayed to seq {seq}",
                     segpath.display()
@@ -1043,9 +1163,13 @@ fn replay_shard(path: &Path) -> Result<ReplayedShard, StoreError> {
             }
             ReplayOutcome::SealedDamage(at) => {
                 if at > 0 {
-                    let f = OpenOptions::new().write(true).open(segpath)?;
-                    f.set_len(at as u64)?;
-                    f.sync_all()?;
+                    if decoded_compressed {
+                        rewrite_plain_prefix(segpath, &bytes[..at])?;
+                    } else {
+                        let f = OpenOptions::new().write(true).open(segpath)?;
+                        f.set_len(at as u64)?;
+                        f.sync_all()?;
+                    }
                 } else if *idx == 0 {
                     // base file (segment 0) is never unlinked — the
                     // flock fd lives on it; truncate to empty instead
@@ -1319,6 +1443,8 @@ fn new_writer(base: PathBuf, threshold: u64) -> Result<Writer, StoreError> {
         seg_idx,
         seg_bytes,
         threshold,
+        compress_sealed: false,
+        lock: None,
         seq,
         head: head.unwrap_or(GENESIS_RAW),
     })
@@ -1865,6 +1991,7 @@ impl EventLog {
     ///
     /// Fact shapes:
     /// - `create(seq, cell, template)`
+    /// - `destroy(seq, cell)`
     /// - `turn_ok(seq, cell, msg, us)`
     /// - `turn_fail(seq, cell, msg, reason)`
     /// - `wake(seq, cell, us)`
@@ -1901,6 +2028,60 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                         Term::Sym(get("template")),
                     ],
                 }),
+                "cell.create_batch" => {
+                    let packed = get("cells");
+                    if !packed.is_empty() {
+                        for pair in packed.split(';') {
+                            if let Some((cell, template)) = pair.split_once('=') {
+                                facts.push(Fact {
+                                    pred: "create".into(),
+                                    terms: vec![
+                                        seq.clone(),
+                                        Term::Sym(unescape_turn_batch_value(cell)),
+                                        Term::Sym(unescape_turn_batch_value(template)),
+                                    ],
+                                });
+                            }
+                        }
+                    } else if let Ok(list) =
+                        serde_json::from_str::<serde_json::Value>(&get("specs"))
+                    {
+                        if let Some(items) = list.as_array() {
+                            for item in items {
+                                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let template =
+                                    item.get("template").and_then(|v| v.as_str()).unwrap_or("");
+                                if !name.is_empty() {
+                                    facts.push(Fact {
+                                        pred: "create".into(),
+                                        terms: vec![
+                                            seq.clone(),
+                                            Term::Sym(name.to_string()),
+                                            Term::Sym(template.to_string()),
+                                        ],
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                "cell.destroy" => facts.push(Fact {
+                    pred: "destroy".into(),
+                    terms: vec![seq.clone(), Term::Sym(get("cell"))],
+                }),
+                "cell.destroy_batch" => {
+                    for name in get("cells").split(';') {
+                        if !name.is_empty() {
+                            facts.push(Fact {
+                                pred: "destroy".into(),
+                                terms: vec![
+                                    seq.clone(),
+                                    Term::Sym(unescape_turn_batch_value(name)),
+                                ],
+                            });
+                        }
+                    }
+                }
                 "turn.ok" => facts.push(Fact {
                     pred: "turn_ok".into(),
                     terms: vec![
@@ -1910,6 +2091,26 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                         Term::Int(get("us").parse::<i64>().unwrap_or(0)),
                     ],
                 }),
+                "turn_batch" => {
+                    for syn in expand_turn_batch(rec) {
+                        let get_syn = |k: &str| -> String {
+                            syn.attrs
+                                .iter()
+                                .find(|(a, _)| a == k)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default()
+                        };
+                        facts.push(Fact {
+                            pred: "turn_ok".into(),
+                            terms: vec![
+                                seq.clone(),
+                                Term::Sym(get_syn("cell")),
+                                Term::Sym(get_syn("msg")),
+                                Term::Int(get_syn("us").parse::<i64>().unwrap_or(0)),
+                            ],
+                        });
+                    }
+                }
                 "turn.fail" => facts.push(Fact {
                     pred: "turn_fail".into(),
                     terms: vec![
@@ -1926,7 +2127,7 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                                 pred: "wake".into(),
                                 terms: vec![
                                     seq.clone(),
-                                    Term::Sym(cell.to_string()),
+                                    Term::Sym(unescape_turn_batch_value(cell)),
                                     Term::Int(us.parse::<i64>().unwrap_or(0)),
                                 ],
                             });
@@ -1976,6 +2177,152 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
         }
         facts
     }
+}
+
+/// Log kind of one batched audit-only turn record (see
+/// [`pack_turn_batch_entries`]). Mirrors `cell.wake_batch` / `cell.evict_batch`.
+pub const TURN_BATCH_KIND: &str = "turn_batch";
+
+pub fn escape_turn_batch_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ',' => out.push_str("%2C"),
+            ';' => out.push_str("%3B"),
+            '=' => out.push_str("%3D"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn unescape_turn_batch_value(v: &str) -> String {
+    let bytes = v.as_bytes();
+    let mut out = String::with_capacity(v.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match &v[i + 1..i + 3] {
+                "25" => {
+                    out.push('%');
+                    i += 3;
+                    continue;
+                }
+                "2C" => {
+                    out.push(',');
+                    i += 3;
+                    continue;
+                }
+                "3B" => {
+                    out.push(';');
+                    i += 3;
+                    continue;
+                }
+                "3D" => {
+                    out.push('=');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Copy one UTF-8 char through unchanged.
+        let ch_len = utf8_len(bytes[i]);
+        let end = (i + ch_len).min(bytes.len());
+        out.push_str(&v[i..end]);
+        i = end.max(i + 1);
+    }
+    out
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >= 0xF0 {
+        4
+    } else if first >= 0xE0 {
+        3
+    } else if first >= 0xC0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Pack audit-only `turn.ok` attribute sets into the `turns` attr value of
+/// one `turn_batch` record: entries joined by `;`, fields by `,`, each field
+/// `key=value` with separator characters in values percent-escaped. Expansion
+/// ([`expand_turn_batch`]) reconstructs the original per-turn records.
+pub fn pack_turn_batch_entries(entries: &[Vec<(String, String)>]) -> String {
+    entries
+        .iter()
+        .map(|attrs| {
+            attrs
+                .iter()
+                .map(|(k, v)| format!("{k}={}", escape_turn_batch_value(v)))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Expand one record: a `turn_batch` record becomes one synthetic `turn.ok`
+/// record per packed entry (same `seq`/`ts_ms`, empty chain fields, attrs
+/// unescaped), mirroring how `cell.wake_batch` expands to `wake` facts. Any
+/// other record expands to itself.
+pub fn expand_turn_batch(record: &EventRecord) -> Vec<EventRecord> {
+    if record.kind != TURN_BATCH_KIND {
+        return vec![record.clone()];
+    }
+    let Some(packed) = record
+        .attrs
+        .iter()
+        .find(|(k, _)| k == "turns")
+        .map(|(_, v)| v.as_str())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if packed.is_empty() {
+        return out;
+    }
+    for entry in packed.split(';') {
+        if entry.is_empty() {
+            continue;
+        }
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        for field in entry.split(',') {
+            if let Some((k, v)) = field.split_once('=') {
+                attrs.push((k.to_string(), unescape_turn_batch_value(v)));
+            }
+        }
+        if attrs.is_empty() {
+            continue;
+        }
+        out.push(EventRecord {
+            seq: record.seq,
+            ts_ms: record.ts_ms,
+            kind: "turn.ok".into(),
+            attrs,
+            prev: String::new(),
+            hash: String::new(),
+        });
+    }
+    out
+}
+
+/// Expand every `turn_batch` record in `records` into synthetic `turn.ok`
+/// records (see [`expand_turn_batch`]); all other records pass through
+/// unchanged, in order. Readers of audit `turn.ok` records consume this so
+/// batched and unbatched histories read identically.
+pub fn expand_turn_batches(records: &[EventRecord]) -> Vec<EventRecord> {
+    let mut out = Vec::with_capacity(records.len());
+    for r in records {
+        out.extend(expand_turn_batch(r));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2057,6 +2404,41 @@ mod tests {
         let facts = log.facts().unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].pred, "wake");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn facts_expand_create_and_destroy_batches() {
+        let dir = std::env::temp_dir().join(format!("sp-facts-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let log = EventLog::open(dir.join("e.jsonl")).unwrap();
+        log.append(
+            "cell.create_batch",
+            vec![
+                ("vat".into(), "core".into()),
+                ("n".into(), "2".into()),
+                ("cells".into(), "a=builtin:kv;b=builtin:kv".into()),
+            ],
+        )
+        .unwrap();
+        log.append(
+            "cell.destroy_batch",
+            vec![
+                ("vat".into(), "core".into()),
+                ("n".into(), "1".into()),
+                ("cells".into(), "a".into()),
+            ],
+        )
+        .unwrap();
+        let facts = log.facts().unwrap();
+        let creates: Vec<&Fact> = facts.iter().filter(|f| f.pred == "create").collect();
+        let destroys: Vec<&Fact> = facts.iter().filter(|f| f.pred == "destroy").collect();
+        assert_eq!(creates.len(), 2);
+        assert_eq!(destroys.len(), 1);
+        assert_eq!(
+            destroys[0].terms,
+            vec![destroys[0].terms[0].clone(), Term::Sym("a".into())]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

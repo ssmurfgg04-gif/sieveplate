@@ -94,6 +94,47 @@ pub fn decompress(framed: &[u8]) -> Result<Vec<u8>, StoreError> {
     Ok(out)
 }
 
+/// Magic bytes identifying a compressed sealed event-log segment.
+///
+/// A compressed segment is `SEGMENT_MAGIC` followed by one ordinary
+/// [`compress`] frame (`ZSP1` header + zstd frame) holding the segment's
+/// whole plain JSONL bytes. The distinct outer magic lets segment readers
+/// tell compressed sealed segments from legacy plain ones at a glance
+/// (plain segments start with `{`), without confusing them with CAS
+/// objects, which carry only the `ZSP1` framing.
+pub const SEGMENT_MAGIC: [u8; 8] = *b"ZSPSEG1\0";
+
+/// True when `bytes` start with [`SEGMENT_MAGIC`], i.e. the segment was
+/// sealed under compression (see [`compress_segment`]).
+pub fn is_compressed_segment(bytes: &[u8]) -> bool {
+    bytes.len() >= SEGMENT_MAGIC.len() && bytes[..SEGMENT_MAGIC.len()] == SEGMENT_MAGIC
+}
+
+/// Compress a whole event-log segment's plain bytes for sealing.
+///
+/// The framed form self-describes its original length (via the inner
+/// [`compress`] header), so a truncated or doctored segment is rejected
+/// by [`decompress_segment`] instead of decoding to wrong bytes.
+pub fn compress_segment(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SEGMENT_MAGIC.len() + data.len() / 2 + 64);
+    out.extend_from_slice(&SEGMENT_MAGIC);
+    out.extend_from_slice(&compress(data, DEFAULT_LEVEL));
+    out
+}
+
+/// Reverse [`compress_segment`]: `Ok(Some(plain))` for a compressed
+/// segment, `Ok(None)` for legacy plain bytes (no magic), and an error
+/// for bytes that carry the magic but do not decode (truncated, corrupt
+/// or doctored). Callers that treat corruption as power-loss damage map
+/// that error to a repair outcome; callers on strict read paths
+/// propagate it.
+pub fn decompress_segment(bytes: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+    if !is_compressed_segment(bytes) {
+        return Ok(None);
+    }
+    decompress(&bytes[SEGMENT_MAGIC.len()..]).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +153,41 @@ mod tests {
             let back = decompress(&framed).expect("round trip");
             assert_eq!(back, data, "level {level} did not round-trip");
         }
+    }
+
+    #[test]
+    fn segment_framing_round_trips_and_detects_plain() {
+        let plain = b"{\"seq\":1,\"kind\":\"cell.create\"}\n{\"seq\":2}\n".repeat(16);
+        let framed = compress_segment(&plain);
+        assert!(is_compressed_segment(&framed), "magic must be present");
+        assert!(
+            !is_compressed_segment(&plain),
+            "plain JSONL is not compressed"
+        );
+        assert!(
+            !is_compressed_segment(&framed[..4]),
+            "short prefix is not a segment"
+        );
+        assert_eq!(
+            decompress_segment(&framed).expect("segment round trip"),
+            Some(plain.clone())
+        );
+        assert_eq!(
+            decompress_segment(&plain).expect("plain passes through"),
+            None,
+            "legacy plain segments decode as None (use bytes as-is)"
+        );
+    }
+
+    #[test]
+    fn segment_framing_rejects_truncated_compressed_segment() {
+        let plain = b"{\"seq\":1,\"pad\":\"xxxxxx\"}\n".repeat(64);
+        let framed = compress_segment(&plain);
+        let cut = framed.len() - 3;
+        assert!(
+            decompress_segment(&framed[..cut]).is_err(),
+            "truncated compressed segment must be rejected, not partly decoded"
+        );
     }
 
     #[test]

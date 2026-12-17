@@ -21,7 +21,7 @@ pub use cluster::{handoff, wake_placed, ClusterNode, HandoffOutcome, PlacementPo
 pub use compaction::{CompactionPlan, CompactionReport};
 pub use facets::{FacetClone, FacetMember};
 pub use host::{
-    CapSpec, CellExport, CellSpec, CellStatus, Host, HostConfig, Isolation, ScrubConfig,
+    CapSpec, CellExport, CellSpec, CellStatus, GcConfig, Host, HostConfig, Isolation, ScrubConfig,
     DEFAULT_MAX_BLOCKED_SENDERS,
 };
 pub use migration::{relocate_cell, MigrationRegistry};

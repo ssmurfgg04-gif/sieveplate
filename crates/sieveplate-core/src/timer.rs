@@ -180,4 +180,93 @@ mod tests {
         queue.remove_fired("timer-1").unwrap();
         assert!(queue.is_empty());
     }
+
+    /// Backlog item 11 (timer herd): N timers sharing one deadline must
+    /// each fire exactly once. Scheduling cost is the thing being watched:
+    /// `schedule` and `remove_fired` each rewrite the whole pretty-JSON
+    /// queue file, so both phases are O(N^2) bytes written today. Numbers
+    /// are printed (run with `--nocapture`) so the trend vs N can be
+    /// recorded; the assertions are about exactly-once, not speed.
+    fn run_timer_herd(n: usize) {
+        let path = std::env::temp_dir().join(format!(
+            "sp-timer-herd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let deadline: u128 = 1_900_000_000_000;
+        let mut queue = TimerQueue::open(&path).unwrap();
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            queue
+                .schedule(DurableTimer {
+                    id: format!("herd-{i}"),
+                    deadline_ms: deadline,
+                    target: format!("node-a/core/cell-{i}"),
+                    kind: "add".into(),
+                    payload: 1u64.to_le_bytes().to_vec(),
+                    idempotency_key: format!("herd-{i}"),
+                    firing_epoch: 0,
+                })
+                .unwrap();
+        }
+        let schedule_s = t0.elapsed().as_secs_f64();
+        let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(queue.len(), n);
+        assert!(queue.due(deadline - 1).is_empty(), "nothing due early");
+        let due = queue.due(deadline);
+        assert_eq!(due.len(), n, "every herd timer is due at the deadline");
+        let ids: std::collections::HashSet<&str> = due.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids.len(), n, "each timer appears exactly once");
+        for i in 0..n {
+            assert!(
+                ids.contains(format!("herd-{i}").as_str()),
+                "missing herd-{i}"
+            );
+        }
+        let t1 = std::time::Instant::now();
+        for t in &due {
+            queue.remove_fired(&t.id).unwrap();
+        }
+        let remove_s = t1.elapsed().as_secs_f64();
+        assert!(queue.is_empty());
+        assert!(queue.due(deadline).is_empty(), "fired timers never refire");
+        let reopened = TimerQueue::open(&path).unwrap();
+        assert_eq!(reopened.len(), 0, "removals are durable");
+        eprintln!(
+            "timer_herd n={n} schedule_s={schedule_s:.3} remove_all_s={remove_s:.3} \
+             file_bytes={file_bytes} bytes_per_timer={:.1}",
+            file_bytes as f64 / n.max(1) as f64
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn herd_n(default: usize) -> usize {
+        std::env::var("SP_TIMER_HERD_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// CI-small herd. Override size: `SP_TIMER_HERD_N=5000 cargo test -p
+    /// sieveplate-core timer_herd -- --nocapture`.
+    #[test]
+    fn timer_herd_same_deadline_fires_exactly_once() {
+        run_timer_herd(herd_n(1_000));
+    }
+
+    /// Opt-in million herd (backlog item 11). This exercises today's
+    /// persist-per-schedule queue, so expect roughly quadratic wall time;
+    /// run it only where that cost is acceptable and read the printed
+    /// per-N trend first. Exact command:
+    /// `SP_TIMER_HERD_N=1000000 cargo test -p sieveplate-core
+    /// timer_herd_million --release -- --ignored --nocapture`
+    #[test]
+    #[ignore = "large timer herd probe (see test doc comment for exact command)"]
+    fn timer_herd_million_same_deadline() {
+        run_timer_herd(herd_n(1_000_000));
+    }
 }
