@@ -405,8 +405,10 @@ def main() -> int:
 
     def record(result: dict) -> None:
         results.append(result)
+        line = json.dumps(result)
         with open(jsonl_path, "a") as f:
-            f.write(json.dumps(result) + "\n")
+            f.write(line + "\n")
+        print(f"RESULT {line}", flush=True)
         flag = "PASS" if result["passed"] else f"STOP ({result['bottleneck']})"
         cum = result.get("cumulative_after")
         cum_txt = f" cumulative={cum:,}" if cum is not None else ""
