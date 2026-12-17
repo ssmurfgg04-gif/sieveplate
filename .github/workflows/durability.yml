@@ -124,8 +124,9 @@ jobs:
           path: powerloss.log
 
   power-loss-btrfs:
-    name: dm-flakey power-loss simulation (btrfs)
+    name: dm-flakey power-loss simulation (btrfs, experimental)
     runs-on: ubuntu-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

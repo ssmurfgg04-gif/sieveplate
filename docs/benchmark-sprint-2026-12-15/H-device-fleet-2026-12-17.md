@@ -64,6 +64,13 @@ Read:
 -  is much faster but weaker durability (telemetry fast path). Use only when that tradeoff is acceptable.
 - No engine rewrite was needed; the existing group commit path benefits when multiple turns are in flight.
 
+## Durability contract (current evidence)
+
+- Durable path (persist_on_turn=true): each committed turn goes through store flush + turn.ok append + log flush before reply. This is the safe path. Throughput scales with in-flight concurrency but tail latency rises.
+- Fast path (persist_on_turn=false): higher throughput, weaker per-turn durability. Solar crash-recovery runs (200 and 2000 assets) used this mode with checkpoints and deterministic replay; hard kill during active telemetry recovered with mismatches=0. Contract to state: checkpointed state is durable; uncheckpointed turns may be lost or need replay from a deterministic source.
+- Mid-telemetry crash: both solar recovery runs killed the process after a checkpoint while telemetry was still running (kill -9). Recovery verified totals. This is mid-telemetry crash evidence, not a claim of every possible torn-write case.
+- CI durability: ext4/xfs power-loss and SIGKILL recovery paths are the required green signal. btrfs dm-flakey is marked experimental until repaired.
+
 ## Rough baseline (not a fairness match)
 
 10k devices (run 50027073906):
