@@ -363,7 +363,7 @@ def main() -> int:
                     help="Stage B cumulative cell target")
     ap.add_argument("--mode", default="bulk", choices=["bulk", "single"])
     ap.add_argument("--vats", type=int, default=4)
-    ap.add_argument("--disk-cap-gb", type=float, default=15.0,
+    ap.add_argument("--disk-cap-gb", type=float, default=80.0,
                     help="Store size cap per run, in GiB (safety)")
     ap.add_argument("--disk-cap-bytes", type=int, default=None,
                     help="Store size cap per run, bytes (overrides --disk-cap-gb)")

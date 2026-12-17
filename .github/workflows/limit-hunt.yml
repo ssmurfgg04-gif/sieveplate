@@ -12,7 +12,7 @@ name: limit-hunt
 #
 # Storage safety: clearing happens between runs (a live store cannot be
 # deleted safely while the probe writes to it). The disk cap (default
-# 15 GiB) is an emergency kill mid-run, the probe is stopped gracefully
+# 80 GiB) is an emergency kill mid-run, the probe is stopped gracefully
 # at 90% of runner RAM instead of waiting for a kernel OOM, stale stores
 # are cleared before each run, and each rung has its own timeout.
 
@@ -32,7 +32,7 @@ on:
       disk_cap_gb:
         description: Max store size per run in GiB (safety cap)
         required: true
-        default: "15"
+        default: "80"
         type: string
       rung_timeout_minutes:
         description: Timeout per rung in minutes
