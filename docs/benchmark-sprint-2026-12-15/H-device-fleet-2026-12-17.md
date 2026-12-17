@@ -89,6 +89,16 @@ Notes:
 - Eviction improved vs prior run after unchanged-snapshot CAS-skip: 100k 4 vats 291ms (was 1,062ms), 250k 4 vats 1,753ms (was 2,550ms). Still scales roughly linearly and needs deeper profiling.
 - Message throughput stayed ~1k msg/s in this harness (concurrency 1, durable). Use pipelined mode for higher throughput.
 
+## 16-sender multi-vat profile (local, 2026-12-17)
+
+Measured with sieveplate-validate gaps (durable, 16 senders, 4000 turns):
+- 1 vat: 1,589 turns/s (p99 18.1ms)
+- 2 vats: 2,224 turns/s (p99 17.0ms)
+- 4 vats: 1,064 turns/s (p99 25.9ms)
+- 8 vats: 1,158 turns/s (p99 27.2ms)
+
+Finding: 4/8 vats are below 1/2 vats at 16 senders. Likely cause is small per-vat batches (only 2-4 senders per vat) plus per-shard commit/flush overhead; committer gather window tuning (100us->500us, min 1ms for multi-vat) did not help and was reverted. Not a blind fix. Next fix path: reduce per-shard flush overhead in flush_many / log commit path, or increase effective batch size without adding latency for low-vat cases.
+
 ## Limit hunt (run 50002580764)
 
 - Simultaneous: capped at 50,000,000 cells by RAM soft cap (287.6s, peak RSS 14.07 GiB, peak disk 19.15 GiB, 80 GiB cap). Same as before.
