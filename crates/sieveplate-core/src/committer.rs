@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use sieveplate_store::{ContentStore, EventLog};
 use tokio::sync::oneshot;
@@ -90,12 +91,64 @@ impl Committer {
     }
 }
 
-fn run(store: Arc<ContentStore>, rx: mpsc::Receiver<CommitReq>) {
-    while let Ok(first) = rx.recv() {
-        let mut reqs = vec![first];
-        while let Ok(r) = rx.try_recv() {
-            reqs.push(r);
+/// Longest a round waits for the batches it expects (see [`gather`]).
+const GATHER_MAX: Duration = Duration::from_micros(200);
+/// Rounds remembered when estimating how many batches a round should get.
+const GATHER_HISTORY: usize = 8;
+
+fn gather_max() -> Duration {
+    std::env::var("SIEVE_COMMIT_GATHER_US")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_micros)
+        .unwrap_or(GATHER_MAX)
+}
+
+/// Collect a round's batches. A round finishing releases every waiting vat
+/// at once; each runs its next turns in microseconds and queues a batch,
+/// but the first batch would start the next round alone and the rest would
+/// wait a whole round for the one after. So once the first batch is in, the
+/// round waits (at most `max`, a small fraction of an fsync round) until as
+/// many batches arrived as recent rounds carried. With one busy vat that is
+/// one batch, so it never waits.
+fn gather(
+    rx: &mpsc::Receiver<CommitReq>,
+    first: CommitReq,
+    want: usize,
+    max: Duration,
+) -> Vec<CommitReq> {
+    let mut reqs = vec![first];
+    while let Ok(r) = rx.try_recv() {
+        reqs.push(r);
+    }
+    let deadline = Instant::now() + max;
+    while reqs.len() < want {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
         }
+        match rx.recv_timeout(deadline - now) {
+            Ok(r) => {
+                reqs.push(r);
+                while let Ok(r) = rx.try_recv() {
+                    reqs.push(r);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    reqs
+}
+
+fn run(store: Arc<ContentStore>, rx: mpsc::Receiver<CommitReq>) {
+    let max = gather_max();
+    let mut history = [1usize; GATHER_HISTORY];
+    let mut round = 0usize;
+    while let Ok(first) = rx.recv() {
+        let want = history.iter().copied().max().unwrap_or(1);
+        let reqs = gather(&rx, first, want, max);
+        history[round % GATHER_HISTORY] = reqs.len();
+        round += 1;
         // Every request was queued after its vat staged its objects, so
         // this flush (which begins now) covers all of them.
         if let Err(e) = store.flush() {
