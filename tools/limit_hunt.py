@@ -183,7 +183,7 @@ def run_rung(args, n: int, out_dir: Path, stage: str, label: str,
                 f"disk {result['peak_disk_bytes'] / GIB:5.2f} GiB",
                 flush=True,
             )
-        if peak_rss > args.ram_soft_cap_bytes:
+        if args.ram_soft_cap_bytes and peak_rss > args.ram_soft_cap_bytes:
             bottleneck = "ram_soft_cap"
         elif tick % 5 == 0 and result["peak_disk_bytes"] > args.disk_cap_bytes:
             bottleneck = "disk_cap"
@@ -274,8 +274,7 @@ def write_summary(out_dir: Path, results: list, args) -> None:
         f"{args.max_cumulative:,}",
         f"- Disk safety cap: {args.disk_cap_bytes / GIB:.1f} GiB of store "
         f"per run (emergency kill; clearing happens between runs)",
-        f"- RAM soft cap: {args.ram_soft_cap_bytes / GIB:.1f} GiB "
-        f"({args.ram_soft_fraction:.0%} of MemTotal)",
+        (f"- RAM soft cap: {args.ram_soft_cap_bytes / GIB:.1f} GiB ({args.ram_soft_fraction:.0%} of MemTotal)" if args.ram_soft_cap_bytes else "- RAM soft cap: disabled"),
         f"- Per-rung timeout: {args.rung_timeout_minutes} minutes; "
         f"Stage B overall timeout: {args.overall_timeout_minutes} minutes",
         "",
@@ -367,10 +366,10 @@ def main() -> int:
                     help="Store size cap per run, in GiB (safety)")
     ap.add_argument("--disk-cap-bytes", type=int, default=None,
                     help="Store size cap per run, bytes (overrides --disk-cap-gb)")
-    ap.add_argument("--ram-soft-fraction", type=float, default=0.90,
-                    help="Fraction of MemTotal treated as the RAM soft cap")
+    ap.add_argument("--ram-soft-fraction", type=float, default=0.0,
+                    help="Fraction of MemTotal treated as the RAM soft cap (0 disables)")
     ap.add_argument("--ram-soft-cap-bytes", type=int, default=None,
-                    help="RAM soft cap, bytes (overrides --ram-soft-fraction)")
+                    help="RAM soft cap, bytes (overrides --ram-soft-fraction; 0 disables)")
     ap.add_argument("--rung-timeout-minutes", type=int, default=45)
     ap.add_argument("--overall-timeout-minutes", type=int, default=300,
                     help="Stage B overall wall-clock budget")
@@ -386,11 +385,11 @@ def main() -> int:
         if args.disk_cap_bytes is not None
         else int(args.disk_cap_gb * GIB)
     )
-    args.ram_soft_cap_bytes = (
-        args.ram_soft_cap_bytes
-        if args.ram_soft_cap_bytes is not None
-        else int(args.ram_soft_fraction * mem_total_bytes())
-    )
+    if args.ram_soft_cap_bytes is None:
+        if args.ram_soft_fraction and args.ram_soft_fraction > 0:
+            args.ram_soft_cap_bytes = int(args.ram_soft_fraction * mem_total_bytes())
+        else:
+            args.ram_soft_cap_bytes = 0
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_dir / "results.jsonl"
@@ -400,7 +399,7 @@ def main() -> int:
         f"factor={args.factor}; stageB batch={args.batch_cells:,} "
         f"max_cumulative={args.max_cumulative:,}; mode={args.mode} "
         f"vats={args.vats} disk_cap={args.disk_cap_bytes / GIB:.1f} GiB "
-        f"ram_soft_cap={args.ram_soft_cap_bytes / GIB:.1f} GiB "
+        (f"ram_soft_cap={args.ram_soft_cap_bytes / GIB:.1f} GiB " if args.ram_soft_cap_bytes else "ram_soft_cap=disabled ")
         f"rung_timeout={args.rung_timeout_minutes}m "
         f"overall_timeout={args.overall_timeout_minutes}m",
         flush=True,
