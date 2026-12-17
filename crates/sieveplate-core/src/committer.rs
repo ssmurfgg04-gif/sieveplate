@@ -9,7 +9,9 @@
 //! was slower than on 1).
 //!
 //! Now a vat hands its staged batch to ONE committer thread per content
-//! store and awaits the reply without holding a worker. The thread takes
+//! store and awaits the reply without holding a worker — unless no round
+//! is running and nothing is queued, in which case it commits inline as
+//! before (a lone caller pays no thread hand-off). The thread takes
 //! every batch queued since its last round and commits them together: one
 //! store flush (it covers every object staged before any of the batches
 //! was queued), every batch's `turn.ok` appends, one log flush over the
@@ -23,6 +25,7 @@
 //! covered. A failed batch is rolled back by its vat as before.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -40,6 +43,16 @@ struct CommitReq {
 /// One committer thread per content store, shared by every vat of it.
 pub(crate) struct Committer {
     tx: Mutex<mpsc::Sender<CommitReq>>,
+    shared: Arc<Shared>,
+}
+
+/// State the committer thread shares with vats that commit inline.
+struct Shared {
+    store: Arc<ContentStore>,
+    /// Held for the whole of a round, by the thread or an inline commit.
+    round: Mutex<()>,
+    /// Batches sent to the thread and not yet taken by it.
+    queued: AtomicUsize,
 }
 
 fn registry() -> &'static Mutex<HashMap<usize, Weak<Committer>>> {
@@ -59,33 +72,67 @@ impl Committer {
             return c;
         }
         let (tx, rx) = mpsc::channel();
-        let st = Arc::clone(store);
+        let shared = Arc::new(Shared {
+            store: Arc::clone(store),
+            round: Mutex::new(()),
+            queued: AtomicUsize::new(0),
+        });
+        let sh = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("sieve-commit".into())
-            .spawn(move || run(st, rx))
+            .spawn(move || run(sh, rx))
             .expect("spawn group committer thread");
-        let c = Arc::new(Committer { tx: Mutex::new(tx) });
+        let c = Arc::new(Committer {
+            tx: Mutex::new(tx),
+            shared,
+        });
         reg.insert(key, Arc::downgrade(&c));
         c
     }
 
     /// Commit one vat's staged batch: returns once its objects are durable
     /// and its `turn.ok` records are fdatasynced (or the round failed).
+    ///
+    /// When no round is running and nothing is queued, the vat commits its
+    /// batch itself, inline, as it did before the committer existed: a
+    /// lone caller then pays no thread hand-off per commit. Batches that
+    /// arrive while a round (inline or not) runs go to the thread and are
+    /// committed together.
     pub(crate) async fn commit(
         &self,
         log: Arc<EventLog>,
         turn_ok: Vec<Vec<(String, String)>>,
     ) -> Result<(), CellError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .send(CommitReq {
-                log,
-                turn_ok,
-                reply,
-            })
-            .map_err(|_| CellError::Store("group committer stopped".into()))?;
+        let req = CommitReq {
+            log,
+            turn_ok,
+            reply,
+        };
+        let sh = &self.shared;
+        // Scoped so no guard is held across the await below.
+        let req = {
+            let inline = if sh.queued.load(Ordering::Acquire) == 0 {
+                sh.round.try_lock().ok()
+            } else {
+                None
+            };
+            match inline {
+                Some(_round) => {
+                    commit_round(&sh.store, vec![req]);
+                    None
+                }
+                None => Some(req),
+            }
+        };
+        if let Some(req) = req {
+            sh.queued.fetch_add(1, Ordering::AcqRel);
+            let sent = self.tx.lock().unwrap_or_else(|p| p.into_inner()).send(req);
+            if sent.is_err() {
+                sh.queued.fetch_sub(1, Ordering::AcqRel);
+                return Err(CellError::Store("group committer stopped".into()));
+            }
+        }
         rx.await
             .map_err(|_| CellError::Store("group committer stopped".into()))?
     }
@@ -112,12 +159,14 @@ fn gather_override() -> Option<Duration> {
 /// `want` batches or the deadline) whatever arrives.
 fn gather(
     rx: &mpsc::Receiver<CommitReq>,
+    queued: &AtomicUsize,
     first: CommitReq,
     want: usize,
     max: Duration,
 ) -> Vec<CommitReq> {
     let mut reqs = vec![first];
     while let Ok(r) = rx.try_recv() {
+        queued.fetch_sub(1, Ordering::AcqRel);
         reqs.push(r);
     }
     let deadline = Instant::now() + max;
@@ -128,8 +177,10 @@ fn gather(
         }
         match rx.recv_timeout(deadline - now) {
             Ok(r) => {
+                queued.fetch_sub(1, Ordering::AcqRel);
                 reqs.push(r);
                 while let Ok(r) = rx.try_recv() {
+                    queued.fetch_sub(1, Ordering::AcqRel);
                     reqs.push(r);
                 }
             }
@@ -220,11 +271,12 @@ impl GatherPolicy {
     }
 }
 
-fn run(store: Arc<ContentStore>, rx: mpsc::Receiver<CommitReq>) {
+fn run(sh: Arc<Shared>, rx: mpsc::Receiver<CommitReq>) {
     let mut policy = GatherPolicy::new(gather_override());
     while let Ok(first) = rx.recv() {
+        sh.queued.fetch_sub(1, Ordering::AcqRel);
         let (want, max, paired) = policy.plan(vat_key(&first));
-        let reqs = gather(&rx, first, want, max);
+        let reqs = gather(&rx, &sh.queued, first, want, max);
         let mut vats: Vec<usize> = Vec::with_capacity(reqs.len());
         for r in &reqs {
             let k = vat_key(r);
@@ -232,9 +284,12 @@ fn run(store: Arc<ContentStore>, rx: mpsc::Receiver<CommitReq>) {
                 vats.push(k);
             }
         }
+        let round = sh.round.lock().unwrap_or_else(|p| p.into_inner());
         let t0 = Instant::now();
-        commit_round(&store, reqs);
-        policy.done(vats, want, paired, t0.elapsed());
+        commit_round(&sh.store, reqs);
+        let took = t0.elapsed();
+        drop(round);
+        policy.done(vats, want, paired, took);
     }
 }
 
