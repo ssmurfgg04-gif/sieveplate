@@ -27,7 +27,7 @@ jobs:
           cd /tmp/before-src
           CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells
           cp $GITHUB_WORKSPACE/target-before/release/sieveplate-validate /tmp/before
-      - name: build prev (a5b33fc, the first gather: batch-count history only)
+      - name: build prev (a5b33fc, the first gather, batch-count history only)
         run: |
           git worktree add /tmp/par-src a5b33fc
           cp crates/sieveplate-validate/src/gaps.rs /tmp/par-src/crates/sieveplate-validate/src/gaps.rs
