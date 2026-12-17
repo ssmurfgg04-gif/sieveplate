@@ -1796,6 +1796,7 @@ impl EventLog {
     ///
     /// Fact shapes:
     /// - `create(seq, cell, template)`
+    /// - `destroy(seq, cell)`
     /// - `turn_ok(seq, cell, msg, us)`
     /// - `turn_fail(seq, cell, msg, reason)`
     /// - `wake(seq, cell, us)`
@@ -1832,6 +1833,57 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                         Term::Sym(get("template")),
                     ],
                 }),
+                "cell.create_batch" => {
+                    let packed = get("cells");
+                    if !packed.is_empty() {
+                        for pair in packed.split(';') {
+                            if let Some((cell, template)) = pair.split_once('=') {
+                                facts.push(Fact {
+                                    pred: "create".into(),
+                                    terms: vec![
+                                        seq.clone(),
+                                        Term::Sym(cell.to_string()),
+                                        Term::Sym(template.to_string()),
+                                    ],
+                                });
+                            }
+                        }
+                    } else if let Ok(list) =
+                        serde_json::from_str::<serde_json::Value>(&get("specs"))
+                    {
+                        if let Some(items) = list.as_array() {
+                            for item in items {
+                                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let template =
+                                    item.get("template").and_then(|v| v.as_str()).unwrap_or("");
+                                if !name.is_empty() {
+                                    facts.push(Fact {
+                                        pred: "create".into(),
+                                        terms: vec![
+                                            seq.clone(),
+                                            Term::Sym(name.to_string()),
+                                            Term::Sym(template.to_string()),
+                                        ],
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                "cell.destroy" => facts.push(Fact {
+                    pred: "destroy".into(),
+                    terms: vec![seq.clone(), Term::Sym(get("cell"))],
+                }),
+                "cell.destroy_batch" => {
+                    for name in get("cells").split(';') {
+                        if !name.is_empty() {
+                            facts.push(Fact {
+                                pred: "destroy".into(),
+                                terms: vec![seq.clone(), Term::Sym(name.to_string())],
+                            });
+                        }
+                    }
+                }
                 "turn.ok" => facts.push(Fact {
                     pred: "turn_ok".into(),
                     terms: vec![
@@ -2155,6 +2207,41 @@ mod tests {
         let facts = log.facts().unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].pred, "wake");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn facts_expand_create_and_destroy_batches() {
+        let dir = std::env::temp_dir().join(format!("sp-facts-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let log = EventLog::open(dir.join("e.jsonl")).unwrap();
+        log.append(
+            "cell.create_batch",
+            vec![
+                ("vat".into(), "core".into()),
+                ("n".into(), "2".into()),
+                ("cells".into(), "a=builtin:kv;b=builtin:kv".into()),
+            ],
+        )
+        .unwrap();
+        log.append(
+            "cell.destroy_batch",
+            vec![
+                ("vat".into(), "core".into()),
+                ("n".into(), "1".into()),
+                ("cells".into(), "a".into()),
+            ],
+        )
+        .unwrap();
+        let facts = log.facts().unwrap();
+        let creates: Vec<&Fact> = facts.iter().filter(|f| f.pred == "create").collect();
+        let destroys: Vec<&Fact> = facts.iter().filter(|f| f.pred == "destroy").collect();
+        assert_eq!(creates.len(), 2);
+        assert_eq!(destroys.len(), 1);
+        assert_eq!(
+            destroys[0].terms,
+            vec![destroys[0].terms[0].clone(), Term::Sym("a".into())]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

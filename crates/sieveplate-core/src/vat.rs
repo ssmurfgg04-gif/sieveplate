@@ -302,6 +302,22 @@ struct TurnBatch {
     audit_dirty: bool,
 }
 
+/// One cell to inject via [`VatCtrl::CreateMany`]: the same payload as
+/// [`VatCtrl::Inject`] minus the reply channel, plus `spec`, an opaque
+/// recovery-spec JSON object (the host's stored-spec encoding) or empty
+/// when the caller logs no spec. The vat copies non-empty specs verbatim
+/// into the single `cell.create_batch` record so restart recovery can
+/// rebuild each cell; it does not interpret them.
+pub struct InjectCell {
+    pub name: String,
+    pub template: String,
+    pub cell: BoxedCell,
+    pub caps: CapTable,
+    pub policy: SleepPolicy,
+    pub restart: RestartPolicy,
+    pub spec: String,
+}
+
 /// Control commands into a vat.
 pub enum VatCtrl {
     Inject {
@@ -332,6 +348,14 @@ pub enum VatCtrl {
         names: Vec<String>,
         reply: oneshot::Sender<Vec<Result<u64, CellError>>>,
     },
+    /// Create many cells in ONE control step: every injection happens
+    /// before any turn runs, and exactly one `cell.create_batch` log
+    /// record (plus one flush) covers the whole set. Results are in
+    /// input order.
+    CreateMany {
+        cells: Vec<InjectCell>,
+        reply: oneshot::Sender<Vec<Result<(), CellError>>>,
+    },
     /// Restart recovery: re-register a cell that existed before the host
     /// restarted as a sleeping stub pointing at its last committed
     /// snapshot (rebuilt lazily on first message). Logs nothing — the log
@@ -355,6 +379,14 @@ pub enum VatCtrl {
     Destroy {
         name: String,
         reply: oneshot::Sender<Result<(), CellError>>,
+    },
+    /// Destroy many cells in ONE control step with exactly one
+    /// `cell.destroy_batch` log record (and one flush) for the whole
+    /// set. Results are in input order; missing names report
+    /// `NotFound`.
+    DestroyMany {
+        names: Vec<String>,
+        reply: oneshot::Sender<Vec<Result<(), CellError>>>,
     },
     Snapshot {
         name: String,
@@ -1704,6 +1736,127 @@ impl Vat {
             .unwrap_or_else(|| Err(CellError::NotFound(cname.to_string())))
     }
 
+    /// Create a batch of cells in one control step: inject every cell
+    /// (same replacement semantics as `Inject`), then append ONE
+    /// `cell.create_batch` record covering the whole set and flush it
+    /// once, before any queued turn can run. The record packs
+    /// `name=template` per cell (the evict/wake batch convention) and,
+    /// when callers supplied recovery specs, carries them verbatim in
+    /// `specs` as a JSON array so restart recovery needs no per-cell
+    /// `cell.spec` records. A repeated name in the batch keeps its
+    /// first position but its last template/spec (last inject wins,
+    /// matching sequential `Inject`). Results are in input order.
+    fn create_batch(&mut self, cells: Vec<InjectCell>) -> Vec<Result<(), CellError>> {
+        let mut results = Vec::with_capacity(cells.len());
+        // (name, template, spec) in first-seen order, plus a name index.
+        let mut packed: Vec<(String, String, String)> = Vec::new();
+        let mut packed_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for item in cells {
+            let InjectCell {
+                name,
+                template,
+                cell,
+                caps,
+                policy,
+                restart,
+                spec,
+            } = item;
+            self.entries.remove(&name);
+            self.entries.insert(
+                name.clone(),
+                VatEntry::Live(CellEntry {
+                    cell,
+                    caps,
+                    policy,
+                    max_restarts: restart.max_restarts,
+                    template: template.clone(),
+                    last_snapshot: None,
+                    chain: None,
+                    last_activity: Instant::now(),
+                    fail_count: 0,
+                    sched: None,
+                }),
+            );
+            self.schedule(&name);
+            match packed_idx.get(&name) {
+                Some(&i) => packed[i] = (name, template, spec),
+                None => {
+                    packed_idx.insert(name.clone(), packed.len());
+                    packed.push((name, template, spec));
+                }
+            }
+            results.push(Ok(()));
+        }
+        if !packed.is_empty() {
+            let packed_cells: Vec<String> = packed
+                .iter()
+                .map(|(n, t, _)| format!("{n}={t}"))
+                .collect();
+            let mut attrs = vec![
+                ("vat".into(), self.name.clone()),
+                ("n".into(), packed.len().to_string()),
+                ("cells".into(), packed_cells.join(";")),
+            ];
+            let specs: Vec<&str> = packed
+                .iter()
+                .map(|(_, _, s)| s.as_str())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !specs.is_empty() {
+                attrs.push(("specs".into(), format!("[{}]", specs.join(","))));
+            }
+            let _ = self.log.append("cell.create_batch", attrs);
+            let n = packed.len() as u64;
+            self.metrics.bump("creates", n);
+            self.metrics.count("create_batches");
+            if let Err(e) = self.log.flush() {
+                self.metrics.count("log_flush_failed");
+                tracing::error!(
+                    error = %e,
+                    "cell.create_batch log flush failed (batch specs may not be durable)"
+                );
+            }
+        }
+        results
+    }
+
+    /// Destroy a batch of cells in one control step: remove every
+    /// present cell, then append ONE `cell.destroy_batch` record and
+    /// flush it once. Results are in input order; missing (or repeated)
+    /// names report `NotFound`.
+    fn destroy_batch(&mut self, names: &[String]) -> Vec<Result<(), CellError>> {
+        let mut results = Vec::with_capacity(names.len());
+        let mut removed: Vec<String> = Vec::new();
+        for name in names {
+            if self.entries.remove(name).is_some() {
+                removed.push(name.clone());
+                results.push(Ok(()));
+            } else {
+                results.push(Err(CellError::NotFound(name.clone())));
+            }
+        }
+        if !removed.is_empty() {
+            let _ = self.log.append(
+                "cell.destroy_batch",
+                vec![
+                    ("vat".into(), self.name.clone()),
+                    ("n".into(), removed.len().to_string()),
+                    ("cells".into(), removed.join(";")),
+                ],
+            );
+            self.metrics.bump("destroys", removed.len() as u64);
+            self.metrics.count("destroy_batches");
+            if let Err(e) = self.log.flush() {
+                self.metrics.count("log_flush_failed");
+                tracing::error!(
+                    error = %e,
+                    "cell.destroy_batch log flush failed (removals may not be durable)"
+                );
+            }
+        }
+        results
+    }
+
     /// Evict a batch of cells: snapshot → deferred CAS put for each, then
     /// ONE `store.flush()` — the commit point for all of them — then publish
     /// every stub, append the `cell.evict` audit records and ONE log flush.
@@ -2044,6 +2197,10 @@ impl Vat {
                 let _ = reply.send(out);
                 false
             }
+            VatCtrl::CreateMany { cells, reply } => {
+                let _ = reply.send(self.create_batch(cells));
+                false
+            }
             VatCtrl::Destroy { name, reply } => {
                 let gone = self.entries.remove(&name).is_some();
                 let _ = reply.send(if gone {
@@ -2051,6 +2208,10 @@ impl Vat {
                 } else {
                     Err(CellError::NotFound(name))
                 });
+                false
+            }
+            VatCtrl::DestroyMany { names, reply } => {
+                let _ = reply.send(self.destroy_batch(&names));
                 false
             }
             VatCtrl::Snapshot { name, reply } => {

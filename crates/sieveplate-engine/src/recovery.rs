@@ -46,6 +46,10 @@ pub struct StoredSpec {
     /// Audit level of the cell's non-durable turns (default `full`).
     #[serde(default)]
     pub audit: sieveplate_core::AuditLevel,
+    /// Supervisor restart budget (`CellSpec::max_restarts`). Older logs
+    /// have no field (0); recovery then falls back to the policy default.
+    #[serde(default)]
+    pub max_restarts: u32,
 }
 
 impl StoredSpec {
@@ -105,6 +109,33 @@ impl CellTable {
         // pointer, exactly as their unbatched forms did not.
         let expanded = sieveplate_store::expand_turn_batches(records);
         for r in &expanded {
+            if r.kind == "cell.create_batch" {
+                // One record for a whole create_many batch: `specs` is a
+                // JSON array of StoredSpec objects, one per cell, exactly
+                // what per-cell `cell.spec` records carried. Insert each
+                // (a re-create resets the snapshot, like KIND_SPEC). A
+                // core-only batch without `specs` carries no caps/policy
+                // and cannot rebuild a spec here, so it is ignored.
+                if let Some(specs) = attr(r, "specs") {
+                    if let Ok(list) = serde_json::from_str::<Vec<StoredSpec>>(specs) {
+                        for spec in list {
+                            let k = key(&spec.vat, &spec.name);
+                            self.cells.insert(k, TableEntry { spec, snap: None });
+                        }
+                    }
+                }
+                continue;
+            }
+            if r.kind == "cell.destroy_batch" {
+                if let (Some(vat), Some(packed)) = (attr(r, "vat"), attr(r, "cells")) {
+                    for name in packed.split(';') {
+                        if !name.is_empty() {
+                            self.cells.remove(&key(vat, name));
+                        }
+                    }
+                }
+                continue;
+            }
             if r.kind == "cell.evict_batch" {
                 if let (Some(vat), Some(packed)) = (attr(r, "vat"), attr(r, "cells")) {
                     for pair in packed.split(';') {
@@ -274,6 +305,7 @@ mod tests {
             isolation: None,
             cellspec: None,
             audit: Default::default(),
+            max_restarts: 0,
         })
         .unwrap()
     }
@@ -340,5 +372,41 @@ mod tests {
         ]);
         assert_eq!(t.cells.len(), 1);
         assert_eq!(t.cells["core/a"].snap, None);
+    }
+
+    #[test]
+    fn create_and_destroy_batches_expand() {
+        let a = spec("core", "a");
+        let b = spec("core", "b");
+        let specs = format!("[{a},{b}]");
+        let mut t = CellTable::default();
+        t.apply(&[rec(
+            1,
+            "cell.create_batch",
+            &[
+                ("vat", "core"),
+                ("n", "2"),
+                ("cells", "a=builtin:kv;b=builtin:kv"),
+                ("specs", &specs),
+            ],
+        )]);
+        assert_eq!(t.cells.len(), 2);
+        assert!(t.cells.contains_key("core/a"));
+        assert!(t.cells.contains_key("core/b"));
+        // A later evict_batch pins a snapshot on b only.
+        t.apply(&[rec(
+            2,
+            "cell.evict_batch",
+            &[("vat", "core"), ("cells", "b=h9")],
+        )]);
+        assert_eq!(t.cells["core/b"].snap.as_deref(), Some("h9"));
+        // destroy_batch removes exactly the packed names.
+        t.apply(&[rec(
+            3,
+            "cell.destroy_batch",
+            &[("vat", "core"), ("n", "1"), ("cells", "a")],
+        )]);
+        assert_eq!(t.cells.len(), 1);
+        assert!(t.cells.contains_key("core/b"));
     }
 }
