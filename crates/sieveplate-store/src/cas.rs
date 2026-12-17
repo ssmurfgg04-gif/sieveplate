@@ -170,7 +170,12 @@ fn par_buckets<T: Send, R: Send>(
     max: usize,
     f: impl Fn(Vec<T>) -> R + Sync,
 ) -> Vec<R> {
-    let n = items.len().min(max).max(1);
+    // EXPERIMENT: a few items are synced serially (no thread spawns).
+    let n = if items.len() <= 4 {
+        1
+    } else {
+        items.len().min(max).max(1)
+    };
     if n == 1 {
         return vec![f(items)];
     }
