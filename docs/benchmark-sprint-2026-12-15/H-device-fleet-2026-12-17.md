@@ -73,6 +73,29 @@ Read:
 - CI durability: ext4/xfs power-loss and SIGKILL recovery paths are the required green signal. btrfs dm-flakey is marked experimental until repaired.
 - Eviction optimization: evict_batch now skips CAS put when snapshot hash is unchanged since last persisted commit (safe for already-committed snapshots). Needs before/after bench numbers from run 50049603019.
 
+## 1M lifecycle run (run 50049603019, 1/4/8 vats)
+
+| N | vats | create/s | msg/s | evict ms | wake/s | RSS asleep MB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1000 | 4 | 25,641 | 1,121 | 5 | 90,909 | 8.5 |
+| 10000 | 4 | 25,706 | 1,134 | 28 | 102,040 | 13.7 |
+| 100000 | 4 | 25,621 | 1,027 | 291 | 103,092 | 62.8 |
+| 250000 | 4 | 25,662 | 1,012 | 1,753 | 102,880 | 164.6 |
+| 1000000 | 4 | 25,837 | 996 | 9,229 | 107,642 | 644.3 |
+| 1000000 | 8 | 25,928 | 1,002 | 9,279 | 107,758 | 632.0 |
+
+Notes:
+- 1M lifecycle completed on GitHub runner (create/100k msg/evict/wake). No 1M full telemetry workload proof.
+- Eviction improved vs prior run after unchanged-snapshot CAS-skip: 100k 4 vats 291ms (was 1,062ms), 250k 4 vats 1,753ms (was 2,550ms). Still scales roughly linearly and needs deeper profiling.
+- Message throughput stayed ~1k msg/s in this harness (concurrency 1, durable). Use pipelined mode for higher throughput.
+
+## Limit hunt (run 50002580764)
+
+- Simultaneous: capped at 50,000,000 cells by RAM soft cap (287.6s, peak RSS 14.07 GiB, peak disk 19.15 GiB, 80 GiB cap). Same as before.
+- Batch-and-clear: 620,000,000 cumulative cells passed (124 batches x 5,000,000), then stopped at overall_timeout (300 min) before batch 125. No RAM/disk/correctness failure.
+- Last passing batch (124, cumulative 620M): 146.1s, peak RSS 2.26 GiB, peak disk 4.68 GiB, awake 452 B/cell, asleep 482 B/cell, create 5.38 us/cell, evict 9.18 us/cell, wake 9.04 us/cell, store compacted to ~10.4 MB after destroy.
+- Claim shape: serial batch lifecycle proof, not 620M simultaneous live cells.
+
 ## Rough baseline (not a fairness match)
 
 10k devices (run 50027073906):
