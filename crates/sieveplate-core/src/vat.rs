@@ -473,6 +473,8 @@ struct Vat {
     entries: HashMap<String, VatEntry>,
     store: Arc<ContentStore>,
     log: Arc<EventLog>,
+    /// Host-wide group committer shared with the store's other vats.
+    committer: Arc<crate::committer::Committer>,
     metrics: Arc<Metrics>,
     fabric: Arc<dyn Route>,
     registry: Arc<TemplateRegistry>,
@@ -515,6 +517,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         host: deps.host,
         name: deps.name.clone(),
         entries: HashMap::new(),
+        committer: crate::committer::Committer::for_store(&deps.store),
         store: deps.store,
         log: deps.log,
         metrics: deps.metrics,
@@ -624,17 +627,25 @@ impl Vat {
         self.store.flush().map_err(CellError::from)
     }
 
-    /// The group-commit log flush (test hook records how many turns it
-    /// covers and how many deliveries had left the vat before it).
-    fn group_log_flush(&self, turns: usize) -> Result<(), CellError> {
+    /// Test hooks of a group commit (injected store-flush failure, flush
+    /// and coverage counters); a no-op outside unit tests. The commit
+    /// itself runs on the host-wide [`crate::committer::Committer`].
+    fn commit_test_hooks(&self, turns: usize) -> Result<(), CellError> {
         #[cfg(test)]
         {
             let key = Arc::as_ptr(&self.store) as usize;
+            let fail = test_hooks::with(key, |h| {
+                h.store_flushes += 1;
+                h.fail_store_flush
+            });
+            if fail {
+                return Err(CellError::Store("injected store flush failure".into()));
+            }
             let delivered = self.metrics.counter("outbox_delivered");
             test_hooks::with(key, |h| h.group_flushes.push((turns, delivered)));
         }
         let _ = turns;
-        self.log.flush().map_err(CellError::from)
+        Ok(())
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<VatInput>) {
@@ -1290,19 +1301,13 @@ impl Vat {
         }
         let pending = std::mem::take(&mut tb.pending);
         tb.dedup.clear();
-        let res = (|| -> Result<(), CellError> {
-            self.store_flush()?;
-            // Crash-model injection site: state objects (snapshots, delta
-            // links, outboxes) are durable, no `turn.ok` names them yet.
-            sieveplate_store::failpoint::check("vat.commit.before_turn_ok")
-                .map_err(CellError::Store)?;
-            for p in &pending {
-                self.log
-                    .append("turn.ok", p.attrs.clone())
-                    .map_err(CellError::from)?;
+        let res = match self.commit_test_hooks(pending.len()) {
+            Err(e) => Err(e),
+            Ok(()) => {
+                let turn_ok = pending.iter().map(|p| p.attrs.clone()).collect();
+                self.committer.commit(Arc::clone(&self.log), turn_ok).await
             }
-            self.group_log_flush(pending.len())
-        })();
+        };
         match res {
             Err(e) => {
                 self.metrics

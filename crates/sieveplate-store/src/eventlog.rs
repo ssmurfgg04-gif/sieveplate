@@ -956,6 +956,44 @@ pub struct FsyncStats {
     pub files_synced: u64,
 }
 
+/// fdatasync every dirty shard of `uniq` (clearing its dirty flag first),
+/// concurrently when more than one is dirty: concurrent syncs of different
+/// files share one journal commit. Returns how many were synced and the
+/// per-shard (index into `uniq`) results. The caller holds the round lock.
+fn sync_shards(uniq: &[Arc<ShardSync>]) -> (usize, Vec<(usize, io::Result<()>)>) {
+    let todo: Vec<(usize, Arc<fs::File>)> = uniq
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.dirty.swap(false, Ordering::AcqRel))
+        .map(|(i, s)| {
+            (
+                i,
+                Arc::clone(&s.file.lock().unwrap_or_else(|e| e.into_inner())),
+            )
+        })
+        .collect();
+    let results: Vec<(usize, io::Result<()>)> = if todo.len() <= 1 {
+        todo.iter().map(|(i, f)| (*i, f.sync_data())).collect()
+    } else {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = todo
+                .iter()
+                .map(|(i, f)| (*i, sc.spawn(move || f.sync_data())))
+                .collect();
+            hs.into_iter()
+                .map(|(i, h)| {
+                    (
+                        i,
+                        h.join()
+                            .unwrap_or_else(|_| Err(io::Error::other("fdatasync thread panicked"))),
+                    )
+                })
+                .collect()
+        })
+    };
+    (todo.len(), results)
+}
+
 fn run_coordinator(rx: mpsc::Receiver<SyncReq>, stats: Arc<CoordStats>) {
     while let Ok(first) = rx.recv() {
         let _round = stats.round.lock().unwrap_or_else(|e| e.into_inner());
@@ -982,37 +1020,7 @@ fn run_coordinator(rx: mpsc::Receiver<SyncReq>, stats: Arc<CoordStats>) {
                 }
             }
         }
-        let todo: Vec<(usize, Arc<fs::File>)> = uniq
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.dirty.swap(false, Ordering::AcqRel))
-            .map(|(i, s)| {
-                (
-                    i,
-                    Arc::clone(&s.file.lock().unwrap_or_else(|e| e.into_inner())),
-                )
-            })
-            .collect();
-        let results: Vec<(usize, io::Result<()>)> = if todo.len() <= 1 {
-            todo.iter().map(|(i, f)| (*i, f.sync_data())).collect()
-        } else {
-            std::thread::scope(|sc| {
-                let hs: Vec<_> = todo
-                    .iter()
-                    .map(|(i, f)| (*i, sc.spawn(move || f.sync_data())))
-                    .collect();
-                hs.into_iter()
-                    .map(|(i, h)| {
-                        (
-                            i,
-                            h.join().unwrap_or_else(|_| {
-                                Err(io::Error::other("fdatasync thread panicked"))
-                            }),
-                        )
-                    })
-                    .collect()
-            })
-        };
+        let (todo, results) = sync_shards(&uniq);
         let mut failed: Vec<(usize, (ErrorKind, String))> = Vec::new();
         for (i, r) in results {
             if let Err(e) = r {
@@ -1026,9 +1034,7 @@ fn run_coordinator(rx: mpsc::Receiver<SyncReq>, stats: Arc<CoordStats>) {
         stats
             .requests
             .fetch_add(reqs.len() as u64, Ordering::Relaxed);
-        stats
-            .files_synced
-            .fetch_add(todo.len() as u64, Ordering::Relaxed);
+        stats.files_synced.fetch_add(todo as u64, Ordering::Relaxed);
         for r in reqs {
             let err = r.shards.iter().find_map(|s| {
                 let i = uniq.iter().position(|u| Arc::ptr_eq(u, s))?;
@@ -1430,29 +1436,57 @@ impl EventLog {
     /// of other vats (cross-vat group commit).
     pub fn flush(&self) -> Result<(), StoreError> {
         self.shard.barrier()?;
-        let shards = self.sync_set();
+        self.sync_now(self.sync_set())
+    }
+
+    /// One durable flush covering several handles of the SAME log (e.g.
+    /// the `turn.ok` records of several vats' group commits): every
+    /// handle's writer is barriered, then the union of their shards is
+    /// fdatasynced in one round (concurrently), instead of one round per
+    /// handle. Handles of different logs fall back to one flush each.
+    pub fn flush_many(logs: &[&EventLog]) -> Result<(), StoreError> {
+        let Some(first) = logs.first() else {
+            return Ok(());
+        };
+        if logs.iter().any(|l| !Arc::ptr_eq(&l.inner, &first.inner)) {
+            for l in logs {
+                l.flush()?;
+            }
+            return Ok(());
+        }
+        let mut shards: Vec<Arc<ShardSync>> = Vec::new();
+        for l in logs {
+            l.shard.barrier()?;
+            for s in l.sync_set() {
+                if !shards.iter().any(|u| Arc::ptr_eq(u, &s)) {
+                    shards.push(s);
+                }
+            }
+        }
+        first.sync_now(shards)
+    }
+
+    /// Sync `shards` (writers already barriered): inline on the caller when
+    /// no round is running, else in the coordinator's next round.
+    fn sync_now(&self, shards: Vec<Arc<ShardSync>>) -> Result<(), StoreError> {
         // Fast path: no round in progress -> fdatasync inline on the
         // caller (no thread hop). The coordinator only coalesces requests
         // that arrive while a round runs.
         if let Ok(_round) = self.inner.stats.round.try_lock() {
+            let (n, results) = sync_shards(&shards);
             let mut res = Ok(());
-            let mut n = 0u64;
-            for sh in &shards {
-                if sh.dirty.swap(false, Ordering::AcqRel) {
-                    let f = Arc::clone(&sh.file.lock().unwrap_or_else(|e| e.into_inner()));
-                    n += 1;
-                    if let Err(e) = f.sync_data() {
-                        sh.dirty.store(true, Ordering::Release);
-                        if res.is_ok() {
-                            res = Err(StoreError::Io(e));
-                        }
+            for (i, r) in results {
+                if let Err(e) = r {
+                    shards[i].dirty.store(true, Ordering::Release);
+                    if res.is_ok() {
+                        res = Err(StoreError::Io(e));
                     }
                 }
             }
             let st = &self.inner.stats;
             st.rounds.fetch_add(1, Ordering::Relaxed);
             st.requests.fetch_add(1, Ordering::Relaxed);
-            st.files_synced.fetch_add(n, Ordering::Relaxed);
+            st.files_synced.fetch_add(n as u64, Ordering::Relaxed);
             return res;
         }
         let (tx, rx) = mpsc::channel();

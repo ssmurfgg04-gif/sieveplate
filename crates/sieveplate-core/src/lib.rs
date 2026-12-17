@@ -16,6 +16,7 @@
 
 pub mod cap;
 pub mod cell;
+mod committer;
 pub mod envelope;
 pub mod error;
 pub mod ids;
