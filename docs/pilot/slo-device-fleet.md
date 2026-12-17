@@ -38,10 +38,11 @@ Crash recovery:
 
 ## SLO proposal (one shard)
 
-- Devices per host: 250k proven, 1M stretch target
-- Ingest: >= 4,000 msg/s durable with p99 < 100ms (starting point, validate per workload)
+- Devices per host: 250k proven, 1M stretch target (needs fresh proof run)
+- Ingest default (durable): concurrency 64-128, expect 4.5k-8k msg/s, p99 budget 50-100ms. Do not use conc 256 by default (worse throughput and tail in measured run).
+- Ingest fast mode: only for telemetry where checkpoint/replay loss is acceptable. Contract must say: checkpointed state durable; uncheckpointed turns may be lost/replayed from deterministic source.
 - Wake: >= 100k/s
-- Recovery: no mismatched totals after crash/recover in deterministic checkpointed pilot
+- Recovery: no mismatched totals after crash/recover in deterministic checkpointed pilot; durable mode must also show no torn/invalid state after random kill.
 - Durability: ext4/xfs required green; btrfs experimental
 
 ## Not claimed
