@@ -48,5 +48,6 @@ pub use transaction::{
     Transaction, TransactionCoordinator, TransactionParticipant, TransactionPhase, TxVerdict,
 };
 pub use vat::{
-    spawn as spawn_vat, CellStub, VatCellExport, VatCtrl, VatDeps, VatHandle, VatInput, VatStatus,
+    spawn as spawn_vat, CellStub, InjectCell, VatCellExport, VatCtrl, VatDeps, VatHandle, VatInput,
+    VatStatus,
 };

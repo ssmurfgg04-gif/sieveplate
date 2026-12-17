@@ -217,6 +217,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_record_hashes_are_gc_roots() {
+        // create/destroy batches carry no `snap` pointers (unlike
+        // evict_batch), so keep_snapshots counting never sees them; but
+        // a hash embedded in a batch attribute (a `cas:<hash>` template,
+        // a spec) is still a root via the generic attr scan.
+        let dir = std::env::temp_dir().join(format!("sp-gcroots-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ContentStore::open(&dir).unwrap();
+        let h = "c".repeat(64);
+        let rec = |kind: &str, attrs: &[(&str, String)]| EventRecord {
+            seq: 0,
+            ts_ms: 0,
+            kind: kind.into(),
+            attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            prev: String::new(),
+            hash: String::new(),
+        };
+        let records = vec![
+            rec(
+                "cell.create_batch",
+                &[
+                    ("vat", "core".to_string()),
+                    ("cells", format!("wasmcell=cas:{h}")),
+                ],
+            ),
+            rec(
+                "cell.destroy_batch",
+                &[("vat", "core".to_string()), ("cells", "wasmcell".to_string())],
+            ),
+        ];
+        let rs = compute_roots(&dir, &store, &records, Some(2), &[]).unwrap();
+        assert!(rs.reachable.contains(&h), "batch hash must be a root");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn scan_finds_only_exact_64_hex_runs() {
         let h = "a".repeat(64);
         let long = "b".repeat(65);

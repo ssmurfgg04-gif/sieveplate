@@ -780,6 +780,7 @@ impl Host {
             isolation: None,
             cellspec: None,
             audit,
+            max_restarts: 0,
         };
         let json = serde_json::to_string(&spec)
             .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
@@ -809,6 +810,7 @@ impl Host {
             isolation: Some(isolation.into()),
             cellspec: Some(cellspec),
             audit: Default::default(),
+            max_restarts: spec.max_restarts,
         };
         let json = serde_json::to_string(&stored)
             .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
@@ -1628,6 +1630,7 @@ impl Host {
             isolation: None,
             cellspec: None,
             audit: Default::default(),
+            max_restarts: 0,
         };
         let bytes = probe.decode_caps().map_err(CellError::Store)?;
         bincode::deserialize(&bytes)
