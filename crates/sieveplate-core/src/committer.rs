@@ -9,9 +9,13 @@
 //! was slower than on 1).
 //!
 //! Now a vat hands its staged batch to ONE committer thread per content
-//! store and awaits the reply without holding a worker — unless no round
-//! is running and nothing is queued, in which case it commits inline as
-//! before (a lone caller pays no thread hand-off). The thread takes
+//! store and awaits the reply without holding a worker. The one exception
+//! is a single busy vat: while recent rounds held only that vat, it
+//! commits inline as before (no thread hand-off per commit, which cost a
+//! lone vat 6-13% on 4-core runners), as long as no round is running and
+//! nothing is queued. Inline commits block the vat while they sync, so
+//! with two or more busy vats they would stop each vat staging its next
+//! batch; then every batch goes to the thread. The thread takes
 //! every batch queued since its last round and commits them together: one
 //! store flush (it covers every object staged before any of the batches
 //! was queued), every batch's `turn.ok` appends, one log flush over the
@@ -53,6 +57,10 @@ struct Shared {
     round: Mutex<()>,
     /// Batches sent to the thread and not yet taken by it.
     queued: AtomicUsize,
+    /// The vat allowed to commit inline ([`vat_key`]), or 0 for none: set
+    /// by the thread after two rounds in a row held only that vat, cleared
+    /// when a round holds another vat or several.
+    solo: AtomicUsize,
 }
 
 fn registry() -> &'static Mutex<HashMap<usize, Weak<Committer>>> {
@@ -76,6 +84,7 @@ impl Committer {
             store: Arc::clone(store),
             round: Mutex::new(()),
             queued: AtomicUsize::new(0),
+            solo: AtomicUsize::new(0),
         });
         let sh = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -93,11 +102,10 @@ impl Committer {
     /// Commit one vat's staged batch: returns once its objects are durable
     /// and its `turn.ok` records are fdatasynced (or the round failed).
     ///
-    /// When no round is running and nothing is queued, the vat commits its
-    /// batch itself, inline, as it did before the committer existed: a
-    /// lone caller then pays no thread hand-off per commit. Batches that
-    /// arrive while a round (inline or not) runs go to the thread and are
-    /// committed together.
+    /// A vat that has been the only committer lately commits its batch
+    /// itself, inline, when no round is running and nothing is queued, as
+    /// it did before the committer existed. Every other batch goes to the
+    /// thread and is committed with the others queued with it.
     pub(crate) async fn commit(
         &self,
         log: Arc<EventLog>,
@@ -112,7 +120,10 @@ impl Committer {
         let sh = &self.shared;
         // Scoped so no guard is held across the await below.
         let req = {
-            let inline = if sh.queued.load(Ordering::Acquire) == 0 {
+            let me = vat_key(&req);
+            let inline = if sh.solo.load(Ordering::Acquire) == me
+                && sh.queued.load(Ordering::Acquire) == 0
+            {
                 sh.round.try_lock().ok()
             } else {
                 None
@@ -289,7 +300,19 @@ fn run(sh: Arc<Shared>, rx: mpsc::Receiver<CommitReq>) {
         commit_round(&sh.store, reqs);
         let took = t0.elapsed();
         drop(round);
+        sh.solo
+            .store(solo_vat(&vats, &policy.prev_vats), Ordering::Release);
         policy.done(vats, want, paired, took);
+    }
+}
+
+/// The vat that may commit inline after a round of `vats` that followed a
+/// round of `prev`: the lone vat of two single-vat rounds in a row, else
+/// none (0).
+fn solo_vat(vats: &[usize], prev: &[usize]) -> usize {
+    match (vats, prev) {
+        ([v], [p]) if v == p => *v,
+        _ => 0,
     }
 }
 
@@ -350,6 +373,15 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn only_a_lone_busy_vat_commits_inline() {
+        assert_eq!(solo_vat(&[7], &[7]), 7);
+        assert_eq!(solo_vat(&[7], &[]), 0, "one round is not enough");
+        assert_eq!(solo_vat(&[7], &[8]), 0, "alternating vats");
+        assert_eq!(solo_vat(&[7, 8], &[7]), 0, "several vats in a round");
+        assert_eq!(solo_vat(&[7], &[7, 8]), 0);
+    }
 
     #[test]
     fn one_vat_never_waits() {
