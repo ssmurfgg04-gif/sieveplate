@@ -76,6 +76,7 @@ use crate::cas::content_hash;
 use crate::datalog::{Fact, Term};
 use crate::error::StoreError;
 
+#[cfg(test)]
 const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Rotate to a new segment once the active one reaches this size (16 MiB).
@@ -127,7 +128,7 @@ enum Msg {
         /// Host-wide sequence, assigned by the SENDER from the log's shared
         /// counter (see [`EventLog::append`]): causal across shards.
         seq: u64,
-        frag: String,
+        frag: Vec<u8>,
         /// Seal the active segment first, emitting `log.rotate` with this
         /// seq (decided and reserved by the sender, so a single-threaded
         /// appender sees contiguous seqs across rotations).
@@ -142,60 +143,233 @@ enum Msg {
     AddShard(Box<Writer>, mpsc::Sender<usize>),
 }
 
-/// Serialize the `"kind":..,"attrs":..` fragment exactly as serde_json
-/// serializes those two fields inside an [`EventRecord`].
-fn record_fragment(kind: &str, attrs: &[(String, String)]) -> String {
-    let mut frag = String::with_capacity(32 + kind.len() + attrs.len() * 32);
-    frag.push_str("\"kind\":");
-    frag.push_str(&serde_json::to_string(kind).unwrap_or_default());
-    frag.push_str(",\"attrs\":");
-    frag.push_str(&serde_json::to_string(attrs).unwrap_or_default());
-    frag
+// ---------------------------------------------------------------------
+// Record encoding
+//
+// Records written by this version are binary (format 2):
+//
+//   0xB1 | len: u32 LE | seq: u64 LE | ts_ms: u64 LE | frag | prev: [u8; 32]
+//        | hash: [u8; 32] | b'\n'
+//
+// `len` counts `seq..=prev`; `frag` is `kind_len: u16 | kind | n: u16 |
+// (k_len: u32 | k | v_len: u32 | v)*` (UTF-8). `hash = SHA-256(0xB1 | len |
+// seq..=prev)`: one hash over the bytes as written, no JSON, no hex. The
+// trailing newline keeps records visually separated and gives the framing
+// a terminator to check.
+//
+// Format 1 (every log written before) is one JSON object per line, hashed
+// over its JSON with `hash: ""`. Both formats can follow each other in
+// one segment (an old log keeps growing in format 2): readers tell them
+// apart by the first byte (0xB1 never starts a JSON line) and a record of
+// either format may chain onto one of the other (hashes are compared as
+// bytes; the API exposes them as hex, as before). The first byte also
+// separates the two hash preimages ('{' vs 0xB1).
+
+const BIN_MARK: u8 = 0xB1;
+/// Bytes of a format-2 record around its frag: mark, len, seq, ts, prev,
+/// hash, newline.
+const BIN_OVERHEAD: u64 = 1 + 4 + 8 + 8 + 32 + 32 + 1;
+const GENESIS_RAW: [u8; 32] = [0u8; 32];
+
+/// Encode the `kind` + `attrs` part of a format-2 record (sender side).
+fn record_fragment(kind: &str, attrs: &[(String, String)]) -> Vec<u8> {
+    let mut n = 2 + kind.len() + 2;
+    for (k, v) in attrs {
+        n += 8 + k.len() + v.len();
+    }
+    let mut f = Vec::with_capacity(n);
+    let kb = &kind.as_bytes()[..kind.len().min(u16::MAX as usize)];
+    f.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+    f.extend_from_slice(kb);
+    let na = attrs.len().min(u16::MAX as usize);
+    f.extend_from_slice(&(na as u16).to_le_bytes());
+    for (k, v) in &attrs[..na] {
+        f.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        f.extend_from_slice(k.as_bytes());
+        f.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        f.extend_from_slice(v.as_bytes());
+    }
+    f
 }
 
-/// Build one record line (with trailing newline) in a single pass:
-/// byte-identical to `serde_json::to_string(&EventRecord)` with the hash
-/// computed over the same record serialized with `hash: ""` (the historical
-/// [`EventRecord::compute_hash`] definition). Returns the hash.
-fn build_line(seq: u64, ts_ms: u128, frag: &str, prev: &str, out: &mut Vec<u8>) -> String {
+/// Append one format-2 record to `out`; returns its hash.
+fn build_record(
+    seq: u64,
+    ts_ms: u128,
+    frag: &[u8],
+    prev: &[u8; 32],
+    out: &mut Vec<u8>,
+) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
-    let mut head = String::with_capacity(64 + frag.len() + prev.len());
-    let _ = write!(head, "{{\"seq\":{seq},\"ts_ms\":{ts_ms},{frag},\"prev\":");
-    head.push_str(&serde_json::to_string(prev).unwrap_or_default());
-    head.push_str(",\"hash\":\"");
-    let mut h = Sha256::new();
-    h.update(head.as_bytes());
-    h.update(b"\"}");
-    let hash = hex::encode(h.finalize());
-    out.extend_from_slice(head.as_bytes());
-    out.extend_from_slice(hash.as_bytes());
-    out.extend_from_slice(b"\"}\n");
+    let start = out.len();
+    let len = (8 + 8 + frag.len() + 32) as u32;
+    out.push(BIN_MARK);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&(ts_ms.min(u64::MAX as u128) as u64).to_le_bytes());
+    out.extend_from_slice(frag);
+    out.extend_from_slice(prev);
+    let hash: [u8; 32] = Sha256::digest(&out[start..]).into();
+    out.extend_from_slice(&hash);
+    out.push(b'\n');
     hash
 }
 
-/// Length in bytes of the line [`build_line`] would produce (hash is 64 hex).
-fn line_len(seq: u64, ts_ms: u128, frag: &str, prev: &str) -> u64 {
-    // {"seq":N,"ts_ms":T,FRAG,"prev":"P","hash":"H"}\n
-    let digits = |mut v: u128| {
-        let mut n = 1u64;
-        while v >= 10 {
-            v /= 10;
-            n += 1;
+/// Length in bytes of the record [`build_record`] produces for `frag`.
+fn record_len(frag_len: usize) -> u64 {
+    BIN_OVERHEAD + frag_len as u64
+}
+
+fn hex32(s: &str) -> Option<[u8; 32]> {
+    let v = hex::decode(s).ok()?;
+    v.try_into().ok()
+}
+
+/// One framed record found in a segment.
+enum Frame<'a> {
+    /// Format 1: one JSON line (without its newline).
+    Json(&'a [u8]),
+    /// Format 2: the whole record without its newline.
+    Bin(&'a [u8]),
+    /// Blank line (whitespace only).
+    Blank,
+}
+
+/// Next frame at `pos`: `Ok(Some((frame, next_pos)))`; `Ok(None)` = the
+/// record is not complete before EOF (unterminated tail); `Err(())` = a
+/// format-2 header whose terminator is missing (structural damage).
+#[allow(clippy::result_unit_err)]
+fn next_frame(bytes: &[u8], pos: usize) -> Result<Option<(Frame<'_>, usize)>, ()> {
+    if bytes[pos] == BIN_MARK {
+        if bytes.len() - pos < 5 {
+            return Ok(None);
         }
-        n
+        let len = u32::from_le_bytes(bytes[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        if len < 8 + 8 + 4 + 32 {
+            return Err(());
+        }
+        let end = pos + 5 + len + 32; // exclusive, the newline's offset
+        if end >= bytes.len() {
+            return Ok(None);
+        }
+        if bytes[end] != b'\n' {
+            return Err(());
+        }
+        return Ok(Some((Frame::Bin(&bytes[pos..end]), end + 1)));
+    }
+    let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
+        return Ok(None);
     };
-    7 + digits(seq as u128)
-        + 9
-        + digits(ts_ms)
-        + 1
-        + frag.len() as u64
-        + 9
-        + prev.len() as u64
-        + 2
-        + 8
-        + 64
-        + 3
+    let line = &bytes[pos..pos + rel_end];
+    let next = pos + rel_end + 1;
+    if line.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Some((Frame::Blank, next)));
+    }
+    Ok(Some((Frame::Json(line), next)))
+}
+
+/// Decode a format-2 record. `None` = structurally invalid.
+fn decode_bin(rec: &[u8]) -> Option<(EventRecord, [u8; 32], [u8; 32])> {
+    let len = u32::from_le_bytes(rec.get(1..5)?.try_into().ok()?) as usize;
+    let body = rec.get(5..5 + len)?;
+    let stored: [u8; 32] = rec.get(5 + len..5 + len + 32)?.try_into().ok()?;
+    let seq = u64::from_le_bytes(body.get(0..8)?.try_into().ok()?);
+    let ts = u64::from_le_bytes(body.get(8..16)?.try_into().ok()?);
+    let prev: [u8; 32] = body.get(len - 32..len)?.try_into().ok()?;
+    let mut f = body.get(16..len - 32)?;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let (a, b) = (f.get(..n)?, f.get(n..)?);
+        f = b;
+        Some(a)
+    };
+    let kl = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+    let kind = std::str::from_utf8(take(kl)?).ok()?.to_string();
+    let na = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+    let mut attrs = Vec::with_capacity(na);
+    for _ in 0..na {
+        let l = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let k = std::str::from_utf8(take(l)?).ok()?.to_string();
+        let l = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let v = std::str::from_utf8(take(l)?).ok()?.to_string();
+        attrs.push((k, v));
+    }
+    if !f.is_empty() {
+        return None;
+    }
+    Some((
+        EventRecord {
+            seq,
+            ts_ms: ts as u128,
+            kind,
+            attrs,
+            prev: hex::encode(prev),
+            hash: hex::encode(stored),
+        },
+        prev,
+        stored,
+    ))
+}
+
+/// Hash of a format-2 record as written (`rec` without its newline).
+fn bin_hash(rec: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(&rec[..rec.len() - 32]).into()
+}
+
+/// A decoded record of either format with its hash check result.
+struct Parsed {
+    rec: EventRecord,
+    prev: [u8; 32],
+    hash: [u8; 32],
+    hash_ok: bool,
+}
+
+/// Parse a frame; `None` = unparseable (crash damage, not tampering).
+fn parse_frame(fr: &Frame<'_>) -> Option<Parsed> {
+    match fr {
+        Frame::Blank => None,
+        Frame::Bin(b) => {
+            let (rec, prev, hash) = decode_bin(b)?;
+            Some(Parsed {
+                hash_ok: bin_hash(b) == hash,
+                rec,
+                prev,
+                hash,
+            })
+        }
+        Frame::Json(l) => {
+            let rec: EventRecord = serde_json::from_slice(l).ok()?;
+            let hash_ok = rec.compute_hash() == rec.hash;
+            let prev = hex32(&rec.prev).unwrap_or([0xFF; 32]);
+            let hash = hex32(&rec.hash).unwrap_or([0xFE; 32]);
+            Some(Parsed {
+                rec,
+                prev,
+                hash,
+                hash_ok,
+            })
+        }
+    }
+}
+
+/// Recompute a record's hash under its own format and compare (used on
+/// records already decoded, where the format is not kept): format 2 is
+/// re-encoded from the fields (canonical), format 1 re-serialized.
+fn record_hash_ok(rec: &EventRecord) -> bool {
+    if let (Some(prev), Some(h)) = (hex32(&rec.prev), hex32(&rec.hash)) {
+        let mut buf = Vec::with_capacity(128);
+        let got = build_record(
+            rec.seq,
+            rec.ts_ms,
+            &record_fragment(&rec.kind, &rec.attrs),
+            &prev,
+            &mut buf,
+        );
+        if got == h {
+            return true;
+        }
+    }
+    rec.compute_hash() == rec.hash
 }
 
 enum Action {
@@ -314,15 +488,15 @@ struct Writer {
     threshold: u64,
     /// Highest seq written to this shard.
     seq: u64,
-    head: String,
+    head: [u8; 32],
 }
 
 impl Writer {
     /// Append one record line for `frag` (host-wide `seq`) to `buf` and
     /// advance head/segment size (single serialization, single hash).
-    fn push_frag(&mut self, seq: u64, frag: &str, buf: &mut Vec<u8>) {
+    fn push_frag(&mut self, seq: u64, frag: &[u8], buf: &mut Vec<u8>) {
         let before = buf.len();
-        let hash = build_line(seq, now_ms(), frag, &self.head, buf);
+        let hash = build_record(seq, now_ms(), frag, &self.head, buf);
         self.seg_bytes += (buf.len() - before) as u64;
         self.seq = self.seq.max(seq);
         self.head = hash;
@@ -393,7 +567,7 @@ impl Writer {
     }
 }
 
-type Pending = (u64, String, Option<u64>);
+type Pending = (u64, Vec<u8>, Option<u64>);
 
 fn classify(msg: Msg, appends: &mut Vec<(usize, Pending)>, actions: &mut Vec<Action>) {
     match msg {
@@ -588,12 +762,20 @@ fn discover_segments(base: &Path) -> Vec<(u64, PathBuf)> {
 fn segment_max_seq(path: &Path) -> Result<Option<u64>, StoreError> {
     let bytes = fs::read(path)?;
     let mut max: Option<u64> = None;
-    for line in bytes.split(|b| *b == b'\n') {
-        if line.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let (fr, next) = match next_frame(&bytes, pos) {
+            Ok(Some(x)) => x,
+            Ok(None) | Err(()) => break, // incomplete tail: no complete record
+        };
+        if !matches!(fr, Frame::Blank) {
+            let p = parse_frame(&fr).ok_or_else(|| StoreError::Corrupt {
+                seq: max.map(|m| m + 1).unwrap_or(1),
+                why: "unparseable record".into(),
+            })?;
+            max = Some(max.map_or(p.rec.seq, |m| m.max(p.rec.seq)));
         }
-        let rec: EventRecord = serde_json::from_slice(line)?;
-        max = Some(max.map_or(rec.seq, |m| m.max(rec.seq)));
+        pos = next;
     }
     Ok(max)
 }
@@ -622,61 +804,65 @@ enum ReplayOutcome {
 fn replay_segment(
     bytes: &[u8],
     seq: &mut u64,
-    head: &mut Option<String>,
+    head: &mut Option<[u8; 32]>,
     allow_torn: bool,
 ) -> Result<ReplayOutcome, StoreError> {
     let mut pos = 0usize;
     while pos < bytes.len() {
-        let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
-            // no newline before EOF: the tail record never completed
-            if allow_torn {
-                return Ok(ReplayOutcome::Torn(pos));
-            }
-            return Ok(ReplayOutcome::SealedDamage(pos));
+        let damaged = |pos: usize, why: &str| {
+            // An unparseable record with more bytes after it: blocks a
+            // lying device dropped (zeros or stale reused blocks) while
+            // later blocks and the file size survived. Same in the active
+            // segment as in a sealed one (seen in the dm-flakey CI run:
+            // the active segment read as garbage from byte 0). Tampering
+            // produces well-formed records, caught by the hash check;
+            // power-loss repair rolls back to the consistent prefix.
+            eprintln!("eventlog: unparseable record at offset {pos} ({why}): power-loss repair");
+            ReplayOutcome::SealedDamage(pos)
         };
-        let line_end = pos + rel_end;
-        let next_pos = line_end + 1;
-        let line = &bytes[pos..line_end];
-        if line.iter().all(|b| b.is_ascii_whitespace()) {
+        let (fr, next_pos) = match next_frame(bytes, pos) {
+            Ok(Some(x)) => x,
+            // no complete record before EOF: the tail never completed
+            Ok(None) if allow_torn => return Ok(ReplayOutcome::Torn(pos)),
+            Ok(None) => return Ok(ReplayOutcome::SealedDamage(pos)),
+            Err(()) => {
+                if allow_torn && bytes[pos..].iter().all(|b| *b != b'\n') {
+                    return Ok(ReplayOutcome::Torn(pos));
+                }
+                return Ok(damaged(pos, "bad record framing"));
+            }
+        };
+        if matches!(fr, Frame::Blank) {
             pos = next_pos;
             continue;
         }
-        match serde_json::from_slice::<EventRecord>(line) {
-            Ok(rec) => {
-                if rec.compute_hash() != rec.hash {
+        match parse_frame(&fr) {
+            Some(p) => {
+                if !p.hash_ok {
                     return Err(StoreError::Corrupt {
-                        seq: rec.seq,
+                        seq: p.rec.seq,
                         why: "record hash mismatch".into(),
                     });
                 }
                 if let Some(h) = &head {
-                    if rec.prev != *h {
+                    if p.prev != *h {
                         return Err(StoreError::Corrupt {
-                            seq: rec.seq,
+                            seq: p.rec.seq,
                             why: "chain broken".into(),
                         });
                     }
                 }
-                *head = Some(rec.hash.clone());
+                *head = Some(p.hash);
                 // seqs are host-wide and sender-assigned: monotone per
                 // shard is not guaranteed, the chain order is the file order
-                *seq = (*seq).max(rec.seq);
+                *seq = (*seq).max(p.rec.seq);
                 pos = next_pos;
             }
-            Err(e) => {
+            None => {
                 if allow_torn && bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
                     return Ok(ReplayOutcome::Torn(pos));
                 }
-                // An unparseable record with more bytes after it: blocks a
-                // lying device dropped (zeros or stale reused blocks) while
-                // later blocks and the file size survived. Same in the
-                // active segment as in a sealed one (seen in the dm-flakey
-                // CI run: the active segment read as garbage from byte 0).
-                // Tampering produces well-formed records, caught by the
-                // hash check above; power-loss repair rolls back to the
-                // consistent prefix.
-                eprintln!("eventlog: unparseable record at offset {pos} ({e}): power-loss repair");
-                return Ok(ReplayOutcome::SealedDamage(pos));
+                return Ok(damaged(pos, "unparseable"));
             }
         }
     }
@@ -695,32 +881,23 @@ fn read_one_shard(base: &Path) -> Result<Vec<EventRecord>, StoreError> {
         let bytes = fs::read(path)?;
         let mut pos = 0usize;
         while pos < bytes.len() {
-            let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
-                if is_last {
-                    break; // incomplete tail: not yet committed-visible
-                }
-                return Err(StoreError::Corrupt {
-                    seq: out.last().map(|r: &EventRecord| r.seq + 1).unwrap_or(1),
-                    why: "unterminated record in sealed segment".into(),
-                });
+            let corrupt = |out: &Vec<EventRecord>, why: &str| StoreError::Corrupt {
+                seq: out.last().map(|r: &EventRecord| r.seq + 1).unwrap_or(1),
+                why: why.into(),
             };
-            let line_end = pos + rel_end;
-            let next_pos = line_end + 1;
-            let line = &bytes[pos..line_end];
-            if !line.iter().all(|b| b.is_ascii_whitespace()) {
-                match serde_json::from_slice::<EventRecord>(line) {
-                    Ok(rec) => out.push(rec),
-                    Err(e) => {
-                        if is_last && bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
-                            // Torn tail from a crash mid-append that open()
-                            // has not truncated yet in this process view:
-                            // cannot happen via records() after a barrier on
-                            // a live writer, but stay strict otherwise.
-                            return Err(e.into());
-                        }
-                        return Err(e.into());
-                    }
-                }
+            let (fr, next_pos) = match next_frame(&bytes, pos) {
+                Ok(Some(x)) => x,
+                Ok(None) if is_last => break, // incomplete tail: not yet committed-visible
+                Ok(None) => return Err(corrupt(&out, "unterminated record in sealed segment")),
+                Err(()) => return Err(corrupt(&out, "bad record framing")),
+            };
+            match fr {
+                Frame::Blank => {}
+                Frame::Json(l) => out.push(serde_json::from_slice::<EventRecord>(l)?),
+                Frame::Bin(b) => match decode_bin(b) {
+                    Some((rec, _, _)) => out.push(rec),
+                    None => return Err(corrupt(&out, "unparseable record")),
+                },
             }
             pos = next_pos;
         }
@@ -751,8 +928,8 @@ fn read_one_shard(base: &Path) -> Result<Vec<EventRecord>, StoreError> {
 // file order and merge all shards by seq for the global history.
 
 /// Size stand-in for a `log.rotate` fragment in the sender's estimate.
-const ROTATE_FRAG_ESTIMATE: &str =
-    "\"kind\":\"log.rotate\",\"attrs\":[[\"segment\",\"00\"],[\"prev_segment\",\"0\"]]";
+/// (`log.rotate` with a two-digit segment number).
+const ROTATE_FRAG_ESTIMATE: usize = 2 + 10 + 2 + (4 + 7 + 4 + 2) + (4 + 12 + 4 + 1);
 
 /// Name of the host-level shard (the base file).
 pub const HOST_SHARD: &str = "_host";
@@ -830,10 +1007,13 @@ fn verify_all(base: &Path) -> Result<u64, StoreError> {
 /// Replay one shard (all its segments) for writing: torn-tail truncation of
 /// the last segment, power-loss repair of sealed ones (see module docs).
 /// Returns `(active segment idx, active file, max seq, head)`.
-fn replay_shard(path: &Path) -> Result<(u64, fs::File, u64, Option<String>), StoreError> {
+/// (next seq, open segment, segment bytes, chain head) of a replayed shard.
+type ReplayedShard = (u64, fs::File, u64, Option<[u8; 32]>);
+
+fn replay_shard(path: &Path) -> Result<ReplayedShard, StoreError> {
     let segs = discover_segments(path);
     let mut seq = 0u64;
-    let mut head: Option<String> = None;
+    let mut head: Option<[u8; 32]> = None;
     if segs.is_empty() {
         let f = OpenOptions::new().create(true).append(true).open(path)?;
         return Ok((0, f, 0, None));
@@ -1069,7 +1249,7 @@ impl Drop for LogGuard {
 fn verify_records(records: &[EventRecord]) -> Result<u64, StoreError> {
     let mut head: Option<&str> = None;
     for rec in records {
-        if rec.compute_hash() != rec.hash {
+        if !record_hash_ok(rec) {
             return Err(StoreError::Corrupt {
                 seq: rec.seq,
                 why: "record hash mismatch".into(),
@@ -1140,7 +1320,7 @@ fn new_writer(base: PathBuf, threshold: u64) -> Result<Writer, StoreError> {
         seg_bytes,
         threshold,
         seq,
-        head: head.unwrap_or_else(|| GENESIS.to_string()),
+        head: head.unwrap_or(GENESIS_RAW),
     })
 }
 
@@ -1393,12 +1573,11 @@ impl EventLog {
         let frag = record_fragment(kind, &attrs);
         let sh = &self.shard;
         let counter = &self.inner.counter;
-        let next = counter.load(Ordering::Relaxed) + 2;
-        let len = line_len(next, now_ms(), &frag, GENESIS);
+        let len = record_len(frag.len());
         let mut cur = sh.est_bytes.load(Ordering::Relaxed);
         let rotate = loop {
             let (new, rot) = if cur > 0 && cur + len > sh.threshold {
-                let rlen = line_len(next, now_ms(), ROTATE_FRAG_ESTIMATE, GENESIS);
+                let rlen = record_len(ROTATE_FRAG_ESTIMATE);
                 (rlen + len, true)
             } else {
                 (cur + len, false)
@@ -1857,9 +2036,8 @@ mod tests {
             log.flush().unwrap();
         }
         // tamper: rewrite a line
-        let data = fs::read_to_string(&path)
-            .unwrap()
-            .replace("counter", "hacked");
+        // same-length rewrite: well-formed records, wrong hashes
+        let data = replace_bytes(fs::read(&path).unwrap(), b"counter", b"hacker1");
         fs::write(&path, data).unwrap();
         let log = EventLog::open(&path);
         assert!(log.is_err() || log.unwrap().verify().is_err());
@@ -2252,16 +2430,11 @@ mod tests {
         let mut bytes = fs::read(damaged).unwrap();
         // rewrite the head hex of the FIRST record's hash field: still
         // well-formed JSON, but the hash no longer matches
-        let mark = b"\"hash\":\"";
-        let hp = bytes
-            .windows(mark.len())
-            .position(|w| w == mark)
-            .expect("hash field present");
-        let start = hp + mark.len();
-        // Flip the digit to a DIFFERENT hex digit. (Forcing it to '0' made
-        // this test a no-op ~1 run in 256, whenever the timestamp-dependent
-        // hash already started with "00".)
-        bytes[start] = if bytes[start] == b'0' { b'1' } else { b'0' };
+        // flip one bit of the FIRST record's stored hash: still a
+        // well-formed record, but the hash no longer matches
+        assert_eq!(bytes[0], BIN_MARK, "format-2 record");
+        let len = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        bytes[5 + len] ^= 1;
         fs::write(damaged, &bytes).unwrap();
         assert!(
             EventLog::open_with_threshold(path.clone(), 2048).is_err(),
@@ -2439,9 +2612,7 @@ mod tests {
                 .unwrap();
             log.flush().unwrap();
         }
-        let data = fs::read_to_string(&path)
-            .unwrap()
-            .replace("honest", "forged");
+        let data = replace_bytes(fs::read(&path).unwrap(), b"honest", b"forged");
         fs::write(&path, data).unwrap();
         assert!(EventLog::verify_path(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
@@ -2507,8 +2678,26 @@ mod tests {
         (serde_json::to_string(&rec).unwrap() + "\n", rec.hash)
     }
 
+    /// Replace every occurrence of `from` by the same-length `to`.
+    fn replace_bytes(mut b: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len());
+        let mut i = 0;
+        let mut n = 0;
+        while i + from.len() <= b.len() {
+            if &b[i..i + from.len()] == from {
+                b[i..i + from.len()].copy_from_slice(to);
+                i += from.len();
+                n += 1;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(n > 0, "pattern not found");
+        b
+    }
+
     #[test]
-    fn single_pass_builder_is_byte_identical_to_legacy_format() {
+    fn binary_record_roundtrips_and_is_pinned() {
         let cases: Vec<(&str, Vec<(String, String)>)> = vec![
             ("cell.create", vec![("cell".into(), "counter".into())]),
             ("turn.ok", vec![]),
@@ -2520,45 +2709,43 @@ mod tests {
                 ],
             ),
         ];
-        let mut prev = GENESIS.to_string();
+        let mut prev = GENESIS_RAW;
         for (i, (kind, attrs)) in cases.into_iter().enumerate() {
             let seq = i as u64 + 1;
             let ts = 1_700_000_000_000u128 + i as u128;
-            let (want, want_hash) = legacy_line(seq, ts, kind, attrs.clone(), &prev);
+            let frag = record_fragment(kind, &attrs);
             let mut got = Vec::new();
-            let hash = build_line(seq, ts, &record_fragment(kind, &attrs), &prev, &mut got);
-            assert_eq!(String::from_utf8(got).unwrap(), want);
-            assert_eq!(hash, want_hash);
+            let hash = build_record(seq, ts, &frag, &prev, &mut got);
+            assert_eq!(record_len(frag.len()), got.len() as u64);
+            let (fr, next) = next_frame(&got, 0).unwrap().unwrap();
+            assert_eq!(next, got.len());
+            let p = parse_frame(&fr).unwrap();
+            assert!(p.hash_ok);
+            assert_eq!(p.hash, hash);
+            assert_eq!(p.prev, prev);
             assert_eq!(
-                line_len(seq, ts, &record_fragment(kind, &attrs), &prev),
-                want.len() as u64
+                (p.rec.seq, p.rec.ts_ms, p.rec.kind.as_str(), &p.rec.attrs),
+                (seq, ts, kind, &attrs)
             );
+            assert!(record_hash_ok(&p.rec));
+            let mut tampered = p.rec.clone();
+            tampered.attrs.push(("x".into(), "y".into()));
+            assert!(!record_hash_ok(&tampered));
             prev = hash;
         }
         // Golden hash pins the on-disk format against accidental change.
         let mut out = Vec::new();
-        let h = build_line(
+        let h = build_record(
             1,
             1_700_000_000_000,
             &record_fragment("cell.create", &[("cell".into(), "counter".into())]),
-            GENESIS,
+            &GENESIS_RAW,
             &mut out,
         );
-        assert_eq!(
-            h,
-            legacy_line(
-                1,
-                1_700_000_000_000,
-                "cell.create",
-                vec![("cell".into(), "counter".into())],
-                GENESIS
-            )
-            .1
-        );
-        assert_eq!(h, GOLDEN_HASH);
+        assert_eq!(hex::encode(h), GOLDEN_HASH);
     }
 
-    const GOLDEN_HASH: &str = "9ddd208b843f1552da485fc01b6077c812346b956256a5003a23b6ddb9d89a33";
+    const GOLDEN_HASH: &str = "8f5f50e7561f6e0afb75f2904d718f9c42009051344c10d0345484542c2fb9a1";
 
     /// A log written by the OLD code path (legacy whole-record serde) opens,
     /// verifies, and accepts new single-pass appends that chain onto it.
@@ -2693,8 +2880,9 @@ mod tests {
             log.verify().unwrap();
         }
         // tamper with a vat shard: detected by both verify paths
-        let text = fs::read_to_string(&a_file).unwrap();
-        fs::write(&a_file, text.replacen("\"i\",\"7\"", "\"i\",\"8\"", 1)).unwrap();
+        let raw = fs::read(&a_file).unwrap();
+        let attr = |v: &[u8]| [&[1u8, 0, 0, 0, b'i', 1, 0, 0, 0][..], v].concat();
+        fs::write(&a_file, replace_bytes(raw, &attr(b"7"), &attr(b"8"))).unwrap();
         assert!(matches!(
             EventLog::verify_path(&path),
             Err(StoreError::Corrupt { .. })

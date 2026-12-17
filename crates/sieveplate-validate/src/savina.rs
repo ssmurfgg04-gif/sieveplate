@@ -364,6 +364,7 @@ async fn build(rig: &Rig, plan: &Plan) -> anyhow::Result<Vec<Port>> {
                 rights: vec!["send".into()],
             })
             .collect();
+        let audit = *AUDIT.lock().unwrap_or_else(|p| p.into_inner());
         rig.host
             .create_cell(&CellSpec {
                 name: name.clone(),
@@ -375,7 +376,7 @@ async fn build(rig: &Rig, plan: &Plan) -> anyhow::Result<Vec<Port>> {
                 max_restarts: 0,
                 isolation: Isolation::Thread,
                 sandbox: Default::default(),
-                audit: *AUDIT.lock().unwrap_or_else(|p| p.into_inner()),
+                audit,
             })
             .await?;
     }

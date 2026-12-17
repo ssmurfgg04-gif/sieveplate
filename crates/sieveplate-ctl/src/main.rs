@@ -309,6 +309,18 @@ enum StoreCmd {
         #[arg(long, default_value = "./runtime")]
         root: String,
     },
+    /// Print the event log as JSON lines (every shard, merged by seq). The
+    /// log is stored in a binary record format; this is its readable form.
+    Log {
+        #[arg(long, default_value = "./runtime")]
+        root: String,
+        /// Only records of this kind (e.g. turn.ok)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Only the last N records (after the kind filter)
+        #[arg(long)]
+        last: Option<usize>,
+    },
     /// Query the event log with Datalog: rules then a goal ending in '?'
     /// Example: sieve store query 'wake(C, U)?' --us-threshold 0
     Query {
@@ -514,6 +526,9 @@ async fn cli_main() -> anyhow::Result<()> {
                     force,
                 } => store_cmd::gc(&root, dry_run, keep_snapshots, force),
                 StoreCmd::Verify { root } => store_cmd::verify(&root),
+                StoreCmd::Log { root, kind, last } => {
+                    store_cmd::log_dump(&root, kind.as_deref(), last)
+                }
                 StoreCmd::Compact { root, keep_from } => store_cmd::compact(&root, keep_from),
                 StoreCmd::Scrub {
                     root,

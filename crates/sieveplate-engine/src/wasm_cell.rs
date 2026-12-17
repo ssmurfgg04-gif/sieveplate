@@ -428,7 +428,8 @@ impl WasmCellManager {
         env: &Envelope,
     ) -> Result<Vec<GuestMessage>, String> {
         let turn_started = std::time::Instant::now();
-        self.metrics.count("messages_in");
+        self.metrics
+            .inc(sieveplate_core::metrics::Ctr::MessagesIn, 1);
         if let Some(rc) = &cell.replay {
             // Log-first: input appended + flushed before outputs escape.
             let lines = rc.turn(turn_json(env)?)?;
@@ -632,7 +633,8 @@ impl WasmCellManager {
             return Err(CellError::Other("unexpected ping reply".into()));
         }
         let us = start.elapsed().as_micros() as u64;
-        self.metrics.record_us("wake_us", us);
+        self.metrics
+            .sample(sieveplate_core::metrics::Ser::WakeUs, us);
         Ok(us)
     }
 }
