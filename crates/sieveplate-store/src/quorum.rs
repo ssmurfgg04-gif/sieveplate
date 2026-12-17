@@ -651,6 +651,17 @@ impl QuorumStore {
     }
 }
 
+/// Backend namespace for blobs (see [`ObjectStore::put_blob`]).
+const BLOB_PREFIX: &str = "qblob/";
+
+fn blob_key(key: &str) -> String {
+    format!("{BLOB_PREFIX}{key}")
+}
+
+fn blob_key_prefix(prefix: &str) -> String {
+    format!("{BLOB_PREFIX}{prefix}")
+}
+
 impl ObjectStore for QuorumStore {
     fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
         validate_key(key)?;
@@ -683,14 +694,116 @@ impl ObjectStore for QuorumStore {
         if oks.len() < need {
             return Err(self.unavailable(&errs, "list"));
         }
-        let keys: BTreeSet<String> = oks.into_iter().flat_map(|(_, v)| v).collect();
+        let mut keys: BTreeSet<String> = BTreeSet::new();
+        let mut blobs: BTreeSet<String> = BTreeSet::new();
+        for k in oks.into_iter().flat_map(|(_, v)| v) {
+            match k.strip_prefix(BLOB_PREFIX) {
+                Some(b) => {
+                    blobs.insert(b.to_string());
+                }
+                None => {
+                    keys.insert(k);
+                }
+            }
+        }
+        // Blobs (see put_blob) are listed by presence: written to a
+        // majority, deleted from every reachable backend.
+        let p = blob_key_prefix(prefix);
+        let (oks, _, errs) = self.fanout(need, move |be| match be.store.list(&p) {
+            Ok(v) => PhaseOut::Ok(v),
+            Err(e) => PhaseOut::Failed(e),
+        });
+        if oks.len() < need {
+            return Err(self.unavailable(&errs, "list"));
+        }
+        for k in oks.into_iter().flat_map(|(_, v)| v) {
+            if let Some(b) = k.strip_prefix(BLOB_PREFIX) {
+                blobs.insert(b.to_string());
+            }
+        }
         let mut out = Vec::new();
         for k in keys {
             if validate_key(&k).is_ok() && self.read(&k)?.is_some() {
                 out.push(k);
             }
         }
+        out.extend(blobs);
+        out.sort();
+        out.dedup();
         Ok(out)
+    }
+
+    /// Blobs skip consensus: a write-once key needs no ordering, only
+    /// presence on a majority before the pointer to it is decided. Any later
+    /// reader that saw the pointer reaches at least one replica holding it.
+    /// Stored raw (not as an acceptor record) under `qblob/<key>` on each
+    /// backend, so blob and consensus keys never mix.
+    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), ObjError> {
+        validate_key(key)?;
+        let need = self.majority();
+        let (k, b) = (blob_key(key), Arc::new(bytes.to_vec()));
+        let (oks, _, errs) =
+            self.fanout(need, move |be| match be.store.put(&k, &b, PutCond::None) {
+                Ok(_) => PhaseOut::Ok(()),
+                Err(e) => PhaseOut::Failed(e),
+            });
+        if oks.len() >= need {
+            Ok(())
+        } else {
+            Err(self.unavailable(&errs, "blob put"))
+        }
+    }
+    fn get_blob(&self, key: &str) -> Result<Option<Vec<u8>>, ObjError> {
+        validate_key(key)?;
+        let (tx, rx) = mpsc::channel();
+        for b in &self.backends {
+            let (b, tx, k) = (b.clone(), tx.clone(), blob_key(key));
+            std::thread::spawn(move || {
+                let _ = tx.send(b.store.get(&k));
+            });
+        }
+        drop(tx);
+        let (mut absent, mut errs) = (0usize, Vec::new());
+        while let Ok(r) = rx.recv() {
+            match r {
+                Ok(Some((bytes, _))) => return Ok(Some(bytes)),
+                Ok(None) => absent += 1,
+                Err(e) => errs.push(e),
+            }
+        }
+        if absent >= self.majority() {
+            Ok(None)
+        } else {
+            Err(self.unavailable(&errs, "blob get"))
+        }
+    }
+    /// Deletes on every reachable backend (not just a majority), so a
+    /// listing right after shows no stragglers when all backends are up.
+    fn delete_blob(&self, key: &str) -> Result<(), ObjError> {
+        validate_key(key)?;
+        let k = blob_key(key);
+        let results: Vec<Result<(), ObjError>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = self
+                .backends
+                .iter()
+                .map(|b| {
+                    let k = &k;
+                    sc.spawn(move || b.store.delete(k))
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(ObjError::Io("blob delete panicked".into())))
+                })
+                .collect()
+        });
+        let errs: Vec<ObjError> = results.into_iter().filter_map(|r| r.err()).collect();
+        if self.backends.len() - errs.len() >= self.majority() {
+            Ok(())
+        } else {
+            Err(self.unavailable(&errs, "blob delete"))
+        }
     }
 
     fn kind(&self) -> &'static str {
@@ -887,5 +1000,47 @@ mod tests {
         assert!(QuorumStore::new(vec![m(), m()]).is_err());
         assert!(QuorumStore::new(vec![m(), m(), m(), m()]).is_err());
         assert!(QuorumStore::new(vec![m(), m(), m()]).is_ok());
+    }
+
+    #[test]
+    fn blobs_need_a_majority_and_list_beside_consensus_keys() {
+        let mems: Vec<Arc<MemBucket>> = (0..3).map(|_| Arc::new(MemBucket::new())).collect();
+        let down = Arc::new(FaultyBucket::new(mems[2].clone(), 1));
+        down.set_mode(FaultMode::Down);
+        let backends: Vec<Arc<dyn ObjectStore>> = vec![
+            mems[0].clone(),
+            mems[1].clone(),
+            down.clone() as Arc<dyn ObjectStore>,
+        ];
+        let q = QuorumStore::new(backends).unwrap();
+        q.put("c/x/meta", b"m", PutCond::None).unwrap();
+        q.put_blob("c/x/d-1", b"data").unwrap();
+        // Stored raw under the blob namespace, not as an acceptor record.
+        assert_eq!(
+            mems[0].get("qblob/c/x/d-1").unwrap().unwrap().0,
+            b"data".to_vec()
+        );
+        assert_eq!(q.get_blob("c/x/d-1").unwrap(), Some(b"data".to_vec()));
+        assert_eq!(q.get_blob("c/x/d-2").unwrap(), None);
+        assert_eq!(
+            q.list("c/x/").unwrap(),
+            vec!["c/x/d-1".to_string(), "c/x/meta".to_string()]
+        );
+        // One live replica is enough to read it back.
+        mems[0].delete("qblob/c/x/d-1").unwrap();
+        assert_eq!(q.get_blob("c/x/d-1").unwrap(), Some(b"data".to_vec()));
+        q.delete_blob("c/x/d-1").unwrap();
+        assert_eq!(q.get_blob("c/x/d-1").unwrap(), None);
+        assert_eq!(q.list("c/x/").unwrap(), vec!["c/x/meta".to_string()]);
+        // Two of three down: a blob write cannot reach a majority.
+        let d2 = Arc::new(FaultyBucket::new(mems[1].clone(), 2));
+        d2.set_mode(FaultMode::Down);
+        let q2 = QuorumStore::new(vec![
+            mems[0].clone() as Arc<dyn ObjectStore>,
+            d2 as Arc<dyn ObjectStore>,
+            down as Arc<dyn ObjectStore>,
+        ])
+        .unwrap();
+        assert!(q2.put_blob("c/y/d-1", b"z").is_err());
     }
 }

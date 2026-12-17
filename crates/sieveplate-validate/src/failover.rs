@@ -392,7 +392,10 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
     // taken over, then SIGCONT (a zombie that must be fenced out).
     let pause = a.get(9).is_some_and(|m| m == "pause");
     let exe = std::env::current_exe()?;
-    let bucket_kind = crate::fencing::open_bucket(&spec)?.kind().to_string();
+    let mut bucket_kind = crate::fencing::open_bucket(&spec)?.kind().to_string();
+    if spec.starts_with("quorum-fast:") {
+        bucket_kind.push_str("-fast-reads");
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

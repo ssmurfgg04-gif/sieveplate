@@ -100,7 +100,8 @@ jobs:
       - name: Failover trials
         run: |
           V=./target/release/sieveplate-validate
-          Q=quorum:s3@127.0.0.1:9101/sieve,s3@127.0.0.1:9102/sieve,s3@127.0.0.1:9103/sieve
+          M=s3@127.0.0.1:9101/sieve,s3@127.0.0.1:9102/sieve,s3@127.0.0.1:9103/sieve
+          Q=quorum-fast:$M
           port=7400
           run() { # bucket ttl hold cells_per_node mode
             cells=$(( $4 * 3 ))
@@ -114,6 +115,8 @@ jobs:
             run s3:fo $1 $2 16 kill
           done
           run fs:/tmp/fobucket 1000 1000 16 kill
+          # Reads through a consensus round (the QuorumStore default), for comparison.
+          run "quorum:$M" 1000 1000 16 kill
           run "$Q" 1000 1000 16 pause
           run s3:fo 1000 1000 16 pause
           # Lease scaling: 10x the cells per node.

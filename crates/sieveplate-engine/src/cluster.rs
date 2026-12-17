@@ -54,7 +54,7 @@ pub struct ClusterNode {
     pub host: Arc<Host>,
     bucket: Arc<dyn ObjectStore>,
     leases: LeaseManager,
-    ckpts: CheckpointStore,
+    ckpts: Arc<CheckpointStore>,
     owned: Mutex<HashMap<String, Held>>,
     handing_off: Mutex<HashSet<String>>,
     stale: Mutex<HashSet<(String, String)>>,
@@ -85,7 +85,7 @@ impl ClusterNode {
         Self {
             renew_every,
             leases: LeaseManager::new(bucket.clone(), &id, cfg),
-            ckpts: CheckpointStore::new(bucket.clone()),
+            ckpts: Arc::new(CheckpointStore::with_background_deletes(bucket.clone())),
             id,
             host,
             bucket,
@@ -210,7 +210,7 @@ impl ClusterNode {
             .ok_or_else(|| CellError::Other(format!("lost ownership of {id} before ack")))?;
         let e = self.host.export_cell(vat, name).await?;
         let bytes = encode_export(&e)?;
-        let ckpts = CheckpointStore::new(self.bucket.clone());
+        let ckpts = self.ckpts.clone();
         tokio::task::spawn_blocking(move || ckpts.put(&id, inc, &bytes))
             .await
             .map_err(|e| CellError::Other(format!("checkpoint task: {e}")))?

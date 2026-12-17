@@ -114,13 +114,29 @@ fn member(spec: &str, lazy: bool) -> anyhow::Result<Arc<dyn ObjectStore>> {
     }
 }
 
+/// `quorum:<m>,<m>,<m>` reads through a consensus round;
+/// `quorum-fast:<m>,...` answers reads from one parallel GET when a majority
+/// agree (`QuorumConfig::fast_reads`; valid on MinIO and S3, whose GETs are
+/// linearizable).
 pub fn open_spec(spec: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
-    if let Some(ms) = spec.strip_prefix("quorum:") {
+    let (ms, fast) = match (
+        spec.strip_prefix("quorum:"),
+        spec.strip_prefix("quorum-fast:"),
+    ) {
+        (Some(ms), _) => (Some(ms), false),
+        (None, Some(ms)) => (Some(ms), true),
+        _ => (None, false),
+    };
+    if let Some(ms) = ms {
         let members = ms
             .split(',')
             .map(|m| member(m.trim(), true))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        return Ok(Arc::new(QuorumStore::new(members)?));
+        let cfg = sieveplate_store::quorum::QuorumConfig {
+            fast_reads: fast,
+            ..Default::default()
+        };
+        return Ok(Arc::new(QuorumStore::with_config(members, cfg)?));
     }
     member(spec, false)
 }
