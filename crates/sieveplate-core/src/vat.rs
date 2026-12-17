@@ -3678,15 +3678,31 @@ mod tests {
                 "same-vat sends must not go through the fabric"
             );
             assert_eq!(tv.metrics.counter("local_fast_path"), 300);
+            // Durable turns run before their batch commits (the host-wide
+            // committer syncs it), so wait for the commits, then check that
+            // no extra records follow.
+            let ok_b = || {
+                tv.log
+                    .records()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| {
+                        r.kind == "turn.ok" && r.attrs.iter().any(|(k, v)| k == "cell" && v == "b")
+                    })
+                    .count()
+            };
+            for _ in 0..1000 {
+                if ok_b() >= 299 {
+                    break;
+                }
+                tokio::time::sleep(AUDIT_FLUSH_DELAY).await;
+            }
             tokio::time::sleep(AUDIT_FLUSH_DELAY * 4).await;
-            let recs = tv.log.records().unwrap();
-            let ok_b = recs
-                .iter()
-                .filter(|r| {
-                    r.kind == "turn.ok" && r.attrs.iter().any(|(k, v)| k == "cell" && v == "b")
-                })
-                .count();
-            assert_eq!(ok_b, 299, "one audit record per committed fast-path turn");
+            assert_eq!(
+                ok_b(),
+                299,
+                "one audit record per committed fast-path turn, durable={durable}"
+            );
         }
     }
 
