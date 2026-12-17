@@ -6,6 +6,8 @@
 mod cells;
 mod crash;
 #[cfg(feature = "cells")]
+mod failover;
+#[cfg(feature = "cells")]
 mod fencing;
 #[cfg(feature = "cells")]
 mod gaps;
@@ -44,6 +46,10 @@ fn main() -> anyhow::Result<()> {
         #[cfg(feature = "cells")]
         "takeover-holder" => fencing::holder(rest),
         #[cfg(feature = "cells")]
+        "failover" => failover::drive(rest),
+        #[cfg(feature = "cells")]
+        "failover-node" => failover::node(rest),
+        #[cfg(feature = "cells")]
         "tier-bench" => fencing::tier_bench(rest),
         #[cfg(feature = "cells")]
         "savina" => savina::run(rest),
@@ -54,7 +60,7 @@ fn main() -> anyhow::Result<()> {
         #[cfg(feature = "cells")]
         "kv-state" => kvstate::run(rest),
         _ => {
-            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf|takeover|tier-bench|quorum-ack|savina|ycsb|gaps|kv-state> [args]");
+            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf|takeover|failover|tier-bench|quorum-ack|savina|ycsb|gaps|kv-state> [args]");
             Ok(())
         }
     }

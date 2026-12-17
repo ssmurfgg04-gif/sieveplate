@@ -59,9 +59,20 @@ pub struct ClusterNode {
     handing_off: Mutex<HashSet<String>>,
     stale: Mutex<HashSet<(String, String)>>,
     dead: std::sync::atomic::AtomicBool,
+    /// Per-cell serialization of [`ClusterNode::call_durable`] (two
+    /// concurrent checkpoints of one cell could land out of order).
+    cell_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Orphan scan cache: lease id -> wall ms until which its holder's
+    /// record was seen valid (not re-read before then).
+    seen_valid: Mutex<HashMap<String, u64>>,
     /// Renewal cadence for [`ClusterNode::start_renewal`] (ttl / 3).
     renew_every: Duration,
 }
+
+/// Upper bound on concurrent lease renewals in [`ClusterNode::renew_all`].
+pub const RENEW_PARALLEL: usize = 16;
+/// Back-off before an orphan whose adoption failed is tried again.
+const ORPHAN_RETRY_MS: u64 = 5_000;
 
 fn fp(name: &str) -> Result<(), CellError> {
     failpoint::check(name).map_err(CellError::Other)
@@ -82,6 +93,8 @@ impl ClusterNode {
             handing_off: Mutex::new(HashSet::new()),
             stale: Mutex::new(HashSet::new()),
             dead: std::sync::atomic::AtomicBool::new(false),
+            cell_locks: Mutex::new(HashMap::new()),
+            seen_valid: Mutex::new(HashMap::new()),
         }
     }
 
@@ -165,6 +178,46 @@ impl ClusterNode {
         }
     }
 
+    /// Durable call: run the turn, then checkpoint the cell to the bucket
+    /// under this node's incarnation, and return the reply only after the
+    /// bucket acknowledged. A reply therefore means the write survives the
+    /// loss of this node (it is in every checkpoint a new owner imports).
+    ///
+    /// Calls on one cell are serialized here (turn + checkpoint), so a
+    /// slower checkpoint of older state can never overwrite a newer one.
+    /// Errors that start with `redirect:` or equal `unowned` were refused
+    /// before the turn ran (nothing applied); any other error leaves the
+    /// outcome unknown to the caller.
+    pub async fn call_durable(
+        &self,
+        vat: &str,
+        name: &str,
+        kind: &str,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, CellError> {
+        let id = cell_id(vat, name);
+        let lock = self
+            .cell_locks
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_default()
+            .clone();
+        let _g = lock.lock().await;
+        let reply = self.call(vat, name, kind, payload).await?;
+        let inc = self
+            .incarnation(vat, name)
+            .ok_or_else(|| CellError::Other(format!("lost ownership of {id} before ack")))?;
+        let e = self.host.export_cell(vat, name).await?;
+        let bytes = encode_export(&e)?;
+        let ckpts = CheckpointStore::new(self.bucket.clone());
+        tokio::task::spawn_blocking(move || ckpts.put(&id, inc, &bytes))
+            .await
+            .map_err(|e| CellError::Other(format!("checkpoint task: {e}")))?
+            .map_err(fence_err)?;
+        Ok(reply)
+    }
+
     fn claim_and_fence(&self, id: &str, timeout: Option<Duration>) -> Result<Held, CellError> {
         let held = match timeout {
             Some(t) => self.leases.claim_blocking(id, t),
@@ -208,6 +261,13 @@ impl ClusterNode {
     ) -> Result<u64, CellError> {
         let id = cell_id(vat, name);
         let held = self.claim_and_fence(&id, timeout)?;
+        self.finish_adopt(vat, name, held).await
+    }
+
+    /// Second half of [`ClusterNode::adopt`]: the lease is claimed and the
+    /// HWM fenced; import the latest checkpoint and start serving.
+    async fn finish_adopt(&self, vat: &str, name: &str, held: Held) -> Result<u64, CellError> {
+        let id = cell_id(vat, name);
         let inc = held.incarnation;
         let res = self.import_from_bucket(&id).await;
         match res {
@@ -280,29 +340,182 @@ impl ClusterNode {
                 if node.is_dead() {
                     break;
                 }
-                node.renew_all();
+                // Bucket I/O: off the async workers.
+                let _ = tokio::task::spawn_blocking(move || node.renew_all()).await;
             }
         })
     }
 
     /// Renew every held lease; drop (and stop serving) any that were lost.
+    /// Renewals run in parallel (up to [`RENEW_PARALLEL`] threads): with
+    /// hundreds of cells a sequential pass of bucket round trips can take
+    /// longer than the lease TTL, and every lease would lapse.
     pub fn renew_all(&self) -> Vec<String> {
+        let held: Vec<Held> = self.owned.lock().unwrap().values().cloned().collect();
+        if held.is_empty() {
+            return Vec::new();
+        }
+        let n = held.len().div_ceil(RENEW_PARALLEL).max(1);
+        let results: Vec<(String, Result<Held, sieveplate_store::FenceError>)> =
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = held
+                    .chunks(n)
+                    .map(|chunk| {
+                        sc.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|h| (h.id.clone(), self.leases.renew(h)))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                hs.into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
         let mut lost = Vec::new();
         let mut owned = self.owned.lock().unwrap();
-        let ids: Vec<String> = owned.keys().cloned().collect();
-        for id in ids {
-            let h = owned[&id].clone();
-            match self.leases.renew(&h) {
-                Ok(n) => {
-                    owned.insert(id, n);
+        for (id, r) in results {
+            match r {
+                Ok(fresh) => {
+                    // Only if nobody replaced/removed the entry meanwhile.
+                    if let Some(cur) = owned.get(&id) {
+                        if cur.incarnation == fresh.incarnation {
+                            owned.insert(id, fresh);
+                        }
+                    }
                 }
                 Err(_) => {
-                    owned.remove(&id);
-                    lost.push(id);
+                    // Lost, unless the entry was replaced meanwhile.
+                    let replaced = owned
+                        .get(&id)
+                        .zip(held.iter().find(|h| h.id == id))
+                        .is_some_and(|(cur, old)| cur.incarnation != old.incarnation);
+                    if !replaced {
+                        owned.remove(&id);
+                        lost.push(id);
+                    }
                 }
             }
         }
         lost
+    }
+
+    /// Lease ids under `lease/<scope>` that look free or lapsed and that
+    /// this node does not own. Records seen valid are cached until their
+    /// expiry, so a scan costs one LIST plus one GET per lease that could
+    /// have lapsed since the last scan.
+    fn orphan_candidates(&self, scope: &str) -> Result<Vec<String>, CellError> {
+        let keys = self
+            .bucket
+            .list(&format!("lease/{scope}"))
+            .map_err(|e| CellError::Store(e.to_string()))?;
+        let now = sieveplate_store::fencing::wall_ms();
+        let owned: HashSet<String> = self.owned.lock().unwrap().keys().cloned().collect();
+        let mut out = Vec::new();
+        for k in keys {
+            let Some(id) = k.strip_prefix("lease/") else {
+                continue;
+            };
+            if owned.contains(id) {
+                continue;
+            }
+            if self
+                .seen_valid
+                .lock()
+                .unwrap()
+                .get(id)
+                .is_some_and(|until| *until > now)
+            {
+                continue;
+            }
+            match self.leases.read(id) {
+                Ok(Some((r, _))) if !r.released && r.expires_wall_ms > now => {
+                    self.seen_valid
+                        .lock()
+                        .unwrap()
+                        .insert(id.to_string(), r.expires_wall_ms);
+                }
+                Ok(Some(_)) => out.push(id.to_string()),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// One failover pass: adopt every cell under `scope` whose lease lapsed
+    /// (after the confirmed-loss hold) or was released, up to `parallel`
+    /// adoptions at once. Several nodes may run this concurrently: the
+    /// lease claim is a conditional write, so each cell gets exactly one
+    /// new owner. Returns the ids adopted by this node in this pass.
+    pub async fn adopt_orphans(self: &Arc<Self>, scope: &str, parallel: usize) -> Vec<String> {
+        if self.is_dead() {
+            return Vec::new();
+        }
+        let me = self.clone();
+        let sc = scope.to_string();
+        let cands = match tokio::task::spawn_blocking(move || me.orphan_candidates(&sc)).await {
+            Ok(Ok(c)) => c,
+            _ => return Vec::new(),
+        };
+        let sem = Arc::new(tokio::sync::Semaphore::new(parallel.max(1)));
+        let mut js = tokio::task::JoinSet::new();
+        for id in cands {
+            let node = self.clone();
+            let sem = sem.clone();
+            js.spawn(async move {
+                let _permit = sem.acquire().await.ok()?;
+                let (vat, name) = id.split_once('/')?;
+                let (vat, name) = (vat.to_string(), name.to_string());
+                let n2 = node.clone();
+                let cid = id.clone();
+                // claim (+ loss hold bookkeeping) and fence: bucket I/O
+                let held = tokio::task::spawn_blocking(move || n2.claim_and_fence(&cid, None))
+                    .await
+                    .ok()?
+                    .ok()?;
+                node.seen_valid.lock().unwrap().remove(&id);
+                if node.finish_adopt(&vat, &name, held).await.is_err() {
+                    // e.g. no checkpoint (a deleted cell): back off this id
+                    let until = sieveplate_store::fencing::wall_ms() + ORPHAN_RETRY_MS;
+                    node.seen_valid.lock().unwrap().insert(id, until);
+                    return None;
+                }
+                Some(id)
+            });
+        }
+        let mut adopted = Vec::new();
+        while let Some(r) = js.join_next().await {
+            if let Ok(Some(id)) = r {
+                adopted.push(id);
+            }
+        }
+        adopted
+    }
+
+    /// Run [`ClusterNode::adopt_orphans`] every `every` until the node
+    /// crashes or is dropped: automatic takeover of a dead node's cells.
+    pub fn start_failover(
+        self: &Arc<Self>,
+        scope: &str,
+        every: Duration,
+        parallel: usize,
+    ) -> tokio::task::JoinHandle<()> {
+        let me = Arc::downgrade(self);
+        let scope = scope.to_string();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(node) = me.upgrade() else { break };
+                if node.is_dead() {
+                    break;
+                }
+                let got = node.adopt_orphans(&scope, parallel).await;
+                if !got.is_empty() {
+                    tracing::info!(node = %node.id, adopted = got.len(), "failover: adopted orphaned cells");
+                }
+            }
+        })
     }
 
     /// Destroy local copies left by failed handoff destroys.

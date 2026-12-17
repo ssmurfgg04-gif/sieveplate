@@ -1,0 +1,139 @@
+# Multi-node failover under durable write load.
+#
+# Three `failover-node` processes share one bucket; each owns its share of
+# counter cells, renews per-cell leases and adopts orphaned cells. The
+# driver writes to every cell (one client per cell, reply only after the
+# bucket acked the checkpoint), then SIGKILLs one node (or SIGSTOPs it and
+# lets it wake up later as a zombie) and measures:
+#   - takeover: kill -> first ack on each of the victim's cells (p50/p95),
+#   - acked-write loss and duplicates (every counter read back and checked
+#     against acked .. acked+uncertain),
+#   - durable writes/s across the cluster before and after.
+# Backends: 3x MinIO quorum, single MinIO, and an fs bucket (kill only: the
+# fs bucket serializes through a cross-process flock, which a stopped
+# process can hold forever).
+
+name: failover
+
+on:
+  push:
+    branches: ["failover-*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  SIEVE_S3_ENDPOINT: http://127.0.0.1:9000
+  SIEVE_S3_BUCKET: sieve
+  SIEVE_S3_ACCESS_KEY: minioadmin
+  SIEVE_S3_SECRET_KEY: minioadmin
+
+jobs:
+  failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start MinIO
+        run: |
+          # The official minio/minio images were withdrawn from Docker Hub and
+          # quay.io; try the release binary first, then known mirrors.
+          export MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin
+          started=""
+          if curl -sfL -o /tmp/minio https://dl.min.io/server/minio/release/linux-amd64/minio; then
+            chmod +x /tmp/minio && /tmp/minio --version && mkdir -p /tmp/minio-data
+            nohup /tmp/minio server /tmp/minio-data --address :9000 > /tmp/minio.log 2>&1 &
+            started="binary dl.min.io"
+          else
+            for img in pgsty/minio:latest bitnamilegacy/minio:latest cgr.dev/chainguard/minio:latest; do
+              if docker pull -q "$img"; then
+                case "$img" in
+                  bitnamilegacy/*) docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" ;;
+                  *) docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" server /data ;;
+                esac
+                started="docker $img"; break
+              fi
+            done
+          fi
+          echo "MinIO source: $started"
+          test -n "$started"
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
+          curl -sf http://127.0.0.1:9000/minio/health/live
+          echo "MINIO_SOURCE=$started" >> $GITHUB_ENV
+      - name: Start 3 MinIO for quorum mode
+        run: |
+          export MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin
+          # Reuse whatever started the single MinIO: the binary if it was
+          # downloaded, else the image that pulled (Docker Hub rate limits
+          # can refuse pgsty/bitnami while a non-Hub mirror still works).
+          img=""
+          case "$MINIO_SOURCE" in
+            "docker cgr.dev/"*) img="${MINIO_SOURCE#docker }" ;;
+            "docker pgsty/"*) img="${MINIO_SOURCE#docker }" ;;
+          esac
+          if [ ! -x /tmp/minio ] && [ -z "$img" ] && docker pull -q pgsty/minio:latest; then
+            img=pgsty/minio:latest
+          fi
+          if [ ! -x /tmp/minio ] && [ -n "$img" ]; then
+            for i in 1 2 3; do
+              docker run -d --name q$i -p 910$i:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" server /data
+            done
+            echo "QUORUM_MINIO=docker" >> $GITHUB_ENV
+            echo "QUORUM_MINIO_IMAGE=$img" >> $GITHUB_ENV
+          else
+            for i in 1 2 3; do
+              mkdir -p /tmp/q$i
+              nohup /tmp/minio server /tmp/q$i --address :910$i > /tmp/q$i.log 2>&1 &
+              echo $! > /tmp/q$i.pid
+            done
+            echo "QUORUM_MINIO=binary" >> $GITHUB_ENV
+          fi
+          for p in 9101 9102 9103; do
+            for i in $(seq 1 60); do curl -sf http://127.0.0.1:$p/minio/health/live && break; sleep 1; done
+            curl -sf http://127.0.0.1:$p/minio/health/live
+          done
+          echo "SIEVE_QUORUM_S3_ENDPOINTS=http://127.0.0.1:9101,http://127.0.0.1:9102,http://127.0.0.1:9103" >> $GITHUB_ENV
+      - run: cargo build --release -p sieveplate-validate --features cells
+      - name: Engine failover tests
+        run: cargo test --release -p sieveplate-engine --test failover_orphans -- --nocapture
+      - name: Failover trials
+        run: |
+          V=./target/release/sieveplate-validate
+          Q=quorum:s3@127.0.0.1:9101/sieve,s3@127.0.0.1:9102/sieve,s3@127.0.0.1:9103/sieve
+          port=7400
+          run() { # bucket ttl hold cells_per_node mode
+            cells=$(( $4 * 3 ))
+            echo "== $1 ttl=$2 hold=$3 cells/node=$4 mode=$5"
+            $V failover "$1" 5 "$2" "$3" "$4" "$cells" 10 3 $port "$5" 2> >(grep -E "LOSS|DUP|rror" >&2) | tee -a failover.txt
+            port=$(( port + 50 ))
+          }
+          for cfg in "5000 10000" "1000 1000" "500 250"; do
+            set -- $cfg
+            run "$Q" $1 $2 16 kill
+            run s3:fo $1 $2 16 kill
+          done
+          run fs:/tmp/fobucket 1000 1000 16 kill
+          run "$Q" 1000 1000 16 pause
+          run s3:fo 1000 1000 16 pause
+          # Lease scaling: 10x the cells per node.
+          run "$Q" 1000 1000 160 kill
+          run s3:fo 1000 1000 160 kill
+      - name: Summary
+        if: always()
+        run: |
+          echo '### failover' >> $GITHUB_STEP_SUMMARY
+          echo "MinIO: $MINIO_SOURCE / quorum: $QUORUM_MINIO ${QUORUM_MINIO_IMAGE:-}" >> $GITHUB_STEP_SUMMARY
+          python3 - <<'EOF' >> $GITHUB_STEP_SUMMARY
+          import json
+          rows=[json.loads(l.split("RESULT ",1)[1]) for l in open("failover.txt") if l.startswith("RESULT ") and '"failover"' in l]
+          print("| backend | ttl/hold | cells | mode | writes/s | takeover p50 | p95 | max | all back max | acked | uncertain | lost | dup |")
+          print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+          for r in rows:
+              print(f"| {r['backend']} | {r['ttl_ms']}/{r['hold_ms']} | {r['cells']} | {r['mode']} | {r['durable_writes_s_median']:.0f} | {r['takeover_p50_ms']:.0f} ms | {r['takeover_p95_ms']:.0f} ms | {r['takeover_max_ms']:.0f} ms | {r['all_cells_back_max_ms']:.0f} ms | {r['acked']} | {r['uncertain']} | {r['acked_lost']} | {r['duplicates']} |")
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: failover
+          path: failover.txt
