@@ -1,0 +1,57 @@
+name: device-fleet-lifecycle-harness
+
+on:
+  workflow_dispatch:
+    inputs:
+      devices:
+        description: "Number of devices"
+        required: false
+        default: "10000"
+      msg_n:
+        description: "Messages/wake count (capped by harness)"
+        required: false
+        default: "10000"
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: System info
+        run: |
+          uname -a
+          nproc
+          free -h
+      - name: Build Sieveplate fleet example
+        run: cargo build --release -p sieveplate-engine --example device_fleet
+      - name: Run lifecycle harness
+        env:
+          N: ${{ inputs.devices }}
+          MSG_N: ${{ inputs.msg_n }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/compare
+          N="${N:-10000}"
+          MSG_N="${MSG_N:-10000}"
+          echo "N=$N MSG_N=$MSG_N" | tee /tmp/compare/config.txt
+          echo "=== Baseline (python actor + sqlite, state+message+sleep+wake) ===" | tee /tmp/compare/results.txt
+          python bench/device_lifecycle_baseline.py sqlite_actor "$N" "$MSG_N" 2>&1 | tee -a /tmp/compare/results.txt
+          echo "=== Sieveplate (device_fleet example, 4 vats) ===" | tee -a /tmp/compare/results.txt
+          ./target/release/examples/device_fleet "$N" 4 1 2>&1 | tee -a /tmp/compare/results.txt
+          echo "=== SUMMARY ===" | tee -a /tmp/compare/results.txt
+          grep "RESULT " /tmp/compare/results.txt || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-fleet-lifecycle-harness-${{ inputs.devices }}
+          path: /tmp/compare/
+          if-no-files-found: warn
