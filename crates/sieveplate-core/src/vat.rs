@@ -1770,9 +1770,17 @@ impl Vat {
     }
 
     fn rebuild_from_stub(&self, stub: &CellStub) -> Result<CellEntry, CellError> {
-        let mut cell = self.registry.build(&stub.template)?;
+        Self::rebuild_from_stub_parts(&self.registry, &self.store, stub)
+    }
+
+    fn rebuild_from_stub_parts(
+        registry: &TemplateRegistry,
+        store: &ContentStore,
+        stub: &CellStub,
+    ) -> Result<CellEntry, CellError> {
+        let mut cell = registry.build(&stub.template)?;
         let restored =
-            crate::cell::restore_from_store(&mut cell, &self.store, &bytes_to_hex(&stub.snapshot))?
+            crate::cell::restore_from_store(&mut cell, store, &bytes_to_hex(&stub.snapshot))?
                 .ok_or_else(|| CellError::Store("snapshot object missing".into()))?;
         let chain = cell
             .supports_delta()
@@ -1933,45 +1941,167 @@ impl Vat {
                 false
             }
             VatCtrl::WakeMany { names, reply } => {
-                let mut out = Vec::with_capacity(names.len());
-                let mut packed: Vec<String> = Vec::new();
-                for name in &names {
-                    let started = Instant::now();
-                    match self.wake_if_sleeping(name) {
-                        Ok(WakeOutcome::Woke) => {
-                            let us = started.elapsed().as_micros() as u64;
-                            self.metrics.record_us("wake_us", us);
-                            packed.push(format!("{name}={us}"));
-                            out.push(Ok(us));
-                        }
-                        Ok(WakeOutcome::AlreadyLive) => out.push(Ok(0)),
-                        Ok(WakeOutcome::Unknown) => {
-                            out.push(Err(CellError::NotFound(name.clone())))
-                        }
-                        Err(e) => out.push(Err(e)),
+                // Fast path: sequential wake preserves all existing semantics
+                // (including duplicate names). Parallelise only the common case:
+                // >1 unique stub wakes, no duplicates.
+                let mut seen: HashSet<&str> = HashSet::new();
+                let mut has_dups = false;
+                let mut stub_count = 0usize;
+                for n in &names {
+                    if !seen.insert(n.as_str()) {
+                        has_dups = true;
+                    }
+                    if matches!(self.entries.get(n.as_str()), Some(VatEntry::Stub(_))) {
+                        stub_count += 1;
                     }
                 }
-                if packed.len() > 1 {
-                    let _ = self.log.append(
-                        "cell.wake_batch",
-                        vec![
-                            ("vat".into(), self.name.clone()),
-                            ("n".into(), packed.len().to_string()),
-                            ("cells".into(), packed.join(";")),
-                        ],
-                    );
-                } else if let Some(one) = packed.first() {
-                    if let Some((cname, us)) = one.split_once('=') {
+                if has_dups || stub_count <= 1 {
+                    let mut out = Vec::with_capacity(names.len());
+                    let mut packed: Vec<String> = Vec::new();
+                    for name in &names {
+                        let started = Instant::now();
+                        match self.wake_if_sleeping(name) {
+                            Ok(WakeOutcome::Woke) => {
+                                let us = started.elapsed().as_micros() as u64;
+                                self.metrics.record_us("wake_us", us);
+                                packed.push(format!("{name}={us}"));
+                                out.push(Ok(us));
+                            }
+                            Ok(WakeOutcome::AlreadyLive) => out.push(Ok(0)),
+                            Ok(WakeOutcome::Unknown) => {
+                                out.push(Err(CellError::NotFound(name.clone())))
+                            }
+                            Err(e) => out.push(Err(e)),
+                        }
+                    }
+                    if packed.len() > 1 {
                         let _ = self.log.append(
-                            "cell.wake",
+                            "cell.wake_batch",
                             vec![
-                                ("cell".into(), cname.to_string()),
-                                ("us".into(), us.to_string()),
+                                ("vat".into(), self.name.clone()),
+                                ("n".into(), packed.len().to_string()),
+                                ("cells".into(), packed.join(";")),
                             ],
                         );
+                    } else if let Some(one) = packed.first() {
+                        if let Some((cname, us)) = one.split_once('=') {
+                            let _ = self.log.append(
+                                "cell.wake",
+                                vec![
+                                    ("cell".into(), cname.to_string()),
+                                    ("us".into(), us.to_string()),
+                                ],
+                            );
+                        }
                     }
+                    let _ = reply.send(out);
+                } else {
+                    // Parallel rebuild: identify stubs/live/unknown in input order,
+                    // rebuild stubs on blocking threads, then apply on this vat task.
+                    enum WakeSlot {
+                        AlreadyLive,
+                        Unknown(String),
+                        Stub(String, CellStub),
+                    }
+                    let mut slots: Vec<WakeSlot> = Vec::with_capacity(names.len());
+                    let mut stub_idxs: Vec<usize> = Vec::new();
+                    for name in &names {
+                        match self.entries.get(name) {
+                            Some(VatEntry::Live(_)) => slots.push(WakeSlot::AlreadyLive),
+                            Some(VatEntry::Stub(_)) => {
+                                if let Some(VatEntry::Stub(stub)) = self.entries.remove(name) {
+                                    stub_idxs.push(slots.len());
+                                    slots.push(WakeSlot::Stub(name.clone(), stub));
+                                } else {
+                                    slots.push(WakeSlot::Unknown(name.clone()));
+                                }
+                            }
+                            None => slots.push(WakeSlot::Unknown(name.clone())),
+                        }
+                    }
+
+                    let mut rebuilt: Vec<(usize, Result<CellEntry, CellError>, u128)> =
+                        Vec::with_capacity(stub_idxs.len());
+                    let mut joins = tokio::task::JoinSet::new();
+                    for idx in stub_idxs {
+                        if let WakeSlot::Stub(_, ref stub) = slots[idx] {
+                            let registry = Arc::clone(&self.registry);
+                            let store = Arc::clone(&self.store);
+                            let stub = stub.clone();
+                            joins.spawn_blocking(move || {
+                                let started = Instant::now();
+                                let r = Self::rebuild_from_stub_parts(&registry, &store, &stub);
+                                (idx, r, started.elapsed().as_micros())
+                            });
+                        }
+                    }
+                    while let Some(res) = joins.join_next().await {
+                        match res {
+                            Ok(v) => rebuilt.push(v),
+                            Err(e) => {
+                                tracing::error!(error = %e, "wake rebuild task failed");
+                            }
+                        }
+                    }
+                    rebuilt.sort_by_key(|(idx, _, _)| *idx);
+
+                    let mut apply: HashMap<usize, Result<u64, CellError>> = HashMap::new();
+                    let mut packed: Vec<String> = Vec::new();
+                    for (idx, r, us) in rebuilt {
+                        match r {
+                            Ok(entry) => {
+                                let cname = match &slots[idx] {
+                                    WakeSlot::Stub(n, _) => n.clone(),
+                                    _ => String::new(),
+                                };
+                                self.entries.insert(cname.clone(), VatEntry::Live(entry));
+                                self.schedule(&cname);
+                                let us = us as u64;
+                                self.metrics.record_us("wake_us", us);
+                                packed.push(format!("{cname}={us}"));
+                                apply.insert(idx, Ok(us));
+                            }
+                            Err(e) => {
+                                apply.insert(idx, Err(e));
+                            }
+                        }
+                    }
+
+                    let mut out = Vec::with_capacity(slots.len());
+                    for (i, slot) in slots.iter().enumerate() {
+                        match slot {
+                            WakeSlot::AlreadyLive => out.push(Ok(0)),
+                            WakeSlot::Unknown(name) => out.push(Err(CellError::NotFound(name.clone()))),
+                            WakeSlot::Stub(_, _) => {
+                                out.push(apply.remove(&i).unwrap_or_else(|| {
+                                    Err(CellError::Store("wake rebuild missing result".into()))
+                                }));
+                            }
+                        }
+                    }
+
+                    if packed.len() > 1 {
+                        let _ = self.log.append(
+                            "cell.wake_batch",
+                            vec![
+                                ("vat".into(), self.name.clone()),
+                                ("n".into(), packed.len().to_string()),
+                                ("cells".into(), packed.join(";")),
+                            ],
+                        );
+                    } else if let Some(one) = packed.first() {
+                        if let Some((cname, us)) = one.split_once('=') {
+                            let _ = self.log.append(
+                                "cell.wake",
+                                vec![
+                                    ("cell".into(), cname.to_string()),
+                                    ("us".into(), us.to_string()),
+                                ],
+                            );
+                        }
+                    }
+                    let _ = reply.send(out);
                 }
-                let _ = reply.send(out);
                 false
             }
             VatCtrl::Destroy { name, reply } => {
