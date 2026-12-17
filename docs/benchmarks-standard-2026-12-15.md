@@ -246,6 +246,34 @@ median turns/s, main vs this branch, which includes the committer):
 | 8 × 16 | 2,160 | 3,383 | +57% |
 | 8 × 16, durable off | 326,818 | 341,646 | +5% |
 
+Re-check against the newer main `d5a97d5` (which already batches audit-only
+records into `turn_batch` entries), same job, run 50021632599, branch tip
+with main merged in:
+
+| bench | Akka | main, full | branch, full | change | main, none | branch, none | change |
+|---|---|---|---|---|---|---|---|
+| PingPong | 549,870 | 737,741 | 828,538 | +12% | 1,476,329 | 1,557,581 | +6% |
+| ThreadRing | 2,048,073 | 701,258 | 764,032 | +9% | 1,287,785 | 1,593,626 | +24% |
+| Counting | 5,191,969 | 986,613 | 1,110,498 | +13% | 1,441,663 | 1,644,653 | +14% |
+| ForkJoin throughput | 9,491,846 | 793,462 | 845,955 | +7% | 627,167 | 648,230 | +3% |
+| Chameneos | 3,756,703 | 673,974 | 772,516 | +15% | 1,237,171 | 1,454,095 | +18% |
+| Big | 11,152,212 | 559,883 | 619,644 | +11% | 976,772 | 1,108,813 | +14% |
+
+| durable vats × senders | main | branch | change |
+|---|---|---|---|
+| 1 × 4 | 789 | 786 | 0% |
+| 2 × 4 | 909 | 1,004 | +10% |
+| 4 × 4 | 1,158 | 1,619 | +40% |
+| 8 × 4 | 1,296 | 1,876 | +45% |
+| 1 × 16 | 2,923 | 2,799 | −4% |
+| 2 × 16 | 1,634 | 2,846 | +74% |
+| 4 × 16 | 2,007 | 3,044 | +52% |
+| 8 × 16 | 1,631 | 3,366 | +106% |
+| 8 × 16, durable off | 301,922 | 324,234 | +7% |
+
+On this runner 2 vats at 16 senders matched 1 vat and 8 vats beat it by 20%.
+With audit on, Akka is 0.7× (PingPong) to 18× (Big) our time after the change.
+
 Still open: with audit on, every message is a transactional turn with a
 chained SHA-256 record, so Savina remains 4–38× behind Akka on every bench
 but PingPong.
