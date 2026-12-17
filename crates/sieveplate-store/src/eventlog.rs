@@ -1756,14 +1756,22 @@ impl EventLog {
         }
         // Same-log handles share one writer thread/channel, so one barrier
         // drains all appends enqueued before this call across all shards.
-        first.shard.barrier()?;
+        // But each handle may target a different shard; barrier every distinct shard.
         let mut shards: Vec<Arc<ShardSync>> = Vec::new();
+        let mut barriered: Vec<Arc<ShardSync>> = Vec::new();
         for l in logs {
+            if !barriered.iter().any(|u| Arc::ptr_eq(u, &l.shard.sync)) {
+                l.shard.barrier()?;
+                barriered.push(Arc::clone(&l.shard.sync));
+            }
             for s in l.sync_set() {
                 if !shards.iter().any(|u| Arc::ptr_eq(u, &s)) {
                     shards.push(s);
                 }
             }
+        }
+        if barriered.is_empty() {
+            first.shard.barrier()?;
         }
         first.sync_now(shards)
     }
