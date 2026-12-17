@@ -1851,6 +1851,16 @@ impl Host {
         }
     }
 
+    /// Typed metrics snapshot (counters + latency summaries) for this
+    /// host process. Metrics are in-memory only: they reset on restart
+    /// and are not readable from another process. Operators render this
+    /// via `Host::metrics` in-process, or via `sieve metrics export`
+    /// which boots a host from a spec in the CLI process (see
+    /// `docs/observability.md`).
+    pub fn metrics_snapshot(&self) -> sieveplate_core::MetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
     /// Status of all vats + metrics snapshot.
     pub async fn status(&self) -> Result<(Vec<VatStatus>, serde_json::Value), CellError> {
         let mut out = Vec::new();

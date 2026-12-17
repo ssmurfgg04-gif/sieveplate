@@ -32,6 +32,106 @@ pub struct Summary {
     pub mean_us: u64,
 }
 
+/// Typed snapshot of all counters and latency summaries. This is the
+/// operator-facing shape: `Host::metrics_snapshot` returns it, the `sieve`
+/// CLI renders it (JSON or Prometheus text), and tests assert on it
+/// directly instead of parsing JSON.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct MetricsSnapshot {
+    pub counters: BTreeMap<String, u64>,
+    pub series: BTreeMap<String, Summary>,
+}
+
+/// Sanitize an arbitrary counter/series name into a Prometheus-safe metric
+/// name fragment: every character outside `[A-Za-z0-9_]` becomes `_`, and
+/// an empty name becomes `unnamed`. Callers add the `sieveplate_` prefix,
+/// so a leading digit in the original name stays valid.
+pub fn sanitize_prometheus_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "unnamed".to_string()
+    } else {
+        cleaned
+    }
+}
+
+impl MetricsSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.counters.is_empty() && self.series.is_empty()
+    }
+
+    /// Render as Prometheus text exposition format (version 0.0.4 lines).
+    ///
+    /// - Counters become `sieveplate_<name>_total` counters. A trailing
+    ///   `_total` in the source name is stripped first so it is not
+    ///   doubled. Names that collide after sanitization are summed into
+    ///   one series, so the output never repeats a metric name.
+    /// - Latency series become gauges per summary statistic:
+    ///   `sieveplate_<name>_p50_us`, `_p95_us`, `_p99_us`, `_max_us`,
+    ///   `_mean_us`, plus `_samples` (the sample count `n`). On a
+    ///   sanitization collision the first series in sorted order wins
+    ///   and later ones are dropped, rather than emitting invalid
+    ///   duplicate HELP/TYPE blocks.
+    /// - Metric names in HELP lines are the sanitized names only, so no
+    ///   escaping is needed there.
+    /// - An empty snapshot renders as a single comment line: a scrape
+    ///   target with no samples yet is valid Prometheus input.
+    pub fn to_prometheus_text(&self) -> String {
+        if self.is_empty() {
+            return "# sieveplate: no metrics recorded yet\n".to_string();
+        }
+        let mut out = String::new();
+        // Counters: aggregate by sanitized, de-suffixed base name.
+        let mut agg: BTreeMap<String, u64> = BTreeMap::new();
+        for (name, value) in &self.counters {
+            let base = sanitize_prometheus_name(name);
+            let base = base.strip_suffix("_total").unwrap_or(&base).to_string();
+            *agg.entry(base).or_insert(0) += *value;
+        }
+        for (base, value) in &agg {
+            out.push_str(&format!(
+                "# HELP sieveplate_{base}_total sieveplate counter {base}\n\
+                 # TYPE sieveplate_{base}_total counter\n\
+                 sieveplate_{base}_total {value}\n"
+            ));
+        }
+        // Latency series: one gauge triple block per statistic.
+        let mut used: Vec<String> = Vec::new();
+        for (name, s) in &self.series {
+            let base = sanitize_prometheus_name(name);
+            if used.contains(&base) {
+                continue;
+            }
+            used.push(base.clone());
+            let stats: [(&str, u64); 6] = [
+                ("p50_us", s.p50_us),
+                ("p95_us", s.p95_us),
+                ("p99_us", s.p99_us),
+                ("max_us", s.max_us),
+                ("mean_us", s.mean_us),
+                ("samples", s.n),
+            ];
+            for (suffix, value) in stats {
+                out.push_str(&format!(
+                    "# HELP sieveplate_{base}_{suffix} sieveplate latency {suffix} for {base} (microseconds, except samples)\n\
+                     # TYPE sieveplate_{base}_{suffix} gauge\n\
+                     sieveplate_{base}_{suffix} {value}\n"
+                ));
+            }
+        }
+        out
+    }
+}
+
 impl Metrics {
     pub fn new() -> Self {
         Self::default()
@@ -119,14 +219,14 @@ impl Metrics {
             .map_or(0, |s| s.buf.len())
     }
 
-    /// Full snapshot (counters + all summaries) as JSON.
-    pub fn snapshot_json(&self) -> serde_json::Value {
+    /// Typed snapshot (counters + all summaries).
+    pub fn snapshot(&self) -> MetricsSnapshot {
         let counters = self
             .counters
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        // Copy the series names out first — `summarize` re-locks `samples`
+        // Copy the series names out first: `summarize` re-locks `samples`
         // and std Mutex is not reentrant (holding the guard across the loop
         // would deadlock).
         let names: Vec<String> = self
@@ -136,13 +236,19 @@ impl Metrics {
             .keys()
             .cloned()
             .collect();
-        let mut series = serde_json::Map::new();
+        let mut series: BTreeMap<String, Summary> = BTreeMap::new();
         for name in names {
             if let Some(s) = self.summarize(&name) {
-                series.insert(name, serde_json::to_value(s).unwrap());
+                series.insert(name, s);
             }
         }
-        serde_json::json!({ "counters": counters, "series": series })
+        MetricsSnapshot { counters, series }
+    }
+
+    /// Full snapshot (counters + all summaries) as JSON.
+    pub fn snapshot_json(&self) -> serde_json::Value {
+        let s = self.snapshot();
+        serde_json::json!({ "counters": s.counters, "series": s.series })
     }
 }
 
@@ -166,5 +272,59 @@ mod tests {
         m.count("c");
         m.bump("c", 2);
         assert_eq!(m.counter("c"), 3);
+    }
+
+    #[test]
+    fn snapshot_carries_counters_and_series() {
+        let m = Metrics::new();
+        m.bump("tx_committed", 7);
+        m.record_us("turn", 100);
+        m.record_us("turn", 300);
+        let snap = m.snapshot();
+        assert_eq!(snap.counters.get("tx_committed"), Some(&7));
+        let s = snap.series.get("turn").expect("series present");
+        assert_eq!(s.n, 2);
+        assert_eq!(s.max_us, 300);
+        // JSON shape is unchanged for existing consumers (top/status).
+        let j = m.snapshot_json();
+        assert_eq!(j["counters"]["tx_committed"], 7);
+        assert_eq!(j["series"]["turn"]["n"], 2);
+    }
+
+    #[test]
+    fn prometheus_text_sanitizes_and_prefixes() {
+        let m = Metrics::new();
+        m.count("tx committed!");
+        m.record_us("turn latency", 100);
+        m.record_us("turn latency", 300);
+        let text = m.snapshot().to_prometheus_text();
+        assert!(text.contains("# TYPE sieveplate_tx_committed__total counter\n"), "{text}");
+        assert!(text.contains("sieveplate_tx_committed__total 1\n"), "{text}");
+        assert!(text.contains("sieveplate_turn_latency_p50_us "), "{text}");
+        assert!(text.contains("sieveplate_turn_latency_samples 2\n"), "{text}");
+        // No raw unsanitized name leaks into a metric line.
+        assert!(!text.contains("sieveplate_tx committed"), "{text}");
+        assert_eq!(sanitize_prometheus_name(""), "unnamed");
+        assert_eq!(sanitize_prometheus_name("a-b.c/d"), "a_b_c_d");
+    }
+
+    #[test]
+    fn prometheus_counters_do_not_double_total_and_collisions_sum() {
+        let m = Metrics::new();
+        m.bump("turns_total", 2);
+        m.bump("a-b", 2);
+        m.bump("a_b", 3);
+        let text = m.snapshot().to_prometheus_text();
+        assert!(text.contains("sieveplate_turns_total 2\n"), "{text}");
+        assert!(!text.contains("_total_total"), "{text}");
+        assert!(text.contains("sieveplate_a_b_total 5\n"), "{text}");
+        assert_eq!(text.matches("sieveplate_a_b_total 5").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn prometheus_empty_snapshot_is_a_comment() {
+        let snap = Metrics::new().snapshot();
+        assert!(snap.is_empty());
+        assert_eq!(snap.to_prometheus_text(), "# sieveplate: no metrics recorded yet\n");
     }
 }

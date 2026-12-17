@@ -89,16 +89,26 @@ pub struct NetworkCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SenseCfg {
     pub name: String,
-    /// timer | tcp | file
+    /// timer | tcp | file | modbus
     pub kind: String,
     #[serde(default)]
     pub period_ms: Option<u64>,
     /// file: path to watch
     #[serde(default)]
     pub path: Option<String>,
-    /// tcp: listen address
+    /// tcp: listen address; modbus: device address (`host:port`)
     #[serde(default)]
     pub listen: Option<String>,
+    /// modbus: Modbus unit id (default 1 when booting). Skipped when
+    /// absent so existing specs keep their closure hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<u8>,
+    /// modbus: first holding-register address (default 0 when booting)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<u16>,
+    /// modbus: registers per poll, 1..=125 (default 1 when booting)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registers: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,9 +232,25 @@ impl SystemSpec {
                         )));
                     }
                 }
+                "modbus" => {
+                    if s.listen.is_none() {
+                        return Err(SpecError::Validation(format!(
+                            "sense '{}' kind=modbus requires listen (device address host:port)",
+                            s.name
+                        )));
+                    }
+                    if let Some(n) = s.registers {
+                        if n == 0 || n > 125 {
+                            return Err(SpecError::Validation(format!(
+                                "sense '{}' kind=modbus registers must be 1..=125, got {n}",
+                                s.name
+                            )));
+                        }
+                    }
+                }
                 other => {
                     return Err(SpecError::Validation(format!(
-                        "sense '{}' has unknown kind '{other}' (timer|tcp|file)",
+                        "sense '{}' has unknown kind '{other}' (timer|tcp|file|modbus)",
                         s.name
                     )))
                 }
@@ -344,6 +370,25 @@ name = "add"
         assert_eq!(spec.cells.len(), 1);
         assert_eq!(spec.routes.len(), 1);
         assert_eq!(spec.cells[0].caps[0].rights, vec!["send"]);
+    }
+
+    #[test]
+    fn parses_modbus_sense() {
+        let src = DEMO.replace(
+            "kind = \"timer\"\nperiod_ms = 500",
+            "kind = \"modbus\"\nlisten = \"192.168.1.20:502\"\nperiod_ms = 250\nunit_id = 7\naddress = 256\nregisters = 4",
+        );
+        let spec = SystemSpec::from_toml(&src).unwrap();
+        let s = &spec.senses[0];
+        assert_eq!(s.kind, "modbus");
+        assert_eq!(s.listen.as_deref(), Some("192.168.1.20:502"));
+        assert_eq!(s.unit_id, Some(7));
+        assert_eq!(s.address, Some(256));
+        assert_eq!(s.registers, Some(4));
+        // Out-of-range register counts and a missing device address fail.
+        assert!(SystemSpec::from_toml(&src.replace("registers = 4", "registers = 0")).is_err());
+        assert!(SystemSpec::from_toml(&src.replace("registers = 4", "registers = 126")).is_err());
+        assert!(SystemSpec::from_toml(&src.replace("listen = \"192.168.1.20:502\"\n", "")).is_err());
     }
 
     #[test]

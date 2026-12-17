@@ -10,11 +10,13 @@
 //! envelopes through declarative routes and hands them to the fabric.
 //! A message to a sleeping cell wakes it — the Phase-3 success criterion.
 
+pub mod modbus;
 pub mod pump;
 pub mod sources;
 
 #[cfg(target_os = "linux")]
 pub mod ebpf;
 
+pub use modbus::{spawn_modbus_tcp, ModbusConfig};
 pub use pump::{SensePump, SignalRoute};
 pub use sources::{spawn_file_tail, spawn_tcp, spawn_timer, Signal, SignalTx};
