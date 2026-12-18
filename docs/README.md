@@ -1,6 +1,7 @@
 # Docs
 
 ## Start here
+- [Pilot kit](pilot/pilot-kit.md)
 - [Pilot: solar device fleet](pilot/solar-device-fleet.md)
 - [Device fleet SLO (measured)](pilot/slo-device-fleet.md)
 - [Limitations](LIMITATIONS.md)
