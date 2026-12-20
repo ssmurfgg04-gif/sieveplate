@@ -411,6 +411,20 @@ impl<K: Eq + Hash + Clone, V: Clone> MvccStore<K, V> {
     /// Returns the new committed version on success, or [`ConflictError`] on conflict
     /// (leaving the store unchanged for retry/rollback).
     pub fn commit(&self, turn: SpeculativeTurn<K, V>) -> Result<u64, ConflictError> {
+        if turn.write_set.is_empty() {
+            let guard = self.inner.read();
+            for (key, expected_ver) in &turn.read_set {
+                let actual_ver = guard.data.get(key).map(|(_, v)| *v).unwrap_or(0);
+                if actual_ver != *expected_ver {
+                    return Err(ConflictError {
+                        expected_version: *expected_ver,
+                        actual_version: actual_ver,
+                    });
+                }
+            }
+            return Ok(guard.current_version);
+        }
+
         let mut guard = self.inner.write();
 
         for (key, expected_ver) in &turn.read_set {
@@ -421,10 +435,6 @@ impl<K: Eq + Hash + Clone, V: Clone> MvccStore<K, V> {
                     actual_version: actual_ver,
                 });
             }
-        }
-
-        if turn.write_set.is_empty() {
-            return Ok(guard.current_version);
         }
 
         let new_version = guard.current_version + 1;

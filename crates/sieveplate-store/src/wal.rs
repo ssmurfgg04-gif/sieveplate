@@ -114,11 +114,15 @@ impl WalBackend for BatchedWal {
             .state
             .lock()
             .map_err(|_| io::Error::other("BatchedWal mutex poisoned"))?;
+        let prev_len = guard.pending.len();
         guard.pending.extend_from_slice(bytes);
-        let start = self.offset.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         if guard.pending.len() >= self.batch_bytes {
-            Self::flush_locked(&mut guard)?;
+            if let Err(e) = Self::flush_locked(&mut guard) {
+                guard.pending.truncate(prev_len);
+                return Err(e);
+            }
         }
+        let start = self.offset.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         Ok(start)
     }
 
