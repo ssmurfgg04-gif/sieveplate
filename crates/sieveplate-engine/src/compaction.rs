@@ -198,8 +198,8 @@ pub fn plan(
     // newest checkpoint record (or, with none yet, its first input).
     let mut replay: BTreeMap<String, (Option<u64>, Option<u64>)> = BTreeMap::new();
     for r in records {
-        let is_ckpt = r.kind == crate::wasm_replay::REC_CHECKPOINT;
-        if !is_ckpt && r.kind != crate::wasm_replay::REC_INPUT {
+        let is_ckpt = r.kind == REC_CHECKPOINT;
+        if !is_ckpt && r.kind != REC_INPUT {
             continue;
         }
         let (Some(vat), Some(cell)) = (attr(r, "vat"), attr(r, "cell")) else {
@@ -300,6 +300,13 @@ pub fn outbox_watermarks(records: &[EventRecord]) -> BTreeMap<String, u64> {
 }
 
 /// What [`compact_safely`] did.
+#[cfg(feature = "wasm")]
+use crate::wasm_replay::{REC_CHECKPOINT, REC_INPUT};
+#[cfg(not(feature = "wasm"))]
+const REC_INPUT: &str = "cell.rinput";
+#[cfg(not(feature = "wasm"))]
+const REC_CHECKPOINT: &str = "cell.rckpt";
+
 #[derive(Debug, Clone)]
 pub struct CompactionReport {
     pub plan: CompactionPlan,
@@ -463,14 +470,14 @@ mod tests {
         let inp = |seq, cell: &'static str| {
             rec(
                 seq,
-                crate::wasm_replay::REC_INPUT,
+                REC_INPUT,
                 &[("vat", "core"), ("cell", cell)],
             )
         };
         let ck = |seq, cell: &'static str| {
             rec(
                 seq,
-                crate::wasm_replay::REC_CHECKPOINT,
+                REC_CHECKPOINT,
                 &[("vat", "core"), ("cell", cell)],
             )
         };

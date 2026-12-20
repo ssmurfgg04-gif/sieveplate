@@ -84,8 +84,7 @@ jobs:
         userns: [default, enabled]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - name: Report userns settings
         run: |
           sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo "no apparmor userns sysctl"
@@ -104,10 +103,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - name: Deny-level security lints (non-test code)
         run: |
           cargo clippy --workspace --lib --bins -- -D warnings \

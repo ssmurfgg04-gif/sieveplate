@@ -33,8 +33,7 @@ jobs:
         fs: [ext4, xfs, btrfs]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - name: Install filesystem tools
         run: sudo apt-get update || true && sudo apt-get install -y xfsprogs btrfs-progs
       - run: cargo build --release -p sieveplate-validate
@@ -83,8 +82,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - run: sudo apt-get update || true && sudo apt-get install -y strace
       - run: cargo build --release -p sieveplate-validate
       - name: Trace durability-relevant syscalls and audit their order
@@ -100,8 +98,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - run: cargo build --release -p sieveplate-validate --features cells
       - name: Population + wake storms
         run: |

@@ -36,8 +36,7 @@ jobs:
         fs: [ext4, xfs, btrfs]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - name: Install filesystem tools
         run: sudo apt-get update || true && sudo apt-get install -y xfsprogs btrfs-progs
       - name: Build crash harness
@@ -70,8 +69,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - name: Build power-loss probe
         run: cargo build --release -p sieveplate-store --example powerloss_ci
       - name: Create flakey volume (10 s writes pass, 3 s writes dropped)
@@ -129,8 +127,7 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - name: Install btrfs tools
         run: sudo apt-get update || true && sudo apt-get install -y btrfs-progs
       - name: Build power-loss probe
@@ -193,7 +190,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - run: cargo test --release -p sieveplate-store
       - run: cargo test --release -p sieveplate-core

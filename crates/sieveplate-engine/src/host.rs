@@ -25,6 +25,7 @@ use crate::proc_cell::ProcCellManager;
 use crate::relay::RelayService;
 use crate::replication::ReplicationLedger;
 use crate::timer_service::TimerService;
+#[cfg(feature = "wasm")]
 use crate::wasm_cell::WasmCellManager;
 use sieveplate_cells::builtin_registry;
 use sieveplate_core::{
@@ -240,6 +241,7 @@ pub struct Host {
     /// Process-cell backing store (empty unless process cells exist).
     pub procs: Arc<ProcCellManager>,
     /// WASM-cell backing store (empty unless wasm cells exist).
+    #[cfg(feature = "wasm")]
     pub wasms: Arc<WasmCellManager>,
     pub timers: Arc<Mutex<TimerQueue>>,
     pub migrations: MigrationRegistry,
@@ -353,13 +355,17 @@ impl Host {
             .clone()
             .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sieve")));
         let procs = Arc::new(ProcCellManager::new(Arc::clone(&store), worker_exe));
-        let wasms = Arc::new(WasmCellManager::new(
-            Arc::clone(&store),
-            &root,
-            Arc::clone(&metrics),
-        ));
+        #[cfg(feature = "wasm")]
+        let wasms = {
+            let w = Arc::new(WasmCellManager::new(
+                Arc::clone(&store),
+                &root,
+                Arc::clone(&metrics),
+            ));
+            w.set_log(Arc::clone(&log));
+            w
+        };
         procs.set_log(Arc::clone(&log));
-        wasms.set_log(Arc::clone(&log));
         let timers = Arc::new(Mutex::new(TimerQueue::open(root.join("timers.json"))?));
         let replication = Arc::new(Mutex::new(ReplicationLedger::open(
             root.join("replication.json"),
@@ -433,6 +439,7 @@ impl Host {
             metrics,
             registry,
             procs,
+            #[cfg(feature = "wasm")]
             wasms,
             timers,
             migrations: MigrationRegistry::default(),
@@ -651,41 +658,50 @@ impl Host {
         sieveplate_core::validate_name("vat", &spec.vat)?;
         sieveplate_core::validate_name("cell", &spec.name)?;
         if spec.isolation == Isolation::Wasm {
-            let caps = spec
-                .caps
-                .iter()
-                .map(|c| {
-                    Ok(Cap {
-                        target: sieveplate_core::parse_port(&c.to, &self.host, &spec.vat)?,
-                        rights: Rights::parse(&c.rights)?,
+            #[cfg(feature = "wasm")]
+            {
+                let caps = spec
+                    .caps
+                    .iter()
+                    .map(|c| {
+                        Ok(Cap {
+                            target: sieveplate_core::parse_port(&c.to, &self.host, &spec.vat)?,
+                            rights: Rights::parse(&c.rights)?,
+                        })
                     })
-                })
-                .collect::<Result<Vec<Cap>, CellError>>()?;
-            self.log_proc_spec(spec, "wasm")?;
-            let created = self
-                .wasms
-                .create(
-                    &self.fabric,
-                    spec.name.clone(),
-                    spec.vat.clone(),
-                    spec.template.clone(),
-                    caps,
-                    None,
-                )
-                .await;
-            if let Err(e) = created {
-                self.log_spec_rollback(&spec.vat, &spec.name);
-                return Err(e);
+                    .collect::<Result<Vec<Cap>, CellError>>()?;
+                self.log_proc_spec(spec, "wasm")?;
+                let created = self
+                    .wasms
+                    .create(
+                        &self.fabric,
+                        spec.name.clone(),
+                        spec.vat.clone(),
+                        spec.template.clone(),
+                        caps,
+                        None,
+                    )
+                    .await;
+                if let Err(e) = created {
+                    self.log_spec_rollback(&spec.vat, &spec.name);
+                    return Err(e);
+                }
+                let _ = self.log.append(
+                    "cell.create",
+                    vec![
+                        ("cell".into(), spec.name.clone()),
+                        ("template".into(), spec.template.clone()),
+                        ("isolation".into(), "wasm".into()),
+                    ],
+                );
+                return Ok(());
             }
-            let _ = self.log.append(
-                "cell.create",
-                vec![
-                    ("cell".into(), spec.name.clone()),
-                    ("template".into(), spec.template.clone()),
-                    ("isolation".into(), "wasm".into()),
-                ],
-            );
-            return Ok(());
+            #[cfg(not(feature = "wasm"))]
+            {
+                return Err(CellError::Other(
+                    "wasm isolation requires the `wasm` feature".into(),
+                ));
+            }
         }
         if spec.isolation == Isolation::Process {
             let caps = spec
@@ -1186,23 +1202,34 @@ impl Host {
             .map_err(|e| RecoverOov::Failed(e.to_string()))?;
         let restored = state.is_some();
         let res = match spec.isolation {
-            Isolation::Wasm => self
-                .wasms
-                .create(
-                    &self.fabric,
-                    spec.name.clone(),
-                    spec.vat.clone(),
-                    spec.template.clone(),
-                    caps,
-                    state.map(|(_, b)| b),
-                )
-                .await
-                .map(|c| {
-                    if let Some(h) = snap {
-                        *c.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some(h.to_string());
-                    }
-                }),
+            Isolation::Wasm => {
+                #[cfg(feature = "wasm")]
+                {
+                    self.wasms
+                        .create(
+                            &self.fabric,
+                            spec.name.clone(),
+                            spec.vat.clone(),
+                            spec.template.clone(),
+                            caps,
+                            state.map(|(_, b)| b),
+                        )
+                        .await
+                        .map(|c| {
+                            if let Some(h) = snap {
+                                *c.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(h.to_string());
+                            }
+                        })
+                }
+                #[cfg(not(feature = "wasm"))]
+                {
+                    let _ = (caps, state, snap);
+                    Err(CellError::Other(
+                        "wasm isolation requires the `wasm` feature".into(),
+                    ))
+                }
+            }
             Isolation::Process => self
                 .procs
                 .create(
@@ -1614,8 +1641,21 @@ impl Host {
             .unwrap_or_else(|p| p.into_inner()) = policy;
     }
 
+    fn is_wasm_cell(&self, vat: &str, name: &str) -> bool {
+        #[cfg(feature = "wasm")]
+        {
+            self.wasms.is_wasm_cell(vat, name)
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            let _ = (vat, name);
+            false
+        }
+    }
+
     /// Destroy a cell (terminates it; content-addressed state remains).
     pub async fn destroy_cell(&self, vat: &str, name: &str) -> Result<(), CellError> {
+        #[cfg(feature = "wasm")]
         if self.wasms.is_wasm_cell(vat, name) {
             self.wasms.destroy(&self.fabric, vat, name)?;
             let _ = self.log.append(
@@ -1650,6 +1690,7 @@ impl Host {
 
     /// Snapshot a cell now; returns the content hash.
     pub async fn snapshot_cell(&self, vat: &str, name: &str) -> Result<Hash, CellError> {
+        #[cfg(feature = "wasm")]
         if self.wasms.is_wasm_cell(vat, name) {
             let h = self.wasms.snapshot(vat, name)?;
             let _ = self.log.append(
@@ -1820,6 +1861,7 @@ impl Host {
     /// respawns it from the content store. Wasm cells are structurally at
     /// zero between turns; this clears the live state file.
     pub async fn scale_to_zero(&self, vat: &str, name: &str) -> Result<Hash, CellError> {
+        #[cfg(feature = "wasm")]
         if self.wasms.is_wasm_cell(vat, name) {
             return self.wasms.scale_to_zero(vat, name);
         }
@@ -1851,7 +1893,7 @@ impl Host {
             (0..names.len()).map(|_| None).collect();
         let mut thread_idx: Vec<usize> = Vec::new();
         for (i, name) in names.iter().enumerate() {
-            if self.wasms.is_wasm_cell(vat, name) || self.procs.is_proc_cell(vat, name) {
+            if self.is_wasm_cell(vat, name) || self.procs.is_proc_cell(vat, name) {
                 results[i] = Some(self.scale_to_zero(vat, name).await);
             } else {
                 thread_idx.push(i);
@@ -1883,6 +1925,7 @@ impl Host {
     /// Force-wake a sleeping (or absent-but-stubbed) cell via the
     /// kernel-level `__ping`; returns wake latency in microseconds.
     pub async fn wake(&self, vat: &str, name: &str) -> Result<u64, CellError> {
+        #[cfg(feature = "wasm")]
         if self.wasms.is_wasm_cell(vat, name) {
             return self.wasms.wake(&self.fabric, vat, name).await;
         }
@@ -1918,7 +1961,7 @@ impl Host {
             (0..names.len()).map(|_| None).collect();
         let mut thread_idx: Vec<usize> = Vec::new();
         for (i, name) in names.iter().enumerate() {
-            if self.wasms.is_wasm_cell(vat, name) || self.procs.is_proc_cell(vat, name) {
+            if self.is_wasm_cell(vat, name) || self.procs.is_proc_cell(vat, name) {
                 results[i] = Some(self.wake(vat, name).await);
             } else {
                 thread_idx.push(i);
@@ -2055,10 +2098,13 @@ impl Host {
         }
         // Wasm cells hold no OS resources; forget them (closing their
         // mailboxes so the blocking pumps end before runtime shutdown).
-        for (vat, name, _) in self.wasms.list() {
-            let _ = self.wasms.destroy(&self.fabric, &vat, &name);
+        #[cfg(feature = "wasm")]
+        {
+            for (vat, name, _) in self.wasms.list() {
+                let _ = self.wasms.destroy(&self.fabric, &vat, &name);
+            }
+            self.wasms.wait_pumps(Duration::from_secs(5)).await;
         }
-        self.wasms.wait_pumps(Duration::from_secs(5)).await;
         let _ = self.log.append("host.shutdown", vec![]);
     }
 
