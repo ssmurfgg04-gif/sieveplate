@@ -32,7 +32,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
+use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 use sieveplate_store::{ContentStore, EventLog};
@@ -89,7 +90,7 @@ impl Committer {
     /// thread exits when the last vat drops its handle.
     pub(crate) fn for_store(store: &Arc<ContentStore>) -> Arc<Committer> {
         let key = Arc::as_ptr(store) as usize;
-        let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+        let mut reg = registry().lock();
         reg.retain(|_, w| w.strong_count() > 0);
         if let Some(c) = reg.get(&key).and_then(Weak::upgrade) {
             return c;
@@ -136,7 +137,7 @@ impl Committer {
         // Scoped so no guard is held across the await below.
         let req = {
             let guard = if sh.queued.load(Ordering::Acquire) == 0 {
-                sh.round.try_lock().ok()
+                sh.round.try_lock()
             } else {
                 None
             };
@@ -156,7 +157,7 @@ impl Committer {
         };
         if let Some(req) = req {
             sh.queued.fetch_add(1, Ordering::AcqRel);
-            let sent = self.tx.lock().unwrap_or_else(|p| p.into_inner()).send(req);
+            let sent = self.tx.lock().send(req);
             if sent.is_err() {
                 sh.queued.fetch_sub(1, Ordering::AcqRel);
                 return Err(CellError::Store("group committer stopped".into()));
@@ -314,7 +315,7 @@ fn run(sh: Arc<Shared>, rx: mpsc::Receiver<CommitReq>) {
                 vats.push(k);
             }
         }
-        let round = sh.round.lock().unwrap_or_else(|p| p.into_inner());
+        let round = sh.round.lock();
         let t0 = Instant::now();
         commit_round(&sh.store, reqs);
         let took = t0.elapsed();
