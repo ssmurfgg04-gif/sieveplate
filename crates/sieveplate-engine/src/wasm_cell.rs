@@ -661,6 +661,12 @@ fn turn_store(engine: &Engine, wasi: WasiP1Ctx, fuel: u64) -> Result<Store<TurnD
 fn compile(bytes: &[u8]) -> Result<WasmRuntime, CellError> {
     let mut config = Config::new();
     config.consume_fuel(true);
+    let mut pool = wasmtime::PoolingAllocationConfig::default();
+    pool.total_core_instances(64)
+        .total_memories(64)
+        .total_tables(64)
+        .total_stacks(64);
+    config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
     let engine = Engine::new(&config).map_err(|e| CellError::Other(format!("wasm engine: {e}")))?;
     let module = Module::from_binary(&engine, bytes)
         .map_err(|e| CellError::Other(format!("bad wasm module: {e}")))?;
