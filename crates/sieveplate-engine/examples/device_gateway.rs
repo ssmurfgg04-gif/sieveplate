@@ -65,9 +65,11 @@ async fn write_manifest(
     Ok(())
 }
 
+type ManifestEntry = (String, String, u64);
+
 fn read_manifest(
     root: &std::path::Path,
-) -> Result<Vec<(String, String, u64)>, Box<dyn std::error::Error>> {
+) -> Result<Vec<ManifestEntry>, Box<dyn std::error::Error>> {
     let s = std::fs::read_to_string(manifest_path(root))?;
     let mut out = Vec::new();
     for line in s.lines() {
@@ -182,7 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut expected: u64 = 0;
         let mut bad = 0usize;
         for (name, hash, exp) in &manifest {
-            expected += *exp as u64;
+            expected += *exp;
             // restore from manifest snapshot (works after restart/eviction)
             let _ = host
                 .restore_cell(VAT, name, "builtin:counter", hash, false)
@@ -196,7 +198,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 u64::MAX
             };
-            if n != *exp as u64 {
+            if n != *exp {
                 bad += 1;
                 eprintln!("MISMATCH {name} got={n} expected={exp}");
             }

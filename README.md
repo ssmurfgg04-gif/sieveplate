@@ -30,6 +30,9 @@ cargo run -p sieveplate-engine --release --example million_cells -- 100000
 
 # every benchmark row, reproducible (each row states what it measures)
 cargo run -p sieveplate-ctl --release -- bench --suite all
+
+# run an untrusted command in an ephemeral Landlock + rlimit sandbox (AI agent mode)
+cargo run -p sieveplate-ctl -- exec --json --timeout 10 --mem-mb 256 -- echo "hello from sandbox"
 ```
 
 **Interactive fleet simulator + cost model:** live at
