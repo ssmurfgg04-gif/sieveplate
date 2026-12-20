@@ -33,6 +33,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+/// Audit level for every actor cell (`--audit full|sampled:N|none`).
+static AUDIT: Mutex<sieveplate_core::AuditLevel> = Mutex::new(sieveplate_core::AuditLevel::Full);
+
 static SIG: Mutex<Option<UnboundedSender<u64>>> = Mutex::new(None);
 
 fn done(v: u64) {
@@ -361,6 +364,7 @@ async fn build(rig: &Rig, plan: &Plan) -> anyhow::Result<Vec<Port>> {
                 rights: vec!["send".into()],
             })
             .collect();
+        let audit = *AUDIT.lock().unwrap_or_else(|p| p.into_inner());
         rig.host
             .create_cell(&CellSpec {
                 name: name.clone(),
@@ -372,6 +376,7 @@ async fn build(rig: &Rig, plan: &Plan) -> anyhow::Result<Vec<Port>> {
                 max_restarts: 0,
                 isolation: Isolation::Thread,
                 sandbox: Default::default(),
+                audit,
             })
             .await?;
     }
@@ -606,7 +611,7 @@ fn flag<T: std::str::FromStr>(a: &[String], name: &str, d: T) -> T {
         .unwrap_or(d)
 }
 
-/// savina <dir> [--vats V] [--iters 7] [--warmup 2] [--only a,b] [--scale 1.0]
+/// savina <dir> [--vats V] [--iters 7] [--warmup 2] [--only a,b] [--scale 1.0] [--audit full|sampled:N|none]
 pub fn run(a: &[String]) -> anyhow::Result<()> {
     let dir = std::path::PathBuf::from(a.first().cloned().unwrap_or_else(|| "/tmp".into()));
     let nvats: usize = flag(a, "--vats", 1);
@@ -614,6 +619,9 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
     let warmup: usize = flag(a, "--warmup", 2);
     let scale: f64 = flag(a, "--scale", 1.0);
     let only: String = flag(a, "--only", String::new());
+    let audit: String = flag(a, "--audit", "full".to_string());
+    let audit: sieveplate_core::AuditLevel = audit.parse().map_err(anyhow::Error::msg)?;
+    *AUDIT.lock().unwrap_or_else(|p| p.into_inner()) = audit;
     let p = Params::scaled(scale);
     let benches = [
         "pingpong",
@@ -656,7 +664,11 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
             let mut j = stats(runs);
             j["suite"] = "savina".into();
             j["bench"] = bench.into();
-            j["impl"] = "sieveplate".into();
+            j["impl"] = if audit == sieveplate_core::AuditLevel::Full {
+                "sieveplate".into()
+            } else {
+                format!("sieveplate audit={audit}").into()
+            };
             j["vats"] = nvats.into();
             j["scale"] = scale.into();
             j["params"] = params;

@@ -148,6 +148,7 @@ pub async fn run(args: BusArgs) -> Result<()> {
         max_restarts: 3,
         isolation: sieveplate_engine::Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     })
     .await?;
 

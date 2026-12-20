@@ -51,6 +51,14 @@ pub struct SystemSpec {
     /// absent so existing specs keep their closure hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrub: Option<ScrubCfg>,
+    /// Optional background log auto-compaction (off when absent). Skipped
+    /// when absent so existing specs keep their closure hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionCfg>,
+    /// Optional periodic store garbage collection (off when absent).
+    /// Skipped when absent so existing specs keep their closure hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc: Option<GcCfg>,
 }
 
 /// `[scrub]`: periodic re-hash of every reachable object (bitrot finder).
@@ -73,6 +81,42 @@ fn default_scrub_bytes_per_sec() -> u64 {
     8 << 20
 }
 
+/// `[compaction]`: periodic safe compaction of the event log once it
+/// exceeds `threshold_bytes`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactionCfg {
+    #[serde(default = "default_compaction_interval_s")]
+    pub interval_s: u64,
+    /// Compact only when the log is larger than this (0 = whenever checked).
+    #[serde(default = "default_compaction_threshold_bytes")]
+    pub threshold_bytes: u64,
+}
+
+fn default_compaction_interval_s() -> u64 {
+    3600
+}
+
+fn default_compaction_threshold_bytes() -> u64 {
+    64 << 20
+}
+
+/// `[gc]`: periodic collection of objects nothing reachable references,
+/// using the same reachability rules as `sieve store gc`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GcCfg {
+    #[serde(default = "default_gc_interval_s")]
+    pub interval_s: u64,
+    /// Keep only the newest N snapshot revisions per cell in the log
+    /// reachability scan (same meaning as `sieve store gc
+    /// --keep-snapshots`); absent keeps every revision the log names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_snapshots: Option<usize>,
+}
+
+fn default_gc_interval_s() -> u64 {
+    86400
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SystemMeta {
     pub name: String,
@@ -89,16 +133,26 @@ pub struct NetworkCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SenseCfg {
     pub name: String,
-    /// timer | tcp | file
+    /// timer | tcp | file | modbus
     pub kind: String,
     #[serde(default)]
     pub period_ms: Option<u64>,
     /// file: path to watch
     #[serde(default)]
     pub path: Option<String>,
-    /// tcp: listen address
+    /// tcp: listen address; modbus: device address (`host:port`)
     #[serde(default)]
     pub listen: Option<String>,
+    /// modbus: Modbus unit id (default 1 when booting). Skipped when
+    /// absent so existing specs keep their closure hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<u8>,
+    /// modbus: first holding-register address (default 0 when booting)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<u16>,
+    /// modbus: registers per poll, 1..=125 (default 1 when booting)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registers: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +172,11 @@ pub struct CellCfg {
     /// overrides `persist_on_turn`.
     #[serde(default)]
     pub durability: Option<String>,
+    /// Per-turn audit level of non-durable turns: `full` (default),
+    /// `sampled:N` or `none` (durable turns always write their commit
+    /// record).
+    #[serde(default)]
+    pub audit: Option<sieveplate_core::AuditLevel>,
     #[serde(default = "default_restarts")]
     pub max_restarts: u32,
     /// `thread` (default) or `process` (jailed OS process with seccomp +
@@ -178,6 +237,18 @@ impl SystemSpec {
         if self.system.name.trim().is_empty() {
             return Err(SpecError::Validation("system.name must be set".into()));
         }
+        if let Some(c) = &self.compaction {
+            if c.interval_s == 0 {
+                return Err(SpecError::Validation(
+                    "compaction.interval_s must be > 0".into(),
+                ));
+            }
+        }
+        if let Some(g) = &self.gc {
+            if g.interval_s == 0 {
+                return Err(SpecError::Validation("gc.interval_s must be > 0".into()));
+            }
+        }
         for c in &self.cells {
             if let Some(d) = &c.durability {
                 d.parse::<sieveplate_core::Durability>()
@@ -217,9 +288,25 @@ impl SystemSpec {
                         )));
                     }
                 }
+                "modbus" => {
+                    if s.listen.is_none() {
+                        return Err(SpecError::Validation(format!(
+                            "sense '{}' kind=modbus requires listen (device address host:port)",
+                            s.name
+                        )));
+                    }
+                    if let Some(n) = s.registers {
+                        if n == 0 || n > 125 {
+                            return Err(SpecError::Validation(format!(
+                                "sense '{}' kind=modbus registers must be 1..=125, got {n}",
+                                s.name
+                            )));
+                        }
+                    }
+                }
                 other => {
                     return Err(SpecError::Validation(format!(
-                        "sense '{}' has unknown kind '{other}' (timer|tcp|file)",
+                        "sense '{}' has unknown kind '{other}' (timer|tcp|file|modbus)",
                         s.name
                     )))
                 }
@@ -342,6 +429,27 @@ name = "add"
     }
 
     #[test]
+    fn parses_modbus_sense() {
+        let src = DEMO.replace(
+            "kind = \"timer\"\nperiod_ms = 500",
+            "kind = \"modbus\"\nlisten = \"192.168.1.20:502\"\nperiod_ms = 250\nunit_id = 7\naddress = 256\nregisters = 4",
+        );
+        let spec = SystemSpec::from_toml(&src).unwrap();
+        let s = &spec.senses[0];
+        assert_eq!(s.kind, "modbus");
+        assert_eq!(s.listen.as_deref(), Some("192.168.1.20:502"));
+        assert_eq!(s.unit_id, Some(7));
+        assert_eq!(s.address, Some(256));
+        assert_eq!(s.registers, Some(4));
+        // Out-of-range register counts and a missing device address fail.
+        assert!(SystemSpec::from_toml(&src.replace("registers = 4", "registers = 0")).is_err());
+        assert!(SystemSpec::from_toml(&src.replace("registers = 4", "registers = 126")).is_err());
+        assert!(
+            SystemSpec::from_toml(&src.replace("listen = \"192.168.1.20:502\"\n", "")).is_err()
+        );
+    }
+
+    #[test]
     fn rejects_unknown_sense_kind() {
         let bad = DEMO.replace("kind = \"timer\"", "kind = \"wifi\"");
         assert!(SystemSpec::from_toml(&bad).is_err());
@@ -351,5 +459,99 @@ name = "add"
     fn rejects_dangling_route() {
         let bad = DEMO.replace("to = \"core/counter\"", "to = \"core/ghost\"");
         assert!(SystemSpec::from_toml(&bad).is_err());
+    }
+
+    #[test]
+    fn audit_level_parses() {
+        use sieveplate_core::AuditLevel;
+        assert_eq!(SystemSpec::from_toml(DEMO).unwrap().cells[0].audit, None);
+        for (txt, want) in [
+            ("none", AuditLevel::None),
+            ("full", AuditLevel::Full),
+            ("sampled:64", AuditLevel::Sampled(64)),
+        ] {
+            let src = DEMO.replace(
+                "sleep_after_ms = 250",
+                &format!("sleep_after_ms = 250\naudit = \"{txt}\""),
+            );
+            assert_eq!(
+                SystemSpec::from_toml(&src).unwrap().cells[0].audit,
+                Some(want)
+            );
+        }
+        for bad in ["sampled:0", "sampled:x", "loud"] {
+            let src = DEMO.replace(
+                "sleep_after_ms = 250",
+                &format!("sleep_after_ms = 250\naudit = \"{bad}\""),
+            );
+            assert!(SystemSpec::from_toml(&src).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn maintenance_tables_absent_by_default() {
+        let spec = SystemSpec::from_toml(DEMO).unwrap();
+        assert_eq!(spec.compaction, None);
+        assert_eq!(spec.gc, None);
+        // Absent tables stay out of the canonical JSON, so existing specs
+        // keep their closure hash (same rule as `[scrub]`).
+        let json = spec.canonical_json();
+        assert!(!json.contains("compaction"), "{json}");
+        assert!(!json.contains("\"gc\""), "{json}");
+        // Round-trip through the canonical JSON preserves absence.
+        let back: SystemSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.compaction, None);
+        assert_eq!(back.gc, None);
+    }
+
+    #[test]
+    fn maintenance_tables_parse_with_defaults_and_round_trip() {
+        let src = format!(
+            "{DEMO}\n[compaction]\ninterval_s = 60\nthreshold_bytes = 1024\n[gc]\ninterval_s = 120\nkeep_snapshots = 3\n"
+        );
+        let spec = SystemSpec::from_toml(&src).unwrap();
+        assert_eq!(
+            spec.compaction,
+            Some(CompactionCfg {
+                interval_s: 60,
+                threshold_bytes: 1024,
+            })
+        );
+        assert_eq!(
+            spec.gc,
+            Some(GcCfg {
+                interval_s: 120,
+                keep_snapshots: Some(3),
+            })
+        );
+        let back: SystemSpec = serde_json::from_str(&spec.canonical_json()).unwrap();
+        assert_eq!(back.compaction, spec.compaction);
+        assert_eq!(back.gc, spec.gc);
+
+        // Present but empty tables take the field defaults.
+        let src = format!("{DEMO}\n[compaction]\n[gc]\n");
+        let spec = SystemSpec::from_toml(&src).unwrap();
+        assert_eq!(
+            spec.compaction,
+            Some(CompactionCfg {
+                interval_s: 3600,
+                threshold_bytes: 64 << 20,
+            })
+        );
+        assert_eq!(
+            spec.gc,
+            Some(GcCfg {
+                interval_s: 86400,
+                keep_snapshots: None,
+            })
+        );
+    }
+
+    #[test]
+    fn maintenance_tables_reject_zero_interval() {
+        for extra in ["[compaction]\ninterval_s = 0\n", "[gc]\ninterval_s = 0\n"] {
+            let src = format!("{DEMO}\n{extra}");
+            assert!(SystemSpec::from_toml(&src).is_err(), "{extra}");
+        }
     }
 }

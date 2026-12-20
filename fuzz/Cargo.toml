@@ -1,0 +1,38 @@
+[package]
+name = "sieveplate-fuzz"
+version = "0.1.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "libFuzzer targets for sieveplate-store parsers (eventlog segments, snapshot manifests, CAS compression framing)"
+publish = false
+
+# Standalone workspace: this crate is deliberately not a member of the
+# root workspace, so `cargo build` at the repo root never tries to build
+# libFuzzer targets. Build it with cargo-fuzz (see README.md).
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+sieveplate-store = { path = "../crates/sieveplate-store" }
+
+[[bin]]
+name = "eventlog_segment"
+path = "fuzz_targets/eventlog_segment.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "snapshot_manifest"
+path = "fuzz_targets/snapshot_manifest.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "compress_framing"
+path = "fuzz_targets/compress_framing.rs"
+test = false
+doc = false
+
+[profile.release]
+debug = 1

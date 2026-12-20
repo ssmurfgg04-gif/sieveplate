@@ -1,0 +1,81 @@
+name: commit-ab
+# Before/after for the host-wide group committer: durable vats x senders
+# (1/2/4/8 vats x 4 and 16 senders, plus one non-durable row) on main
+# 7c385dc vs this branch, SAME job, interleaved runs.
+on:
+  push:
+    branches: ["perf-*"]
+  workflow_dispatch:
+jobs:
+  ab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build after (this branch)
+        run: |
+          cargo build --release -p sieveplate-validate --features cells
+          cp target/release/sieveplate-validate /tmp/after
+      - name: build before (main 7c385dc, same gaps harness)
+        run: |
+          git worktree add /tmp/before-src 7c385dc
+          cp crates/sieveplate-validate/src/gaps.rs /tmp/before-src/crates/sieveplate-validate/src/gaps.rs
+          cd /tmp/before-src
+          CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells
+          cp $GITHUB_WORKSPACE/target-before/release/sieveplate-validate /tmp/before
+      - name: build prev (c023b5d, every batch on the thread)
+        run: |
+          git worktree add /tmp/par-src c023b5d
+          cp crates/sieveplate-validate/src/gaps.rs /tmp/par-src/crates/sieveplate-validate/src/gaps.rs
+          cd /tmp/par-src
+          CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-par cargo build --release -p sieveplate-validate --features cells
+          cp $GITHUB_WORKSPACE/target-par/release/sieveplate-validate /tmp/par
+      - name: build x (3301741, sync mode by disk latency only)
+        run: |
+          git worktree add /tmp/x-src 3301741
+          cp crates/sieveplate-validate/src/gaps.rs /tmp/x-src/crates/sieveplate-validate/src/gaps.rs
+          cd /tmp/x-src
+          CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-x cargo build --release -p sieveplate-validate --features cells
+          cp $GITHUB_WORKSPACE/target-x/release/sieveplate-validate /tmp/x
+      - name: run interleaved (5 x before/prev/x/after)
+        env:
+          GAPS_MATRIX_ONLY: "1"
+          GAPS_CASES: "1:1:1,2:1:1,8:1:1,1:4:1,2:4:1,4:4:1,8:4:1,1:16:1,2:16:1,4:16:1,8:16:1,8:16:0"
+        run: |
+          mkdir -p out; nproc | tee out/nproc.txt; grep -m1 'model name' /proc/cpuinfo | tee out/cpu.txt
+          for i in 1 2 3 4 5; do
+            for v in before par x after; do
+              rm -rf /tmp/sv-$v; mkdir -p /tmp/sv-$v
+              /tmp/$v gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^RESULT //" | sed "s/^/$v run$i /" | tee -a out/ab.log
+            done
+          done
+      - name: summary (median of 5)
+        run: |
+          python3 - <<'PY' | tee out/summary.md
+          import json, statistics, collections
+          rows = collections.defaultdict(list)
+          for line in open("out/ab.log"):
+              who, run, js = line.split(" ", 2)
+              j = json.loads(js.split("RESULT ", 1)[-1])
+              rows[(j["persist_on_turn"], j["vats"], j["senders"], who)].append(j)
+          vs = ["before", "par", "x", "after"]
+          print("| durable | vats | senders | " + " | ".join(f"{v} turns/s" for v in vs) + " | after vs before | before p99 us | after p99 us |")
+          print("|---" * (len(vs) + 6) + "|")
+          keys = sorted({k[:3] for k in rows}, key=lambda k: (not k[0], k[2], k[1]))
+          med = lambda xs, f: statistics.median([x[f] for x in xs]) if xs else float("nan")
+          rng = lambda xs, f: f"[{min(x[f] for x in xs):,.0f}-{max(x[f] for x in xs):,.0f}]" if xs else ""
+          for k in keys:
+              cols = [rows.get(k + (v,), []) for v in vs]
+              mb, ma = med(cols[0], 'turns_s'), med(cols[-1], 'turns_s')
+              print(f"| {'on' if k[0] else 'off'} | {k[1]} | {k[2]} | " + " | ".join(f"{med(c,'turns_s'):,.0f} {rng(c,'turns_s')}" for c in cols) + f" | {100*(ma/mb-1):+.0f}% | {med(cols[0],'p99_us'):,.0f} | {med(cols[-1],'p99_us'):,.0f} |")
+          PY
+          cat out/summary.md >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: commit-ab
+          path: out/

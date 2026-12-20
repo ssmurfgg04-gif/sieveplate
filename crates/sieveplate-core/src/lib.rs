@@ -16,6 +16,7 @@
 
 pub mod cap;
 pub mod cell;
+mod committer;
 pub mod envelope;
 pub mod error;
 pub mod ids;
@@ -31,12 +32,13 @@ pub mod vat;
 
 pub use cap::{Cap, CapTable, Rights};
 pub use cell::{
-    BoxedCell, Cell, CellFactory, Durability, IdleHook, IdlePolicy, RestartPolicy, SleepPolicy,
+    materialize_snapshot, restore_from_store, AuditLevel, BoxedCell, Cell, CellDelta, CellFactory,
+    Durability, IdleHook, IdlePolicy, RestartPolicy, RestoredSnapshot, SleepPolicy,
     TemplateRegistry, TurnCtx, TurnRunner,
 };
 pub use envelope::{Envelope, PromiseId, MAX_HOPS};
 pub use error::CellError;
-pub use metrics::Metrics;
+pub use metrics::{Metrics, MetricsSnapshot, Summary};
 pub use port::{parse_port, validate_name, Port, MAX_NAME_LEN};
 pub use promise::{Continuation, Promises};
 pub use relay::{OutboxItem, OutboxRelay};
@@ -47,5 +49,6 @@ pub use transaction::{
     Transaction, TransactionCoordinator, TransactionParticipant, TransactionPhase, TxVerdict,
 };
 pub use vat::{
-    spawn as spawn_vat, CellStub, VatCellExport, VatCtrl, VatDeps, VatHandle, VatInput, VatStatus,
+    spawn as spawn_vat, CellStub, InjectCell, VatCellExport, VatCtrl, VatDeps, VatHandle, VatInput,
+    VatStatus,
 };

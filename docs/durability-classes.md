@@ -38,3 +38,45 @@ Reading it:
   before/after serial throughput difference (fast 7.1k -> 4.9k, durable
   2.2k -> 1.7k/s) is within single-sample runner noise and is not a
   measured regression or improvement; no repeated runs were taken.
+
+## Incremental state: delta commits
+
+A cell may implement the optional `Cell` methods `delta_begin`,
+`take_delta` (redo + undo) and `apply_delta`; `builtin:kv` does (dirty keys
+since the turn began). For such a durable cell the vat no longer
+serializes the whole state, neither for the pre-turn rollback point nor
+for the commit:
+
+- the turn's redo delta is written as a payload object plus a small delta
+  **head** object `{base, prev, dseq, delta, delta_len, chain_bytes}`
+  (`sieveplate_store::deltachain`); `turn.ok` carries `snap` = the head
+  hash plus `base`, `delta`, `dseq`. A turn that changed nothing re-commits
+  the current head (no new object).
+- a full checkpoint (new base) is written after 64 links or when the
+  chain's delta bytes would exceed max(base/2, 4 KiB), and for the first
+  durable turn after inject/restore/tx abort.
+- recovery, wake, respawn, `restore_cell` and tx abort materialize base +
+  deltas in order, every link hash-verified and sequence-checked
+  (`restore_from_store`); exports, migration, replication and facet
+  restore always ship a materialized full snapshot. `get_snapshot` refuses a
+  delta head rather than returning its JSON.
+- gc/scrub/backup reach the whole chain through the head (closure walk over
+  embedded hashes); `--keep-snapshots` releases old `base`/`delta` attrs
+  but a kept head still roots its chain.
+- a failed group commit applies each staged turn's undo delta in reverse
+  and restores the chain position, so memory equals the last committed
+  state and the next link chains onto the committed head (test
+  `delta_commit_crash`, failpoint `vat.commit.before_turn_ok`).
+
+Measured (workflow `delta-ab`, main 3d49057 vs branch, same runner, median
+of 3 interleaved rounds), durable small kv put vs state size:
+
+| kv state | p50 before | p50 after | ops/s before | ops/s after |
+|---|---|---|---|---|
+| 1 KB | 461 µs | 378 µs | 2,127 | 2,594 |
+| 100 KB | 1,707 µs | 384 µs | 585 | 2,528 |
+| 1 MB | 7,165 µs | 389 µs | 140 | 2,541 |
+| 10 MB | 61,916 µs | 361 µs | 16 | 2,583 |
+
+YCSB single-cell durable: A 78->1,229 ops/s, B 79->2,253, C 79->2,260,
+F 53->1,334. Recovery cost now includes replaying at most 64 deltas.

@@ -735,6 +735,7 @@ async fn spawn_aux_mesh(root: &Path, main_host: &str) -> Vec<sieveplate_engine::
                 max_restarts: 3,
                 isolation: sieveplate_engine::Isolation::Thread,
                 sandbox: Default::default(),
+                audit: Default::default(),
             })
             .await;
     }

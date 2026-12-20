@@ -21,6 +21,7 @@ fn kv_spec(name: &str) -> CellSpec {
         max_restarts: 3,
         isolation: Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     }
 }
 
@@ -215,7 +216,11 @@ async fn gc_never_breaks_recovery() {
         host.create_cell(&kv_spec("small")).await.unwrap();
         host.create_cell(&kv_spec("gone")).await.unwrap();
         for i in 0..5 {
-            kv_put(&host, "blob", "big", &big).await;
+            // Fresh 30 KB value per round: the delta exceeds half the base,
+            // so each round checkpoints and old revisions become releasable
+            // (an unchanged value would only extend one delta chain, which
+            // gc must keep whole).
+            kv_put(&host, "blob", "big", &format!("{i}{big}")).await;
             kv_put(&host, "blob", "n", &i.to_string()).await;
             kv_put(&host, "small", "n", &i.to_string()).await;
         }
@@ -242,7 +247,10 @@ async fn gc_never_breaks_recovery() {
     let host = mk_host(&root);
     let rep = host.recover_cells().await.unwrap();
     assert!(rep.is_clean(), "{rep:?}");
-    assert_eq!(kv_get(&host, "blob", "big").await.unwrap(), big);
+    assert_eq!(
+        kv_get(&host, "blob", "big").await.unwrap(),
+        format!("4{big}")
+    );
     assert_eq!(kv_get(&host, "blob", "n").await.unwrap(), "4");
     assert_eq!(kv_get(&host, "small", "n").await.unwrap(), "final");
     assert!(kv_get(&host, "gone", "n").await.is_err());

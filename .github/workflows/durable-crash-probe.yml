@@ -1,0 +1,76 @@
+name: durable-crash-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Number of kill/recover cycles"
+        required: false
+        default: "10"
+      devices:
+        description: "Counters per run"
+        required: false
+        default: "100"
+
+permissions:
+  contents: read
+
+jobs:
+  durable-crash-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build probe
+        run: cargo build --release -p sieveplate-engine --example durable_crash_probe
+      - name: Kill/recover loop (durable mode)
+        env:
+          ITERATIONS: ${{ inputs.iterations }}
+          DEVICES: ${{ inputs.devices }}
+        run: |
+          set -euo pipefail
+          ITERATIONS="${ITERATIONS:-10}"
+          DEVICES="${DEVICES:-100}"
+          mkdir -p /tmp/durable-crash
+          for iter in $(seq 1 "$ITERATIONS"); do
+            ROOT="/tmp/durable-crash-$iter"
+            rm -rf "$ROOT"
+            echo "=== iter $iter/$ITERATIONS ===" | tee -a /tmp/durable-crash/log.txt
+            ./target/release/examples/durable_crash_probe run "$ROOT" "$DEVICES" 32 > "/tmp/durable-crash/run-$iter.log" 2>&1 &
+            PID=$!
+            # wait until some progress, then kill during active in-flight turns
+            for i in $(seq 1 120); do
+              if grep -q "PROGRESS" "/tmp/durable-crash/run-$iter.log" 2>/dev/null; then
+                sleep "0.$(( (iter * 17 + i * 13) % 9 + 1 ))"
+                kill -9 "$PID" 2>/dev/null || true
+                wait "$PID" 2>/dev/null || true
+                break
+              fi
+              if ! kill -0 "$PID" 2>/dev/null; then
+                wait "$PID" || true
+                break
+              fi
+              sleep 1
+            done
+            if kill -0 "$PID" 2>/dev/null; then
+              kill -9 "$PID" 2>/dev/null || true
+              wait "$PID" 2>/dev/null || true
+            fi
+            ./target/release/examples/durable_crash_probe verify "$ROOT" "$DEVICES" 2>&1 | tee -a /tmp/durable-crash/log.txt
+          done
+          echo "=== SUMMARY ===" | tee -a /tmp/durable-crash/log.txt
+          grep "VERIFY" /tmp/durable-crash/log.txt | tee /tmp/durable-crash/results.txt
+          BAD=$(grep "VERIFY" /tmp/durable-crash/log.txt | grep -v "bad=0" || true)
+          if [ -n "$BAD" ]; then
+            echo "BAD STATE FOUND" | tee -a /tmp/durable-crash/log.txt
+            exit 1
+          fi
+          echo "ALL_OK iterations=$ITERATIONS" | tee -a /tmp/durable-crash/log.txt
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: durable-crash-probe
+          path: /tmp/durable-crash/
+          if-no-files-found: warn

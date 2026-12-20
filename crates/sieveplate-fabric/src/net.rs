@@ -27,7 +27,138 @@ use crate::router::{Fabric, PeerTx};
 use crate::secure;
 use sieveplate_core::{Envelope, Port, Route};
 
+/// Hard upper bound for any frame length field (plaintext or sealed).
 const MAX_FRAME: u32 = 64 * 1024 * 1024;
+
+/// SA-12: default limit for one sealed frame from an authenticated peer.
+/// Larger frames are skipped without allocation and count as violations.
+pub const DEFAULT_MAX_FRAME: u32 = 4 * 1024 * 1024;
+/// SA-12: default per-peer (per authenticated identity, across all its
+/// links) budget of sealed bytes allocated at once.
+pub const DEFAULT_PEER_INFLIGHT_BUDGET: usize = 16 * 1024 * 1024;
+/// SA-12: a link is closed after this many frame-limit violations.
+pub const DEFAULT_MAX_FRAME_VIOLATIONS: u32 = 3;
+
+/// SA-12: in-flight sealed bytes per authenticated peer identity.
+#[derive(Debug)]
+pub struct PeerBudget {
+    limit: usize,
+    used: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+impl PeerBudget {
+    pub fn new(limit: usize) -> Self {
+        PeerBudget {
+            limit,
+            used: Default::default(),
+        }
+    }
+
+    /// Reserve `len` bytes for `peer`; `None` when that would exceed the
+    /// budget. The reservation is released on drop.
+    pub fn reserve(self: &Arc<Self>, peer: &str, len: usize) -> Option<BudgetReservation> {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = used.entry(peer.to_string()).or_insert(0);
+        if cur.checked_add(len)? > self.limit {
+            return None;
+        }
+        *cur += len;
+        Some(BudgetReservation {
+            budget: self.clone(),
+            peer: peer.to_string(),
+            len,
+        })
+    }
+
+    /// Bytes currently reserved for `peer`.
+    pub fn in_flight(&self, peer: &str) -> usize {
+        let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        used.get(peer).copied().unwrap_or(0)
+    }
+}
+
+/// A held slice of a peer's in-flight budget.
+#[derive(Debug)]
+pub struct BudgetReservation {
+    budget: Arc<PeerBudget>,
+    peer: String,
+    len: usize,
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = used.get_mut(&self.peer) {
+            *cur = cur.saturating_sub(self.len);
+            if *cur == 0 {
+                used.remove(&self.peer);
+            }
+        }
+    }
+}
+
+/// SA-12: frame limits applied by the sealed-frame reader.
+#[derive(Debug, Clone)]
+pub struct FrameLimits {
+    /// Largest sealed frame accepted (default [`DEFAULT_MAX_FRAME`]).
+    pub max_frame: u32,
+    /// Violations tolerated before the link is closed.
+    pub max_violations: u32,
+    /// Shared per-identity in-flight byte budget.
+    pub budget: Arc<PeerBudget>,
+}
+
+impl Default for FrameLimits {
+    fn default() -> Self {
+        FrameLimits {
+            max_frame: DEFAULT_MAX_FRAME,
+            max_violations: DEFAULT_MAX_FRAME_VIOLATIONS,
+            budget: Arc::new(PeerBudget::new(DEFAULT_PEER_INFLIGHT_BUDGET)),
+        }
+    }
+}
+
+/// Outcome of reading one sealed frame off the wire.
+#[derive(Debug)]
+pub(crate) enum SealedRead {
+    /// A frame within limits; the reservation covers its allocation.
+    Frame(Vec<u8>, BudgetReservation),
+    /// Length over the limit or over the peer budget: the body was
+    /// discarded in place (streamed to a sink, never allocated).
+    Violation(usize),
+}
+
+/// Read one `len | sealed` frame, checking the length against the limit
+/// and the peer's in-flight budget BEFORE allocating (SA-12).
+pub(crate) async fn read_sealed<R: AsyncRead + Unpin>(
+    rd: &mut R,
+    limits: &FrameLimits,
+    peer: &str,
+) -> Result<SealedRead, FabricError> {
+    let mut raw = [0u8; 4];
+    rd.read_exact(&mut raw).await?;
+    let len = u32::from_be_bytes(raw) as usize;
+    let reservation = if len <= limits.max_frame as usize {
+        limits.budget.reserve(peer, len)
+    } else {
+        None
+    };
+    match reservation {
+        Some(res) => {
+            let mut sealed = vec![0u8; len];
+            rd.read_exact(&mut sealed).await?;
+            Ok(SealedRead::Frame(sealed, res))
+        }
+        None => {
+            let mut body = (&mut *rd).take(len as u64);
+            let n = tokio::io::copy(&mut body, &mut tokio::io::sink()).await?;
+            if n != len as u64 {
+                return Err(FabricError::Codec("eof inside discarded frame".into()));
+            }
+            Ok(SealedRead::Violation(len))
+        }
+    }
+}
 
 /// Upper bound on the pre-authentication SIEVE1 handshake for TCP links.
 /// Without it an unauthenticated client can open sockets and never speak,
@@ -47,6 +178,9 @@ pub struct LinkConfig {
     /// `__hello` (identity host → allowed fabric names). By default a peer
     /// may only claim its own identity name.
     pub fabric_aliases: std::collections::HashMap<String, Vec<String>>,
+    /// SA-12: sealed-frame size limit, violation tolerance and per-peer
+    /// in-flight budget.
+    pub frame_limits: FrameLimits,
 }
 
 impl LinkConfig {
@@ -56,6 +190,7 @@ impl LinkConfig {
             peers,
             rotation: None,
             fabric_aliases: Default::default(),
+            frame_limits: FrameLimits::default(),
         }
     }
 
@@ -66,6 +201,12 @@ impl LinkConfig {
             .entry(identity.to_string())
             .or_default()
             .push(fabric_name.to_string());
+        self
+    }
+
+    /// Set the largest sealed frame accepted from peers (SA-12).
+    pub fn with_max_frame(mut self, max_frame: u32) -> Self {
+        self.frame_limits.max_frame = max_frame.min(MAX_FRAME);
         self
     }
 
@@ -90,6 +231,7 @@ impl LinkConfig {
             peers,
             rotation,
             fabric_aliases: Default::default(),
+            frame_limits: FrameLimits::default(),
         })
     }
 }
@@ -177,6 +319,7 @@ impl Network {
 pub(crate) struct PeerAuth {
     identity: String,
     names: Vec<String>,
+    limits: FrameLimits,
 }
 
 impl PeerAuth {
@@ -188,6 +331,7 @@ impl PeerAuth {
                 .get(identity)
                 .cloned()
                 .unwrap_or_default(),
+            limits: link.frame_limits.clone(),
         }
     }
 
@@ -216,21 +360,31 @@ pub(crate) async fn pump<R>(
 {
     let mut my_conn = fabric.attach_peer(&attach_now, tx.clone());
     let mut peer_name = attach_now;
-    let mut raw = [0u8; 4];
+    let limits = auth.limits.clone();
+    let mut violations = 0u32;
     loop {
-        let read_res = async {
-            rd.read_exact(&mut raw).await?;
-            let len = u32::from_be_bytes(raw) as usize;
-            if len > MAX_FRAME as usize {
-                return Err(FabricError::Codec(format!("sealed frame too large: {len}")));
+        let plain = match read_sealed(&mut rd, &limits, &auth.identity).await {
+            Ok(SealedRead::Frame(sealed, _reservation)) => match sec_rx.open(&sealed) {
+                Ok(p) => p,
+                Err(_) => break, // tamper/replay: link down
+            },
+            Ok(SealedRead::Violation(len)) => {
+                // SA-12: never allocated; skip its sequence slot.
+                sec_rx.skip();
+                violations += 1;
+                tracing::warn!(
+                    peer = %peer_name,
+                    len,
+                    max = limits.max_frame,
+                    violations,
+                    "sealed frame over limit or peer budget; discarded"
+                );
+                if violations >= limits.max_violations {
+                    tracing::warn!(peer = %peer_name, "too many frame-limit violations; closing link");
+                    break;
+                }
+                continue;
             }
-            let mut sealed = vec![0u8; len];
-            rd.read_exact(&mut sealed).await?;
-            sec_rx.open(&sealed)
-        }
-        .await;
-        let plain = match read_res {
-            Ok(p) => p,
             Err(_) => break, // EOF/IO error: link down
         };
         match unframe(&plain) {
@@ -366,7 +520,7 @@ where
     };
     let id_host = channel.peer.host.clone(); // authenticator name (pinning)
     let (tx, rx) = mpsc::channel::<Vec<u8>>(1024);
-    let writer_task = spawn_writer(wr, rx, channel.tx);
+    let writer_task = spawn_writer(wr, rx, channel.tx, link.frame_limits.max_frame);
     fabric.track_link(writer_task);
     tracing::info!(peer = %id_host, addr = %peer_label, "secure link established (inbound)");
 
@@ -421,7 +575,7 @@ where
     )
     .await?;
     let (tx, rx) = mpsc::channel::<Vec<u8>>(1024);
-    let writer_task = spawn_writer(wr, rx, channel.tx);
+    let writer_task = spawn_writer(wr, rx, channel.tx, link.frame_limits.max_frame);
     fabric.track_link(writer_task);
     tracing::info!(peer = %alias, "secure link established (outbound)");
 
@@ -449,12 +603,22 @@ fn spawn_writer<W>(
     mut wr: W,
     mut rx: mpsc::Receiver<Vec<u8>>,
     mut sec: secure::SecureTx,
+    max_frame: u32,
 ) -> tokio::task::JoinHandle<()>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         while let Some(plain) = rx.recv().await {
+            // SA-12: the peer would discard it as a violation; refuse here.
+            if plain.len().saturating_add(secure::TAG) > max_frame as usize {
+                tracing::error!(
+                    len = plain.len(),
+                    max_frame,
+                    "outbound frame over limit; dropped"
+                );
+                continue;
+            }
             let sealed = match sec.seal(&plain) {
                 Ok(s) => s,
                 Err(e) => {
@@ -525,5 +689,179 @@ mod sa_tests {
         let mut buf = (MAX_FRAME + 1).to_be_bytes().to_vec();
         buf.extend_from_slice(&[0u8; 16]);
         assert!(unframe(&buf).is_err());
+    }
+
+    async fn write_discardable<W: AsyncWrite + Unpin>(w: &mut W, len: usize) {
+        w.write_all(&(len as u32).to_be_bytes()).await.unwrap();
+        let chunk = vec![0u8; 64 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            w.write_all(&chunk[..n]).await.unwrap();
+            left -= n;
+        }
+    }
+
+    /// SA-12: a header claiming 64 MiB is rejected before any allocation:
+    /// nothing is reserved against the peer budget and the body is
+    /// streamed to a sink; the next in-limit frame still reads.
+    #[tokio::test]
+    async fn sa12_64mib_frame_rejected_without_allocation() {
+        let limits = FrameLimits::default();
+        assert_eq!(limits.max_frame, 4 * 1024 * 1024);
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        let writer = tokio::spawn(async move {
+            write_discardable(&mut client, 64 * 1024 * 1024).await;
+            client.write_all(&3u32.to_be_bytes()).await.unwrap();
+            client.write_all(b"abc").await.unwrap();
+            client
+        });
+        let r = read_sealed(&mut server, &limits, "mallory").await.unwrap();
+        assert!(
+            matches!(r, SealedRead::Violation(n) if n == 64 * 1024 * 1024),
+            "{r:?}"
+        );
+        assert_eq!(limits.budget.in_flight("mallory"), 0);
+        match read_sealed(&mut server, &limits, "mallory").await.unwrap() {
+            SealedRead::Frame(b, _res) => {
+                assert_eq!(b, b"abc");
+                assert_eq!(limits.budget.in_flight("mallory"), 3);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(limits.budget.in_flight("mallory"), 0);
+        let _ = writer.await;
+    }
+
+    /// SA-12: the per-peer in-flight budget is shared by all links of an
+    /// identity and is checked before allocating.
+    #[test]
+    fn sa12_peer_budget_bounds_in_flight_bytes() {
+        let b = Arc::new(PeerBudget::new(10));
+        let r1 = b.reserve("p", 6).unwrap();
+        assert!(b.reserve("p", 5).is_none());
+        assert!(b.reserve("q", 5).is_some());
+        drop(r1);
+        assert!(b.reserve("p", 10).is_some());
+        assert!(b.reserve("p", usize::MAX).is_none());
+    }
+
+    /// SA-12: an in-limit frame after a violation still opens (sequence
+    /// slot skipped), and the link is closed after N violations.
+    #[tokio::test]
+    async fn sa12_link_closed_after_repeated_violations() {
+        let (mut stx, srx) = secure::test_pair();
+        let fabric = Fabric::new("beta", Promises::new());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (rd, _wr) = tokio::io::split(server);
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>(16);
+        let link = LinkConfig::new(
+            HostIdentity::generate("beta").unwrap(),
+            Arc::new(
+                KnownPeers::open(std::env::temp_dir().join(format!(
+                    "spx-sa12-{}-{}.json",
+                    std::process::id(),
+                    sieveplate_core::ids::next_id()
+                )))
+                .unwrap(),
+            ),
+        )
+        .with_max_frame(1024);
+        let auth = PeerAuth::new(&link, "mallory");
+        let pump_task = tokio::spawn(pump(fabric, rd, srx, tx, "mallory".into(), auth));
+        let mut client = client;
+        // violation 1 (sender burned seq 1), then a valid frame at seq 2
+        let _ = stx.seal(b"burned").unwrap();
+        write_discardable(&mut client, 4096).await;
+        let hello = Envelope::new(Port::new("", "", ""), "__hello", b"mallory".to_vec());
+        let sealed = stx.seal(&frame(&hello).unwrap()).unwrap();
+        client
+            .write_all(&(sealed.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(&sealed).await.unwrap();
+        // violations 2 and 3: link must close (pump returns) while the
+        // client socket is still open.
+        write_discardable(&mut client, 4096).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !pump_task.is_finished(),
+            "valid frame after a skipped one must open"
+        );
+        write_discardable(&mut client, 64 * 1024 * 1024 / 1024).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), pump_task)
+            .await
+            .expect("link not closed after repeated violations")
+            .unwrap();
+        drop(client);
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// Fuzz pass (deterministic, CI-sized): random and mutated plaintext
+    /// frames, random sealed frames and random wire bytes through the
+    /// frame reader never panic, and never allocate past the limit.
+    #[tokio::test]
+    async fn fuzz_frame_and_envelope_decoding() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut env = Envelope::new(Port::new("h", "v", "c"), "k", b"payload".to_vec());
+        env.from = Some(Port::new("a", "b", "c"));
+        env.reply_to = Some(7);
+        let valid = frame(&env).unwrap();
+        let (_stx, mut srx) = secure::test_pair();
+        for i in 0..20_000u32 {
+            let mut buf = valid.clone();
+            let r = xorshift(&mut rng);
+            match r % 4 {
+                0 => {
+                    for _ in 0..(1 + r % 8) {
+                        let pos = (xorshift(&mut rng) as usize) % buf.len();
+                        buf[pos] ^= xorshift(&mut rng) as u8;
+                    }
+                }
+                1 => buf.truncate((r as usize) % buf.len()),
+                2 => {
+                    let n = (r % 256) as usize;
+                    buf = (0..n).map(|_| xorshift(&mut rng) as u8).collect();
+                }
+                _ => {
+                    let pos = 4 + (r as usize) % (buf.len() - 4);
+                    buf[pos..pos + 1].copy_from_slice(&[0xff]);
+                }
+            }
+            let _ = unframe(&buf);
+            if i.is_multiple_of(4) {
+                let _ = srx.open(&buf);
+            }
+        }
+        // random wire bytes through the sealed-frame reader
+        let limits = FrameLimits {
+            max_frame: 256,
+            max_violations: 3,
+            budget: Arc::new(PeerBudget::new(1024)),
+        };
+        for _ in 0..2_000 {
+            let n = (xorshift(&mut rng) % 600) as usize;
+            let mut bytes: Vec<u8> = (0..n).map(|_| xorshift(&mut rng) as u8).collect();
+            if n >= 4 && xorshift(&mut rng).is_multiple_of(2) {
+                let len = (xorshift(&mut rng) % 400) as u32;
+                bytes[..4].copy_from_slice(&len.to_be_bytes());
+            }
+            let mut rd: &[u8] = &bytes;
+            while let Ok(r) = read_sealed(&mut rd, &limits, "fuzz").await {
+                if let SealedRead::Frame(b, _res) = r {
+                    assert!(b.len() <= 256);
+                    assert!(limits.budget.in_flight("fuzz") <= 256);
+                }
+            }
+            assert_eq!(limits.budget.in_flight("fuzz"), 0);
+        }
     }
 }

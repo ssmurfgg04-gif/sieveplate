@@ -53,27 +53,46 @@
 //! may be lost, never silently corrupted. Deliberate tampering that leaves
 //! complete well-formed records (hash or chain mismatch) remains fatal.
 //!
+//! Sealed-segment compression: the active segment stays plain and
+//! appendable. The code can replace a sealed segment with a durable
+//! temp file plus rename into a zstd-compressed form behind
+//! [`crate::compress::SEGMENT_MAGIC`], but this is currently not wired
+//! into event log configuration (default off). Readers still detect the
+//! magic per segment, so compressed sealed segments and legacy plain
+//! segments read transparently in any mix. A sealed segment that no
+//! longer compresses smaller stays plain. Damage to a compressed sealed
+//! segment is segment-granular: it cannot be decoded partly, so
+//! power-loss repair rolls back to the start of that segment (plain
+//! segments still repair to their last valid record). Segment 0 is never
+//! compressed because it is the flock anchor. The rotation threshold is
+//! measured on the plain active segment; sealed segments count at their
+//! on-disk (compressed) size in accounting such as [`EventLog::total_bytes`].
+//!
 //! Compaction: [`EventLog::compact`] deletes whole segments whose records
 //! are all before `keep_from_seq` (segment-granular — the active segment is
 //! never deleted). Events before the boundary are gone by design, and
 //! `verify()` then necessarily starts its chain check at the first retained
 //! record, accepting its `prev` as the anchor (that predecessor is gone).
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::cas::content_hash;
+use crate::compress::{compress_segment, decompress_segment, is_compressed_segment};
 use crate::datalog::{Fact, Term};
 use crate::error::StoreError;
 
+#[cfg(test)]
 const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Rotate to a new segment once the active one reaches this size (16 MiB).
@@ -120,75 +139,258 @@ enum Msg {
     /// the SENDER (in parallel, off the writer thread) with serde_json, so
     /// the writer only splices seq/ts/prev around it and hashes once.
     Append {
-        frag: String,
+        /// Index of the target shard in the writer's shard table.
+        shard: usize,
+        /// Host-wide sequence, assigned by the SENDER from the log's shared
+        /// counter (see [`EventLog::append`]): causal across shards.
+        seq: u64,
+        frag: Vec<u8>,
+        /// Seal the active segment first, emitting `log.rotate` with this
+        /// seq (decided and reserved by the sender, so a single-threaded
+        /// appender sees contiguous seqs across rotations).
+        rotate: Option<u64>,
     },
     Barrier(mpsc::Sender<u64>),
-    Flush(mpsc::Sender<Result<(), StoreError>>),
     Compact {
         keep_from_seq: u64,
         reply: mpsc::Sender<Result<u64, StoreError>>,
     },
+    /// Register a newly created shard; replies with its index.
+    AddShard(Box<Writer>, mpsc::Sender<usize>),
 }
 
-/// Serialize the `"kind":..,"attrs":..` fragment exactly as serde_json
-/// serializes those two fields inside an [`EventRecord`].
-fn record_fragment(kind: &str, attrs: &[(String, String)]) -> String {
-    let mut frag = String::with_capacity(32 + kind.len() + attrs.len() * 32);
-    frag.push_str("\"kind\":");
-    frag.push_str(&serde_json::to_string(kind).unwrap_or_default());
-    frag.push_str(",\"attrs\":");
-    frag.push_str(&serde_json::to_string(attrs).unwrap_or_default());
-    frag
+// ---------------------------------------------------------------------
+// Record encoding
+//
+// Records written by this version are binary (format 2):
+//
+//   0xB1 | len: u32 LE | seq: u64 LE | ts_ms: u64 LE | frag | prev: [u8; 32]
+//        | hash: [u8; 32] | b'\n'
+//
+// `len` counts `seq..=prev`; `frag` is `kind_len: u16 | kind | n: u16 |
+// (k_len: u32 | k | v_len: u32 | v)*` (UTF-8). `hash = SHA-256(0xB1 | len |
+// seq..=prev)`: one hash over the bytes as written, no JSON, no hex. The
+// trailing newline keeps records visually separated and gives the framing
+// a terminator to check.
+//
+// Format 1 (every log written before) is one JSON object per line, hashed
+// over its JSON with `hash: ""`. Both formats can follow each other in
+// one segment (an old log keeps growing in format 2): readers tell them
+// apart by the first byte (0xB1 never starts a JSON line) and a record of
+// either format may chain onto one of the other (hashes are compared as
+// bytes; the API exposes them as hex, as before). The first byte also
+// separates the two hash preimages ('{' vs 0xB1).
+
+const BIN_MARK: u8 = 0xB1;
+/// Bytes of a format-2 record around its frag: mark, len, seq, ts, prev,
+/// hash, newline.
+const BIN_OVERHEAD: u64 = 1 + 4 + 8 + 8 + 32 + 32 + 1;
+const GENESIS_RAW: [u8; 32] = [0u8; 32];
+
+/// Encode the `kind` + `attrs` part of a format-2 record (sender side).
+fn record_fragment(kind: &str, attrs: &[(String, String)]) -> Vec<u8> {
+    let mut n = 2 + kind.len() + 2;
+    for (k, v) in attrs {
+        n += 8 + k.len() + v.len();
+    }
+    let mut f = Vec::with_capacity(n);
+    let kb = &kind.as_bytes()[..kind.len().min(u16::MAX as usize)];
+    f.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+    f.extend_from_slice(kb);
+    let na = attrs.len().min(u16::MAX as usize);
+    f.extend_from_slice(&(na as u16).to_le_bytes());
+    for (k, v) in &attrs[..na] {
+        f.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        f.extend_from_slice(k.as_bytes());
+        f.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        f.extend_from_slice(v.as_bytes());
+    }
+    f
 }
 
-/// Build one record line (with trailing newline) in a single pass:
-/// byte-identical to `serde_json::to_string(&EventRecord)` with the hash
-/// computed over the same record serialized with `hash: ""` (the historical
-/// [`EventRecord::compute_hash`] definition). Returns the hash.
-fn build_line(seq: u64, ts_ms: u128, frag: &str, prev: &str, out: &mut Vec<u8>) -> String {
+/// Append one format-2 record to `out`; returns its hash.
+fn build_record(
+    seq: u64,
+    ts_ms: u128,
+    frag: &[u8],
+    prev: &[u8; 32],
+    out: &mut Vec<u8>,
+) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
-    let mut head = String::with_capacity(64 + frag.len() + prev.len());
-    let _ = write!(head, "{{\"seq\":{seq},\"ts_ms\":{ts_ms},{frag},\"prev\":");
-    head.push_str(&serde_json::to_string(prev).unwrap_or_default());
-    head.push_str(",\"hash\":\"");
-    let mut h = Sha256::new();
-    h.update(head.as_bytes());
-    h.update(b"\"}");
-    let hash = hex::encode(h.finalize());
-    out.extend_from_slice(head.as_bytes());
-    out.extend_from_slice(hash.as_bytes());
-    out.extend_from_slice(b"\"}\n");
+    let start = out.len();
+    let len = (8 + 8 + frag.len() + 32) as u32;
+    out.push(BIN_MARK);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&(ts_ms.min(u64::MAX as u128) as u64).to_le_bytes());
+    out.extend_from_slice(frag);
+    out.extend_from_slice(prev);
+    let hash: [u8; 32] = Sha256::digest(&out[start..]).into();
+    out.extend_from_slice(&hash);
+    out.push(b'\n');
     hash
 }
 
-/// Length in bytes of the line [`build_line`] would produce (hash is 64 hex).
-fn line_len(seq: u64, ts_ms: u128, frag: &str, prev: &str) -> u64 {
-    // {"seq":N,"ts_ms":T,FRAG,"prev":"P","hash":"H"}\n
-    let digits = |mut v: u128| {
-        let mut n = 1u64;
-        while v >= 10 {
-            v /= 10;
-            n += 1;
+/// Length in bytes of the record [`build_record`] produces for `frag`.
+fn record_len(frag_len: usize) -> u64 {
+    BIN_OVERHEAD + frag_len as u64
+}
+
+fn hex32(s: &str) -> Option<[u8; 32]> {
+    let v = hex::decode(s).ok()?;
+    v.try_into().ok()
+}
+
+/// One framed record found in a segment.
+enum Frame<'a> {
+    /// Format 1: one JSON line (without its newline).
+    Json(&'a [u8]),
+    /// Format 2: the whole record without its newline.
+    Bin(&'a [u8]),
+    /// Blank line (whitespace only).
+    Blank,
+}
+
+/// Next frame at `pos`: `Ok(Some((frame, next_pos)))`; `Ok(None)` = the
+/// record is not complete before EOF (unterminated tail); `Err(())` = a
+/// format-2 header whose terminator is missing (structural damage).
+#[allow(clippy::result_unit_err)]
+fn next_frame(bytes: &[u8], pos: usize) -> Result<Option<(Frame<'_>, usize)>, ()> {
+    if bytes[pos] == BIN_MARK {
+        if bytes.len() - pos < 5 {
+            return Ok(None);
         }
-        n
+        let len = u32::from_le_bytes(bytes[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        if len < 8 + 8 + 4 + 32 {
+            return Err(());
+        }
+        let end = pos + 5 + len + 32; // exclusive, the newline's offset
+        if end >= bytes.len() {
+            return Ok(None);
+        }
+        if bytes[end] != b'\n' {
+            return Err(());
+        }
+        return Ok(Some((Frame::Bin(&bytes[pos..end]), end + 1)));
+    }
+    let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
+        return Ok(None);
     };
-    7 + digits(seq as u128)
-        + 9
-        + digits(ts_ms)
-        + 1
-        + frag.len() as u64
-        + 9
-        + prev.len() as u64
-        + 2
-        + 8
-        + 64
-        + 3
+    let line = &bytes[pos..pos + rel_end];
+    let next = pos + rel_end + 1;
+    if line.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Some((Frame::Blank, next)));
+    }
+    Ok(Some((Frame::Json(line), next)))
+}
+
+/// Decode a format-2 record. `None` = structurally invalid.
+fn decode_bin(rec: &[u8]) -> Option<(EventRecord, [u8; 32], [u8; 32])> {
+    let len = u32::from_le_bytes(rec.get(1..5)?.try_into().ok()?) as usize;
+    let body = rec.get(5..5 + len)?;
+    let stored: [u8; 32] = rec.get(5 + len..5 + len + 32)?.try_into().ok()?;
+    let seq = u64::from_le_bytes(body.get(0..8)?.try_into().ok()?);
+    let ts = u64::from_le_bytes(body.get(8..16)?.try_into().ok()?);
+    let prev: [u8; 32] = body.get(len - 32..len)?.try_into().ok()?;
+    let mut f = body.get(16..len - 32)?;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let (a, b) = (f.get(..n)?, f.get(n..)?);
+        f = b;
+        Some(a)
+    };
+    let kl = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+    let kind = std::str::from_utf8(take(kl)?).ok()?.to_string();
+    let na = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+    let mut attrs = Vec::with_capacity(na);
+    for _ in 0..na {
+        let l = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let k = std::str::from_utf8(take(l)?).ok()?.to_string();
+        let l = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let v = std::str::from_utf8(take(l)?).ok()?.to_string();
+        attrs.push((k, v));
+    }
+    if !f.is_empty() {
+        return None;
+    }
+    Some((
+        EventRecord {
+            seq,
+            ts_ms: ts as u128,
+            kind,
+            attrs,
+            prev: hex::encode(prev),
+            hash: hex::encode(stored),
+        },
+        prev,
+        stored,
+    ))
+}
+
+/// Hash of a format-2 record as written (`rec` without its newline).
+fn bin_hash(rec: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(&rec[..rec.len() - 32]).into()
+}
+
+/// A decoded record of either format with its hash check result.
+struct Parsed {
+    rec: EventRecord,
+    prev: [u8; 32],
+    hash: [u8; 32],
+    hash_ok: bool,
+}
+
+/// Parse a frame; `None` = unparseable (crash damage, not tampering).
+fn parse_frame(fr: &Frame<'_>) -> Option<Parsed> {
+    match fr {
+        Frame::Blank => None,
+        Frame::Bin(b) => {
+            let (rec, prev, hash) = decode_bin(b)?;
+            Some(Parsed {
+                hash_ok: bin_hash(b) == hash,
+                rec,
+                prev,
+                hash,
+            })
+        }
+        Frame::Json(l) => {
+            let rec: EventRecord = serde_json::from_slice(l).ok()?;
+            let hash_ok = rec.compute_hash() == rec.hash;
+            let prev = hex32(&rec.prev).unwrap_or([0xFF; 32]);
+            let hash = hex32(&rec.hash).unwrap_or([0xFE; 32]);
+            Some(Parsed {
+                rec,
+                prev,
+                hash,
+                hash_ok,
+            })
+        }
+    }
+}
+
+/// Recompute a record's hash under its own format and compare (used on
+/// records already decoded, where the format is not kept): format 2 is
+/// re-encoded from the fields (canonical), format 1 re-serialized.
+fn record_hash_ok(rec: &EventRecord) -> bool {
+    if let (Some(prev), Some(h)) = (hex32(&rec.prev), hex32(&rec.hash)) {
+        let mut buf = Vec::with_capacity(128);
+        let got = build_record(
+            rec.seq,
+            rec.ts_ms,
+            &record_fragment(&rec.kind, &rec.attrs),
+            &prev,
+            &mut buf,
+        );
+        if got == h {
+            return true;
+        }
+    }
+    rec.compute_hash() == rec.hash
 }
 
 enum Action {
+    AddShard(Box<Writer>, mpsc::Sender<usize>),
     Barrier(mpsc::Sender<u64>),
-    Flush(mpsc::Sender<Result<(), StoreError>>),
     Compact {
         keep_from_seq: u64,
         reply: mpsc::Sender<Result<u64, StoreError>>,
@@ -294,22 +496,27 @@ fn create_dir_durable(dir: &Path) -> Result<(), StoreError> {
 struct Writer {
     base: PathBuf,
     file: fs::File,
+    /// Shared with the fsync coordinator: the active segment's fd and the
+    /// "written since last sync" flag.
+    sync: Arc<ShardSync>,
     seg_idx: u64,
     seg_bytes: u64,
     threshold: u64,
+    /// Seal segments with compression (see module docs).
+    compress_sealed: bool,
+    /// Highest seq written to this shard.
     seq: u64,
-    head: String,
+    head: [u8; 32],
 }
 
 impl Writer {
-    /// Append one record line for `frag` to `buf` and advance
-    /// seq/head/segment size (single serialization, single hash).
-    fn push_frag(&mut self, frag: &str, buf: &mut Vec<u8>) {
-        let seq = self.seq + 1;
+    /// Append one record line for `frag` (host-wide `seq`) to `buf` and
+    /// advance head/segment size (single serialization, single hash).
+    fn push_frag(&mut self, seq: u64, frag: &[u8], buf: &mut Vec<u8>) {
         let before = buf.len();
-        let hash = build_line(seq, now_ms(), frag, &self.head, buf);
+        let hash = build_record(seq, now_ms(), frag, &self.head, buf);
         self.seg_bytes += (buf.len() - before) as u64;
-        self.seq = seq;
+        self.seq = self.seq.max(seq);
         self.head = hash;
     }
 
@@ -323,13 +530,29 @@ impl Writer {
     /// segment file is sync_all'ed (its inode exists) and the containing
     /// directory is fsynced (its entry exists). A later `flush()` only
     /// fdatasyncs the active file, which cannot recreate a lost creation
-    /// — so the creation must already be on disk by then.
-    fn rotate(&mut self, buf: &mut Vec<u8>) -> Result<(), CapturedErr> {
+    /// — so the creation must already be on disk by then. The sealed
+    /// segment's compression rename (if any) happens before the new
+    /// segment is created, so this same directory fsync also makes the
+    /// rename durable before rotation returns.
+    fn rotate(&mut self, buf: &mut Vec<u8>, seq: u64) -> Result<(), CapturedErr> {
         if !buf.is_empty() {
             self.file.write_all(buf).map_err(|e| capture(&e))?;
             buf.clear();
         }
         self.file.sync_data().map_err(|e| capture(&e))?;
+        // Best-effort seal compression: a failure leaves the plain
+        // segment sealed and rotation continues (never lose records
+        // to an optimization). No directory fsync here: the rename is
+        // covered by the rotation fsync after the new segment opens.
+        if self.compress_sealed {
+            if let Err(e) = self.compress_sealed_segment() {
+                eprintln!(
+                    "eventlog: sealing segment {} uncompressed ({:?}: {}); \
+                     rotation continues with the plain segment",
+                    self.seg_idx, e.kind, e.msg
+                );
+            }
+        }
         self.seg_idx += 1;
         let path = segment_path(&self.base, self.seg_idx);
         self.file = OpenOptions::new()
@@ -339,13 +562,51 @@ impl Writer {
             .map_err(|e| capture(&e))?;
         self.file.sync_all().map_err(|e| capture(&e))?;
         fsync_dir(&segment_parent_dir(&self.base)).map_err(|e| capture(&e))?;
+        let dup = self.file.try_clone().map_err(|e| capture(&e))?;
+        *self.sync.file.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(dup);
         self.seg_bytes = 0;
         let prev_seg = self.seg_idx - 1;
         let attrs = vec![
             ("segment".into(), self.seg_idx.to_string()),
             ("prev_segment".into(), prev_seg.to_string()),
         ];
-        self.push_frag(&record_fragment("log.rotate", &attrs), buf);
+        self.push_frag(seq, &record_fragment("log.rotate", &attrs), buf);
+        Ok(())
+    }
+
+    /// Replace the just-sealed (already fdatasynced) segment file with
+    /// its compressed form, via a synced temp file renamed over it.
+    /// Segments that would not shrink, empty segments and segments
+    /// already compressed are left untouched. The rename is made
+    /// durable by the caller's rotation directory fsync, completing
+    /// before any record in the new segment is acknowledged.
+    fn compress_sealed_segment(&self) -> Result<(), CapturedErr> {
+        let path = segment_path(&self.base, self.seg_idx);
+        let plain = fs::read(&path).map_err(|e| capture(&e))?;
+        if plain.is_empty() || is_compressed_segment(&plain) {
+            return Ok(());
+        }
+        let compressed = compress_segment(&plain);
+        if compressed.len() >= plain.len() {
+            return Ok(());
+        }
+        // Segment 0 is the flock anchor for the host log; renaming a temp
+        // file over it would move the lock to a stale inode. Never compress it.
+        if self.seg_idx == 0 {
+            return Ok(());
+        }
+        let mut tmp_os = path.as_os_str().to_owned();
+        tmp_os.push(".zst-tmp");
+        let tmp = PathBuf::from(tmp_os);
+        let mut tmp_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| capture(&e))?;
+        tmp_file.write_all(&compressed).map_err(|e| capture(&e))?;
+        tmp_file.sync_all().map_err(|e| capture(&e))?;
+        fs::rename(&tmp, &path).map_err(|e| capture(&e))?;
         Ok(())
     }
 
@@ -376,11 +637,18 @@ impl Writer {
     }
 }
 
-fn classify(msg: Msg, appends: &mut Vec<String>, actions: &mut Vec<Action>) {
+type Pending = (u64, Vec<u8>, Option<u64>);
+
+fn classify(msg: Msg, appends: &mut Vec<(usize, Pending)>, actions: &mut Vec<Action>) {
     match msg {
-        Msg::Append { frag } => appends.push(frag),
+        Msg::Append {
+            shard,
+            seq,
+            frag,
+            rotate,
+        } => appends.push((shard, (seq, frag, rotate))),
+        Msg::AddShard(w, tx) => actions.push(Action::AddShard(w, tx)),
         Msg::Barrier(tx) => actions.push(Action::Barrier(tx)),
-        Msg::Flush(tx) => actions.push(Action::Flush(tx)),
         Msg::Compact {
             keep_from_seq,
             reply,
@@ -395,8 +663,13 @@ fn classify(msg: Msg, appends: &mut Vec<String>, actions: &mut Vec<Action>) {
 /// flood cannot starve barriers/flushes queued behind it indefinitely.
 const MAX_BATCH: usize = 4096;
 
-fn run_writer(rx: mpsc::Receiver<Msg>, mut w: Writer) {
-    let mut appends: Vec<String> = Vec::new();
+/// ONE writer thread serves every shard of a log (a thread per shard woke
+/// N threads per burst and measurably cost non-durable throughput): each
+/// drained batch is split by shard, each shard's part keeps its enqueue
+/// order and goes out in one `write_all` to that shard's file.
+fn run_writer(rx: mpsc::Receiver<Msg>, mut ws: Vec<Writer>) {
+    let mut appends: Vec<(usize, Pending)> = Vec::new();
+    let mut part: Vec<Pending> = Vec::new();
     let mut actions: Vec<Action> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     loop {
@@ -415,29 +688,57 @@ fn run_writer(rx: mpsc::Receiver<Msg>, mut w: Writer) {
             }
         }
         if !appends.is_empty() {
-            w.process_batch(&mut appends, &mut buf);
+            // stable: per-shard enqueue order is preserved
+            appends.sort_by_key(|(i, _)| *i);
+            let mut it = appends.drain(..).peekable();
+            while let Some((idx, p)) = it.next() {
+                part.push(p);
+                while let Some((_, p)) = it.next_if(|(j, _)| *j == idx) {
+                    part.push(p);
+                }
+                if let Some(w) = ws.get_mut(idx) {
+                    w.process_batch(&mut part, &mut buf);
+                }
+                part.clear();
+            }
         }
         for a in actions.drain(..) {
             match a {
-                Action::Barrier(tx) => {
-                    let _ = tx.send(w.seq);
+                Action::AddShard(w, tx) => {
+                    ws.push(*w);
+                    let _ = tx.send(ws.len() - 1);
                 }
-                Action::Flush(tx) => {
-                    let r = w.file.sync_data().map_err(StoreError::from);
-                    let _ = tx.send(r);
+                Action::Barrier(tx) => {
+                    let _ = tx.send(ws.iter().map(|w| w.seq).max().unwrap_or(0));
                 }
                 Action::Compact {
                     keep_from_seq,
                     reply,
                 } => {
-                    let r = w.compact(keep_from_seq);
+                    let mut r: Result<u64, StoreError> = Ok(0);
+                    for w in ws.iter_mut() {
+                        match w.compact(keep_from_seq) {
+                            Ok(n) => {
+                                if let Ok(t) = &mut r {
+                                    *t += n;
+                                }
+                            }
+                            Err(e) => {
+                                if r.is_ok() {
+                                    r = Err(e);
+                                }
+                            }
+                        }
+                    }
                     let _ = reply.send(r);
                 }
             }
         }
     }
     // Clean shutdown: channel closed and drained — one last fdatasync.
-    let _ = w.file.sync_data();
+    for w in &ws {
+        let _ = w.file.sync_data();
+    }
 }
 
 impl Writer {
@@ -445,30 +746,29 @@ impl Writer {
     /// one per rotation). On failure the batch's records are lost — they are
     /// audit-only (CAS/manifest writes are the durability records) — and
     /// one line per failed batch is logged.
-    fn process_batch(&mut self, frags: &mut Vec<String>, buf: &mut Vec<u8>) {
+    fn process_batch(&mut self, frags: &mut Vec<Pending>, buf: &mut Vec<u8>) {
         buf.clear();
         let n = frags.len();
         let mut failure: Option<CapturedErr> = None;
-        for frag in frags.drain(..) {
-            // Rotation check uses the exact line length (computed without
-            // serializing or hashing) BEFORE the record is built, so each
+        for (seq, frag, rotate) in frags.drain(..) {
+            // Rotation was decided by the sender (see `EventLog::append`)
+            // from the line length BEFORE the record is built, so each
             // record is built exactly once against the correct `prev`.
-            if self.seg_bytes > 0 {
-                let len = line_len(self.seq + 1, now_ms(), &frag, &self.head);
-                if self.seg_bytes + len > self.threshold {
-                    if let Err(e) = self.rotate(buf) {
-                        failure = Some(e);
-                        break;
-                    }
+            if let Some(rseq) = rotate {
+                if let Err(e) = self.rotate(buf, rseq) {
+                    failure = Some(e);
+                    break;
                 }
             }
-            self.push_frag(&frag, buf);
+            self.push_frag(seq, &frag, buf);
         }
         if failure.is_none() && !buf.is_empty() {
             if let Err(e) = self.file.write_all(buf) {
                 failure = Some(capture(&e));
             }
         }
+        // Written to the OS: the next coordinator round must fdatasync us.
+        self.sync.dirty.store(true, Ordering::Release);
         buf.clear();
         if let Some(cap) = failure {
             frags.clear();
@@ -529,15 +829,34 @@ fn discover_segments(base: &Path) -> Vec<(u64, PathBuf)> {
     out
 }
 
+/// Plain bytes of one segment file: transparently decompressing a
+/// compressed sealed segment, returning legacy plain bytes as-is. An
+/// error means the segment claims compression but does not decode.
+fn segment_plain_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
+    let raw = fs::read(path)?;
+    match decompress_segment(&raw)? {
+        Some(plain) => Ok(plain),
+        None => Ok(raw),
+    }
+}
+
 fn segment_max_seq(path: &Path) -> Result<Option<u64>, StoreError> {
-    let bytes = fs::read(path)?;
+    let bytes = segment_plain_bytes(path)?;
     let mut max: Option<u64> = None;
-    for line in bytes.split(|b| *b == b'\n') {
-        if line.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let (fr, next) = match next_frame(&bytes, pos) {
+            Ok(Some(x)) => x,
+            Ok(None) | Err(()) => break, // incomplete tail: no complete record
+        };
+        if !matches!(fr, Frame::Blank) {
+            let p = parse_frame(&fr).ok_or_else(|| StoreError::Corrupt {
+                seq: max.map(|m| m + 1).unwrap_or(1),
+                why: "unparseable record".into(),
+            })?;
+            max = Some(max.map_or(p.rec.seq, |m| m.max(p.rec.seq)));
         }
-        let rec: EventRecord = serde_json::from_slice(line)?;
-        max = Some(max.map_or(rec.seq, |m| m.max(rec.seq)));
+        pos = next;
     }
     Ok(max)
 }
@@ -549,7 +868,8 @@ enum ReplayOutcome {
     /// Torn tail of the LAST (active) segment: truncate at this offset.
     Torn(usize),
     /// Structural damage (unterminated tail or unparseable record) in a
-    /// SEALED segment at this offset — the first byte that is not part of
+    /// SEALED segment, or an unparseable record with more bytes after it in
+    /// the active one, at this offset — the first byte that is not part of
     /// a valid, chain-linked record. Power-loss repair truncates here and
     /// discards every later segment (their chain anchor is gone).
     SealedDamage(usize),
@@ -565,58 +885,65 @@ enum ReplayOutcome {
 fn replay_segment(
     bytes: &[u8],
     seq: &mut u64,
-    head: &mut Option<String>,
+    head: &mut Option<[u8; 32]>,
     allow_torn: bool,
 ) -> Result<ReplayOutcome, StoreError> {
     let mut pos = 0usize;
     while pos < bytes.len() {
-        let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
-            // no newline before EOF: the tail record never completed
-            if allow_torn {
-                return Ok(ReplayOutcome::Torn(pos));
-            }
-            return Ok(ReplayOutcome::SealedDamage(pos));
+        let damaged = |pos: usize, why: &str| {
+            // An unparseable record with more bytes after it: blocks a
+            // lying device dropped (zeros or stale reused blocks) while
+            // later blocks and the file size survived. Same in the active
+            // segment as in a sealed one (seen in the dm-flakey CI run:
+            // the active segment read as garbage from byte 0). Tampering
+            // produces well-formed records, caught by the hash check;
+            // power-loss repair rolls back to the consistent prefix.
+            eprintln!("eventlog: unparseable record at offset {pos} ({why}): power-loss repair");
+            ReplayOutcome::SealedDamage(pos)
         };
-        let line_end = pos + rel_end;
-        let next_pos = line_end + 1;
-        let line = &bytes[pos..line_end];
-        if line.iter().all(|b| b.is_ascii_whitespace()) {
+        let (fr, next_pos) = match next_frame(bytes, pos) {
+            Ok(Some(x)) => x,
+            // no complete record before EOF: the tail never completed
+            Ok(None) if allow_torn => return Ok(ReplayOutcome::Torn(pos)),
+            Ok(None) => return Ok(ReplayOutcome::SealedDamage(pos)),
+            Err(()) => {
+                if allow_torn && bytes[pos..].iter().all(|b| *b != b'\n') {
+                    return Ok(ReplayOutcome::Torn(pos));
+                }
+                return Ok(damaged(pos, "bad record framing"));
+            }
+        };
+        if matches!(fr, Frame::Blank) {
             pos = next_pos;
             continue;
         }
-        match serde_json::from_slice::<EventRecord>(line) {
-            Ok(rec) => {
-                if rec.compute_hash() != rec.hash {
+        match parse_frame(&fr) {
+            Some(p) => {
+                if !p.hash_ok {
                     return Err(StoreError::Corrupt {
-                        seq: rec.seq,
+                        seq: p.rec.seq,
                         why: "record hash mismatch".into(),
                     });
                 }
                 if let Some(h) = &head {
-                    if rec.prev != *h {
+                    if p.prev != *h {
                         return Err(StoreError::Corrupt {
-                            seq: rec.seq,
+                            seq: p.rec.seq,
                             why: "chain broken".into(),
                         });
                     }
                 }
-                *head = Some(rec.hash.clone());
-                *seq = rec.seq;
+                *head = Some(p.hash);
+                // seqs are host-wide and sender-assigned: monotone per
+                // shard is not guaranteed, the chain order is the file order
+                *seq = (*seq).max(p.rec.seq);
                 pos = next_pos;
             }
-            Err(e) => {
-                if allow_torn {
-                    if bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
-                        return Ok(ReplayOutcome::Torn(pos));
-                    }
-                    // garbage AFTER a bad line in the active segment is not
-                    // a torn tail: keep the strict (fatal) behavior
-                    return Err(e.into());
+            None => {
+                if allow_torn && bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
+                    return Ok(ReplayOutcome::Torn(pos));
                 }
-                // unparseable record in a sealed segment: crash/garbage
-                // damage (tampering produces well-formed records, caught by
-                // the hash check above) — power-loss repair handles it
-                return Ok(ReplayOutcome::SealedDamage(pos));
+                return Ok(damaged(pos, "unparseable"));
             }
         }
     }
@@ -626,46 +953,399 @@ fn replay_segment(
 /// Read every record from disk (segments in order). The last segment may
 /// end in a not-yet-complete line (a writer batch in flight past the
 /// caller's barrier); that unterminated tail is skipped, never parsed.
-fn read_all_records(base: &Path) -> Result<Vec<EventRecord>, StoreError> {
+fn read_one_shard(base: &Path) -> Result<Vec<EventRecord>, StoreError> {
     let segs = discover_segments(base);
     let n = segs.len();
     let mut out: Vec<EventRecord> = Vec::new();
     for (i, (_, path)) in segs.iter().enumerate() {
         let is_last = i + 1 == n;
-        let bytes = fs::read(path)?;
+        let bytes = segment_plain_bytes(path)?;
         let mut pos = 0usize;
         while pos < bytes.len() {
-            let Some(rel_end) = bytes[pos..].iter().position(|b| *b == b'\n') else {
-                if is_last {
-                    break; // incomplete tail: not yet committed-visible
-                }
-                return Err(StoreError::Corrupt {
-                    seq: out.last().map(|r: &EventRecord| r.seq + 1).unwrap_or(1),
-                    why: "unterminated record in sealed segment".into(),
-                });
+            let corrupt = |out: &Vec<EventRecord>, why: &str| StoreError::Corrupt {
+                seq: out.last().map(|r: &EventRecord| r.seq + 1).unwrap_or(1),
+                why: why.into(),
             };
-            let line_end = pos + rel_end;
-            let next_pos = line_end + 1;
-            let line = &bytes[pos..line_end];
-            if !line.iter().all(|b| b.is_ascii_whitespace()) {
-                match serde_json::from_slice::<EventRecord>(line) {
-                    Ok(rec) => out.push(rec),
-                    Err(e) => {
-                        if is_last && bytes[next_pos..].iter().all(|b| b.is_ascii_whitespace()) {
-                            // Torn tail from a crash mid-append that open()
-                            // has not truncated yet in this process view:
-                            // cannot happen via records() after a barrier on
-                            // a live writer, but stay strict otherwise.
-                            return Err(e.into());
-                        }
-                        return Err(e.into());
-                    }
-                }
+            let (fr, next_pos) = match next_frame(&bytes, pos) {
+                Ok(Some(x)) => x,
+                Ok(None) if is_last => break, // incomplete tail: not yet committed-visible
+                Ok(None) => return Err(corrupt(&out, "unterminated record in sealed segment")),
+                Err(()) => return Err(corrupt(&out, "bad record framing")),
+            };
+            match fr {
+                Frame::Blank => {}
+                Frame::Json(l) => out.push(serde_json::from_slice::<EventRecord>(l)?),
+                Frame::Bin(b) => match decode_bin(b) {
+                    Some((rec, _, _)) => out.push(rec),
+                    None => return Err(corrupt(&out, "unparseable record")),
+                },
             }
             pos = next_pos;
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------
+// Shards
+//
+// One host-wide log is a SET of independently hash-chained shards that
+// share one sequence counter:
+//
+// - the `_host` shard is the base file `{path}` (+ `.seg-N`) itself. A log
+//   written before sharding existed is exactly this shard (its legacy
+//   records keep their chain and new host-level records extend it), so an
+//   old root opens unchanged;
+// - each vat shard lives at `{path}.shards/<name>/<file name of path>`
+//   (+ `.seg-N`), with its own chain from GENESIS and its own writer
+//   thread.
+//
+// Every record's `seq` is drawn by the SENDER from one `AtomicU64` before
+// the record is enqueued, so seq is unique host-wide and respects causality
+// across shards (if A was appended before B by a thread — or before an
+// event that caused B — then seq(A) < seq(B)). Within one shard the file
+// order (= chain order) may differ from seq order for records appended
+// concurrently by different threads; readers verify each shard's chain in
+// file order and merge all shards by seq for the global history.
+
+/// Size stand-in for a `log.rotate` fragment in the sender's estimate.
+/// (`log.rotate` with a two-digit segment number).
+const ROTATE_FRAG_ESTIMATE: usize = 2 + 10 + 2 + (4 + 7 + 4 + 2) + (4 + 12 + 4 + 1);
+
+/// Name of the host-level shard (the base file).
+pub const HOST_SHARD: &str = "_host";
+
+fn shards_root(base: &Path) -> PathBuf {
+    let mut s = base.as_os_str().to_owned();
+    s.push(".shards");
+    PathBuf::from(s)
+}
+
+fn shard_base(base: &Path, name: &str) -> PathBuf {
+    let fname = base
+        .file_name()
+        .map(|f| f.to_os_string())
+        .unwrap_or_else(|| "events.jsonl".into());
+    shards_root(base).join(name).join(fname)
+}
+
+fn valid_shard_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != HOST_SHARD
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// Names of the vat shards present on disk under `base`, sorted.
+fn discover_shard_names(base: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(shards_root(base)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| valid_shard_name(n))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Every shard's records in its own (chain) order: `_host` first, then the
+/// vat shards by name.
+fn read_shard_lists(base: &Path) -> Result<Vec<(String, Vec<EventRecord>)>, StoreError> {
+    let mut lists = vec![(HOST_SHARD.to_string(), read_one_shard(base)?)];
+    for name in discover_shard_names(base) {
+        let recs = read_one_shard(&shard_base(base, &name))?;
+        lists.push((name, recs));
+    }
+    Ok(lists)
+}
+
+/// Read every record of every shard, merged into the host-wide order (by
+/// `seq`; unique across shards).
+fn read_all_records(base: &Path) -> Result<Vec<EventRecord>, StoreError> {
+    let mut all: Vec<EventRecord> = read_shard_lists(base)?
+        .into_iter()
+        .flat_map(|(_, l)| l)
+        .collect();
+    all.sort_by_key(|r| r.seq);
+    Ok(all)
+}
+
+/// Verify each shard's chain independently; returns the total count.
+fn verify_all(base: &Path) -> Result<u64, StoreError> {
+    let mut n = 0;
+    for (_, list) in read_shard_lists(base)? {
+        n += verify_records(&list)?;
+    }
+    Ok(n)
+}
+
+/// Rewrite `path` as exactly `prefix` (plain bytes), synced. Used when
+/// power-loss repair truncates a compressed segment: the repaired
+/// prefix becomes a plain segment again, so it stays appendable.
+fn rewrite_plain_prefix(path: &Path, prefix: &[u8]) -> Result<(), StoreError> {
+    let mut f = OpenOptions::new().write(true).open(path)?;
+    f.write_all(prefix)?;
+    f.set_len(prefix.len() as u64)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Replay one shard (all its segments) for writing: torn-tail truncation of
+/// the last segment, power-loss repair of sealed ones (see module docs).
+/// Returns `(active segment idx, active file, max seq, head)`.
+/// (next seq, open segment, segment bytes, chain head) of a replayed shard.
+type ReplayedShard = (u64, fs::File, u64, Option<[u8; 32]>);
+
+fn replay_shard(path: &Path) -> Result<ReplayedShard, StoreError> {
+    let segs = discover_segments(path);
+    let mut seq = 0u64;
+    let mut head: Option<[u8; 32]> = None;
+    if segs.is_empty() {
+        let f = OpenOptions::new().create(true).append(true).open(path)?;
+        return Ok((0, f, 0, None));
+    }
+    let n = segs.len();
+    // Power-loss repair horizon: when a SEALED segment is structurally
+    // damaged (unterminated or unparseable record — fdatasynced blocks
+    // a lying device dropped, while its directory entry survived), the
+    // log rolls back to its last consistent prefix: truncate the
+    // damaged segment at its last valid record, discard every later
+    // segment (they chain from a lost head) and restart the active
+    // segment there. Acknowledged records may be lost; the chain never
+    // lies. Hash/chain mismatches on complete records stay fatal.
+    let mut repaired_at: Option<u64> = None;
+    for (pos, (idx, segpath)) in segs.iter().enumerate() {
+        let raw = fs::read(segpath)?;
+        // A compressed segment decodes whole or not at all: an
+        // undecodable one is sealed damage at offset 0 (rollback to
+        // the consistent prefix before it), never a partial decode.
+        let (bytes, decoded_compressed, outcome) = match decompress_segment(&raw) {
+            Ok(Some(plain)) => {
+                let o = replay_segment(&plain, &mut seq, &mut head, pos + 1 == n)?;
+                (plain, true, o)
+            }
+            Ok(None) => {
+                let o = replay_segment(&raw, &mut seq, &mut head, pos + 1 == n)?;
+                (raw, false, o)
+            }
+            Err(e) => {
+                eprintln!(
+                    "eventlog: compressed segment {} does not decode ({e}): power-loss repair",
+                    segpath.display()
+                );
+                (Vec::new(), true, ReplayOutcome::SealedDamage(0))
+            }
+        };
+        match outcome {
+            ReplayOutcome::Clean => {}
+            ReplayOutcome::Torn(at) => {
+                if decoded_compressed {
+                    rewrite_plain_prefix(segpath, &bytes[..at])?;
+                } else {
+                    let f = OpenOptions::new().write(true).open(segpath)?;
+                    f.set_len(at as u64)?;
+                    f.sync_all()?;
+                }
+                eprintln!(
+                    "eventlog: truncated torn tail at offset {at} in {} (crash mid-append); replayed to seq {seq}",
+                    segpath.display()
+                );
+            }
+            ReplayOutcome::SealedDamage(at) => {
+                if at > 0 {
+                    if decoded_compressed {
+                        rewrite_plain_prefix(segpath, &bytes[..at])?;
+                    } else {
+                        let f = OpenOptions::new().write(true).open(segpath)?;
+                        f.set_len(at as u64)?;
+                        f.sync_all()?;
+                    }
+                } else if *idx == 0 {
+                    // base file (segment 0) is never unlinked — the
+                    // flock fd lives on it; truncate to empty instead
+                    let f = OpenOptions::new().write(true).open(segpath)?;
+                    f.set_len(0)?;
+                    f.sync_all()?;
+                } else {
+                    fs::remove_file(segpath)?;
+                }
+                // discard later segments: their first `prev` points
+                // into the lost tail/head of segment idx
+                for (_, later) in segs.iter().skip(pos + 1) {
+                    fs::remove_file(later)?;
+                }
+                fsync_dir(&segment_parent_dir(path))?;
+                eprintln!(
+                    "eventlog: power-loss repair: segment {} damaged at offset {at}; \
+                     truncated to seq {seq}, discarded {} later segment(s)",
+                    segpath.display(),
+                    n - pos - 1
+                );
+                repaired_at = Some(*idx);
+                break;
+            }
+        }
+    }
+    let last_idx = repaired_at.unwrap_or_else(|| segs.last().unwrap().0);
+    let last_path = segment_path(path, last_idx);
+    let f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&last_path)?;
+    Ok((last_idx, f, seq, head))
+}
+
+// ---------------------------------------------------------------------
+// Host-wide fsync coordinator (cross-shard group commit)
+//
+// `flush()` no longer fdatasyncs on the writer thread. It waits until its
+// shard's writer has written everything enqueued before the call (a
+// barrier) and then submits a sync request to ONE coordinator thread per
+// log. The coordinator takes the first request, drains every other request
+// already queued (from any vat), and runs ONE round: each distinct shard
+// that was written since its last sync is fdatasynced — in parallel when
+// there are several — and then every waiter of the round is answered.
+// Requests arriving while a round runs form the next round, so N vats
+// committing concurrently share rounds instead of queueing N separate
+// fsyncs behind one writer.
+
+pub(crate) struct ShardSync {
+    /// Active segment fd (a dup of the writer's), replaced on rotation;
+    /// the sealed segment was already fdatasynced by the rotation itself.
+    file: Mutex<Arc<fs::File>>,
+    /// Set by the writer after each write, cleared by the coordinator just
+    /// before it syncs (rounds are sequential, so a cleared flag means a
+    /// completed sync covers everything written before the clear).
+    dirty: AtomicBool,
+}
+
+struct SyncReq {
+    shards: Vec<Arc<ShardSync>>,
+    reply: mpsc::Sender<Result<(), (ErrorKind, String)>>,
+    /// `flush_async`: the coordinator must barrier the writer first (the
+    /// caller did not wait for its appends to be written).
+    barrier: Option<mpsc::SyncSender<Msg>>,
+}
+
+#[derive(Default)]
+struct CoordStats {
+    rounds: AtomicU64,
+    requests: AtomicU64,
+    files_synced: AtomicU64,
+    /// Test knob: pause before draining each round (simulates a slow
+    /// device so batching is deterministic in tests).
+    delay_us: AtomicU64,
+    /// Held for the duration of every round (coordinator or inline).
+    round: Mutex<()>,
+}
+
+/// Counters of the host-wide fsync coordinator (see [`EventLog::fsync_stats`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FsyncStats {
+    /// Coordinator rounds run.
+    pub rounds: u64,
+    /// `flush()` requests answered.
+    pub requests: u64,
+    /// fdatasync calls issued (one per dirty shard per round).
+    pub files_synced: u64,
+}
+
+/// fdatasync every dirty shard of `uniq` (clearing its dirty flag first),
+/// concurrently when more than one is dirty: concurrent syncs of different
+/// files share one journal commit. Returns how many were synced and the
+/// per-shard (index into `uniq`) results. The caller holds the round lock.
+fn sync_shards(uniq: &[Arc<ShardSync>]) -> (usize, Vec<(usize, io::Result<()>)>) {
+    let todo: Vec<(usize, Arc<fs::File>)> = uniq
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.dirty.swap(false, Ordering::AcqRel))
+        .map(|(i, s)| {
+            (
+                i,
+                Arc::clone(&s.file.lock().unwrap_or_else(|e| e.into_inner())),
+            )
+        })
+        .collect();
+    let results: Vec<(usize, io::Result<()>)> = if todo.len() <= 1 {
+        todo.iter().map(|(i, f)| (*i, f.sync_data())).collect()
+    } else {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = todo
+                .iter()
+                .map(|(i, f)| (*i, sc.spawn(move || f.sync_data())))
+                .collect();
+            hs.into_iter()
+                .map(|(i, h)| {
+                    (
+                        i,
+                        h.join()
+                            .unwrap_or_else(|_| Err(io::Error::other("fdatasync thread panicked"))),
+                    )
+                })
+                .collect()
+        })
+    };
+    (todo.len(), results)
+}
+
+fn run_coordinator(rx: mpsc::Receiver<SyncReq>, stats: Arc<CoordStats>) {
+    while let Ok(first) = rx.recv() {
+        let _round = stats.round.lock().unwrap_or_else(|e| e.into_inner());
+        let d = stats.delay_us.load(Ordering::Relaxed);
+        if d > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(d));
+        }
+        let mut reqs = vec![first];
+        while let Ok(r) = rx.try_recv() {
+            reqs.push(r);
+        }
+        // async requests: one writer barrier covers all of them
+        if let Some(wtx) = reqs.iter().find_map(|r| r.barrier.clone()) {
+            let (btx, brx) = mpsc::channel();
+            if wtx.send(Msg::Barrier(btx)).is_ok() {
+                let _ = brx.recv();
+            }
+        }
+        let mut uniq: Vec<Arc<ShardSync>> = Vec::new();
+        for r in &reqs {
+            for s in &r.shards {
+                if !uniq.iter().any(|u| Arc::ptr_eq(u, s)) {
+                    uniq.push(Arc::clone(s));
+                }
+            }
+        }
+        let (todo, results) = sync_shards(&uniq);
+        let mut failed: Vec<(usize, (ErrorKind, String))> = Vec::new();
+        for (i, r) in results {
+            if let Err(e) = r {
+                eprintln!("eventlog: fdatasync failed in coordinator round: {e}");
+                // keep it dirty: the next round retries the sync
+                uniq[i].dirty.store(true, Ordering::Release);
+                failed.push((i, (e.kind(), e.to_string())));
+            }
+        }
+        stats.rounds.fetch_add(1, Ordering::Relaxed);
+        stats
+            .requests
+            .fetch_add(reqs.len() as u64, Ordering::Relaxed);
+        stats.files_synced.fetch_add(todo as u64, Ordering::Relaxed);
+        for r in reqs {
+            let err = r.shards.iter().find_map(|s| {
+                let i = uniq.iter().position(|u| Arc::ptr_eq(u, s))?;
+                failed.iter().find(|(j, _)| *j == i).map(|(_, e)| e.clone())
+            });
+            let _ = r.reply.send(match err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            });
+        }
+    }
 }
 
 /// Exclusive maintenance lock on an event log (see
@@ -689,7 +1369,7 @@ impl Drop for LogGuard {
 fn verify_records(records: &[EventRecord]) -> Result<u64, StoreError> {
     let mut head: Option<&str> = None;
     for rec in records {
-        if rec.compute_hash() != rec.hash {
+        if !record_hash_ok(rec) {
             return Err(StoreError::Corrupt {
                 seq: rec.seq,
                 why: "record hash mismatch".into(),
@@ -711,35 +1391,126 @@ fn verify_records(records: &[EventRecord]) -> Result<u64, StoreError> {
 // ---------------------------------------------------------------------
 // EventLog
 
-/// Append-only, hash-chained event log stored as JSON lines, segmented at
-/// 16 MiB. See module docs for the writer-thread and compaction design.
-pub struct EventLog {
+struct Shard {
+    idx: usize,
+    /// Sender-side estimate of the active segment's size (exact for a
+    /// single appender): drives the rotation decision in `append`.
+    est_bytes: AtomicU64,
+    threshold: u64,
+    tx: mpsc::SyncSender<Msg>,
+    sync: Arc<ShardSync>,
+}
+
+impl Shard {
+    fn new(idx: usize, w: &Writer, tx: mpsc::SyncSender<Msg>) -> Shard {
+        Shard {
+            idx,
+            est_bytes: AtomicU64::new(w.seg_bytes),
+            threshold: w.threshold,
+            tx,
+            sync: Arc::clone(&w.sync),
+        }
+    }
+
+    fn send(&self, msg: Msg) -> Result<(), StoreError> {
+        self.tx.send(msg).map_err(|_| writer_stopped())
+    }
+
+    /// Barrier on the (shared) writer: every append enqueued on ANY shard
+    /// before the call is written. Yields the highest seq written.
+    fn barrier(&self) -> Result<u64, StoreError> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Msg::Barrier(tx))?;
+        rx.recv().map_err(|_| writer_stopped())
+    }
+}
+
+fn new_writer(base: PathBuf, threshold: u64) -> Result<Writer, StoreError> {
+    let (seg_idx, file, seq, head) = replay_shard(&base)?;
+    let seg_bytes = file.metadata()?.len();
+    let dup = file.try_clone()?;
+    Ok(Writer {
+        base,
+        file,
+        sync: Arc::new(ShardSync {
+            file: Mutex::new(Arc::new(dup)),
+            dirty: AtomicBool::new(false),
+        }),
+        seg_idx,
+        seg_bytes,
+        threshold,
+        compress_sealed: false,
+        seq,
+        head: head.unwrap_or(GENESIS_RAW),
+    })
+}
+
+struct Inner {
     /// Held for the log's lifetime: the exclusive `flock` on `path`.
     /// `Drop` releases it EXPLICITLY (`flock(LOCK_UN)`) after joining the
-    /// writer: a child forked by this process (process-cell workers) holds
+    /// writers: a child forked by this process (process-cell workers) holds
     /// a copy of this fd until its `exec`, and closing our copy alone would
     /// leave the lock held by that copy.
     lock_file: fs::File,
     path: PathBuf,
-    tx: Option<mpsc::SyncSender<Msg>>,
-    handle: Option<JoinHandle<()>>,
+    threshold: u64,
+    counter: Arc<AtomicU64>,
+    shards: RwLock<HashMap<String, Arc<Shard>>>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+    coord_tx: Mutex<Option<mpsc::Sender<SyncReq>>>,
+    coord_handle: Mutex<Option<JoinHandle<()>>>,
+    stats: Arc<CoordStats>,
 }
 
-impl Drop for EventLog {
+impl Drop for Inner {
     fn drop(&mut self) {
-        // Closing the channel lets the writer drain queued appends, do its
-        // final fdatasync and exit; join so files are settled before the
-        // caller proceeds (e.g. tests that rewrite the file right after).
-        if let Some(tx) = self.tx.take() {
-            drop(tx);
+        // Stop the coordinator (no flush can be in flight: every handle is
+        // gone), then close each shard's channel so its writer drains
+        // queued appends, does its final fdatasync and exits; join so files
+        // are settled before the caller proceeds.
+        drop(
+            self.coord_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+        if let Some(h) = self
+            .coord_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = h.join();
         }
-        if let Some(h) = self.handle.take() {
+        // dropping every shard drops every sender: the writer drains,
+        // fdatasyncs each shard and exits
+        drop(std::mem::take(
+            &mut *self.shards.write().unwrap_or_else(|e| e.into_inner()),
+        ));
+        if let Some(h) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = h.join();
         }
         // Release the flock on the open file description itself, so a
         // forked child that has not exec'd yet cannot keep it alive.
         let _ = self.lock_file.unlock();
     }
+}
+
+/// Append-only, hash-chained event log stored as JSON lines, segmented at
+/// 16 MiB and sharded per vat. See module docs and the "Shards" section.
+///
+/// An `EventLog` value is a handle bound to one shard: [`EventLog::open`]
+/// returns the `_host` handle; [`EventLog::for_shard`] returns a handle on
+/// the same log bound to a vat shard. `append`/`flush` act on the bound
+/// shard (a vat `flush` also covers unsynced `_host` records, which may be
+/// causally before its own); reads, `verify`, `compact` and `len` always
+/// span every shard. A `_host` handle's `flush` syncs every shard.
+pub struct EventLog {
+    // drop order: the shard Arc before the Inner (so the last handle's
+    // Inner::drop can reclaim every shard)
+    shard: Arc<Shard>,
+    name: String,
+    inner: Arc<Inner>,
 }
 
 impl EventLog {
@@ -780,134 +1551,174 @@ impl EventLog {
             lock_file.sync_all()?;
             fsync_dir(&segment_parent_dir(&path))?;
         }
-        let segs = discover_segments(&path);
-        let mut seq = 0u64;
-        let mut head: Option<String> = None;
-        let (seg_idx, file) = if segs.is_empty() {
-            let f = OpenOptions::new().create(true).append(true).open(&path)?;
-            (0u64, f)
-        } else {
-            let n = segs.len();
-            // Power-loss repair horizon: when a SEALED segment is structurally
-            // damaged (unterminated or unparseable record — fdatasynced blocks
-            // a lying device dropped, while its directory entry survived), the
-            // log rolls back to its last consistent prefix: truncate the
-            // damaged segment at its last valid record, discard every later
-            // segment (they chain from a lost head) and restart the active
-            // segment there. Acknowledged records may be lost; the chain never
-            // lies. Hash/chain mismatches on complete records stay fatal.
-            let mut repaired_at: Option<u64> = None;
-            for (pos, (idx, segpath)) in segs.iter().enumerate() {
-                let bytes = fs::read(segpath)?;
-                match replay_segment(&bytes, &mut seq, &mut head, pos + 1 == n)? {
-                    ReplayOutcome::Clean => {}
-                    ReplayOutcome::Torn(at) => {
-                        let f = OpenOptions::new().write(true).open(segpath)?;
-                        f.set_len(at as u64)?;
-                        f.sync_all()?;
-                        eprintln!(
-                            "eventlog: truncated torn tail at offset {at} in {} (crash mid-append); replayed to seq {seq}",
-                            segpath.display()
-                        );
-                    }
-                    ReplayOutcome::SealedDamage(at) => {
-                        if at > 0 {
-                            let f = OpenOptions::new().write(true).open(segpath)?;
-                            f.set_len(at as u64)?;
-                            f.sync_all()?;
-                        } else if *idx == 0 {
-                            // base file (segment 0) is never unlinked — the
-                            // flock fd lives on it; truncate to empty instead
-                            let f = OpenOptions::new().write(true).open(segpath)?;
-                            f.set_len(0)?;
-                            f.sync_all()?;
-                        } else {
-                            fs::remove_file(segpath)?;
-                        }
-                        // discard later segments: their first `prev` points
-                        // into the lost tail/head of segment idx
-                        for (_, later) in segs.iter().skip(pos + 1) {
-                            fs::remove_file(later)?;
-                        }
-                        fsync_dir(&segment_parent_dir(&path))?;
-                        eprintln!(
-                            "eventlog: power-loss repair: segment {} damaged at offset {at}; \
-                             truncated to seq {seq}, discarded {} later segment(s)",
-                            segpath.display(),
-                            n - pos - 1
-                        );
-                        repaired_at = Some(*idx);
-                        break;
-                    }
-                }
-            }
-            let last_idx = repaired_at.unwrap_or_else(|| segs.last().unwrap().0);
-            let last_path = segment_path(&path, last_idx);
-            let f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&last_path)?;
-            (last_idx, f)
-        };
-        let seg_bytes = file.metadata()?.len();
-        let writer = Writer {
-            base: path.clone(),
-            file,
-            seg_idx,
-            seg_bytes,
-            threshold,
-            seq,
-            head: head.unwrap_or_else(|| GENESIS.to_string()),
-        };
+        let counter = Arc::new(AtomicU64::new(0));
+        // Replay every shard first, then seed the shared counter with the
+        // highest seq seen anywhere, then start the writers.
+        let mut writers = vec![(HOST_SHARD.to_string(), new_writer(path.clone(), threshold)?)];
+        for name in discover_shard_names(&path) {
+            let w = new_writer(shard_base(&path, &name), threshold)?;
+            writers.push((name, w));
+        }
+        let max = writers.iter().map(|(_, w)| w.seq).max().unwrap_or(0);
+        counter.store(max, Ordering::SeqCst);
         let (tx, rx) = mpsc::sync_channel::<Msg>(APPEND_QUEUE_CAPACITY);
-        let handle = std::thread::Builder::new()
+        let mut map = HashMap::new();
+        let mut ws = Vec::new();
+        for (idx, (name, w)) in writers.into_iter().enumerate() {
+            map.insert(name, Arc::new(Shard::new(idx, &w, tx.clone())));
+            ws.push(w);
+        }
+        drop(tx);
+        let writer = std::thread::Builder::new()
             .name("eventlog-writer".to_string())
-            .spawn(move || run_writer(rx, writer))
+            .spawn(move || run_writer(rx, ws))
             .map_err(StoreError::from)?;
+        let stats = Arc::new(CoordStats::default());
+        let (ctx, crx) = mpsc::channel::<SyncReq>();
+        let st = Arc::clone(&stats);
+        let coord = std::thread::Builder::new()
+            .name("eventlog-fsync".to_string())
+            .spawn(move || run_coordinator(crx, st))
+            .map_err(StoreError::from)?;
+        let host = Arc::clone(map.get(HOST_SHARD).expect("host shard"));
         Ok(Self {
-            lock_file,
-            path,
-            tx: Some(tx),
-            handle: Some(handle),
+            shard: host,
+            name: HOST_SHARD.to_string(),
+            inner: Arc::new(Inner {
+                lock_file,
+                path,
+                threshold,
+                counter,
+                shards: RwLock::new(map),
+                writer: Mutex::new(Some(writer)),
+                coord_tx: Mutex::new(Some(ctx)),
+                coord_handle: Mutex::new(Some(coord)),
+                stats,
+            }),
         })
     }
 
-    fn send(&self, msg: Msg) -> Result<(), StoreError> {
-        let tx = self.tx.as_ref().ok_or_else(writer_stopped)?;
-        tx.send(msg).map_err(|_| writer_stopped())
+    /// A handle on this log bound to shard `name` (a vat name), creating
+    /// the shard (durably: directory entries fsynced) if it does not exist.
+    /// Names are `[A-Za-z0-9._-]`, not starting with `.`, not `_host`.
+    pub fn for_shard(&self, name: &str) -> Result<EventLog, StoreError> {
+        if !valid_shard_name(name) {
+            return Err(StoreError::Io(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid event-log shard name: {name:?}"),
+            )));
+        }
+        if let Some(s) = self
+            .inner
+            .shards
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+        {
+            return Ok(self.bound(name, Arc::clone(s)));
+        }
+        let mut map = self.inner.shards.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.get(name) {
+            return Ok(self.bound(name, Arc::clone(s)));
+        }
+        let base = shard_base(&self.inner.path, name);
+        let dir = segment_parent_dir(&base);
+        create_dir_durable(&dir)?;
+        if !base.exists() {
+            let f = OpenOptions::new().create(true).append(true).open(&base)?;
+            f.sync_all()?;
+            fsync_dir(&dir)?;
+        }
+        let w = new_writer(base, self.inner.threshold)?;
+        let host_tx = self.shard.tx.clone();
+        let mut proto = Shard::new(usize::MAX, &w, host_tx);
+        let (rtx, rrx) = mpsc::channel();
+        proto.send(Msg::AddShard(Box::new(w), rtx))?;
+        proto.idx = rrx.recv().map_err(|_| writer_stopped())?;
+        let s = Arc::new(proto);
+        map.insert(name.to_string(), Arc::clone(&s));
+        Ok(self.bound(name, s))
     }
 
-    /// Barrier: every append enqueued before this call has been written by
-    /// the writer thread when it returns. Yields the current head seq.
-    fn barrier_seq(&self) -> Result<u64, StoreError> {
-        let (tx, rx) = mpsc::channel();
-        self.send(Msg::Barrier(tx))?;
-        rx.recv().map_err(|_| writer_stopped())
+    fn bound(&self, name: &str, shard: Arc<Shard>) -> EventLog {
+        EventLog {
+            shard,
+            name: name.to_string(),
+            inner: Arc::clone(&self.inner),
+        }
     }
 
-    /// Append an event, fire-and-forget: enqueue it for the writer thread
-    /// and return immediately with a *provisional* record.
+    /// The shard this handle appends to (`_host` for the handle `open`
+    /// returned).
+    pub fn shard_name(&self) -> &str {
+        &self.name
+    }
+
+    fn all_shards(&self) -> Vec<Arc<Shard>> {
+        self.inner
+            .shards
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Barrier on every shard: every append enqueued (on any shard) before
+    /// this call has been written. Yields the highest seq written.
+    fn barrier_all(&self) -> Result<u64, StoreError> {
+        self.shard.barrier()
+    }
+
+    /// Append an event, fire-and-forget: enqueue it for the bound shard's
+    /// writer thread and return immediately with a *provisional* record.
     ///
-    /// The provisional record has `seq = 0`, `hash = ""` and `prev = ""`;
-    /// its `kind`/`attrs` are cloned from the arguments and `ts_ms` is
-    /// set to now. The real `seq`, `hash` and `prev` are assigned
-    /// asynchronously by the writer thread and are NOT reflected in the
-    /// returned value — read the committed record back via `records()`
-    /// after a barrier (`flush()`/`records()`/`verify()`/`len()`), all of
-    /// which wait until every previously enqueued append has been written.
+    /// The record's host-wide `seq` is assigned here, by the caller, from
+    /// the log's shared counter, so seq order across shards follows
+    /// causality. The provisional record has `seq = 0`, `hash = ""` and
+    /// `prev = ""`; its `kind`/`attrs` are cloned from the arguments and
+    /// `ts_ms` is set to now. The real `seq`, `hash` and `prev` are NOT
+    /// reflected in the returned value — read the committed record back
+    /// via `records()` after a barrier (`flush()`/`records()`/`verify()`/
+    /// `len()`), all of which wait until every previously enqueued append
+    /// has been written.
     ///
-    /// Backpressure: the writer queue is bounded (8192). When it is full
-    /// the caller blocks in `send` until the writer has drained room — no
-    /// forced flush/fdatasync barrier on the hot path.
+    /// Backpressure: each shard's writer queue is bounded (8192). When it
+    /// is full the caller blocks in `send` until the writer has drained
+    /// room — no forced flush/fdatasync barrier on the hot path.
     pub fn append(
         &self,
         kind: &str,
         attrs: Vec<(String, String)>,
     ) -> Result<EventRecord, StoreError> {
-        let tx = self.tx.as_ref().ok_or_else(writer_stopped)?;
         let frag = record_fragment(kind, &attrs);
-        tx.send(Msg::Append { frag })
-            .map_err(|_| writer_stopped())?;
+        let sh = &self.shard;
+        let counter = &self.inner.counter;
+        let len = record_len(frag.len());
+        let mut cur = sh.est_bytes.load(Ordering::Relaxed);
+        let rotate = loop {
+            let (new, rot) = if cur > 0 && cur + len > sh.threshold {
+                let rlen = record_len(ROTATE_FRAG_ESTIMATE);
+                (rlen + len, true)
+            } else {
+                (cur + len, false)
+            };
+            match sh
+                .est_bytes
+                .compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => break rot,
+                Err(c) => cur = c,
+            }
+        };
+        let rotate = rotate.then(|| counter.fetch_add(1, Ordering::SeqCst) + 1);
+        let seq = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        sh.send(Msg::Append {
+            shard: sh.idx,
+            seq,
+            frag,
+            rotate,
+        })?;
         Ok(EventRecord {
             seq: 0,
             ts_ms: now_ms(),
@@ -918,57 +1729,205 @@ impl EventLog {
         })
     }
 
-    /// fdatasync the active segment (appends are otherwise only written to
-    /// the OS, exactly as in the original mutex implementation).
+    /// Make durable (fdatasync) every record appended through this handle
+    /// before the call. Vat handle: its own shard plus any unsynced `_host`
+    /// records; `_host` handle: every shard. The sync itself runs in the
+    /// host-wide coordinator's next round, shared with concurrent flushes
+    /// of other vats (cross-vat group commit).
     pub fn flush(&self) -> Result<(), StoreError> {
-        let (tx, rx) = mpsc::channel();
-        self.send(Msg::Flush(tx))?;
-        rx.recv().map_err(|_| writer_stopped())?
+        self.shard.barrier()?;
+        self.sync_now(self.sync_set())
     }
 
-    /// Delete whole sealed segments whose records are all before
-    /// `keep_from_seq`; returns the number of segments deleted. The active
-    /// segment is never deleted. Events before the boundary are gone by
-    /// design; afterwards `verify()` anchors its chain check at the first
-    /// retained record's `prev` (see module docs).
+    /// One durable flush covering several handles of the SAME log (e.g.
+    /// the `turn.ok` records of several vats' group commits): every
+    /// handle's writer is barriered, then the union of their shards is
+    /// fdatasynced in one round (concurrently), instead of one round per
+    /// handle. Handles of different logs fall back to one flush each.
+    pub fn flush_many(logs: &[&EventLog]) -> Result<(), StoreError> {
+        let Some(first) = logs.first() else {
+            return Ok(());
+        };
+        if logs.iter().any(|l| !Arc::ptr_eq(&l.inner, &first.inner)) {
+            for l in logs {
+                l.flush()?;
+            }
+            return Ok(());
+        }
+        let mut shards: Vec<Arc<ShardSync>> = Vec::new();
+        for l in logs {
+            l.shard.barrier()?;
+            for s in l.sync_set() {
+                if !shards.iter().any(|u| Arc::ptr_eq(u, &s)) {
+                    shards.push(s);
+                }
+            }
+        }
+        first.sync_now(shards)
+    }
+
+    /// Sync `shards` (writers already barriered): inline on the caller when
+    /// no round is running, else in the coordinator's next round.
+    fn sync_now(&self, shards: Vec<Arc<ShardSync>>) -> Result<(), StoreError> {
+        // Fast path: no round in progress -> fdatasync inline on the
+        // caller (no thread hop). The coordinator only coalesces requests
+        // that arrive while a round runs.
+        if let Ok(_round) = self.inner.stats.round.try_lock() {
+            let (n, results) = sync_shards(&shards);
+            let mut res = Ok(());
+            for (i, r) in results {
+                if let Err(e) = r {
+                    shards[i].dirty.store(true, Ordering::Release);
+                    if res.is_ok() {
+                        res = Err(StoreError::Io(e));
+                    }
+                }
+            }
+            let st = &self.inner.stats;
+            st.rounds.fetch_add(1, Ordering::Relaxed);
+            st.requests.fetch_add(1, Ordering::Relaxed);
+            st.files_synced.fetch_add(n as u64, Ordering::Relaxed);
+            return res;
+        }
+        let (tx, rx) = mpsc::channel();
+        {
+            let g = self
+                .inner
+                .coord_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ctx = g.as_ref().ok_or_else(writer_stopped)?;
+            ctx.send(SyncReq {
+                shards,
+                reply: tx,
+                barrier: None,
+            })
+            .map_err(|_| writer_stopped())?;
+        }
+        match rx.recv().map_err(|_| writer_stopped())? {
+            Ok(()) => Ok(()),
+            Err((k, m)) => Err(StoreError::Io(io::Error::new(k, m))),
+        }
+    }
+
+    /// Shards a flush through this handle must sync: every shard for the
+    /// `_host` handle; own shard + `_host` for a vat handle.
+    fn sync_set(&self) -> Vec<Arc<ShardSync>> {
+        if self.name == HOST_SHARD {
+            return self
+                .all_shards()
+                .iter()
+                .map(|s| Arc::clone(&s.sync))
+                .collect();
+        }
+        let host = self
+            .inner
+            .shards
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(HOST_SHARD)
+            .map(|h| Arc::clone(&h.sync));
+        let mut v = vec![Arc::clone(&self.shard.sync)];
+        v.extend(host);
+        v
+    }
+
+    /// Queue a flush of this handle's shard(s) on the fsync coordinator
+    /// and return without waiting (for audit-only records: the caller
+    /// acknowledges nothing on it). Records appended before the call are
+    /// covered: the coordinator barriers the writer before syncing.
+    /// A failed sync keeps the shard dirty and is reported on stderr.
+    pub fn flush_async(&self) -> Result<(), StoreError> {
+        let shards = self.sync_set();
+        let (tx, _rx) = mpsc::channel();
+        let g = self
+            .inner
+            .coord_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ctx = g.as_ref().ok_or_else(writer_stopped)?;
+        ctx.send(SyncReq {
+            shards,
+            reply: tx,
+            barrier: Some(self.shard.tx.clone()),
+        })
+        .map_err(|_| writer_stopped())
+    }
+
+    /// Fsync-coordinator counters (observability and tests).
+    pub fn fsync_stats(&self) -> FsyncStats {
+        let s = &self.inner.stats;
+        FsyncStats {
+            rounds: s.rounds.load(Ordering::Relaxed),
+            requests: s.requests.load(Ordering::Relaxed),
+            files_synced: s.files_synced.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Test knob: make each coordinator round wait `d` before draining its
+    /// requests (simulates a slow device; 0 disables).
+    #[doc(hidden)]
+    pub fn set_fsync_round_delay(&self, d: std::time::Duration) {
+        self.inner
+            .stats
+            .delay_us
+            .store(d.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// Delete whole sealed segments (of every shard) whose records are all
+    /// before `keep_from_seq`; returns the number of segments deleted. No
+    /// shard's active segment is ever deleted. Events before the boundary
+    /// are gone by design; afterwards `verify()` anchors each shard's chain
+    /// check at its first retained record's `prev` (see module docs).
     pub fn compact(&self, keep_from_seq: u64) -> Result<u64, StoreError> {
         let (tx, rx) = mpsc::channel();
-        self.send(Msg::Compact {
+        self.shard.send(Msg::Compact {
             keep_from_seq,
             reply: tx,
         })?;
         rx.recv().map_err(|_| writer_stopped())?
     }
 
-    /// Read every record in order.
+    /// Read every record of every shard, in host-wide (seq) order.
     pub fn records(&self) -> Result<Vec<EventRecord>, StoreError> {
-        self.barrier_seq()?;
-        read_all_records(&self.path)
+        self.barrier_all()?;
+        read_all_records(&self.inner.path)
     }
 
-    /// Verify the full chain. Ok(()) = intact. After compaction the chain
-    /// check starts at the first retained record (its `prev` is accepted as
-    /// the anchor, since its predecessor was compacted away).
+    /// Verify every shard's chain. Ok(()) = intact. After compaction each
+    /// shard's chain check starts at its first retained record (its `prev`
+    /// is accepted as the anchor, since its predecessor was compacted away).
     pub fn verify(&self) -> Result<(), StoreError> {
-        self.barrier_seq()?;
-        verify_records(&read_all_records(&self.path)?).map(|_| ())
+        self.barrier_all()?;
+        verify_all(&self.inner.path).map(|_| ())
     }
 
-    /// Read every record of the log at `path` WITHOUT opening it for
-    /// writing: no flock, no torn-tail truncation, no power-loss repair, no
-    /// file creation. Safe to call while a host holds the log open (the
-    /// reader sees a consistent prefix; a half-written final line is ignored
-    /// exactly like an uncommitted torn tail). This is the entry point for
-    /// inspection tooling (`sieve store verify|query`), which must never
-    /// mutate or contend with a running host.
+    /// Read every record of the log at `path` (all shards, merged by seq)
+    /// WITHOUT opening it for writing: no flock, no torn-tail truncation,
+    /// no power-loss repair, no file creation. Safe to call while a host
+    /// holds the log open (the reader sees a consistent prefix of each
+    /// shard; a half-written final line is ignored exactly like an
+    /// uncommitted torn tail). This is the entry point for inspection
+    /// tooling (`sieve store verify|query`), which must never mutate or
+    /// contend with a running host.
     pub fn read_records(path: impl AsRef<Path>) -> Result<Vec<EventRecord>, StoreError> {
         read_all_records(path.as_ref())
     }
 
-    /// Read-only chain verification of the log at `path` (see
-    /// [`EventLog::read_records`]); returns the number of records verified.
+    /// Read-only chain verification of every shard of the log at `path`
+    /// (see [`EventLog::read_records`]); returns the number of records
+    /// verified.
     pub fn verify_path(path: impl AsRef<Path>) -> Result<u64, StoreError> {
-        verify_records(&read_all_records(path.as_ref())?)
+        verify_all(path.as_ref())
+    }
+
+    /// Read-only: each shard's name and record count for the log at `path`
+    /// (`_host` first).
+    pub fn shard_counts(path: impl AsRef<Path>) -> Result<Vec<(String, u64)>, StoreError> {
+        Ok(read_shard_lists(path.as_ref())?
+            .into_iter()
+            .map(|(n, l)| (n, l.len() as u64))
+            .collect())
     }
 
     /// Take the log's exclusive lock WITHOUT replaying or repairing it, as a
@@ -978,7 +1937,8 @@ impl EventLog {
     /// that shares the store with a host (GC, backup) must hold this guard:
     /// the in-process maintenance lock of [`crate::ContentStore`] does not
     /// span processes, the log flock does. A root with no log yet cannot be
-    /// held by a host, so it yields an empty guard and is not created.
+    /// held by a host, so it yields an empty guard and is not created. The
+    /// lock on the base file covers every shard.
     pub fn lock_exclusive(path: impl AsRef<Path>) -> Result<LogGuard, StoreError> {
         let path = path.as_ref();
         if !path.exists() {
@@ -993,9 +1953,28 @@ impl EventLog {
         Ok(LogGuard { _file: Some(f) })
     }
 
-    /// Number of records.
+    /// Highest record seq written (host-wide; equals the record count
+    /// unless a writer batch failed).
     pub fn len(&self) -> Result<u64, StoreError> {
-        self.barrier_seq()
+        self.barrier_all()
+    }
+
+    /// Total bytes across all segment files (active plus sealed) of the
+    /// host shard and every vat shard. Used by the host auto-compaction
+    /// threshold check.
+    pub fn total_bytes(&self) -> u64 {
+        let base = &self.inner.path;
+        let size = |b: &Path| -> u64 {
+            discover_segments(b)
+                .iter()
+                .map(|(_, p)| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .sum()
+        };
+        size(base)
+            + discover_shard_names(base)
+                .iter()
+                .map(|n| size(&shard_base(base, n)))
+                .sum::<u64>()
     }
 
     /// True when the log has no records.
@@ -1007,6 +1986,7 @@ impl EventLog {
     ///
     /// Fact shapes:
     /// - `create(seq, cell, template)`
+    /// - `destroy(seq, cell)`
     /// - `turn_ok(seq, cell, msg, us)`
     /// - `turn_fail(seq, cell, msg, reason)`
     /// - `wake(seq, cell, us)`
@@ -1037,8 +2017,66 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
             match rec.kind.as_str() {
                 "cell.create" => facts.push(Fact {
                     pred: "create".into(),
-                    terms: vec![seq, Term::Sym(get("cell")), Term::Sym(get("template"))],
+                    terms: vec![
+                        seq.clone(),
+                        Term::Sym(get("cell")),
+                        Term::Sym(get("template")),
+                    ],
                 }),
+                "cell.create_batch" => {
+                    let packed = get("cells");
+                    if !packed.is_empty() {
+                        for pair in packed.split(';') {
+                            if let Some((cell, template)) = pair.split_once('=') {
+                                facts.push(Fact {
+                                    pred: "create".into(),
+                                    terms: vec![
+                                        seq.clone(),
+                                        Term::Sym(unescape_turn_batch_value(cell)),
+                                        Term::Sym(unescape_turn_batch_value(template)),
+                                    ],
+                                });
+                            }
+                        }
+                    } else if let Ok(list) =
+                        serde_json::from_str::<serde_json::Value>(&get("specs"))
+                    {
+                        if let Some(items) = list.as_array() {
+                            for item in items {
+                                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let template =
+                                    item.get("template").and_then(|v| v.as_str()).unwrap_or("");
+                                if !name.is_empty() {
+                                    facts.push(Fact {
+                                        pred: "create".into(),
+                                        terms: vec![
+                                            seq.clone(),
+                                            Term::Sym(name.to_string()),
+                                            Term::Sym(template.to_string()),
+                                        ],
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                "cell.destroy" => facts.push(Fact {
+                    pred: "destroy".into(),
+                    terms: vec![seq.clone(), Term::Sym(get("cell"))],
+                }),
+                "cell.destroy_batch" => {
+                    for name in get("cells").split(';') {
+                        if !name.is_empty() {
+                            facts.push(Fact {
+                                pred: "destroy".into(),
+                                terms: vec![
+                                    seq.clone(),
+                                    Term::Sym(unescape_turn_batch_value(name)),
+                                ],
+                            });
+                        }
+                    }
+                }
                 "turn.ok" => facts.push(Fact {
                     pred: "turn_ok".into(),
                     terms: vec![
@@ -1048,6 +2086,26 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                         Term::Int(get("us").parse::<i64>().unwrap_or(0)),
                     ],
                 }),
+                "turn_batch" => {
+                    for syn in expand_turn_batch(rec) {
+                        let get_syn = |k: &str| -> String {
+                            syn.attrs
+                                .iter()
+                                .find(|(a, _)| a == k)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default()
+                        };
+                        facts.push(Fact {
+                            pred: "turn_ok".into(),
+                            terms: vec![
+                                seq.clone(),
+                                Term::Sym(get_syn("cell")),
+                                Term::Sym(get_syn("msg")),
+                                Term::Int(get_syn("us").parse::<i64>().unwrap_or(0)),
+                            ],
+                        });
+                    }
+                }
                 "turn.fail" => facts.push(Fact {
                     pred: "turn_fail".into(),
                     terms: vec![
@@ -1057,6 +2115,20 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                         Term::Sym(get("reason")),
                     ],
                 }),
+                "cell.wake_batch" => {
+                    for pair in get("cells").split(';') {
+                        if let Some((cell, us)) = pair.split_once('=') {
+                            facts.push(Fact {
+                                pred: "wake".into(),
+                                terms: vec![
+                                    seq.clone(),
+                                    Term::Sym(unescape_turn_batch_value(cell)),
+                                    Term::Int(us.parse::<i64>().unwrap_or(0)),
+                                ],
+                            });
+                        }
+                    }
+                }
                 "cell.wake" => facts.push(Fact {
                     pred: "wake".into(),
                     terms: vec![
@@ -1065,27 +2137,187 @@ pub fn facts_from_records(records: &[EventRecord]) -> Vec<Fact> {
                         Term::Int(get("us").parse::<i64>().unwrap_or(0)),
                     ],
                 }),
+                "cell.evict_batch" => {
+                    for pair in get("cells").split(';') {
+                        if let Some((cell, _h)) = pair.split_once('=') {
+                            facts.push(Fact {
+                                pred: "evict".into(),
+                                terms: vec![seq.clone(), Term::Sym(cell.to_string())],
+                            });
+                        }
+                    }
+                }
                 "cell.evict" => facts.push(Fact {
                     pred: "evict".into(),
-                    terms: vec![seq, Term::Sym(get("cell"))],
+                    terms: vec![seq.clone(), Term::Sym(get("cell"))],
                 }),
                 "cell.snapshot" => facts.push(Fact {
                     pred: "snapshot".into(),
-                    terms: vec![seq, Term::Sym(get("cell")), Term::Sym(get("hash"))],
+                    terms: vec![seq.clone(), Term::Sym(get("cell")), Term::Sym(get("hash"))],
                 }),
                 "cell.restore" => facts.push(Fact {
                     pred: "restore".into(),
-                    terms: vec![seq, Term::Sym(get("cell")), Term::Sym(get("hash"))],
+                    terms: vec![seq.clone(), Term::Sym(get("cell")), Term::Sym(get("hash"))],
                 }),
                 "sense.fire" => facts.push(Fact {
                     pred: "sense".into(),
-                    terms: vec![seq, Term::Sym(get("source")), Term::Sym(get("name"))],
+                    terms: vec![
+                        seq.clone(),
+                        Term::Sym(get("source")),
+                        Term::Sym(get("name")),
+                    ],
                 }),
                 _ => {}
             }
         }
         facts
     }
+}
+
+/// Log kind of one batched audit-only turn record (see
+/// [`pack_turn_batch_entries`]). Mirrors `cell.wake_batch` / `cell.evict_batch`.
+pub const TURN_BATCH_KIND: &str = "turn_batch";
+
+pub fn escape_turn_batch_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ',' => out.push_str("%2C"),
+            ';' => out.push_str("%3B"),
+            '=' => out.push_str("%3D"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn unescape_turn_batch_value(v: &str) -> String {
+    let bytes = v.as_bytes();
+    let mut out = String::with_capacity(v.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match &v[i + 1..i + 3] {
+                "25" => {
+                    out.push('%');
+                    i += 3;
+                    continue;
+                }
+                "2C" => {
+                    out.push(',');
+                    i += 3;
+                    continue;
+                }
+                "3B" => {
+                    out.push(';');
+                    i += 3;
+                    continue;
+                }
+                "3D" => {
+                    out.push('=');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Copy one UTF-8 char through unchanged.
+        let ch_len = utf8_len(bytes[i]);
+        let end = (i + ch_len).min(bytes.len());
+        out.push_str(&v[i..end]);
+        i = end.max(i + 1);
+    }
+    out
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >= 0xF0 {
+        4
+    } else if first >= 0xE0 {
+        3
+    } else if first >= 0xC0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Pack audit-only `turn.ok` attribute sets into the `turns` attr value of
+/// one `turn_batch` record: entries joined by `;`, fields by `,`, each field
+/// `key=value` with separator characters in values percent-escaped. Expansion
+/// ([`expand_turn_batch`]) reconstructs the original per-turn records.
+pub fn pack_turn_batch_entries(entries: &[Vec<(String, String)>]) -> String {
+    entries
+        .iter()
+        .map(|attrs| {
+            attrs
+                .iter()
+                .map(|(k, v)| format!("{k}={}", escape_turn_batch_value(v)))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Expand one record: a `turn_batch` record becomes one synthetic `turn.ok`
+/// record per packed entry (same `seq`/`ts_ms`, empty chain fields, attrs
+/// unescaped), mirroring how `cell.wake_batch` expands to `wake` facts. Any
+/// other record expands to itself.
+pub fn expand_turn_batch(record: &EventRecord) -> Vec<EventRecord> {
+    if record.kind != TURN_BATCH_KIND {
+        return vec![record.clone()];
+    }
+    let Some(packed) = record
+        .attrs
+        .iter()
+        .find(|(k, _)| k == "turns")
+        .map(|(_, v)| v.as_str())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if packed.is_empty() {
+        return out;
+    }
+    for entry in packed.split(';') {
+        if entry.is_empty() {
+            continue;
+        }
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        for field in entry.split(',') {
+            if let Some((k, v)) = field.split_once('=') {
+                attrs.push((k.to_string(), unescape_turn_batch_value(v)));
+            }
+        }
+        if attrs.is_empty() {
+            continue;
+        }
+        out.push(EventRecord {
+            seq: record.seq,
+            ts_ms: record.ts_ms,
+            kind: "turn.ok".into(),
+            attrs,
+            prev: String::new(),
+            hash: String::new(),
+        });
+    }
+    out
+}
+
+/// Expand every `turn_batch` record in `records` into synthetic `turn.ok`
+/// records (see [`expand_turn_batch`]); all other records pass through
+/// unchanged, in order. Readers of audit `turn.ok` records consume this so
+/// batched and unbatched histories read identically.
+pub fn expand_turn_batches(records: &[EventRecord]) -> Vec<EventRecord> {
+    let mut out = Vec::with_capacity(records.len());
+    for r in records {
+        out.extend(expand_turn_batch(r));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1104,7 +2336,7 @@ mod tests {
         let path = dir.join("events.jsonl");
         let log = EventLog::open(&path).unwrap();
         log.append("x", vec![]).unwrap();
-        let child_copy = log.lock_file.try_clone().unwrap();
+        let child_copy = log.inner.lock_file.try_clone().unwrap();
         drop(log);
         let reopened = EventLog::open(&path);
         assert!(
@@ -1146,9 +2378,8 @@ mod tests {
             log.flush().unwrap();
         }
         // tamper: rewrite a line
-        let data = fs::read_to_string(&path)
-            .unwrap()
-            .replace("counter", "hacked");
+        // same-length rewrite: well-formed records, wrong hashes
+        let data = replace_bytes(fs::read(&path).unwrap(), b"counter", b"hacker1");
         fs::write(&path, data).unwrap();
         let log = EventLog::open(&path);
         assert!(log.is_err() || log.unwrap().verify().is_err());
@@ -1168,6 +2399,41 @@ mod tests {
         let facts = log.facts().unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].pred, "wake");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn facts_expand_create_and_destroy_batches() {
+        let dir = std::env::temp_dir().join(format!("sp-facts-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let log = EventLog::open(dir.join("e.jsonl")).unwrap();
+        log.append(
+            "cell.create_batch",
+            vec![
+                ("vat".into(), "core".into()),
+                ("n".into(), "2".into()),
+                ("cells".into(), "a=builtin:kv;b=builtin:kv".into()),
+            ],
+        )
+        .unwrap();
+        log.append(
+            "cell.destroy_batch",
+            vec![
+                ("vat".into(), "core".into()),
+                ("n".into(), "1".into()),
+                ("cells".into(), "a".into()),
+            ],
+        )
+        .unwrap();
+        let facts = log.facts().unwrap();
+        let creates: Vec<&Fact> = facts.iter().filter(|f| f.pred == "create").collect();
+        let destroys: Vec<&Fact> = facts.iter().filter(|f| f.pred == "destroy").collect();
+        assert_eq!(creates.len(), 2);
+        assert_eq!(destroys.len(), 1);
+        assert_eq!(
+            destroys[0].terms,
+            vec![destroys[0].terms[0].clone(), Term::Sym("a".into())]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1418,6 +2684,62 @@ mod tests {
         log.verify().unwrap();
     }
 
+    /// Simulated power loss in the ACTIVE segment: a dropped block reads as
+    /// zeros while later blocks survive (dm-flakey CI). Open must roll back
+    /// to the consistent prefix, not fail with a parse error.
+    #[test]
+    fn power_loss_dropped_block_in_active_segment_recovers_to_prefix() {
+        let dir = std::env::temp_dir().join(format!("sp-plactive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("e.jsonl");
+        {
+            let log = EventLog::open(&path).unwrap();
+            for i in 0..40 {
+                log.append(
+                    "cell.create",
+                    vec![
+                        ("cell".into(), format!("c{i}")),
+                        ("pad".into(), "x".repeat(120)),
+                    ],
+                )
+                .unwrap();
+            }
+            log.flush().unwrap();
+        }
+        let mut bytes = fs::read(&path).unwrap();
+        // zero a block-sized hole in the middle (later records survive)
+        let mid = bytes.len() / 2;
+        for b in &mut bytes[mid..mid + 1024] {
+            *b = 0;
+        }
+        fs::write(&path, &bytes).unwrap();
+        let log =
+            EventLog::open(&path).expect("dropped block must power-loss-repair, not fail open");
+        log.verify().expect("repaired log must verify");
+        let recs = log.records().unwrap();
+        assert!(
+            !recs.is_empty() && recs.len() < 40,
+            "prefix kept: {}",
+            recs.len()
+        );
+        for (w, r) in recs.iter().enumerate() {
+            assert_eq!(r.seq, (w + 1) as u64, "records contiguous from seq 1");
+        }
+        log.append("post.repair", vec![]).unwrap();
+        log.flush().unwrap();
+        log.verify().unwrap();
+        drop(log);
+        // garbage from byte 0 (the CI case): repairs to an empty log
+        fs::write(
+            &path,
+            [vec![0u8; 4096], bytes[mid + 1024..].to_vec()].concat(),
+        )
+        .unwrap();
+        let log = EventLog::open(&path).expect("zeroed head must repair");
+        assert!(log.records().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Simulated power loss: the last partially-written record of a sealed
     /// segment was dropped mid-line. Same recovery contract as zeroing.
     #[test]
@@ -1485,16 +2807,11 @@ mod tests {
         let mut bytes = fs::read(damaged).unwrap();
         // rewrite the head hex of the FIRST record's hash field: still
         // well-formed JSON, but the hash no longer matches
-        let mark = b"\"hash\":\"";
-        let hp = bytes
-            .windows(mark.len())
-            .position(|w| w == mark)
-            .expect("hash field present");
-        let start = hp + mark.len();
-        // Flip the digit to a DIFFERENT hex digit. (Forcing it to '0' made
-        // this test a no-op ~1 run in 256, whenever the timestamp-dependent
-        // hash already started with "00".)
-        bytes[start] = if bytes[start] == b'0' { b'1' } else { b'0' };
+        // flip one bit of the FIRST record's stored hash: still a
+        // well-formed record, but the hash no longer matches
+        assert_eq!(bytes[0], BIN_MARK, "format-2 record");
+        let len = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        bytes[5 + len] ^= 1;
         fs::write(damaged, &bytes).unwrap();
         assert!(
             EventLog::open_with_threshold(path.clone(), 2048).is_err(),
@@ -1672,9 +2989,7 @@ mod tests {
                 .unwrap();
             log.flush().unwrap();
         }
-        let data = fs::read_to_string(&path)
-            .unwrap()
-            .replace("honest", "forged");
+        let data = replace_bytes(fs::read(&path).unwrap(), b"honest", b"forged");
         fs::write(&path, data).unwrap();
         assert!(EventLog::verify_path(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
@@ -1740,8 +3055,26 @@ mod tests {
         (serde_json::to_string(&rec).unwrap() + "\n", rec.hash)
     }
 
+    /// Replace every occurrence of `from` by the same-length `to`.
+    fn replace_bytes(mut b: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len());
+        let mut i = 0;
+        let mut n = 0;
+        while i + from.len() <= b.len() {
+            if &b[i..i + from.len()] == from {
+                b[i..i + from.len()].copy_from_slice(to);
+                i += from.len();
+                n += 1;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(n > 0, "pattern not found");
+        b
+    }
+
     #[test]
-    fn single_pass_builder_is_byte_identical_to_legacy_format() {
+    fn binary_record_roundtrips_and_is_pinned() {
         let cases: Vec<(&str, Vec<(String, String)>)> = vec![
             ("cell.create", vec![("cell".into(), "counter".into())]),
             ("turn.ok", vec![]),
@@ -1753,45 +3086,43 @@ mod tests {
                 ],
             ),
         ];
-        let mut prev = GENESIS.to_string();
+        let mut prev = GENESIS_RAW;
         for (i, (kind, attrs)) in cases.into_iter().enumerate() {
             let seq = i as u64 + 1;
             let ts = 1_700_000_000_000u128 + i as u128;
-            let (want, want_hash) = legacy_line(seq, ts, kind, attrs.clone(), &prev);
+            let frag = record_fragment(kind, &attrs);
             let mut got = Vec::new();
-            let hash = build_line(seq, ts, &record_fragment(kind, &attrs), &prev, &mut got);
-            assert_eq!(String::from_utf8(got).unwrap(), want);
-            assert_eq!(hash, want_hash);
+            let hash = build_record(seq, ts, &frag, &prev, &mut got);
+            assert_eq!(record_len(frag.len()), got.len() as u64);
+            let (fr, next) = next_frame(&got, 0).unwrap().unwrap();
+            assert_eq!(next, got.len());
+            let p = parse_frame(&fr).unwrap();
+            assert!(p.hash_ok);
+            assert_eq!(p.hash, hash);
+            assert_eq!(p.prev, prev);
             assert_eq!(
-                line_len(seq, ts, &record_fragment(kind, &attrs), &prev),
-                want.len() as u64
+                (p.rec.seq, p.rec.ts_ms, p.rec.kind.as_str(), &p.rec.attrs),
+                (seq, ts, kind, &attrs)
             );
+            assert!(record_hash_ok(&p.rec));
+            let mut tampered = p.rec.clone();
+            tampered.attrs.push(("x".into(), "y".into()));
+            assert!(!record_hash_ok(&tampered));
             prev = hash;
         }
         // Golden hash pins the on-disk format against accidental change.
         let mut out = Vec::new();
-        let h = build_line(
+        let h = build_record(
             1,
             1_700_000_000_000,
             &record_fragment("cell.create", &[("cell".into(), "counter".into())]),
-            GENESIS,
+            &GENESIS_RAW,
             &mut out,
         );
-        assert_eq!(
-            h,
-            legacy_line(
-                1,
-                1_700_000_000_000,
-                "cell.create",
-                vec![("cell".into(), "counter".into())],
-                GENESIS
-            )
-            .1
-        );
-        assert_eq!(h, GOLDEN_HASH);
+        assert_eq!(hex::encode(h), GOLDEN_HASH);
     }
 
-    const GOLDEN_HASH: &str = "9ddd208b843f1552da485fc01b6077c812346b956256a5003a23b6ddb9d89a33";
+    const GOLDEN_HASH: &str = "8f5f50e7561f6e0afb75f2904d718f9c42009051344c10d0345484542c2fb9a1";
 
     /// A log written by the OLD code path (legacy whole-record serde) opens,
     /// verifies, and accepts new single-pass appends that chain onto it.
@@ -1862,6 +3193,219 @@ mod tests {
         for (w, r) in recs.iter().enumerate() {
             assert_eq!(r.seq, w as u64 + 1);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------
+    // Sharding
+
+    fn tdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sp-shard-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn vat_shards_have_own_chains_and_merge_by_seq() {
+        let dir = tdir("chains");
+        let path = dir.join("events.jsonl");
+        {
+            let log = EventLog::open(&path).unwrap();
+            let a = log.for_shard("va").unwrap();
+            let b = log.for_shard("vb").unwrap();
+            for i in 0..30 {
+                log.append("host.tick", vec![("i".into(), i.to_string())])
+                    .unwrap();
+                a.append("turn.ok", vec![("i".into(), i.to_string())])
+                    .unwrap();
+                b.append("turn.ok", vec![("i".into(), i.to_string())])
+                    .unwrap();
+            }
+            a.flush().unwrap();
+            log.verify().unwrap();
+            assert_eq!(log.len().unwrap(), 90);
+        }
+        // each shard is its own file with its own chain from GENESIS
+        let a_file = shard_base(&path, "va");
+        let a_recs = read_one_shard(&a_file).unwrap();
+        assert_eq!(a_recs.len(), 30);
+        assert_eq!(a_recs[0].prev, GENESIS);
+        assert_eq!(read_one_shard(&path).unwrap().len(), 30);
+        // merged view: unique seqs 1..=90, in the order they were appended
+        let all = EventLog::read_records(&path).unwrap();
+        let seqs: Vec<u64> = all.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, (1..=90).collect::<Vec<_>>());
+        for (k, r) in all.iter().enumerate() {
+            let want = ["host.tick", "turn.ok", "turn.ok"][k % 3];
+            assert_eq!(r.kind, want, "causal (append) order preserved at {k}");
+        }
+        assert_eq!(EventLog::verify_path(&path).unwrap(), 90);
+        assert_eq!(
+            EventLog::shard_counts(&path).unwrap(),
+            vec![("_host".into(), 30), ("va".into(), 30), ("vb".into(), 30)]
+        );
+        // restart: every shard replays, seq continues host-wide
+        {
+            let log = EventLog::open(&path).unwrap();
+            let b = log.for_shard("vb").unwrap();
+            b.append("turn.ok", vec![("i".into(), "after".into())])
+                .unwrap();
+            b.flush().unwrap();
+            let recs = log.records().unwrap();
+            assert_eq!(recs.len(), 91);
+            assert_eq!(recs.last().unwrap().seq, 91);
+            log.verify().unwrap();
+        }
+        // tamper with a vat shard: detected by both verify paths
+        let raw = fs::read(&a_file).unwrap();
+        let attr = |v: &[u8]| [&[1u8, 0, 0, 0, b'i', 1, 0, 0, 0][..], v].concat();
+        fs::write(&a_file, replace_bytes(raw, &attr(b"7"), &attr(b"8"))).unwrap();
+        assert!(matches!(
+            EventLog::verify_path(&path),
+            Err(StoreError::Corrupt { .. })
+        ));
+        assert!(
+            EventLog::open(&path).is_err(),
+            "tampered shard is fatal on open"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_shard_names_are_refused() {
+        let dir = tdir("names");
+        let log = EventLog::open(dir.join("events.jsonl")).unwrap();
+        for bad in ["", "_host", "..", ".x", "a/b", "a b"] {
+            assert!(log.for_shard(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(log.for_shard("v-0_1.x").unwrap().shard_name(), "v-0_1.x");
+        drop(log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A log written by main 3d49057 (single file, no shards) opens
+    /// unchanged as the `_host` shard; new vat appends go to shards and the
+    /// legacy bytes are never rewritten.
+    #[test]
+    fn legacy_single_file_log_migrates_in_place() {
+        let dir = tdir("legacy");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        let legacy = include_bytes!("../tests/fixtures/main-3d49057-events.jsonl");
+        fs::write(&path, legacy).unwrap();
+        assert_eq!(EventLog::verify_path(&path).unwrap(), 22);
+        {
+            let log = EventLog::open(&path).unwrap();
+            assert_eq!(log.len().unwrap(), 22);
+            let v = log.for_shard("v0").unwrap();
+            v.append("turn.ok", vec![("cell".into(), "c9".into())])
+                .unwrap();
+            log.append("host.start", vec![]).unwrap();
+            log.flush().unwrap();
+            let recs = log.records().unwrap();
+            assert_eq!(recs.len(), 24);
+            assert_eq!(
+                &recs[..22].iter().map(|r| r.seq).collect::<Vec<_>>()[..],
+                &(1..=22).collect::<Vec<_>>()[..]
+            );
+            assert_eq!(recs[22].kind, "turn.ok");
+            assert_eq!(recs[23].kind, "host.start");
+            log.verify().unwrap();
+        }
+        let now = fs::read(&path).unwrap();
+        assert_eq!(&now[..legacy.len()], &legacy[..], "legacy bytes untouched");
+        assert_eq!(read_one_shard(&shard_base(&path, "v0")).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Cross-vat group commit: concurrent flushes from many vat shards are
+    /// answered by shared coordinator rounds, not one fsync round each.
+    #[test]
+    fn concurrent_vat_flushes_share_fsync_rounds() {
+        let dir = tdir("group");
+        let log = EventLog::open(dir.join("events.jsonl")).unwrap();
+        // a slow "device": each round waits 3 ms before draining requests
+        log.set_fsync_round_delay(std::time::Duration::from_millis(3));
+        const VATS: usize = 8;
+        const TURNS: usize = 25;
+        let handles: Vec<EventLog> = (0..VATS)
+            .map(|v| log.for_shard(&format!("v{v}")).unwrap())
+            .collect();
+        std::thread::scope(|sc| {
+            for h in &handles {
+                sc.spawn(move || {
+                    for t in 0..TURNS {
+                        h.append("turn.ok", vec![("t".into(), t.to_string())])
+                            .unwrap();
+                        h.flush().unwrap();
+                    }
+                });
+            }
+        });
+        let st = log.fsync_stats();
+        assert_eq!(st.requests, (VATS * TURNS) as u64);
+        assert!(
+            st.rounds * 2 <= st.requests,
+            "rounds must be shared across vats: {st:?}"
+        );
+        assert!(st.files_synced >= st.rounds, "{st:?}");
+        log.verify().unwrap();
+        assert_eq!(log.records().unwrap().len(), VATS * TURNS);
+        drop(handles);
+        drop(log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A vat flush makes that vat's shard durable without syncing other
+    /// vats' shards, and skips clean shards entirely.
+    #[test]
+    fn vat_flush_syncs_only_dirty_own_and_host_shards() {
+        let dir = tdir("dirty");
+        let log = EventLog::open(dir.join("events.jsonl")).unwrap();
+        let a = log.for_shard("va").unwrap();
+        let b = log.for_shard("vb").unwrap();
+        b.append("x", vec![]).unwrap();
+        b.flush().unwrap(); // syncs vb (host clean)
+        let s0 = log.fsync_stats();
+        a.append("x", vec![]).unwrap();
+        b.append("y", vec![]).unwrap(); // dirties vb, not flushed by `a`
+        a.flush().unwrap();
+        let s1 = log.fsync_stats();
+        assert_eq!(s1.files_synced - s0.files_synced, 1, "only va synced");
+        a.flush().unwrap();
+        assert_eq!(
+            log.fsync_stats().files_synced,
+            s1.files_synced,
+            "clean: no fsync"
+        );
+        log.flush().unwrap(); // host handle: every dirty shard (vb)
+        assert_eq!(log.fsync_stats().files_synced, s1.files_synced + 1);
+        drop((a, b, log));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_spans_shards() {
+        let dir = tdir("compact");
+        let path = dir.join("events.jsonl");
+        let log = EventLog::open_with_threshold(path.clone(), 2048).unwrap();
+        let v = log.for_shard("v0").unwrap();
+        for i in 0..60 {
+            v.append(
+                "turn.ok",
+                vec![("pad".into(), format!("{i}{}", "x".repeat(100)))],
+            )
+            .unwrap();
+        }
+        v.flush().unwrap();
+        let before = discover_segments(&shard_base(&path, "v0")).len();
+        assert!(before > 2);
+        let deleted = log.compact(40).unwrap();
+        assert!(deleted >= 1);
+        assert!(discover_segments(&shard_base(&path, "v0")).len() < before);
+        log.verify().unwrap();
+        assert!(log.records().unwrap().iter().all(|r| r.seq >= 20));
+        drop((v, log));
         let _ = fs::remove_dir_all(&dir);
     }
 }

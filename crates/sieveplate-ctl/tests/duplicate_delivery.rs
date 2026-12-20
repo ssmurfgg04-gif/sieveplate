@@ -61,6 +61,7 @@ async fn keyed_send_is_applied_once_even_across_restart() {
             max_restarts: 3,
             isolation: Isolation::Thread,
             sandbox: Default::default(),
+            audit: Default::default(),
         })
         .await
         .unwrap();

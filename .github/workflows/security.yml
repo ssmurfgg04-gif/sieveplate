@@ -29,9 +29,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      # Installed as a prebuilt binary: the Docker-based cargo-deny-action
+      # builds from a Docker Hub image and fails whenever Docker Hub rate
+      # limits the runner.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
         with:
-          command: check advisories bans licenses sources
+          tool: cargo-deny
+      - name: cargo deny
+        run: cargo deny --all-features check advisories bans licenses sources
 
   unsafe-inventory:
     name: unsafe inventory
@@ -53,11 +59,45 @@ jobs:
           # Budget: the audit (docs/security-audit-2026-12-15.md) justifies
           # every current site. New unsafe must be reviewed and the budget
           # raised deliberately.
-          budget=18
+          # 19 (SA-15): +1 test-only raw-syscall probe in
+          # crates/sieveplate-jail/tests/sandbox_enforced.rs (proves seccomp
+          # argument filters deny PROT_EXEC/fcntl/ioctl/clone inside a
+          # sandboxed child; no safe API can issue a denied syscall).
+          # 20: +1 glibc `malloc_trim` FFI call in Host::trim_allocator
+          # (crates/sieveplate-engine/src/host.rs; returns freed heap pages
+          # to the OS after bulk eviction; no arguments beyond an integer).
+          budget=20
           if [ "$total" -gt "$budget" ]; then
             echo "::error::unsafe sites grew from $budget to $total — review and update the audit + budget"
             exit 1
           fi
+
+  jail-sandbox:
+    name: jail sandbox (SA-15) — ${{ matrix.userns }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # default: runner as shipped (Ubuntu's AppArmor may restrict
+        # unprivileged userns -> the test checks the reported fallback).
+        # enabled: restriction lifted, namespaces are REQUIRED.
+        userns: [default, enabled]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Report userns settings
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo "no apparmor userns sysctl"
+          sysctl user.max_user_namespaces || true
+          unshare --user --mount --pid --net --ipc --fork --kill-child -- true && echo "userns: available" || echo "userns: restricted"
+      - name: Lift AppArmor userns restriction
+        if: matrix.userns == 'enabled'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: sieveplate-jail tests
+        env:
+          SIEVE_REQUIRE_USERNS: ${{ matrix.userns == 'enabled' && '1' || '0' }}
+        run: cargo test -p sieveplate-jail
 
   clippy-security:
     name: clippy security lints

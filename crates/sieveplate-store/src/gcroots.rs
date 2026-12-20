@@ -95,7 +95,18 @@ pub fn compute_roots(
     let mut snap_positions: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     if keep_snapshots.is_some() {
         for (i, r) in records.iter().enumerate() {
-            if (r.kind == "turn.ok" || r.kind == "cell.evict") && attr(r, "snap").is_some() {
+            if r.kind == "cell.evict_batch" {
+                if let (Some(v), Some(packed)) = (attr(r, "vat"), attr(r, "cells")) {
+                    for pair in packed.split(';') {
+                        if let Some((c, _h)) = pair.split_once('=') {
+                            snap_positions
+                                .entry((v.to_string(), c.to_string()))
+                                .or_default()
+                                .push(i);
+                        }
+                    }
+                }
+            } else if (r.kind == "turn.ok" || r.kind == "cell.evict") && attr(r, "snap").is_some() {
                 if let (Some(v), Some(c)) = (attr(r, "vat"), attr(r, "cell")) {
                     snap_positions
                         .entry((v.to_string(), c.to_string()))
@@ -122,7 +133,10 @@ pub fn compute_roots(
             if buf.is_empty() {
                 continue;
             }
-            if released.contains(&i) && k == "snap" {
+            // A released revision's delta-chain attrs (`base`, `delta`) are
+            // released with it: a KEPT chain head still roots its whole
+            // chain through the closure walk (heads embed `base`/`prev`).
+            if released.contains(&i) && (k == "snap" || k == "base" || k == "delta") {
                 rs.snapshots_released += buf.len();
                 continue;
             }
@@ -201,6 +215,49 @@ pub fn read_log(root: &Path) -> Result<Vec<EventRecord>, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_record_hashes_are_gc_roots() {
+        // create/destroy batches carry no `snap` pointers (unlike
+        // evict_batch), so keep_snapshots counting never sees them; but
+        // a hash embedded in a batch attribute (a `cas:<hash>` template,
+        // a spec) is still a root via the generic attr scan.
+        let dir = std::env::temp_dir().join(format!("sp-gcroots-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ContentStore::open(&dir).unwrap();
+        let h = "c".repeat(64);
+        let rec = |kind: &str, attrs: &[(&str, String)]| EventRecord {
+            seq: 0,
+            ts_ms: 0,
+            kind: kind.into(),
+            attrs: attrs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            prev: String::new(),
+            hash: String::new(),
+        };
+        let records = vec![
+            rec(
+                "cell.create_batch",
+                &[
+                    ("vat", "core".to_string()),
+                    ("cells", format!("wasmcell=cas:{h}")),
+                ],
+            ),
+            rec(
+                "cell.destroy_batch",
+                &[
+                    ("vat", "core".to_string()),
+                    ("cells", "wasmcell".to_string()),
+                ],
+            ),
+        ];
+        let rs = compute_roots(&dir, &store, &records, Some(2), &[]).unwrap();
+        assert!(rs.reachable.contains(&h), "batch hash must be a root");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn scan_finds_only_exact_64_hex_runs() {

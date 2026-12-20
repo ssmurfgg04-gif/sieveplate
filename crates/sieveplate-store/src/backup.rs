@@ -601,8 +601,11 @@ mod tests {
         verify_backup(&bk).unwrap();
 
         // event log rewritten (same file hash would differ AND chain breaks)
-        let log = fs::read_to_string(bk.join("events.jsonl")).unwrap();
-        fs::write(bk.join("events.jsonl"), log.replace("c3", "cX")).unwrap();
+        let log = fs::read(bk.join("events.jsonl")).unwrap();
+        let pos = log.windows(2).position(|w| w == b"c3").expect("c3 in log");
+        let mut forged = log.clone();
+        forged[pos + 1] = b'X';
+        fs::write(bk.join("events.jsonl"), forged).unwrap();
         assert!(verify_backup(&bk).is_err());
         fs::write(bk.join("events.jsonl"), log).unwrap();
         verify_backup(&bk).unwrap();

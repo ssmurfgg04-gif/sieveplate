@@ -77,6 +77,7 @@ async fn crash_participant_after_prepare(tag: &str, d: Decision) -> (std::path::
             max_restarts: 3,
             isolation: Isolation::Thread,
             sandbox: Default::default(),
+            audit: Default::default(),
         })
         .await
         .unwrap();

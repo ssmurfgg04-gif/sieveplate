@@ -1,0 +1,154 @@
+name: device-fleet-compare
+
+on:
+  workflow_dispatch:
+    inputs:
+      devices:
+        description: "Number of devices"
+        required: false
+        default: "10000"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: fleet
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install deps
+        run: python -m pip install psycopg[binary]==3.2.1
+      - name: System info
+        run: |
+          uname -a
+          nproc
+          free -h
+      - name: Build Sieveplate fleet example
+        run: cargo build --release -p sieveplate-engine --example device_fleet
+      - name: Run comparison
+        env:
+          N: ${{ inputs.devices }}
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/fleet
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/compare
+          N="${N:-10000}"
+          cat > /tmp/compare/baseline.py << 'PY'
+          import os, sqlite3, time, json, tempfile, shutil, pathlib
+          import psycopg
+
+          N = int(os.environ.get('N','10000'))
+          ROUNDS = 1
+          MSG_N = min(N, 100000)
+
+          def rss_kb():
+              try:
+                  for line in open('/proc/self/status'):
+                      if line.startswith('VmRSS:'):
+                          return int(line.split()[1])
+              except: pass
+              return 0
+
+          def dir_bytes(p):
+              root=pathlib.Path(p)
+              return sum(f.stat().st_size for f in root.rglob('*') if f.is_file())
+
+          def run_sqlite():
+              d=tempfile.mkdtemp(prefix='sqlite-fleet-')
+              path=os.path.join(d,'fleet.db')
+              con=sqlite3.connect(path)
+              con.execute('PRAGMA journal_mode=WAL')
+              con.execute('PRAGMA synchronous=NORMAL')
+              con.execute('CREATE TABLE devices(id INTEGER PRIMARY KEY, counter INTEGER NOT NULL, updated_at INTEGER NOT NULL)')
+              t0=time.time()
+              con.executemany('INSERT INTO devices(id,counter,updated_at) VALUES(?,0,0)', [(i,) for i in range(N)])
+              con.commit()
+              create_ms=int((time.time()-t0)*1000)
+              rss_create=rss_kb()
+              store_create=dir_bytes(d)
+              t1=time.time()
+              for _ in range(ROUNDS):
+                  for i in range(MSG_N):
+                      con.execute('UPDATE devices SET counter=counter+1, updated_at=? WHERE id=?', (i,i))
+                  con.commit()
+              msg_ms=int((time.time()-t1)*1000)
+              # sleep equivalent: close handles / no in-memory objects (DB stays on disk)
+              con.close()
+              rss_sleep=rss_kb()
+              store_sleep=dir_bytes(d)
+              t3=time.time()
+              con=sqlite3.connect(path)
+              for i in range(MSG_N):
+                  con.execute('SELECT counter FROM devices WHERE id=?',(i,)).fetchone()
+              wake_ms=int((time.time()-t3)*1000)
+              rss_wake=rss_kb()
+              con.close()
+              shutil.rmtree(d, ignore_errors=True)
+              return {"engine":"sqlite","n":N,"create_ms":create_ms,"create_per_s":N*1000/max(create_ms,1),"msg_n":MSG_N*ROUNDS,"msg_ms":msg_ms,"msg_per_s":MSG_N*ROUNDS*1000/max(msg_ms,1),"wake_n":MSG_N,"wake_ms":wake_ms,"wake_per_s":MSG_N*1000/max(wake_ms,1),"rss_create_kb":rss_create,"rss_sleep_kb":rss_sleep,"rss_wake_kb":rss_wake,"store_create_bytes":store_create,"store_evict_bytes":store_sleep}
+
+          def run_postgres():
+              url=os.environ['DATABASE_URL']
+              with psycopg.connect(url, autocommit=True) as con:
+                  with con.cursor() as cur:
+                      cur.execute('DROP TABLE IF EXISTS devices')
+                      cur.execute('CREATE TABLE devices(id INTEGER PRIMARY KEY, counter INTEGER NOT NULL, updated_at INTEGER NOT NULL)')
+              t0=time.time()
+              with psycopg.connect(url) as con:
+                  with con.cursor() as cur:
+                      cur.executemany('INSERT INTO devices(id,counter,updated_at) VALUES(%s,0,0)', [(i,) for i in range(N)])
+                  con.commit()
+              create_ms=int((time.time()-t0)*1000)
+              rss_create=rss_kb()
+              t1=time.time()
+              with psycopg.connect(url) as con:
+                  with con.cursor() as cur:
+                      for _ in range(ROUNDS):
+                          for i in range(MSG_N):
+                              cur.execute('UPDATE devices SET counter=counter+1, updated_at=%s WHERE id=%s', (i,i))
+                      con.commit()
+              msg_ms=int((time.time()-t1)*1000)
+              rss_sleep=rss_kb()
+              t3=time.time()
+              with psycopg.connect(url) as con:
+                  with con.cursor() as cur:
+                      for i in range(MSG_N):
+                          cur.execute('SELECT counter FROM devices WHERE id=%s',(i,))
+                          cur.fetchone()
+              wake_ms=int((time.time()-t3)*1000)
+              rss_wake=rss_kb()
+              # store bytes unknown from client side; report 0
+              return {"engine":"postgres","n":N,"create_ms":create_ms,"create_per_s":N*1000/max(create_ms,1),"msg_n":MSG_N*ROUNDS,"msg_ms":msg_ms,"msg_per_s":MSG_N*ROUNDS*1000/max(msg_ms,1),"wake_n":MSG_N,"wake_ms":wake_ms,"wake_per_s":MSG_N*1000/max(wake_ms,1),"rss_create_kb":rss_create,"rss_sleep_kb":rss_sleep,"rss_wake_kb":rss_wake,"store_create_bytes":0,"store_evict_bytes":0}
+
+          print('RESULT '+json.dumps(run_sqlite()))
+          print('RESULT '+json.dumps(run_postgres()))
+          PY
+          python /tmp/compare/baseline.py | tee /tmp/compare/baseline.txt
+          echo "=== Sieveplate ===" | tee -a /tmp/compare/baseline.txt
+          ./target/release/examples/device_fleet "$N" 4 1 2>&1 | tee -a /tmp/compare/sieveplate.txt
+          echo "=== SUMMARY ==="
+          grep "RESULT " /tmp/compare/baseline.txt /tmp/compare/sieveplate.txt || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-fleet-compare-${{ inputs.devices }}
+          path: /tmp/compare/
+          if-no-files-found: warn

@@ -33,6 +33,7 @@ fn spec(name: String, sleep_after_ms: Option<u64>, persist: bool) -> CellSpec {
         max_restarts: 0,
         isolation: Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     }
 }
 

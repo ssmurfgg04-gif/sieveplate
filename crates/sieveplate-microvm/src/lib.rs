@@ -310,4 +310,17 @@ mod tests {
         assert_eq!(std::fs::read(&link).unwrap(), b"evil");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn detect_is_honest_and_stable() {
+        // Probe is side-effect free except PATH lookups; result is a
+        // truthful "present on this host" report (possibly empty).
+        let a = super::detect();
+        let b = super::detect();
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.hypervisor, y.hypervisor);
+            assert_eq!(x.binary, y.binary);
+        }
+    }
 }

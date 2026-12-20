@@ -59,6 +59,7 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -100,6 +101,8 @@ pub struct StoreStats {
     pub puts_deferred_existing_requeued: u64,
     /// `flush` invocations, including no-op flushes.
     pub flush_calls: u64,
+    /// `flush` calls answered by a concurrent flush's round (group commit).
+    pub flush_coalesced: u64,
     /// Read-back verifications that found a dropped write and repaired it
     /// by rewriting the original content (a device that acked the sync but
     /// lost the data — a lying device).
@@ -118,6 +121,7 @@ struct Counters {
     puts_deferred_existing_repaired: AtomicU64,
     puts_deferred_existing_requeued: AtomicU64,
     flush_calls: AtomicU64,
+    flush_coalesced: AtomicU64,
     flush_verify_repairs: AtomicU64,
     flush_verify_failures: AtomicU64,
 }
@@ -154,6 +158,96 @@ impl PendingFile {
     fn sync_and_verify(&self, counters: &Counters) -> std::io::Result<()> {
         sync_verify_and_repair(&self.file, &self.data, &self.hash, counters)
     }
+}
+
+/// Most worker threads one flush phase spawns. Sync workers spend their time
+/// blocked in the kernel, so this oversubscribes cores on purpose.
+const MAX_SYNC_WORKERS: usize = 32;
+
+/// Typical sync latency above which a flush syncs its files (and then its
+/// directories) on concurrent threads. Below it, spawning a thread per sync
+/// costs about as much as the sync itself (fast NVMe: ~50-100 us per
+/// fsync, ~7 syncs per durable turn), and the syncs run serially.
+const PARALLEL_SYNC_MIN: Duration = Duration::from_micros(250);
+
+/// Fold one sync's latency into the running average (1/8 weight).
+fn note_sync(avg_ns: &AtomicU64, took: Duration) {
+    let new = took.as_nanos().min(u64::MAX as u128) as u64;
+    let old = avg_ns.load(Ordering::Relaxed);
+    let next = if old == 0 {
+        new
+    } else {
+        old - old / 8 + new / 8
+    };
+    avg_ns.store(next, Ordering::Relaxed);
+}
+
+/// Every this many flushes, a flush whose syncs would run concurrently runs
+/// them serially instead, to measure the disk again.
+const SERIAL_PROBE_EVERY: u64 = 16;
+
+/// Workers for flush number `nth`: one per sync (up to [`MAX_SYNC_WORKERS`])
+/// when serial syncs on this disk are slow, else one (serial, inline).
+///
+/// Only serial syncs are measured: concurrent ones all wait for the same
+/// journal commit, so their latency says nothing about one sync, and
+/// counting it would keep a fast disk in concurrent mode for good. While
+/// concurrent, every [`SERIAL_PROBE_EVERY`]th flush runs serially to keep
+/// the average current.
+fn sync_workers(avg_ns: &AtomicU64, nth: u64) -> usize {
+    let slow = Duration::from_nanos(avg_ns.load(Ordering::Relaxed)) >= PARALLEL_SYNC_MIN;
+    if slow && !nth.is_multiple_of(SERIAL_PROBE_EVERY) {
+        MAX_SYNC_WORKERS
+    } else {
+        1
+    }
+}
+
+/// Files one worker syncs in a large flush on a fast disk, and the flush
+/// size from which a fast disk's file syncs are split at all (the rule the
+/// store used before syncs adapted to the disk).
+const FILES_PER_FAST_WORKER: usize = 4;
+const FAST_SPLIT_MIN: usize = 16;
+
+/// Workers for the file phase on a fast disk: large flushes split over a
+/// few threads, four files each; smaller ones run serially.
+fn fast_disk_file_workers(files: usize) -> usize {
+    if files < FAST_SPLIT_MIN {
+        1
+    } else {
+        (files / FILES_PER_FAST_WORKER).clamp(1, MAX_SYNC_WORKERS)
+    }
+}
+
+/// Split `items` round-robin into at most `max` buckets and run `f` on each
+/// bucket on its own scoped thread; a single bucket runs inline.
+fn par_buckets<T: Send, R: Send>(
+    items: Vec<T>,
+    max: usize,
+    f: impl Fn(Vec<T>) -> R + Sync,
+) -> Vec<R> {
+    let n = items.len().min(max).max(1);
+    if n == 1 {
+        return vec![f(items)];
+    }
+    let mut buckets: Vec<Vec<T>> = (0..n).map(|_| Vec::new()).collect();
+    for (i, it) in items.into_iter().enumerate() {
+        buckets[i % n].push(it);
+    }
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = buckets
+            .into_iter()
+            .map(|b| scope.spawn(move || f(b)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(r) => r,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    })
 }
 
 /// fsync a handle, then read the content BACK through it and hash-compare.
@@ -233,11 +327,23 @@ pub struct ContentStore {
     /// that sync completes — breaking "durable on return" for the deferred
     /// path.
     flush_lock: Arc<Mutex<()>>,
+    /// Group commit across callers (e.g. every vat of a host): each
+    /// `flush` takes a ticket before waiting for `flush_lock`; a flush
+    /// covers every ticket issued before it took the pending list, and
+    /// records the highest covered ticket in `flush_done`. A waiter whose
+    /// ticket is already covered returns without another sync round.
+    flush_tickets: Arc<AtomicU64>,
+    flush_done: Arc<AtomicU64>,
     /// Shared for writer phases (`put`, `put_deferred`, `flush`), exclusive
     /// for maintenance (`gc`). See the module docs for the guarantees and
     /// the single-process caveat.
     maintenance: Arc<RwLock<()>>,
     counters: Arc<Counters>,
+    /// Running average of one file or directory sync, in ns (0 = none
+    /// measured yet); picks serial or concurrent syncs in `flush`.
+    sync_avg_ns: Arc<AtomicU64>,
+    /// Flushes that synced anything, for the serial probes.
+    sync_phases: Arc<AtomicU64>,
 }
 
 impl ContentStore {
@@ -251,8 +357,12 @@ impl ContentStore {
             pending: Arc::new(Mutex::new(Vec::new())),
             pending_inodes: Arc::new(Mutex::new(HashSet::new())),
             flush_lock: Arc::new(Mutex::new(())),
+            flush_tickets: Arc::new(AtomicU64::new(0)),
+            flush_done: Arc::new(AtomicU64::new(0)),
             maintenance: Arc::new(RwLock::new(())),
             counters: Arc::new(Counters::default()),
+            sync_avg_ns: Arc::new(AtomicU64::new(0)),
+            sync_phases: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -557,8 +667,9 @@ impl ContentStore {
     /// linked — whichever rename won — is among the synced ones. A repeated
     /// `sync_all` of an already-stable inode is cheap.
     ///
-    /// Files are synced in parallel (scoped threads, up to 32 workers):
-    /// on btrfs a sequential fdatasync/sync_all
+    /// Files are synced in parallel (scoped threads, up to 32 workers)
+    /// when syncs on this disk are slow (average >= 250 us), serially
+    /// otherwise: on btrfs a sequential fdatasync/sync_all
     /// per file forces one transaction commit per file (~5ms each), while
     /// concurrent syncs coalesce into shared commits — measured raw
     /// fdatasync vs sync_all also showed no fdatasync advantage
@@ -574,11 +685,34 @@ impl ContentStore {
     /// On error, files that failed to sync are re-queued and the
     /// first error is returned; files that did sync stay durable.
     pub fn flush(&self) -> Result<usize, StoreError> {
+        self.flush_mode(false)
+    }
+
+    /// [`ContentStore::flush`] that syncs every file and directory on its
+    /// own thread whatever the disk's measured latency: for a group commit
+    /// that covers several vats' turns, where the files are many and the
+    /// concurrent syncs share journal commits even on a fast disk.
+    pub fn flush_spread(&self) -> Result<usize, StoreError> {
+        self.flush_mode(true)
+    }
+
+    fn flush_mode(&self, spread: bool) -> Result<usize, StoreError> {
         // Serialize flushes (see the doc above): two concurrent flushes
         // would otherwise each take part of the pending list and the later
         // caller's flush could return while the earlier one's syncs are
         // still in flight.
+        let ticket = self.flush_tickets.fetch_add(1, Ordering::SeqCst) + 1;
         let _flush_guard = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if self.flush_done.load(Ordering::SeqCst) >= ticket {
+            self.counters.flush_calls.fetch_add(1, Ordering::Relaxed);
+            // a flush that started after our ticket already completed:
+            // everything we put before calling is durable
+            self.counters
+                .flush_coalesced
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(0);
+        }
+        let cover = self.flush_tickets.load(Ordering::SeqCst);
         let _maintenance = self.maintenance.read().unwrap_or_else(|p| p.into_inner());
         self.counters.flush_calls.fetch_add(1, Ordering::Relaxed);
         let pending: Vec<PendingFile> = {
@@ -602,73 +736,82 @@ impl ContentStore {
         let mut retry: Vec<PendingFile> = Vec::new();
         let mut first_err: Option<StoreError> = None;
         let mut synced = 0usize;
-        // Sync workers are mostly blocked in the kernel, and btrfs coalesces
-        // concurrent commits — oversubscribing cores (up to 32) measured
-        // better than one worker per core for batch flushes.
-        let nthreads = (pending.len() / 4).clamp(1, 32).min(pending.len().max(1));
-        if pending.len() < 16 || nthreads == 1 {
-            for p in pending {
-                match p.sync_and_verify(&self.counters) {
-                    Ok(()) => synced += 1,
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e.into());
-                        }
-                        retry.push(p);
-                    }
-                }
-            }
+        // Sync workers are mostly blocked in the kernel, and the journal
+        // (ext4's jbd2, btrfs's log tree) folds concurrent fsyncs into one
+        // commit while serial fsyncs each wait for their own. So on a disk
+        // where a sync is slow every pending file is synced concurrently
+        // (one worker per file up to 32), then every touched directory is
+        // synced concurrently: a durable group commit with a dozen turns
+        // used to issue ~30 serial fsyncs, and now costs about two journal
+        // commits. Where a sync is fast the thread spawns would cost as
+        // much as they save, so the syncs run serially (see
+        // `PARALLEL_SYNC_MIN`); the measured serial latency picks the mode.
+        let counters = &self.counters;
+        let nth = self.sync_phases.fetch_add(1, Ordering::Relaxed);
+        let workers = if spread {
+            MAX_SYNC_WORKERS
         } else {
-            // Round-robin split (shard dirs differ per file; any split is
-            // fine, balance matters more than locality).
-            let counters = &self.counters;
-            let mut buckets: Vec<Vec<PendingFile>> = (0..nthreads).map(|_| Vec::new()).collect();
-            for (i, p) in pending.into_iter().enumerate() {
-                buckets[i % nthreads].push(p);
-            }
-            let results: Vec<SyncOutcome> = std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for bucket in buckets {
-                    handles.push(scope.spawn(move || {
-                        let mut ok = 0usize;
-                        let mut failed: Vec<PendingFile> = Vec::new();
-                        let mut err: Option<(std::io::ErrorKind, String)> = None;
-                        for p in bucket {
-                            match p.sync_and_verify(counters) {
-                                Ok(()) => ok += 1,
-                                Err(e) => {
-                                    if err.is_none() {
-                                        err = Some((e.kind(), e.to_string()));
-                                    }
-                                    failed.push(p);
-                                }
-                            }
-                        }
-                        (ok, failed, err)
-                    }));
+            sync_workers(&self.sync_avg_ns, nth)
+        };
+        // Measure serial syncs only (see `sync_workers`).
+        let avg = (workers == 1).then_some(&*self.sync_avg_ns);
+        let file_workers = if workers == 1 {
+            fast_disk_file_workers(pending.len())
+        } else {
+            workers
+        };
+        let results: Vec<SyncOutcome> = par_buckets(pending, file_workers, |bucket| {
+            let mut ok = 0usize;
+            let mut failed: Vec<PendingFile> = Vec::new();
+            let mut err: Option<(std::io::ErrorKind, String)> = None;
+            for p in bucket {
+                let t0 = Instant::now();
+                let r = p.sync_and_verify(counters);
+                if let (Some(avg), 1) = (avg, file_workers) {
+                    note_sync(avg, t0.elapsed());
                 }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or((0, Vec::new(), None)))
-                    .collect()
-            });
-            for (ok, failed, err) in results {
-                synced += ok;
-                retry.extend(failed);
-                if first_err.is_none() {
-                    if let Some((kind, msg)) = err {
-                        first_err = Some(StoreError::Io(std::io::Error::new(kind, msg)));
+                match r {
+                    Ok(()) => ok += 1,
+                    Err(e) => {
+                        if err.is_none() {
+                            err = Some((e.kind(), e.to_string()));
+                        }
+                        failed.push(p);
                     }
+                }
+            }
+            (ok, failed, err)
+        });
+        for (ok, failed, err) in results {
+            synced += ok;
+            retry.extend(failed);
+            if first_err.is_none() {
+                if let Some((kind, msg)) = err {
+                    first_err = Some(StoreError::Io(std::io::Error::new(kind, msg)));
                 }
             }
         }
-        for d in &dirs {
-            if d.exists() {
-                if let Err(e) = sync_dir(d) {
-                    if first_err.is_none() {
-                        first_err = Some(e.into());
+        let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| d.exists()).collect();
+        let dir_errs: Vec<Option<(std::io::ErrorKind, String)>> =
+            par_buckets(dirs, workers, |bucket| {
+                let mut err = None;
+                for d in bucket {
+                    let t0 = Instant::now();
+                    let r = sync_dir(&d);
+                    if let Some(avg) = avg {
+                        note_sync(avg, t0.elapsed());
+                    }
+                    if let Err(e) = r {
+                        if err.is_none() {
+                            err = Some((e.kind(), e.to_string()));
+                        }
                     }
                 }
+                err
+            });
+        if first_err.is_none() {
+            if let Some((kind, msg)) = dir_errs.into_iter().flatten().next() {
+                first_err = Some(StoreError::Io(std::io::Error::new(kind, msg)));
             }
         }
         if !retry.is_empty() {
@@ -682,7 +825,10 @@ impl ContentStore {
         }
         match first_err {
             Some(e) => Err(e),
-            None => Ok(synced),
+            None => {
+                self.flush_done.fetch_max(cover, Ordering::SeqCst);
+                Ok(synced)
+            }
         }
     }
 
@@ -836,6 +982,7 @@ impl ContentStore {
                 .puts_deferred_existing_requeued
                 .load(Ordering::Relaxed),
             flush_calls: c.flush_calls.load(Ordering::Relaxed),
+            flush_coalesced: c.flush_coalesced.load(Ordering::Relaxed),
             flush_verify_repairs: c.flush_verify_repairs.load(Ordering::Relaxed),
             flush_verify_failures: c.flush_verify_failures.load(Ordering::Relaxed),
         })
@@ -970,6 +1117,30 @@ fn walk_objects(dir: &Path) -> Result<Vec<(String, PathBuf)>, StoreError> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn sync_mode_follows_serial_latency() {
+        let avg = AtomicU64::new(0);
+        assert_eq!(sync_workers(&avg, 1), 1, "unmeasured disk starts serial");
+        note_sync(&avg, Duration::from_micros(60));
+        assert_eq!(sync_workers(&avg, 1), 1, "fast disk stays serial");
+        for _ in 0..40 {
+            note_sync(&avg, Duration::from_millis(2));
+        }
+        assert_eq!(
+            sync_workers(&avg, 1),
+            MAX_SYNC_WORKERS,
+            "slow disk goes concurrent"
+        );
+        assert_eq!(
+            sync_workers(&avg, SERIAL_PROBE_EVERY),
+            1,
+            "with serial probes"
+        );
+        assert_eq!(fast_disk_file_workers(4), 1);
+        assert_eq!(fast_disk_file_workers(16), 4);
+        assert_eq!(fast_disk_file_workers(1000), MAX_SYNC_WORKERS);
+    }
 
     #[test]
     fn put_get_roundtrip_and_verify() {
@@ -1445,5 +1616,42 @@ mod tests {
         let stats = store.stats().unwrap();
         assert_eq!(stats.flush_verify_repairs, 1, "one rewrite attempted");
         assert_eq!(stats.flush_verify_failures, 1, "then the loud failure");
+    }
+
+    /// Group commit across vats: a flush answered by another caller's
+    /// round is only skipped when that round started after the caller's
+    /// ticket; every acked put is on disk (nothing left pending).
+    #[test]
+    fn ticketed_flushes_never_ack_uncovered_puts() {
+        let dir = std::env::temp_dir().join(format!("sp-cas-ticket-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Arc::new(ContentStore::open(&dir).unwrap());
+        store.put_deferred(b"first object").unwrap();
+        assert_eq!(store.flush().unwrap(), 1);
+        // a later put must get its own sync: the earlier completed round
+        // does not cover it
+        store.put_deferred(b"second object").unwrap();
+        assert_eq!(store.flush().unwrap(), 1, "uncovered waiter was acked");
+        // 8 "vats" committing concurrently: every flush returns only after
+        // its own put is synced, and some are answered by a shared round
+        std::thread::scope(|sc| {
+            for v in 0..8u8 {
+                let st = Arc::clone(&store);
+                sc.spawn(move || {
+                    for t in 0..20u8 {
+                        st.put_deferred(&[v, t, 0xAB]).unwrap();
+                        st.flush().unwrap();
+                        assert!(
+                            st.pending.lock().unwrap().iter().count() <= 8,
+                            "pending bounded"
+                        );
+                    }
+                });
+            }
+        });
+        assert!(store.pending.lock().unwrap().is_empty(), "every put synced");
+        let s = store.stats().unwrap();
+        assert_eq!(s.flush_calls, 2 + 160);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

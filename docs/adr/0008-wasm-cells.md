@@ -17,7 +17,7 @@ isolation is the WebAssembly sandbox itself.
 ```toml
 [[cell]]
 name = "counter"
-template = "wasm:examples/cells/counter.wasm"   # or cas:<hash>
+template = "wasm:counter.wasm"   # from an allowlisted module dir (SA-16), or wasm:sha256:<hash>
 isolation = "wasm"
 ```
 

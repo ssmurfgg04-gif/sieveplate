@@ -23,6 +23,11 @@ pub enum FabricError {
     #[error("crypto error: {0}")]
     Crypto(String),
 
+    /// SA-17: identity file present but unusable (bad JSON, bad hex,
+    /// wrong key length). Host start fails cleanly instead of panicking.
+    #[error("corrupt identity file {path}: {reason}")]
+    CorruptIdentity { path: String, reason: String },
+
     #[error("handshake failed: {0}")]
     Handshake(String),
 

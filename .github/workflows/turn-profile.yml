@@ -1,0 +1,70 @@
+# perf profile of the Savina turn hot path, base (main) vs this commit, same
+# runner. Artifact `turn-profile`: perf stat + flat/inclusive reports.
+name: turn-profile
+
+on:
+  push:
+    branches: ["validation-turn-throughput", "validation-integration*"]
+  workflow_dispatch:
+
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: "-C force-frame-pointers=yes"
+      CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: install perf
+        run: |
+          sudo apt-get update -q || true
+          sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r) || sudo apt-get install -y -q linux-tools-azure || sudo apt-get install -y -q linux-tools-generic
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          ls /usr/lib/linux-tools*/ || true
+          PERF=$(find /usr/lib /usr/bin -name 'perf*' -type f -perm -u+x 2>/dev/null | grep -v '\.so' | head -1)
+          [ -n "$PERF" ] || PERF=$(command -v perf)
+          echo "PERF=$PERF" >> $GITHUB_ENV
+          $PERF --version
+      - name: build base (3d49057) and head
+        run: |
+          git worktree add /tmp/base 3d49057
+          (cd /tmp/base && cargo build --release -p sieveplate-validate --features cells --target-dir /tmp/base-target)
+          cp /tmp/base-target/release/sieveplate-validate /tmp/sv-base
+          cargo build --release -p sieveplate-validate --features cells
+          cp target/release/sieveplate-validate /tmp/sv-head
+      - name: profile
+        run: |
+          mkdir -p out
+          lscpu > out/lscpu.txt
+          for v in base head; do
+          for b in counting threadring chameneos fjthrput pingpong; do
+            rm -rf /tmp/sv-$b
+            /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b 2>/dev/null | tee out/$v.$b.plain.log
+            rm -rf /tmp/sv-$b
+            $PERF stat -d -o out/$v.$b.stat.txt /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>out/$v.$b.stat.err || echo "perf stat failed: $(tail -2 out/$v.$b.stat.err)"
+            rm -rf /tmp/sv-$b
+            $PERF record -F 2999 -g -o /tmp/$v.$b.data /tmp/sv-$v savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b >/dev/null 2>out/$v.$b.rec.err || { echo "perf record failed: $(tail -2 out/$v.$b.rec.err)"; continue; }
+            $PERF report -i /tmp/$v.$b.data --no-children --sort symbol --percent-limit 0.3 --stdio -g none > out/$v.$b.self.txt
+            $PERF report -i /tmp/$v.$b.data --children --sort symbol --percent-limit 1 --stdio -g none > out/$v.$b.children.txt
+            $PERF report -i /tmp/$v.$b.data --no-children --sort comm --stdio -g none > out/$v.$b.threads.txt
+            echo "PROFILE $v $b (self %, top 15)"; grep -v '^#' out/$v.$b.self.txt | grep -v '^$' | head -15
+            echo "THREADS $v $b"; grep -v '^#' out/$v.$b.threads.txt | grep -v '^$' | head -6
+            echo "## $v $b" >> $GITHUB_STEP_SUMMARY; grep -v '^#' out/$v.$b.self.txt | grep -v '^$' | head -30 | sed 's/^/    /' >> $GITHUB_STEP_SUMMARY
+          done
+          done
+          for b in counting threadring chameneos fjthrput pingpong; do
+            /tmp/sv-head savina /tmp/sv-$b --vats 1 --scale 0.1 --iters 10 --warmup 1 --only $b --audit none 2>/dev/null | tee out/head-auditnone.$b.plain.log
+          done
+          $PERF record -F 2999 -g -o /tmp/an.data /tmp/sv-head savina /tmp/sv-c --vats 1 --scale 0.1 --iters 10 --warmup 1 --only counting --audit none >/dev/null 2>/dev/null
+          $PERF report -i /tmp/an.data --no-children --sort symbol --percent-limit 0.3 --stdio -g none > out/head-auditnone.counting.self.txt
+          echo "PROFILE head-auditnone counting (self %, top 15)"; grep -v '^#' out/head-auditnone.counting.self.txt | grep -v '^$' | head -15
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: turn-profile
+          path: out/

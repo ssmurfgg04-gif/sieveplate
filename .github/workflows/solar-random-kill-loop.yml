@@ -1,0 +1,70 @@
+name: solar-random-kill-loop
+
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Number of kill/recover cycles"
+        required: false
+        default: "10"
+
+permissions:
+  contents: read
+
+jobs:
+  random-kill-loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build solar example
+        run: cargo build --release -p sieveplate-ctl --example solar
+      - name: Random kill/recover loop
+        env:
+          ITERATIONS: ${{ inputs.iterations }}
+        run: |
+          set -euo pipefail
+          ITERATIONS="${ITERATIONS:-10}"
+          mkdir -p /tmp/kill-loop
+          for iter in $(seq 1 "$ITERATIONS"); do
+            ROOT="/tmp/solar-loop-$iter"
+            rm -rf "$ROOT"
+            echo "=== iter $iter/$ITERATIONS ===" | tee -a /tmp/kill-loop/log.txt
+            ./target/release/examples/solar run "$ROOT" 50 10 2 > "/tmp/kill-loop/run-$iter.log" 2>&1 &
+            PID=$!
+            # wait for checkpoint, then kill at a random-ish offset during active telemetry
+            for i in $(seq 1 120); do
+              if [ -f "$ROOT/checkpoint.json" ]; then
+                sleep "0.$(( (iter * 17 + i * 13) % 9 + 1 ))"
+                kill -9 "$PID" 2>/dev/null || true
+                wait "$PID" 2>/dev/null || true
+                break
+              fi
+              if ! kill -0 "$PID" 2>/dev/null; then
+                wait "$PID" || true
+                break
+              fi
+              sleep 1
+            done
+            if kill -0 "$PID" 2>/dev/null; then
+              kill -9 "$PID" 2>/dev/null || true
+              wait "$PID" 2>/dev/null || true
+            fi
+            ./target/release/examples/solar recover "$ROOT" 50 2>&1 | tee -a /tmp/kill-loop/log.txt
+          done
+          echo "=== SUMMARY ===" | tee -a /tmp/kill-loop/log.txt
+          grep "SOLAR-RECOVERED" /tmp/kill-loop/log.txt | tee /tmp/kill-loop/results.txt
+          BAD=$(grep "SOLAR-RECOVERED" /tmp/kill-loop/log.txt | grep -v "mismatches=0" || true)
+          if [ -n "$BAD" ]; then
+            echo "MISMATCH FOUND" | tee -a /tmp/kill-loop/log.txt
+            exit 1
+          fi
+          echo "ALL_OK iterations=$ITERATIONS" | tee -a /tmp/kill-loop/log.txt
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: solar-random-kill-loop
+          path: /tmp/kill-loop/
+          if-no-files-found: warn

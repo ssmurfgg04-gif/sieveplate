@@ -164,16 +164,24 @@ impl Host {
             if self.registry.descriptor(&m.template).is_none() {
                 return Err(CellError::UnknownTemplate(m.template.clone()));
             }
-            let bytes = sieveplate_store::get_snapshot(&self.store, &m.snapshot_hash)?
-                .ok_or_else(|| CellError::Store(format!("snapshot {} missing", m.snapshot_hash)))?;
+            let bytes = sieveplate_core::materialize_snapshot(
+                &self.registry,
+                &m.template,
+                &self.store,
+                &m.snapshot_hash,
+            )?
+            .ok_or_else(|| CellError::Store(format!("snapshot {} missing", m.snapshot_hash)))?;
             bundles.push(CellExport {
                 vat: clone.vat.clone(),
                 cell: VatCellExport {
                     name: m.name.clone(),
                     template: m.template.clone(),
                     persist_on_turn: m.persist_on_turn,
+                    audit: Default::default(),
                     caps: m.caps.clone(),
-                    snapshot_hash: m.snapshot_hash.clone(),
+                    // Full-snapshot hash of the materialized bytes (equals
+                    // m.snapshot_hash unless that named a delta chain).
+                    snapshot_hash: sieveplate_store::put_snapshot(&self.store, &bytes)?,
                 },
                 bytes,
             });

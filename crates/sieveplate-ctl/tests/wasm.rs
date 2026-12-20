@@ -10,10 +10,15 @@ use std::time::Duration;
 use sieveplate_core::Port;
 use sieveplate_engine::{CapSpec, CellSpec, Host, HostConfig, Isolation};
 
+/// SA-16: modules load only from allowlisted dirs; allow the committed
+/// fixture directory and name the module relative to it.
+fn allow_fixture_dir(host: &Host) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/cells");
+    host.wasms.set_module_dirs(vec![dir]);
+}
+
 fn wasm_module() -> String {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/cells/counter.wasm");
-    format!("wasm:{}", path.canonicalize().unwrap().display())
+    "wasm:counter.wasm".into()
 }
 
 fn wasm_spec(name: &str, caps: Vec<CapSpec>) -> CellSpec {
@@ -27,6 +32,7 @@ fn wasm_spec(name: &str, caps: Vec<CapSpec>) -> CellSpec {
         max_restarts: 3,
         isolation: Isolation::Wasm,
         sandbox: Default::default(),
+        audit: Default::default(),
     }
 }
 
@@ -46,6 +52,7 @@ async fn wasm_counter_turn_snapshot_scale_zero_and_wake() {
     let root = std::env::temp_dir().join(format!("sp-wasm-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let host = Host::start(host_cfg(), &root).unwrap();
+    allow_fixture_dir(&host);
 
     // The cell may call itself (reply routing) — minimal grant.
     host.create_cell(&wasm_spec(
@@ -116,6 +123,7 @@ async fn wasm_unknown_kind_fails_the_call_not_the_cell() {
     let root = std::env::temp_dir().join(format!("sp-wasm-err-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let host = Host::start(host_cfg(), &root).unwrap();
+    allow_fixture_dir(&host);
     host.create_cell(&wasm_spec("werr", vec![])).await.unwrap();
 
     let port = Port::new("wasm-host", "core", "werr");
@@ -148,6 +156,7 @@ async fn wasm_thread_and_process_cells_coexist() {
     let root = std::env::temp_dir().join(format!("sp-wasm-mix-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let host = Host::start(host_cfg(), &root).unwrap();
+    allow_fixture_dir(&host);
 
     host.create_cell(&wasm_spec("wmix", vec![])).await.unwrap();
     host.create_cell(&CellSpec {
@@ -160,6 +169,7 @@ async fn wasm_thread_and_process_cells_coexist() {
         max_restarts: 3,
         isolation: Isolation::Thread,
         sandbox: Default::default(),
+        audit: Default::default(),
     })
     .await
     .unwrap();

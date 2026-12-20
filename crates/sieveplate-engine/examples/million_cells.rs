@@ -4,7 +4,12 @@
 //! (scale-to-zero), measures RSS per asleep cell, then wakes all of them
 //! (a wake storm) and finally destroys everything to check for leaks.
 //!
-//! Run: cargo run -p sieveplate-engine --release --example million_cells -- [N]
+//! Run: cargo run -p sieveplate-engine --release --example million_cells -- [N] [single|bulk]
+//! Modes: `single` evicts one cell per scale_to_zero call. `bulk`
+//! evicts in chunks of 10,000 via scale_to_zero_many (one flush per
+//! chunk), the same batch path idle passivation uses. In bulk mode
+//! the JSON latency samples are per-chunk averages, labelled via
+//! `evict_latency_sample`.
 //! Output: human table on stderr, JSON on stdout.
 
 use sieveplate_engine::{CellSpec, Host, HostConfig, Isolation};
@@ -66,10 +71,17 @@ fn main() {
         .unwrap();
 
     let ev = rt.block_on(async {
+        let nvats: usize = std::env::args()
+            .nth(3)
+            .and_then(|a| a.parse().ok())
+            .unwrap_or(1);
+        let vat_names: Vec<String> = (0..nvats.max(1))
+            .map(|i| if i == 0 { "core".to_string() } else { format!("v{i}") })
+            .collect();
         let host = Host::start(
             HostConfig {
                 host: "probe".into(),
-                vats: vec!["core".into()],
+                vats: vat_names.clone(),
                 mailbox_capacity: 4096,
                 worker_exe: None,
                 drain_on_shutdown: true,
@@ -86,7 +98,7 @@ fn main() {
         for i in 0..n {
             let cell = CellSpec {
                 name: format!("m{i}"),
-                vat: "core".into(),
+                vat: vat_names[(i as usize) % vat_names.len()].clone(),
                 template: "builtin:echo".into(),
                 caps: vec![],
                 sleep_after_ms: None,
@@ -94,6 +106,7 @@ fn main() {
                 max_restarts: 3,
                 isolation: Isolation::Thread,
                 sandbox: Default::default(),
+                audit: Default::default(),
             };
             if (i as usize) < sample {
                 let s = Instant::now();
@@ -110,19 +123,47 @@ fn main() {
         let cp99 = pct(&mut lat, 0.99);
 
         // evict everything: scale-to-zero (snapshot -> CAS stub)
+        let bulk = std::env::args().nth(2).map(|a| a == "bulk").unwrap_or(false);
         let mut evict_lat = Vec::with_capacity(sample);
         let t1 = Instant::now();
-        for i in 0..n {
-            let name = format!("m{i}");
-            if (i as usize) < sample {
-                let s = Instant::now();
-                host.scale_to_zero("core", &name).await.unwrap();
-                evict_lat.push(s.elapsed().as_micros() as u64);
-            } else {
-                host.scale_to_zero("core", &name).await.unwrap();
+        if bulk {
+            const CHUNK: u64 = 10_000;
+            for (vi, vat) in vat_names.iter().enumerate() {
+                let mut start = vi as u64;
+                while start < n {
+                    let end = (start + CHUNK * vat_names.len() as u64).min(n);
+                    let names: Vec<String> = (start..end)
+                        .step_by(vat_names.len().max(1))
+                        .map(|i| format!("m{i}"))
+                        .collect();
+                    let cs = Instant::now();
+                    let results = host.scale_to_zero_many(vat, &names).await.unwrap();
+                    for r in &results {
+                        r.as_ref().unwrap();
+                    }
+                    if (evict_lat.len() as u64) < sample as u64 {
+                        let per = cs.elapsed().as_micros() / names.len() as u128;
+                        for _ in 0..names.len().min(sample - evict_lat.len()) {
+                            evict_lat.push(per as u64);
+                        }
+                    }
+                    start = end;
+                }
+            }
+        } else {
+            for i in 0..n {
+                let name = format!("m{i}");
+                if (i as usize) < sample {
+                    let s = Instant::now();
+                    host.scale_to_zero(&vat_names[(i as usize) % vat_names.len()], &name).await.unwrap();
+                    evict_lat.push(s.elapsed().as_micros() as u64);
+                } else {
+                    host.scale_to_zero(&vat_names[(i as usize) % vat_names.len()], &name).await.unwrap();
+                }
             }
         }
         let evict_total = t1.elapsed();
+        host.trim_allocator();
         let rss_asleep = rss_kb();
         let asleep_bytes = ((rss_asleep - rss0) * 1024) / n;
         let ep50 = pct(&mut evict_lat, 0.50);
@@ -131,14 +172,41 @@ fn main() {
         // wake storm: restore every stub
         let mut wake_lat = Vec::with_capacity(sample);
         let t2 = Instant::now();
-        for i in 0..n {
-            let name = format!("m{i}");
-            if (i as usize) < sample {
-                let s = Instant::now();
-                host.wake("core", &name).await.unwrap();
-                wake_lat.push(s.elapsed().as_micros() as u64);
-            } else {
-                host.wake("core", &name).await.unwrap();
+        if bulk {
+            const WCHUNK: u64 = 10_000;
+            for (vi, vat) in vat_names.iter().enumerate() {
+                let mut start = vi as u64;
+                while start < n {
+                    let end = (start + WCHUNK * vat_names.len() as u64).min(n);
+                    let names: Vec<String> = (start..end)
+                        .step_by(vat_names.len().max(1))
+                        .map(|i| format!("m{i}"))
+                        .collect();
+                    let cs = Instant::now();
+                    let results = host.wake_many(vat, &names).await.unwrap();
+                    for r in &results {
+                        r.as_ref().unwrap();
+                    }
+                    if (wake_lat.len() as u64) < sample as u64 {
+                        let per = cs.elapsed().as_micros() / names.len() as u128;
+                        for _ in 0..names.len().min(sample - wake_lat.len()) {
+                            wake_lat.push(per as u64);
+                        }
+                    }
+                    start = end;
+                }
+            }
+        } else {
+            for i in 0..n {
+                let name = format!("m{i}");
+                let vat = &vat_names[(i as usize) % vat_names.len()];
+                if (i as usize) < sample {
+                    let s = Instant::now();
+                    host.wake(vat, &name).await.unwrap();
+                    wake_lat.push(s.elapsed().as_micros() as u64);
+                } else {
+                    host.wake(vat, &name).await.unwrap();
+                }
             }
         }
         let wake_total = t2.elapsed();
@@ -154,13 +222,14 @@ fn main() {
             let name = format!("m{i}");
             if (i as usize) < sample {
                 let s = Instant::now();
-                host.destroy_cell("core", &name).await.unwrap();
+                host.destroy_cell(&vat_names[(i as usize) % vat_names.len()], &name).await.unwrap();
                 del_lat.push(s.elapsed().as_micros() as u64);
             } else {
-                host.destroy_cell("core", &name).await.unwrap();
+                host.destroy_cell(&vat_names[(i as usize) % vat_names.len()], &name).await.unwrap();
             }
         }
         let del_total = t3.elapsed();
+        host.trim_allocator();
         let rss_after_del = rss_kb();
         let dp50 = pct(&mut del_lat, 0.50);
         let dp99 = pct(&mut del_lat, 0.99);
@@ -178,6 +247,11 @@ fn main() {
 
         let j = serde_json::json!({
             "cells": n,
+            "evict_mode": if bulk { "bulk" } else { "single" },
+            "vats": vat_names.len(),
+            "wake_latency_sample": if bulk { "chunk_average" } else { "per_cell" },
+            "evict_batch_size": if bulk { 10000 } else { 1 },
+            "evict_latency_sample": if bulk { "chunk_average" } else { "per_cell" },
             "rss_baseline_kb": rss0,
             "rss_awake_kb": rss_awake,
             "rss_asleep_kb": rss_asleep,

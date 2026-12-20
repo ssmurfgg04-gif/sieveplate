@@ -1,0 +1,124 @@
+name: scale-ladder
+
+# Breaking-point ladder for cell counts: 100k -> 1M -> 5M -> 10M -> 25M.
+# Each scale is its own job on its own free GitHub runner, so an OOM or
+# disk-full at one scale does not cancel the others. The example binary
+# walks create (awake) -> evict all (asleep) -> wake all (storm) ->
+# destroy -> compact, and prints one JSON object with RSS at each phase.
+# Whatever breaks first (RAM in some phase, disk, or timeout) is the data.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ladder:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scale: 100000
+            mode: single
+            vats: 1
+            timeout: 60
+          - scale: 1000000
+            mode: single
+            vats: 1
+            timeout: 180
+          - scale: 1000000
+            mode: bulk
+            vats: 4
+            timeout: 180
+          - scale: 5000000
+            mode: bulk
+            vats: 4
+            timeout: 300
+          - scale: 10000000
+            mode: bulk
+            vats: 4
+            timeout: 360
+          - scale: 25000000
+            mode: bulk
+            vats: 4
+            timeout: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: scale-ladder-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            scale-ladder-${{ runner.os }}-
+      - name: Stamp machine state (before)
+        run: |
+          {
+            echo "date: $(date -u +%FT%TZ)"
+            echo "runner: $RUNNER_NAME"
+            uname -a
+            grep -m1 "model name" /proc/cpuinfo || true
+            echo "nproc: $(nproc)"
+            cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "governor: unreadable"
+            grep -o "transparent_hugepage.*enabled.*" /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
+            free -h
+            df -h / /tmp . | head -n 6
+            rustc --version; cargo --version
+            git rev-parse HEAD
+          } | tee stamp.txt
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /opt/google /usr/share/swift 2>/dev/null || true
+          df -h / | tail -n 1
+      - name: Build million_cells example
+        run: |
+          cargo build -p sieveplate-engine --release --example million_cells
+          cp target/release/examples/million_cells /tmp/million_cells_bin
+          rm -rf target
+          df -h / | tail -n 1
+      - name: Run ladder scale ${{ matrix.scale }}
+        run: |
+          set +e
+          /usr/bin/time -v -o time.txt /tmp/million_cells_bin ${{ matrix.scale }} ${{ matrix.mode }} ${{ matrix.vats }} > out.json 2> err.log
+          echo "example_exit=$?" | tee -a stamp.txt
+          tail -n 15 err.log
+          {
+            echo "--- after ---"
+            free -h
+            df -h / /tmp . | head -n 6
+          } | tee -a stamp.txt
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## scale ${{ matrix.scale }} mode ${{ matrix.mode }} vats ${{ matrix.vats }}"
+            echo '```'
+            cat stamp.txt
+            echo '--- stderr tail ---'
+            tail -n 5 err.log 2>/dev/null || true
+            echo '--- stdout json ---'
+            cat out.json 2>/dev/null || echo "(no json: job died before finishing, see err.log and time.txt)"
+            echo '--- time -v (max rss) ---'
+            grep -i "maximum resident" time.txt 2>/dev/null || true
+            grep -i "elapsed" time.txt 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload scale artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scale-${{ matrix.scale }}-${{ matrix.mode }}-v${{ matrix.vats }}
+          path: |
+            out.json
+            err.log
+            time.txt
+            stamp.txt
+          retention-days: 30
+          if-no-files-found: warn

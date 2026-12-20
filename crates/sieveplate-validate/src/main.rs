@@ -6,10 +6,15 @@
 mod cells;
 mod crash;
 #[cfg(feature = "cells")]
+mod failover;
+#[cfg(feature = "cells")]
 mod fencing;
 #[cfg(feature = "cells")]
 mod gaps;
 mod gcrace;
+#[cfg(feature = "cells")]
+mod kvstate;
+mod quorumbench;
 #[cfg(feature = "cells")]
 mod savina;
 mod storebench;
@@ -31,6 +36,7 @@ fn main() -> anyhow::Result<()> {
         "torn-object" => crash::torn_object(rest),
         "audit-ops" => crash::audit_ops(rest),
         "gc-race" => gcrace::run(rest),
+        "quorum-ack" => quorumbench::ack_bench(rest),
         #[cfg(feature = "cells")]
         "cells" => cells::run(rest),
         #[cfg(feature = "cells")]
@@ -40,6 +46,10 @@ fn main() -> anyhow::Result<()> {
         #[cfg(feature = "cells")]
         "takeover-holder" => fencing::holder(rest),
         #[cfg(feature = "cells")]
+        "failover" => failover::drive(rest),
+        #[cfg(feature = "cells")]
+        "failover-node" => failover::node(rest),
+        #[cfg(feature = "cells")]
         "tier-bench" => fencing::tier_bench(rest),
         #[cfg(feature = "cells")]
         "savina" => savina::run(rest),
@@ -47,8 +57,10 @@ fn main() -> anyhow::Result<()> {
         "ycsb" => ycsb::run(rest),
         #[cfg(feature = "cells")]
         "gaps" => gaps::run(rest),
+        #[cfg(feature = "cells")]
+        "kv-state" => kvstate::run(rest),
         _ => {
-            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf|takeover|tier-bench|savina|ycsb|gaps> [args]");
+            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf|takeover|failover|tier-bench|quorum-ack|savina|ycsb|gaps|kv-state> [args]");
             Ok(())
         }
     }

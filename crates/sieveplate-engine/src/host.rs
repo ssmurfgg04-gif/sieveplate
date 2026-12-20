@@ -75,6 +75,11 @@ pub struct CellSpec {
     /// Sandbox policy for process cells (ignored for thread cells).
     #[serde(default)]
     pub sandbox: SandboxPolicy,
+    /// Per-turn audit level of non-durable turns: `full` (default),
+    /// `sampled:N` or `none`. Durable turns always write their commit
+    /// record.
+    #[serde(default)]
+    pub audit: sieveplate_core::AuditLevel,
 }
 
 impl CellSpec {
@@ -193,6 +198,24 @@ fn default_scrub_rate() -> u64 {
     8 << 20
 }
 
+/// Periodic garbage-collection settings (off unless [`Host::start_gc`] is
+/// called, e.g. from a spec's `[gc]` table).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GcConfig {
+    /// Seconds between the end of one pass and the start of the next.
+    #[serde(default = "default_gc_interval")]
+    pub interval_s: u64,
+    /// Keep only the newest N snapshot revisions per cell in the log
+    /// reachability scan (same meaning as `sieve store gc
+    /// --keep-snapshots`); `None` keeps every revision the log names.
+    #[serde(default)]
+    pub keep_snapshots: Option<usize>,
+}
+
+fn default_gc_interval() -> u64 {
+    86400
+}
+
 type ScrubberHandle = (
     Arc<std::sync::atomic::AtomicBool>,
     std::thread::JoinHandle<()>,
@@ -237,6 +260,11 @@ pub struct Host {
     drain_on_shutdown: bool,
     vats: Vec<(String, VatHandle)>,
     scrubber: Mutex<Option<ScrubberHandle>>,
+    compactor: Mutex<Option<ScrubberHandle>>,
+    gc_worker: Mutex<Option<ScrubberHandle>>,
+    /// Objects found unreachable by the last GC pass; a later pass deletes
+    /// only objects still unreachable then (see `gc_pass`).
+    gc_candidates: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl Host {
@@ -295,7 +323,9 @@ impl Host {
                 host: cfg.host.clone(),
                 name: name.clone(),
                 store: Arc::clone(&store),
-                log: Arc::clone(&log),
+                // per-vat log shard: own chain, own writer; durable
+                // flushes join the host-wide fsync coordinator's rounds
+                log: Arc::new(log.for_shard(name)?),
                 metrics: Arc::clone(&metrics),
                 fabric: Arc::new(fabric.clone()),
                 registry: Arc::clone(&registry),
@@ -416,6 +446,9 @@ impl Host {
             drain_on_shutdown: cfg.drain_on_shutdown,
             vats,
             scrubber: Mutex::new(None),
+            compactor: Mutex::new(None),
+            gc_worker: Mutex::new(None),
+            gc_candidates: Arc::new(Mutex::new(std::collections::HashSet::new())),
         })
     }
 
@@ -702,6 +735,7 @@ impl Host {
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: spec.sleep_after_ms,
             persist_on_turn: spec.persist_on_turn,
+            audit: spec.audit,
             ..Default::default()
         };
         let restart = sieveplate_core::RestartPolicy {
@@ -718,6 +752,7 @@ impl Host {
             spec.persist_on_turn,
             spec.sleep_after_ms,
             &table,
+            spec.audit,
         )?;
         let (tx, rx) = oneshot::channel();
         let sent = self
@@ -746,6 +781,7 @@ impl Host {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn log_spec(
         &self,
         vat: &str,
@@ -754,6 +790,7 @@ impl Host {
         persist_on_turn: bool,
         sleep_after_ms: Option<u64>,
         caps: &CapTable,
+        audit: sieveplate_core::AuditLevel,
     ) -> Result<(), CellError> {
         let caps = bincode::serialize(caps)
             .map_err(|e| CellError::Store(format!("caps encode failed: {e}")))?;
@@ -766,6 +803,8 @@ impl Host {
             caps: crate::recovery::StoredSpec::encode_caps(&caps),
             isolation: None,
             cellspec: None,
+            audit,
+            max_restarts: 0,
         };
         let json = serde_json::to_string(&spec)
             .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
@@ -794,6 +833,8 @@ impl Host {
             caps: String::new(),
             isolation: Some(isolation.into()),
             cellspec: Some(cellspec),
+            audit: Default::default(),
+            max_restarts: spec.max_restarts,
         };
         let json = serde_json::to_string(&stored)
             .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
@@ -940,6 +981,172 @@ impl Host {
             "event log compacted"
         );
         Ok(report)
+    }
+
+    /// Start background auto-compaction (off by default, mirrors the
+    /// scrubber): every `interval`, if the event log exceeds
+    /// `threshold_bytes`, run one safe compaction pass (checkpoint and
+    /// clamp rules in [`crate::compaction`] still bound what may be
+    /// deleted). Stops on shutdown.
+    pub fn start_auto_compaction(&self, interval: Duration, threshold_bytes: u64) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        self.stop_auto_compaction();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let (log, store, relay) = (
+            Arc::clone(&self.log),
+            Arc::clone(&self.store),
+            Arc::clone(&self.relay),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("log-compactor".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    let until = Instant::now() + interval;
+                    while Instant::now() < until && !flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    if flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if log.total_bytes() > threshold_bytes {
+                        let pending = relay.pending_outboxes();
+                        match crate::compaction::compact_safely(&log, &store, u64::MAX, &pending) {
+                            Ok(r) => tracing::info!(
+                                deleted = r.segments_deleted,
+                                keep_from_seq = r.plan.keep_from_seq,
+                                reason = %r.plan.reason(),
+                                "auto compaction done"
+                            ),
+                            Err(e) => tracing::warn!(error = %e, "auto compaction failed"),
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(h) => {
+                *self.compactor.lock().unwrap_or_else(|p| p.into_inner()) = Some((stop, h));
+            }
+            Err(e) => tracing::warn!(error = %e, "could not start auto compaction"),
+        }
+    }
+
+    /// Stop background auto-compaction, if running, and wait for it.
+    pub fn stop_auto_compaction(&self) {
+        let taken = self
+            .compactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some((stop, h)) = taken {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
+
+    /// One garbage-collection pass now, using the same reachability
+    /// rules as `sieve store gc` (log, sidecars, closure, plus the
+    /// current cell table). Returns `(objects removed, bytes freed)` for
+    /// objects this pass deleted.
+    ///
+    /// Live-host safety: the CLI form holds the log flock with the host
+    /// stopped, so its reachability snapshot cannot go stale. A running
+    /// host cannot offer that barrier, so this pass confirms across two
+    /// consecutive passes: objects found unreachable are recorded, and a
+    /// later pass deletes only objects still unreachable then. This
+    /// greatly reduces risk, but it is not a perfect crash-window proof:
+    /// if a turn's bytes were flushed to the store but its naming log
+    /// record is still missing on the confirming pass (crash between store
+    /// flush and log append, or pause/manual short-interval GC), the
+    /// object could still be deleted. Default 24h interval makes this
+    /// unlikely. Deferred (pending) objects are additionally skipped by
+    /// the store's own `gc`.
+    pub fn gc_now(&self, keep_snapshots: Option<usize>) -> Result<(usize, u64), CellError> {
+        gc_pass(
+            &self.runtime_root(),
+            &self.store,
+            &self.log,
+            &self.metrics,
+            &self.gc_candidates,
+            keep_snapshots,
+        )
+    }
+
+    /// Start periodic garbage collection (off by default, mirrors the
+    /// scrubber and the auto-compactor): one `gc_now` pass every
+    /// `cfg.interval_s` seconds. Stops on shutdown.
+    pub fn start_gc(&self, cfg: GcConfig) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        self.stop_gc();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let (store, log, metrics, root, candidates) = (
+            Arc::clone(&self.store),
+            Arc::clone(&self.log),
+            Arc::clone(&self.metrics),
+            self.runtime_root(),
+            Arc::clone(&self.gc_candidates),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("store-gc".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    match gc_pass(
+                        &root,
+                        &store,
+                        &log,
+                        &metrics,
+                        &candidates,
+                        cfg.keep_snapshots,
+                    ) {
+                        Ok((removed, freed)) if removed > 0 => {
+                            tracing::info!(removed, freed, "gc pass deleted unreachable objects")
+                        }
+                        Ok(_) => tracing::debug!("gc pass clean"),
+                        Err(e) => tracing::warn!(error = %e, "gc pass failed"),
+                    }
+                    let until = Instant::now() + Duration::from_secs(cfg.interval_s);
+                    while Instant::now() < until && !flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            });
+        match spawned {
+            Ok(h) => {
+                *self.gc_worker.lock().unwrap_or_else(|p| p.into_inner()) = Some((stop, h));
+            }
+            Err(e) => tracing::warn!(error = %e, "could not start gc"),
+        }
+    }
+
+    /// Stop periodic garbage collection, if running, and wait for it.
+    pub fn stop_gc(&self) {
+        let taken = self
+            .gc_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some((stop, h)) = taken {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
+
+    /// One synchronous auto-compaction decision: compact now iff the
+    /// log exceeds `threshold_bytes`. Returns whether a pass ran.
+    /// (The background task is a loop of this check on an interval.)
+    pub fn maybe_auto_compact_once(&self, threshold_bytes: u64) -> bool {
+        if self.log.total_bytes() > threshold_bytes {
+            match self.compact_log(u64::MAX) {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "auto compaction pass failed");
+                    false
+                }
+            }
+        } else {
+            false
+        }
     }
 
     /// Rebuild a process or wasm cell from its logged `CellSpec`, seeding it
@@ -1183,6 +1390,7 @@ impl Host {
             let policy = sieveplate_core::SleepPolicy {
                 after_idle_ms: spec.sleep_after_ms,
                 persist_on_turn: spec.persist_on_turn,
+                audit: spec.audit,
                 ..Default::default()
             };
             let (tx, rx) = oneshot::channel();
@@ -1320,6 +1528,7 @@ impl Host {
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: None,
             persist_on_turn: export.cell.persist_on_turn,
+            audit: export.cell.audit,
             ..Default::default()
         };
         self.log_spec(
@@ -1329,6 +1538,7 @@ impl Host {
             export.cell.persist_on_turn,
             None,
             &caps,
+            export.cell.audit,
         )?;
         let (tx, rx) = oneshot::channel();
         let sent = self
@@ -1531,6 +1741,8 @@ impl Host {
             caps: encoded,
             isolation: None,
             cellspec: None,
+            audit: Default::default(),
+            max_restarts: 0,
         };
         let bytes = probe.decode_caps().map_err(CellError::Store)?;
         bincode::deserialize(&bytes)
@@ -1549,17 +1761,25 @@ impl Host {
     ) -> Result<(), CellError> {
         sieveplate_core::validate_name("vat", vat)?;
         sieveplate_core::validate_name("cell", name)?;
-        let bytes = sieveplate_store::get_snapshot(&self.store, hash)?
-            .ok_or_else(|| CellError::Store(format!("snapshot {hash} missing")))?;
+        // Chain-aware: `hash` may name a delta head (a `turn.ok` snap).
         let mut cell = self.registry.build(template)?;
-        cell.restore(&bytes)?;
+        sieveplate_core::restore_from_store(&mut cell, &self.store, hash)?
+            .ok_or_else(|| CellError::Store(format!("snapshot {hash} missing")))?;
 
         let policy = sieveplate_core::SleepPolicy {
             after_idle_ms: None,
             persist_on_turn,
             ..Default::default()
         };
-        self.log_spec(vat, name, template, persist_on_turn, None, &caps)?;
+        self.log_spec(
+            vat,
+            name,
+            template,
+            persist_on_turn,
+            None,
+            &caps,
+            Default::default(),
+        )?;
         let (tx, rx) = oneshot::channel();
         let sent = self
             .vat_handle(vat)?
@@ -1617,6 +1837,49 @@ impl Host {
             .map_err(|_| CellError::VatClosed(vat.to_string()))?
     }
 
+    /// Evict many thread cells as ONE batch (one store flush and one
+    /// log flush for the whole set, via `VatCtrl::EvictMany`). Wasm and
+    /// process cells in the list fall back to their per-cell paths.
+    /// Results are in input order. Already-asleep thread cells report
+    /// `Err(NotFound)` from the batch path (see `evict_batch`).
+    pub async fn scale_to_zero_many(
+        &self,
+        vat: &str,
+        names: &[String],
+    ) -> Result<Vec<Result<Hash, CellError>>, CellError> {
+        let mut results: Vec<Option<Result<Hash, CellError>>> =
+            (0..names.len()).map(|_| None).collect();
+        let mut thread_idx: Vec<usize> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            if self.wasms.is_wasm_cell(vat, name) || self.procs.is_proc_cell(vat, name) {
+                results[i] = Some(self.scale_to_zero(vat, name).await);
+            } else {
+                thread_idx.push(i);
+            }
+        }
+        if !thread_idx.is_empty() {
+            let batch: Vec<String> = thread_idx.iter().map(|&i| names[i].clone()).collect();
+            let (tx, rx) = oneshot::channel();
+            self.vat_handle(vat)?
+                .ctrl(VatCtrl::EvictMany {
+                    names: batch,
+                    reply: tx,
+                })
+                .await?;
+            let batch_results = rx
+                .await
+                .map_err(|_| CellError::VatClosed(vat.to_string()))?;
+            for (slot, r) in thread_idx.into_iter().zip(batch_results) {
+                results[slot] = Some(r);
+            }
+        }
+        self.trim_allocator();
+        Ok(results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(CellError::NotFound("unresolved".into()))))
+            .collect())
+    }
+
     /// Force-wake a sleeping (or absent-but-stubbed) cell via the
     /// kernel-level `__ping`; returns wake latency in microseconds.
     pub async fn wake(&self, vat: &str, name: &str) -> Result<u64, CellError> {
@@ -1641,6 +1904,76 @@ impl Host {
             return Err(CellError::Other("unexpected ping reply".into()));
         }
         Ok(start.elapsed().as_micros() as u64)
+    }
+
+    /// Wake many cells in one vat control step (thread cells) or one
+    /// by one (wasm/process cells). Returns per-cell wake latencies
+    /// in microseconds (0 = already live), in input order.
+    pub async fn wake_many(
+        &self,
+        vat: &str,
+        names: &[String],
+    ) -> Result<Vec<Result<u64, CellError>>, CellError> {
+        let mut results: Vec<Option<Result<u64, CellError>>> =
+            (0..names.len()).map(|_| None).collect();
+        let mut thread_idx: Vec<usize> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            if self.wasms.is_wasm_cell(vat, name) || self.procs.is_proc_cell(vat, name) {
+                results[i] = Some(self.wake(vat, name).await);
+            } else {
+                thread_idx.push(i);
+            }
+        }
+        if !thread_idx.is_empty() {
+            let batch: Vec<String> = thread_idx.iter().map(|&i| names[i].clone()).collect();
+            let (tx, rx) = oneshot::channel();
+            self.vat_handle(vat)?
+                .ctrl(VatCtrl::WakeMany {
+                    names: batch,
+                    reply: tx,
+                })
+                .await?;
+            let batch_results = rx
+                .await
+                .map_err(|_| CellError::VatClosed(vat.to_string()))?;
+            for (slot, r) in thread_idx.into_iter().zip(batch_results) {
+                results[slot] = Some(r);
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(CellError::NotFound("unresolved".into()))))
+            .collect())
+    }
+
+    /// Return free heap pages to the OS (Linux/glibc malloc_trim).
+    /// After a mass eviction the allocator typically retains arenas
+    /// that RSS accounting would otherwise charge to sleeping stubs.
+    /// No-op on non-glibc targets.
+    pub fn trim_allocator(&self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            // SAFETY: glibc's `malloc_trim` takes a plain integer, has no
+            // preconditions, is thread-safe (it locks every arena) and only
+            // returns free heap pages to the OS; no Rust-visible memory
+            // changes.
+            unsafe {
+                malloc_trim(0);
+            }
+        }
+    }
+
+    /// Typed metrics snapshot (counters + latency summaries) for this
+    /// host process. Metrics are in-memory only: they reset on restart
+    /// and are not readable from another process. Operators render this
+    /// via `Host::metrics` in-process, or via `sieve metrics export`
+    /// which boots a host from a spec in the CLI process (see
+    /// `docs/observability.md`).
+    pub fn metrics_snapshot(&self) -> sieveplate_core::MetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     /// Status of all vats + metrics snapshot.
@@ -1686,6 +2019,8 @@ impl Host {
     /// with `drain_on_shutdown = false` vats are aborted mid-turn — the
     /// crash semantics the adversarial tests rely on.
     pub async fn shutdown(&self) {
+        self.stop_gc();
+        self.stop_auto_compaction();
         self.stop_scrubber();
         // Stop the relay first: its task pins the event log flock, and no
         // delivery may race the durability drain below. Aborting mid-tick
@@ -1807,6 +2142,73 @@ fn scrub_pass(
         metrics.count("scrub_corrupt");
     }
     Ok(r)
+}
+
+/// One GC pass over a live host, mirroring `sieve store gc`: verify the
+/// log, replay the cell table, compute the reachable set with
+/// `gcroots::compute_roots`, refuse when a root is unreadable, then hand
+/// the set to `ContentStore::gc`. The difference from the CLI form is
+/// the two-pass confirmation described on [`Host::gc_now`]: only objects
+/// already recorded unreachable by an earlier pass (candidate set shared
+/// through `candidates`) and still unreachable now are deleted, so an
+/// object named by a record appended after the reachability snapshot is
+/// kept. Returns `(objects removed, bytes freed)` deleted by this pass.
+#[allow(clippy::too_many_arguments)]
+fn gc_pass(
+    root: &Path,
+    store: &ContentStore,
+    log: &EventLog,
+    metrics: &Metrics,
+    candidates: &Mutex<std::collections::HashSet<String>>,
+    keep_snapshots: Option<usize>,
+) -> Result<(usize, u64), CellError> {
+    log.verify()?;
+    let records = log.records()?;
+    let table = crate::recovery::table_from_records(&records, store)?;
+    let mut current: Vec<String> = table
+        .cells
+        .values()
+        .filter_map(|e| e.snap.clone())
+        .collect();
+    current.extend(table.prepared.values().cloned());
+    let rs =
+        sieveplate_store::gcroots::compute_roots(root, store, &records, keep_snapshots, &current)?;
+    if !rs.unreadable_roots.is_empty() {
+        return Err(CellError::Store(format!(
+            "refusing to gc: {} root object(s) unreadable/corrupt (first: {})",
+            rs.unreadable_roots.len(),
+            rs.unreadable_roots[0]
+        )));
+    }
+    let all = store.list()?;
+    let unreachable: std::collections::HashSet<String> = all
+        .into_iter()
+        .filter(|h| !rs.reachable.contains(h))
+        .collect();
+    let confirmed: std::collections::HashSet<String> = {
+        let mut seen = candidates.lock().unwrap_or_else(|p| p.into_inner());
+        let confirmed: std::collections::HashSet<String> =
+            seen.intersection(&unreachable).cloned().collect();
+        *seen = unreachable;
+        confirmed
+    };
+    // Delete exactly the confirmed set: everything else stays reachable
+    // for this pass by adding it to the keep set.
+    let mut keep = rs.reachable;
+    for h in store.list()? {
+        if !confirmed.contains(&h) {
+            keep.insert(h);
+        }
+    }
+    metrics.count("gc_pass");
+    // Fast path: nothing confirmed, skip the delete walk entirely.
+    if confirmed.is_empty() {
+        return Ok((0, 0));
+    }
+    let (removed, freed) = store.gc(&keep)?;
+    metrics.bump("gc_removed", removed as u64);
+    metrics.bump("gc_freed_bytes", freed);
+    Ok((removed, freed))
 }
 
 fn dedup_seed(log: &EventLog, store: &ContentStore, vat: &str) -> Vec<String> {

@@ -71,6 +71,23 @@ pub trait ObjectStore: Send + Sync {
     fn kind(&self) -> &'static str;
     /// When a successful `put` is durable, in one sentence.
     fn durability_boundary(&self) -> &'static str;
+
+    /// Write an immutable blob: `key` is written once and never overwritten
+    /// with different bytes (a content- or sequence-named object), and it is
+    /// only ever reached through a pointer written after this call returned.
+    /// Stores that order writes per key with consensus can skip it here.
+    /// Read it back only with [`ObjectStore::get_blob`].
+    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), ObjError> {
+        self.put(key, bytes, PutCond::None).map(|_| ())
+    }
+    /// Read a blob written with [`ObjectStore::put_blob`].
+    fn get_blob(&self, key: &str) -> Result<Option<Vec<u8>>, ObjError> {
+        Ok(self.get(key)?.map(|(b, _)| b))
+    }
+    /// Delete a blob written with [`ObjectStore::put_blob`].
+    fn delete_blob(&self, key: &str) -> Result<(), ObjError> {
+        self.delete(key)
+    }
 }
 
 pub fn validate_key(key: &str) -> Result<(), ObjError> {
@@ -565,7 +582,10 @@ impl S3Bucket {
             "authorization: {auth}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
         ));
-        let mut s = TcpStream::connect(&self.hostport)?;
+        let addr = std::net::ToSocketAddrs::to_socket_addrs(&self.hostport.as_str())?
+            .next()
+            .ok_or_else(|| ObjError::Io(format!("cannot resolve {}", self.hostport)))?;
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
         s.set_read_timeout(Some(Duration::from_secs(30)))?;
         s.set_nodelay(true)?;
         s.write_all(req.as_bytes())?;

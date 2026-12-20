@@ -1,0 +1,51 @@
+name: device-fleet-throughput
+
+on:
+  workflow_dispatch:
+    inputs:
+      devices:
+        description: "Number of devices"
+        required: false
+        default: "10000"
+
+permissions:
+  contents: read
+
+jobs:
+  throughput:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System info
+        run: |
+          uname -a
+          nproc
+          free -h
+      - name: Build
+        run: cargo build --release -p sieveplate-engine --example device_fleet
+      - name: Throughput matrix
+        env:
+          N: ${{ inputs.devices }}
+        run: |
+          set -euo pipefail
+          N="${N:-10000}"
+          mkdir -p /tmp/fleet-results
+          for PERSIST in 1 0; do
+            for CONC in 1 32 128 256; do
+              echo "=== N=$N vats=4 persist=$PERSIST conc=$CONC ===" | tee -a /tmp/fleet-results/log.txt
+              timeout 15m ./target/release/examples/device_fleet "$N" 4 1 "$CONC" "$PERSIST" 2>&1 | tee -a /tmp/fleet-results/log.txt || echo "RUN_FAILED N=$N persist=$PERSIST conc=$CONC exit=$?" | tee -a /tmp/fleet-results/log.txt
+              echo "---" | tee -a /tmp/fleet-results/log.txt
+            done
+          done
+          grep "RESULT " /tmp/fleet-results/log.txt > /tmp/fleet-results/results.txt || true
+          echo "=== RESULTS ==="
+          cat /tmp/fleet-results/results.txt || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-fleet-throughput-${{ inputs.devices }}
+          path: /tmp/fleet-results/
+          if-no-files-found: warn

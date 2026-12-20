@@ -1,0 +1,108 @@
+name: savina-ab
+# Before/after for the cheap wins (binary audit records, raw hash bytes,
+# fixed metric counters): Savina x0.1 at 1 vat with audit=full and
+# audit=none on main 7c385dc vs this branch, Akka 2.6.21 x0.1 in the same
+# job, plus the durable vats x senders matrix. Interleaved runs.
+on:
+  push:
+    branches: ["savina-*"]
+  workflow_dispatch:
+    inputs:
+      before_ref:
+        description: "commit to compare against"
+        default: "7c385dc"
+jobs:
+  ab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+          cache-dependency-path: bench/savina-akka/pom.xml
+      - name: build after (this branch)
+        run: |
+          cargo build --release -p sieveplate-validate --features cells
+          cp target/release/sieveplate-validate /tmp/after
+      - name: build before (main, same gaps harness)
+        run: |
+          git worktree add /tmp/before-src "${{ inputs.before_ref || '7c385dc' }}"
+          cp crates/sieveplate-validate/src/gaps.rs /tmp/before-src/crates/sieveplate-validate/src/gaps.rs
+          cd /tmp/before-src
+          CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells
+          cp $GITHUB_WORKSPACE/target-before/release/sieveplate-validate /tmp/before
+      - name: build akka
+        run: cd bench/savina-akka && mvn -q -B package dependency:copy-dependencies -DoutputDirectory=target/lib
+      - name: savina (3 x before/after, audit full and none) + akka
+        run: |
+          mkdir -p out; nproc | tee out/nproc.txt
+          B=pingpong,threadring,counting,fjthrput,chameneos,big
+          for i in 1 2 3; do
+            for v in before after; do
+              for a in full none; do
+                rm -rf /tmp/sv; /tmp/$v savina /tmp/sv --vats 1 --scale 0.1 --iters 5 --warmup 1 --audit $a --only $B 2>>out/$v.err \
+                  | grep '^RESULT' | sed "s/^RESULT //" | sed "s/^/$v $a /" | tee -a out/savina.log
+              done
+            done
+            (cd bench/savina-akka && java -cp "target/classes:target/lib/*" bench.SavinaAkka --scale 0.1 --iters 5 --warmup 1 2>>../../out/akka.err) \
+              | grep '^RESULT' | sed "s/^RESULT //" | sed "s/^/akka - /" | tee -a out/savina.log
+          done
+      - name: durable matrix (5 x before/after)
+        env:
+          GAPS_MATRIX_ONLY: "1"
+          GAPS_CASES: "1:4:1,2:4:1,4:4:1,8:4:1,1:16:1,2:16:1,4:16:1,8:16:1,8:16:0"
+        run: |
+          for i in 1 2 3 4 5; do
+            for v in before after; do
+              rm -rf /tmp/sv-$v; mkdir -p /tmp/sv-$v
+              /tmp/$v gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^RESULT //" | sed "s/^/$v run$i /" | tee -a out/ab.log
+            done
+          done
+      - name: summary
+        run: |
+          python3 - <<'PY' | tee out/summary.md
+          import json, statistics, collections
+          s = collections.defaultdict(list)
+          for line in open("out/savina.log"):
+              who, a, js = line.split(" ", 2)
+              j = json.loads(js)
+              s[(j["bench"], who, a)].append(j["msgs_per_s"])
+          med = lambda xs: statistics.median(xs) if xs else float("nan")
+          print("Savina x0.1, 1 vat, msgs/s (median of 3 runs, each the median of 5 iterations); ÷ Akka = Akka msgs/s ÷ Sieveplate msgs/s")
+          print()
+          print("| bench | akka | before full | after full | change | before none | after none | change | ÷ akka before full → after | ÷ akka before none → after |")
+          print("|---|---|---|---|---|---|---|---|---|---|")
+          for b in ["pingpong","threadring","counting","fjthrput","chameneos","big"]:
+              ak = med(s[(b,"akka","-")])
+              bf, af = med(s[(b,"before","full")]), med(s[(b,"after","full")])
+              bn, an = med(s[(b,"before","none")]), med(s[(b,"after","none")])
+              print(f"| {b} | {ak:,.0f} | {bf:,.0f} | {af:,.0f} | {100*(af/bf-1):+.0f}% | {bn:,.0f} | {an:,.0f} | {100*(an/bn-1):+.0f}% | {ak/bf:.1f}× → {ak/af:.1f}× | {ak/bn:.1f}× → {ak/an:.1f}× |")
+          print()
+          rows = collections.defaultdict(list)
+          for line in open("out/ab.log"):
+              who, run, js = line.split(" ", 2)
+              j = json.loads(js.split("RESULT ", 1)[-1])
+              rows[(j["persist_on_turn"], j["vats"], j["senders"], who)].append(j)
+          print("| durable | vats | senders | before turns/s | after turns/s | change | before p99 us | after p99 us |")
+          print("|---|---|---|---|---|---|---|---|")
+          keys = sorted({k[:3] for k in rows}, key=lambda k: (not k[0], k[2], k[1]))
+          for k in keys:
+              b = rows.get(k + ("before",), []); a = rows.get(k + ("after",), [])
+              m = lambda xs, f: statistics.median([x[f] for x in xs]) if xs else float("nan")
+              rng = lambda xs, f: f"[{min(x[f] for x in xs):,.0f}-{max(x[f] for x in xs):,.0f}]" if xs else ""
+              mb, ma = m(b, 'turns_s'), m(a, 'turns_s')
+              print(f"| {'on' if k[0] else 'off'} | {k[1]} | {k[2]} | {mb:,.0f} {rng(b,'turns_s')} | {ma:,.0f} {rng(a,'turns_s')} | {100*(ma/mb-1):+.0f}% | {m(b,'p99_us'):,.0f} | {m(a,'p99_us'):,.0f} |")
+          PY
+          cat out/summary.md >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: savina-ab
+          path: out/

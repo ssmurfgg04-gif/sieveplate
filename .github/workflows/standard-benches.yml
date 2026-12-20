@@ -10,7 +10,7 @@ name: standard-benches
 
 on:
   push:
-    branches: ["bench-suites", "validation-integration"]
+    branches: ["bench-suites", "validation-integration", "validation-integration*"]
   workflow_dispatch:
     inputs:
       iters:
@@ -68,6 +68,8 @@ jobs:
         run: |
           ./target/release/sieveplate-validate savina /tmp/sv --vats 1 --scale 0.1 --iters $ITERS --warmup $WARMUP 2>out/savina-sieve-1s.err | tee out/savina-sieve-1s.log
           ./target/release/sieveplate-validate savina /tmp/sv --vats $(nproc) --scale 0.1 --iters $ITERS --warmup $WARMUP 2>out/savina-sieve-n.err | tee out/savina-sieve-n.log
+      - name: savina — sieveplate x0.1, audit=none (fast-cell tier)
+        run: ./target/release/sieveplate-validate savina /tmp/sv --vats 1 --scale 0.1 --audit none --iters $ITERS --warmup $WARMUP 2>out/savina-sieve-1s-auditnone.err | tee out/savina-sieve-1s-auditnone.log
       - name: savina — akka 2.6.21 (JVM defaults), x1 and x0.1
         run: |
           cd bench/savina-akka

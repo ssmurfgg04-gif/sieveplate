@@ -14,6 +14,7 @@ pub mod cas;
 pub mod chunkdedup;
 pub mod compress;
 pub mod datalog;
+pub mod deltachain;
 pub mod encrypted;
 pub mod error;
 pub mod eventlog;
@@ -21,18 +22,29 @@ pub mod failpoint;
 pub mod fencing;
 pub mod gcroots;
 pub mod objstore;
+pub mod quorum;
+pub mod replog;
 pub mod scrub;
 
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
 pub use chunkdedup::{
     chunk_hashes, get_manifest, get_snapshot, materialize, put_chunks, put_manifest, put_snapshot,
-    put_snapshot_deferred, snapshot_closure, ChunkManifest, DEFAULT_CHUNK_SIZE,
-    SNAPSHOT_CHUNK_THRESHOLD,
+    put_snapshot_deferred, put_snapshot_deferred_with_base, snapshot_closure, ChunkManifest,
+    DEFAULT_CHUNK_SIZE, SNAPSHOT_CHUNK_THRESHOLD,
 };
 pub use compress::{compress, decompress, DEFAULT_LEVEL};
 pub use datalog::{parse_program, query as datalog_query, Fact, Rule, Term};
+pub use deltachain::{
+    is_delta_snapshot, put_delta_deferred, resolve_snapshot, DeltaHead, SnapshotChain,
+};
 pub use encrypted::{AtRestKey, EncryptedEnvelope, ENCRYPTED_OBJECT_VERSION};
 pub use error::StoreError;
-pub use eventlog::{facts_from_records, EventLog, EventRecord, LogGuard, SEGMENT_ROTATE_BYTES};
+pub use eventlog::{
+    escape_turn_batch_value, expand_turn_batch, expand_turn_batches, facts_from_records,
+    pack_turn_batch_entries, unescape_turn_batch_value, EventLog, EventRecord, FsyncStats,
+    LogGuard, HOST_SHARD, SEGMENT_ROTATE_BYTES, TURN_BATCH_KIND,
+};
 pub use fencing::{CheckpointStore, FenceError, Held, LeaseConfig, LeaseManager};
 pub use objstore::{FsBucket, MemBucket, ObjError, ObjectStore, PutCond, S3Bucket, S3Config};
+pub use quorum::{FaultMode, FaultyBucket, QuorumConfig, QuorumStore};
+pub use replog::{LogEntry, LogError, LogLeader, QuorumLog};

@@ -52,6 +52,9 @@ pub struct WasmCell {
     state_dir: PathBuf,
     /// Cached compilation (engine + module + linker) — the expensive part.
     runtime: Mutex<Option<Arc<WasmRuntime>>>,
+    /// Deterministic-replay durability (template `...#deterministic`):
+    /// turns log inputs only; see `wasm_replay`.
+    pub replay: Option<Arc<crate::wasm_replay::ReplayCell>>,
 }
 
 /// A compiled module ready to instantiate (one per cell).
@@ -108,9 +111,68 @@ pub struct WasmCellManager {
     /// Inbound pumps still running (shutdown waits for these to exit so no
     /// pump outlives the host holding the event log).
     pumps: Arc<std::sync::atomic::AtomicUsize>,
+    /// SA-16: directories `wasm:<path>` modules may be loaded from
+    /// (default `<root>/modules`, plus `SIEVE_WASM_MODULE_DIRS`).
+    module_dirs: Mutex<Vec<PathBuf>>,
 }
 
+/// SA-16: env var with extra allowlisted wasm module directories
+/// (`:`-separated, like `PATH`).
+pub const WASM_MODULE_DIRS_ENV: &str = "SIEVE_WASM_MODULE_DIRS";
+
 impl WasmCellManager {
+    /// Replace the allowlisted module directories (SA-16).
+    pub fn set_module_dirs(&self, dirs: Vec<PathBuf>) {
+        *self.module_dirs.lock().unwrap_or_else(|p| p.into_inner()) = dirs;
+    }
+
+    /// The allowlisted module directories (SA-16).
+    pub fn module_dirs(&self) -> Vec<PathBuf> {
+        self.module_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// SA-16: resolve `wasm:<path>` to a canonical file inside an
+    /// allowlisted module directory. Relative paths are looked up in each
+    /// directory in order; absolute paths must already lie inside one.
+    /// `..` components are refused outright, and the canonical (symlinks
+    /// resolved) target must stay inside the canonical directory.
+    fn resolve_module_path(&self, p: &str) -> Result<PathBuf, CellError> {
+        let deny = |why: &str| {
+            CellError::Other(format!(
+                "module '{p}' refused: {why} (allowed: module dirs {:?} or wasm:sha256:<hash>)",
+                self.module_dirs()
+            ))
+        };
+        let path = std::path::Path::new(p);
+        if p.is_empty()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(deny("path must not contain '..'"));
+        }
+        for dir in self.module_dirs() {
+            let Ok(cdir) = dir.canonicalize() else {
+                continue;
+            };
+            let cand = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                cdir.join(path)
+            };
+            let Ok(canon) = cand.canonicalize() else {
+                continue;
+            };
+            if canon.starts_with(&cdir) && canon.is_file() {
+                return Ok(canon);
+            }
+        }
+        Err(deny("not a file inside an allowlisted module directory"))
+    }
+
     /// Wait (bounded) until every inbound pump has exited.
     pub async fn wait_pumps(&self, max: std::time::Duration) {
         let t0 = std::time::Instant::now();
@@ -120,14 +182,22 @@ impl WasmCellManager {
     }
 
     pub fn new(store: Arc<ContentStore>, root: impl Into<PathBuf>, metrics: Arc<Metrics>) -> Self {
-        WasmCellManager {
+        let root: PathBuf = root.into();
+        let mut dirs = vec![root.join("modules")];
+        if let Some(extra) = std::env::var_os(WASM_MODULE_DIRS_ENV) {
+            dirs.extend(std::env::split_paths(&extra).filter(|d| !d.as_os_str().is_empty()));
+        }
+        let m = WasmCellManager {
             store,
             log: std::sync::OnceLock::new(),
-            root: root.into(),
+            root,
             metrics,
             cells: Mutex::new(HashMap::new()),
             pumps: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }
+            module_dirs: Mutex::new(Vec::new()),
+        };
+        m.set_module_dirs(dirs);
+        m
     }
 
     /// Attach the event log (once, at host start).
@@ -160,11 +230,15 @@ impl WasmCellManager {
     }
 
     /// Resolve a `wasm:`/`cas:` template reference to module bytes.
-    /// - `wasm:<path>` — file path (absolute, or relative to the runtime
-    ///   root); `.wat` text modules are assembled automatically.
-    /// - `cas:<hash>` — module bytes already in the content store.
+    /// - `wasm:sha256:<hash>` / `cas:<hash>` — module bytes already in the
+    ///   content store (integrity-checked on read).
+    /// - `wasm:<path>` — a file inside an allowlisted module directory
+    ///   (SA-16); `.wat` text modules are assembled automatically.
     fn module_bytes(&self, template: &str) -> Result<Vec<u8>, CellError> {
-        if let Some(h) = template.strip_prefix("cas:") {
+        if let Some(h) = template
+            .strip_prefix("cas:")
+            .or_else(|| template.strip_prefix("wasm:sha256:"))
+        {
             return self
                 .store
                 .get(h)
@@ -172,15 +246,7 @@ impl WasmCellManager {
                 .ok_or_else(|| CellError::NotFound(format!("module {h}")));
         }
         if let Some(p) = template.strip_prefix("wasm:") {
-            let path = PathBuf::from(p);
-            // Resolution order: absolute → relative to CWD → relative to
-            // the runtime root (so `wasm:cells/counter.wasm` works both
-            // from the repo and from a service's working directory).
-            let path = if path.is_absolute() || path.exists() {
-                path
-            } else {
-                self.root.join(path)
-            };
+            let path = self.resolve_module_path(p)?;
             let bytes = std::fs::read(&path)
                 .map_err(|e| CellError::Other(format!("module '{p}' unreadable: {e}")))?;
             // WAT text → binary (dev convenience; committed modules are wasm).
@@ -211,7 +277,37 @@ impl WasmCellManager {
     ) -> Result<Arc<WasmCell>, CellError> {
         sieveplate_core::validate_name("vat", &vat)?;
         sieveplate_core::validate_name("cell", &name)?;
-        let bytes = self.module_bytes(&template)?;
+        let (template, deterministic) = crate::wasm_replay::split_template(&template);
+        let bytes = self.module_bytes(template)?;
+        let replay = if deterministic {
+            let log = self.log.get().and_then(|w| w.upgrade()).ok_or_else(|| {
+                CellError::Other("deterministic replay needs an event log".into())
+            })?;
+            // Recovery replays guest turns (sync WASI): off the async thread.
+            let (v2, n2, b2) = (vat.clone(), name.clone(), bytes.clone());
+            let dir = self.root.join("wasm-replay").join(&vat).join(&name);
+            let st = Arc::clone(&self.store);
+            let (rc, stats) = tokio::task::spawn_blocking(move || {
+                crate::wasm_replay::ReplayCell::open(
+                    &v2,
+                    &n2,
+                    &b2,
+                    dir,
+                    st,
+                    log,
+                    crate::wasm_replay::ReplayConfig::default(),
+                )
+            })
+            .await
+            .map_err(|e| CellError::Other(format!("replay recovery: {e}")))??;
+            if let Some(q) = rc.quarantined() {
+                tracing::error!(cell = %format!("{vat}/{name}"), %q, "replay cell opened quarantined");
+            }
+            self.metrics.record_us("replay_recover_us", stats.micros);
+            Some(Arc::new(rc))
+        } else {
+            None
+        };
         let state_dir = self.root.join("wasm-state").join(&vat).join(&name);
         std::fs::create_dir_all(&state_dir)
             .map_err(|e| CellError::Other(format!("state dir: {e}")))?;
@@ -226,12 +322,20 @@ impl WasmCellManager {
             log: self.log.get().cloned(),
             state_dir,
             runtime: Mutex::new(None),
+            replay,
         });
         if let Some(state) = restore_state {
             std::fs::write(cell.state_file(), &state)
                 .map_err(|e| CellError::Other(format!("state seed: {e}")))?;
         }
 
+        // Replay cells compiled their own deterministic runtime.
+        let bytes = if cell.replay.is_some() {
+            wat::parse_str("(module (func (export \"_start\")))")
+                .map_err(|e| CellError::Other(e.to_string()))?
+        } else {
+            bytes
+        };
         // Compile once (sync — module bytes are already in memory).
         let runtime = Arc::new(compile(&bytes)?);
         *cell.runtime.lock().unwrap_or_else(|p| p.into_inner()) = Some(runtime);
@@ -324,7 +428,24 @@ impl WasmCellManager {
         env: &Envelope,
     ) -> Result<Vec<GuestMessage>, String> {
         let turn_started = std::time::Instant::now();
-        self.metrics.count("messages_in");
+        self.metrics
+            .inc(sieveplate_core::metrics::Ctr::MessagesIn, 1);
+        if let Some(rc) = &cell.replay {
+            // Log-first: input appended + flushed before outputs escape.
+            let lines = rc.turn(turn_json(env)?)?;
+            self.metrics
+                .record_us("turn_us", turn_started.elapsed().as_micros() as u64);
+            let mut messages = Vec::new();
+            for line in &lines {
+                match parse_guest_line(line) {
+                    Ok(m) => messages.push(m),
+                    Err(e) => {
+                        tracing::warn!(cell = %cell.full_name(), line, error = %e, "bad guest line")
+                    }
+                }
+            }
+            return Ok(messages);
+        }
         let runtime = cell
             .runtime
             .lock()
@@ -445,6 +566,9 @@ impl WasmCellManager {
         let cell = self
             .get(vat, name)
             .ok_or_else(|| CellError::NotFound(format!("{vat}/{name}")))?;
+        if let Some(rc) = &cell.replay {
+            return rc.checkpoint().map_err(CellError::Store);
+        }
         let hash = cell
             .state_hash
             .lock()
@@ -509,7 +633,8 @@ impl WasmCellManager {
             return Err(CellError::Other("unexpected ping reply".into()));
         }
         let us = start.elapsed().as_micros() as u64;
-        self.metrics.record_us("wake_us", us);
+        self.metrics
+            .sample(sieveplate_core::metrics::Ser::WakeUs, us);
         Ok(us)
     }
 }
@@ -765,12 +890,20 @@ mod tests {
     use sieveplate_core::Promises;
     use sieveplate_fabric::Fabric;
 
+    fn fixture_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/cells/counter.wasm")
+            .canonicalize()
+            .unwrap()
+    }
+
     /// The committed fixture module (same one the ctl integration tests
-    /// use): a real Rust counter compiled to wasm32-wasip1.
-    fn wasm_module() -> String {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/cells/counter.wasm");
-        format!("wasm:{}", path.canonicalize().unwrap().display())
+    /// use): a real Rust counter compiled to wasm32-wasip1, installed in
+    /// the default allowlisted module dir `<root>/modules` (SA-16).
+    fn wasm_module(root: &std::path::Path) -> String {
+        std::fs::create_dir_all(root.join("modules")).unwrap();
+        std::fs::copy(fixture_path(), root.join("modules/counter.wasm")).unwrap();
+        "wasm:counter.wasm".into()
     }
 
     /// The wasm analogue of the vat's persist-failure regression test: after
@@ -804,7 +937,7 @@ mod tests {
                 &fabric,
                 "wctr".into(),
                 "core".into(),
-                wasm_module(),
+                wasm_module(&root),
                 vec![],
                 None,
             )
@@ -881,6 +1014,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Replay cell through the fabric: outputs (sends) are delivered once
+    /// live; restart recovers by replay with the same state and re-sends
+    /// nothing.
+    #[tokio::test]
+    async fn replay_cell_restart_never_resends_outputs() {
+        let root = sa_root("replay");
+        let kit = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/cells/replay-kit.wasm")
+            .canonicalize()
+            .unwrap();
+        let tpl = format!("wasm:{}#deterministic", kit.display());
+        let fabric = Fabric::new("test-host", Promises::new());
+        let (sink_tx, mut sink_rx) = mpsc::channel::<Envelope>(64);
+        fabric.attach_proxy("core", "sink", sink_tx);
+        let caps = vec![Cap {
+            target: Port::new("test-host", "core", "sink"),
+            rights: Rights(Rights::SEND),
+        }];
+        let port = Port::new("test-host", "core", "rk");
+        let mut live = 0u64;
+        for incarnation in 0..2 {
+            let store = Arc::new(ContentStore::open(root.join("objects")).unwrap());
+            let log =
+                Arc::new(sieveplate_store::EventLog::open(root.join("events.jsonl")).unwrap());
+            let m = Arc::new(WasmCellManager::new(store, &root, Arc::new(Metrics::new())));
+            // SA-16: the committed kit lives outside <root>/modules
+            let mut dirs = m.module_dirs();
+            dirs.push(kit.parent().unwrap().to_path_buf());
+            m.set_module_dirs(dirs);
+            m.set_log(Arc::clone(&log));
+            let c = m
+                .create(
+                    &fabric,
+                    "rk".into(),
+                    "core".into(),
+                    tpl.clone(),
+                    caps.clone(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let rc = c.replay.clone().unwrap();
+            assert_eq!(rc.seq(), incarnation * 3, "recovered by replay");
+            for _ in 0..3 {
+                let r = fabric
+                    .call(
+                        port.clone(),
+                        "send",
+                        b"test-host/core/sink".to_vec(),
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .unwrap();
+                live = u64::from_le_bytes(r[..8].try_into().unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut got = 0;
+            while sink_rx.try_recv().is_ok() {
+                got += 1;
+            }
+            assert_eq!(
+                got, 3,
+                "incarnation {incarnation}: exactly the live sends, no replayed ones"
+            );
+            m.destroy(&fabric, "core", "rk").unwrap();
+            m.wait_pumps(Duration::from_secs(5)).await;
+            drop(c);
+            drop(rc);
+            drop(m);
+            drop(log);
+        }
+        assert_eq!(live, 6);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn sa_root(tag: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
             "sp-wasm-sa-{tag}-{}-{}",
@@ -906,7 +1114,7 @@ mod tests {
                     &fabric,
                     name.into(),
                     vat.into(),
-                    wasm_module(),
+                    wasm_module(&root),
                     vec![],
                     None,
                 )
@@ -951,5 +1159,51 @@ mod tests {
         assert_eq!(f.call(&mut store, 16384).unwrap(), -1);
         // A modest growth is still allowed.
         assert_eq!(f.call(&mut store, 16).unwrap(), 1);
+    }
+
+    /// SA-16: `wasm:<path>` may only name files inside an allowlisted
+    /// module dir; absolute host paths, `..` and symlink escapes are
+    /// refused; the content-hash form loads from the CAS.
+    #[test]
+    fn sa16_wasm_module_paths_confined() {
+        let root = sa_root("sa16");
+        let store = Arc::new(ContentStore::open(root.join("objects")).unwrap());
+        let manager = WasmCellManager::new(Arc::clone(&store), &root, Arc::new(Metrics::new()));
+        let rel = wasm_module(&root);
+        let fixture = std::fs::read(fixture_path()).unwrap();
+        assert_eq!(manager.module_bytes(&rel).unwrap(), fixture);
+        // absolute path inside the module dir is fine
+        let abs = format!(
+            "wasm:{}",
+            root.join("modules/counter.wasm")
+                .canonicalize()
+                .unwrap()
+                .display()
+        );
+        assert!(manager.module_bytes(&abs).is_ok());
+        // host files and traversal are refused
+        std::fs::write(root.join("x.wasm"), &fixture).unwrap();
+        for bad in [
+            "wasm:/etc/passwd",
+            "wasm:../x.wasm",
+            "wasm:modules/../../x.wasm",
+            &format!("wasm:{}", fixture_path().display()),
+        ] {
+            let e = manager.module_bytes(bad).expect_err(bad);
+            assert!(e.to_string().contains("refused"), "{bad}: {e}");
+        }
+        // symlink inside the module dir pointing outside it
+        std::os::unix::fs::symlink(root.join("x.wasm"), root.join("modules/escape.wasm")).unwrap();
+        assert!(manager.module_bytes("wasm:escape.wasm").is_err());
+        // content-hash form
+        let h = store.put(&fixture).unwrap();
+        assert_eq!(
+            manager.module_bytes(&format!("wasm:sha256:{h}")).unwrap(),
+            fixture
+        );
+        assert!(manager
+            .module_bytes("wasm:sha256:../../etc/passwd")
+            .is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

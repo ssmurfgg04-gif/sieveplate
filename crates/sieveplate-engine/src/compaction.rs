@@ -15,7 +15,10 @@
 //! records (so watermarks and dedup memory survive the deleted history),
 //! then clamps the requested boundary with [`plan`] to
 //! `min(requested, latest checkpoint seq, oldest unacked relay send,
-//! oldest open tx.prepared)` and reports which bound applied. Timers are
+//! oldest open tx.prepared, oldest replay-cell checkpoint)` and reports
+//! which bound applied. A deterministic-replay wasm cell needs its newest
+//! `cell.rckpt` and every `cell.rinput` after it; one with inputs but no
+//! checkpoint yet needs all of its inputs. Timers are
 //! not log-backed (the durable `TimerQueue` lives in `timers.json`), so
 //! they never clamp.
 
@@ -68,7 +71,11 @@ impl CompactionPlan {
 pub fn unacked_outboxes(records: &[EventRecord]) -> BTreeMap<(String, u64), u64> {
     let mut outbox: BTreeMap<(String, u64), (u64, u32)> = BTreeMap::new();
     let mut marks: HashMap<(String, u64), BTreeSet<u32>> = HashMap::new();
-    for r in records {
+    // Audit-only `turn_batch` records expand to synthetic `turn.ok` records
+    // with no outbox attrs, so they contribute nothing here (as unbatched
+    // audit records never did).
+    let expanded = sieveplate_store::expand_turn_batches(records);
+    for r in &expanded {
         match r.kind.as_str() {
             "turn.ok" => {
                 if let (Some(vat), Some(_), Some(oseq)) = (
@@ -139,9 +146,10 @@ pub fn plan(
             oldest_send = Some((*seq, vat.clone(), *oseq));
         }
     }
+    let expanded = sieveplate_store::expand_turn_batches(records);
     for (vat, oseq) in extra_pending {
         // in-memory pending whose turn.ok we cannot see: keep everything
-        let seq = records
+        let seq = expanded
             .iter()
             .find(|r| {
                 r.kind == "turn.ok"
@@ -183,6 +191,43 @@ pub fn plan(
             *seq,
             format!("open tx.prepared {k} (seq {seq}) without tx.done/tx.abort"),
         ));
+    }
+
+    // Deterministic-replay wasm cells recover from their newest
+    // `cell.rckpt` plus every `cell.rinput` after it. Keep each such cell's
+    // newest checkpoint record (or, with none yet, its first input).
+    let mut replay: BTreeMap<String, (Option<u64>, Option<u64>)> = BTreeMap::new();
+    for r in records {
+        let is_ckpt = r.kind == crate::wasm_replay::REC_CHECKPOINT;
+        if !is_ckpt && r.kind != crate::wasm_replay::REC_INPUT {
+            continue;
+        }
+        let (Some(vat), Some(cell)) = (attr(r, "vat"), attr(r, "cell")) else {
+            continue;
+        };
+        let slot = replay
+            .entry(format!("{vat}/{cell}"))
+            .or_insert((None, None));
+        if is_ckpt {
+            slot.0 = Some(r.seq);
+        } else if slot.1.is_none() {
+            slot.1 = Some(r.seq);
+        }
+    }
+    let oldest_replay = replay
+        .iter()
+        .filter_map(|(k, (ckpt, first_input))| match ckpt {
+            Some(c) => Some((*c, format!("replay cell {k}: newest cell.rckpt is seq {c}"))),
+            None => first_input.map(|i| {
+                (
+                    i,
+                    format!("replay cell {k}: no cell.rckpt, first cell.rinput is seq {i}"),
+                )
+            }),
+        })
+        .min_by_key(|(s, _)| *s);
+    if let Some(l) = oldest_replay {
+        limits.push(l);
     }
 
     let keep = limits
@@ -411,5 +456,52 @@ mod tests {
         // no checkpoint at all: nothing compactable
         let p = plan(&recs[..5], 100, &[]);
         assert_eq!(p.keep_from_seq, 1);
+    }
+
+    #[test]
+    fn plan_clamps_to_replay_checkpoints() {
+        let inp = |seq, cell: &'static str| {
+            rec(
+                seq,
+                crate::wasm_replay::REC_INPUT,
+                &[("vat", "core"), ("cell", cell)],
+            )
+        };
+        let ck = |seq, cell: &'static str| {
+            rec(
+                seq,
+                crate::wasm_replay::REC_CHECKPOINT,
+                &[("vat", "core"), ("cell", cell)],
+            )
+        };
+        let mut recs = vec![
+            inp(1, "a"),
+            ck(2, "a"),
+            inp(3, "a"),
+            ck(4, "a"),
+            inp(5, "a"),
+            rec(6, "cells.checkpoint", &[("table", "x")]),
+        ];
+        // newest checkpoint of cell a binds (not the older one at 2)
+        let p = plan(&recs, 100, &[]);
+        assert_eq!(p.keep_from_seq, 4, "{p:?}");
+        assert!(p.clamps[0].1.contains("cell.rckpt"), "{p:?}");
+        // a cell with inputs but no checkpoint keeps all of its inputs
+        recs.push(inp(7, "b"));
+        recs.push(inp(8, "b"));
+        recs.push(rec(9, "cells.checkpoint", &[("table", "y")]));
+        let p = plan(&recs, 100, &[]);
+        assert_eq!(p.keep_from_seq, 4, "{p:?}");
+        recs.insert(0, inp(0, "b"));
+        let p = plan(&recs, 100, &[]);
+        assert_eq!(p.keep_from_seq, 0, "{p:?}");
+        assert!(p.clamps[0].1.contains("no cell.rckpt"), "{p:?}");
+        // other cells' records never clamp
+        let p = plan(
+            &[rec(1, "turn.ok", &[]), rec(2, "cells.checkpoint", &[])],
+            100,
+            &[],
+        );
+        assert_eq!(p.keep_from_seq, 2);
     }
 }

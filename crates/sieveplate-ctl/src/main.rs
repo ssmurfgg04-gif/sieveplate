@@ -8,11 +8,13 @@
 //! - `sieve status`     : inspect plans
 //! - `sieve bench`      : measure wake latency, turns, store, scale-to-zero
 //! - `sieve store ...`  : put/get/gc/Datalog-query the content store
+//! - `sieve metrics export` : snapshot host metrics (Prometheus text or JSON)
 
 mod bench;
 mod bus_cmd;
 mod demo;
 mod hearth_cmd;
+mod metrics_cmd;
 mod run;
 mod store_cmd;
 mod top;
@@ -119,6 +121,18 @@ enum Cmd {
         #[command(subcommand)]
         cmd: IdentityCmd,
     },
+    /// Export a host metrics snapshot (Prometheus text or JSON).
+    ///
+    /// Boots the host from --file in this process, snapshots its
+    /// in-memory counters/series, then tears it down. Metrics are
+    /// per-boot and in memory only: this does not attach to a separately
+    /// running `sieve run` (no metrics server or IPC exists yet), and
+    /// no tracing/OTLP export is wired (tracing goes to stderr via
+    /// tracing-subscriber fmt only). See docs/observability.md.
+    Metrics {
+        #[command(subcommand)]
+        cmd: MetricsCmd,
+    },
     /// Three-host demo over a GitHub issue-comment bus (no inbound ports)
     Bus {
         /// My fabric host name (alpha | beta | gamma ...)
@@ -151,6 +165,24 @@ enum Cmd {
         /// GitHub token (falls back to $GITHUB_TOKEN)
         #[arg(long, default_value = "")]
         token: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum MetricsCmd {
+    /// Boot the spec host, snapshot metrics, tear it down, print/write.
+    Export {
+        /// System spec to boot for the snapshot
+        #[arg(short, long)]
+        file: String,
+        #[arg(long, default_value = "./runtime")]
+        root: String,
+        /// Output format: prometheus (text exposition) or json
+        #[arg(long, default_value = "prometheus", value_parser = ["prometheus", "json"])]
+        format: String,
+        /// Write to this file instead of stdout
+        #[arg(long)]
+        out: Option<String>,
     },
 }
 
@@ -308,6 +340,18 @@ enum StoreCmd {
     Verify {
         #[arg(long, default_value = "./runtime")]
         root: String,
+    },
+    /// Print the event log as JSON lines (every shard, merged by seq). The
+    /// log is stored in a binary record format; this is its readable form.
+    Log {
+        #[arg(long, default_value = "./runtime")]
+        root: String,
+        /// Only records of this kind (e.g. turn.ok)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Only the last N records (after the kind filter)
+        #[arg(long)]
+        last: Option<usize>,
     },
     /// Query the event log with Datalog: rules then a goal ending in '?'
     /// Example: sieve store query 'wake(C, U)?' --us-threshold 0
@@ -514,6 +558,9 @@ async fn cli_main() -> anyhow::Result<()> {
                     force,
                 } => store_cmd::gc(&root, dry_run, keep_snapshots, force),
                 StoreCmd::Verify { root } => store_cmd::verify(&root),
+                StoreCmd::Log { root, kind, last } => {
+                    store_cmd::log_dump(&root, kind.as_deref(), last)
+                }
                 StoreCmd::Compact { root, keep_from } => store_cmd::compact(&root, keep_from),
                 StoreCmd::Scrub {
                     root,
@@ -541,6 +588,17 @@ async fn cli_main() -> anyhow::Result<()> {
             match screenshot {
                 Some(out) => top::screenshot(&file, &root, &out, &size, seed_hearth).await,
                 None => top::interactive(&file, &root).await,
+            }
+        }
+        Cmd::Metrics { cmd } => {
+            init_logging(true);
+            match cmd {
+                MetricsCmd::Export {
+                    file,
+                    root,
+                    format,
+                    out,
+                } => metrics_cmd::export(&file, &root, &format, out.as_deref()).await,
             }
         }
         Cmd::Identity { cmd } => {

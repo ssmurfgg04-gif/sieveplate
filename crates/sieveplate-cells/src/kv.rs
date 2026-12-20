@@ -13,6 +13,27 @@ pub struct KvState {
 
 pub struct KvCell {
     pub state: KvState,
+    /// Incremental-state tracking (durable delta commits): for every key
+    /// touched since `delta_begin`, its value BEFORE the first touch
+    /// (`None` = absent). `None` = not tracking.
+    track: Option<BTreeMap<String, Option<String>>>,
+}
+
+/// One key's change in a kv delta: `Some(v)` = set, `None` = delete.
+type KvDelta = Vec<(String, Option<String>)>;
+
+impl KvCell {
+    pub fn new(state: KvState) -> Self {
+        KvCell { state, track: None }
+    }
+
+    fn touch(&mut self, k: &str) {
+        if let Some(t) = &mut self.track {
+            if !t.contains_key(k) {
+                t.insert(k.to_string(), self.state.map.get(k).cloned());
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -33,6 +54,7 @@ impl Cell for KvCell {
                     .and_then(|x| x.as_str())
                     .unwrap_or_default()
                     .to_string();
+                self.touch(&k);
                 self.state.map.insert(k, val);
             }
             "get" => {
@@ -43,6 +65,7 @@ impl Cell for KvCell {
             }
             "del" => {
                 let k = String::from_utf8(env.payload.clone()).unwrap_or_default();
+                self.touch(&k);
                 self.state.map.remove(&k);
             }
             "scan" => {
@@ -86,6 +109,63 @@ impl Cell for KvCell {
 
     fn restore(&mut self, data: &[u8]) -> Result<(), CellError> {
         self.state = bincode::deserialize(data).map_err(|e| CellError::Other(e.to_string()))?;
+        self.track = None;
+        Ok(())
+    }
+
+    fn supports_delta(&self) -> bool {
+        true
+    }
+
+    fn delta_begin(&mut self) -> bool {
+        match &mut self.track {
+            Some(t) => t.clear(),
+            None => self.track = Some(BTreeMap::new()),
+        }
+        true
+    }
+
+    fn take_delta(&mut self) -> Option<Result<sieveplate_core::CellDelta, CellError>> {
+        if let Err(e) = sieveplate_store::failpoint::check("kv.take_delta") {
+            // Test-only injection (unarmed in production).
+            self.track.as_mut()?.clear();
+            return Some(Err(CellError::Other(e)));
+        }
+        let t = std::mem::take(self.track.as_mut()?);
+        let mut redo: KvDelta = Vec::with_capacity(t.len());
+        let mut undo: KvDelta = Vec::with_capacity(t.len());
+        for (k, old) in t {
+            let new = self.state.map.get(&k).cloned();
+            if new == old {
+                continue; // touched but unchanged: nothing to commit
+            }
+            redo.push((k.clone(), new));
+            undo.push((k, old));
+        }
+        if redo.is_empty() {
+            // Contract: empty redo = nothing changed (no state object).
+            return Some(Ok(sieveplate_core::CellDelta::default()));
+        }
+        let enc = |d: &KvDelta| bincode::serialize(d).map_err(|e| CellError::Other(e.to_string()));
+        Some(
+            enc(&redo)
+                .and_then(|r| enc(&undo).map(|u| sieveplate_core::CellDelta { redo: r, undo: u })),
+        )
+    }
+
+    fn apply_delta(&mut self, delta: &[u8]) -> Result<(), CellError> {
+        let d: KvDelta =
+            bincode::deserialize(delta).map_err(|e| CellError::Other(format!("kv delta: {e}")))?;
+        for (k, v) in d {
+            match v {
+                Some(v) => {
+                    self.state.map.insert(k, v);
+                }
+                None => {
+                    self.state.map.remove(&k);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -94,9 +174,7 @@ pub struct KvFactory;
 
 impl CellFactory for KvFactory {
     fn build(&self) -> Result<sieveplate_core::BoxedCell, CellError> {
-        Ok(Box::new(KvCell {
-            state: KvState::default(),
-        }))
+        Ok(Box::new(KvCell::new(KvState::default())))
     }
 
     fn descriptor(&self) -> String {

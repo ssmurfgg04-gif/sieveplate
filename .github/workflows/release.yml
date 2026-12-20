@@ -1,0 +1,44 @@
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and upload (e.g. v0.1.1)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    name: build linux-x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build sieve CLI
+        run: cargo build -p sieveplate-ctl --release --locked
+      - name: Package
+        run: |
+          set -euxo pipefail
+          mkdir -p dist
+          cp target/release/sieve dist/sieve
+          chmod +x dist/sieve
+          file dist/sieve
+          ./dist/sieve --version || true
+          tar -C dist -czf sieve-linux-x86_64.tar.gz sieve
+          sha256sum sieve-linux-x86_64.tar.gz | tee sieve-linux-x86_64.tar.gz.sha256
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "$TAG" sieve-linux-x86_64.tar.gz sieve-linux-x86_64.tar.gz.sha256 --clobber

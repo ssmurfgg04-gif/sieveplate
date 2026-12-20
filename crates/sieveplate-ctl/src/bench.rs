@@ -77,6 +77,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                     max_restarts: 0,
                     isolation: sieveplate_engine::Isolation::Thread,
                     sandbox: Default::default(),
+                    audit: Default::default(),
                 };
                 let t = Instant::now();
                 host.create_cell(&cell).await?;
@@ -121,6 +122,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
             max_restarts: 3,
             isolation: sieveplate_engine::Isolation::Thread,
             sandbox: Default::default(),
+            audit: Default::default(),
         };
         host.create_cell(&cell).await?;
         // warmup
@@ -169,6 +171,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
             max_restarts: 3,
             isolation: sieveplate_engine::Isolation::Thread,
             sandbox: Default::default(),
+            audit: Default::default(),
         };
         host.create_cell(&cell).await?;
         let n = 200u64;
@@ -224,6 +227,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                 max_restarts: 3,
                 isolation: sieveplate_engine::Isolation::Thread,
                 sandbox: Default::default(),
+                audit: Default::default(),
             };
             let s = Instant::now();
             host.create_cell(&cell).await?;
@@ -255,6 +259,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                 max_restarts: 0,
                 isolation: sieveplate_engine::Isolation::Thread,
                 sandbox: Default::default(),
+                audit: Default::default(),
             };
             host.create_cell(&spec).await?;
             let scan_port = sieveplate_core::Port::new(&host.host, "core", "scanbench");
@@ -328,6 +333,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                     max_restarts: 3,
                     isolation: sieveplate_engine::Isolation::Process,
                     sandbox: sieveplate_jail::SandboxPolicy::default(),
+                    audit: Default::default(),
                 };
                 let t = Instant::now();
                 jhost.create_cell(&cell).await?;
