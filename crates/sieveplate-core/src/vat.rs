@@ -3367,6 +3367,7 @@ mod tests {
         // put_deferred fails at File::create (ENOENT on <root>/tmp). The
         // event log and cell memory are unaffected.
         std::fs::remove_dir_all(&tv.store_root).unwrap();
+        std::fs::write(&tv.store_root, b"not-a-dir").unwrap();
 
         // Turn 2: the handler runs (mirror briefly 2), the commit fails,
         // the turn rolls back.
@@ -3534,11 +3535,8 @@ mod tests {
         let tv = TestVat::new();
         tv.inject().await;
 
-        let pid = tv.promises.mint();
-        tv.send("inc", pid).await;
-        tv.promises.waiter(pid).await.unwrap().unwrap();
-
         std::fs::remove_dir_all(&tv.store_root).unwrap();
+        std::fs::write(&tv.store_root, b"not-a-dir").unwrap();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         tv.handle

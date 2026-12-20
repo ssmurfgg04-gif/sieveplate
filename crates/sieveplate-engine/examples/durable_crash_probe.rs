@@ -87,7 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .map_err(|e| e.to_string());
                     }
                 }
-                if seq % 500 == 0 {
+                if seq.is_multiple_of(500) {
                     println!("PROGRESS seq={seq}");
                 }
             }

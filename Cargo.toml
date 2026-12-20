@@ -6,19 +6,18 @@ members = ["crates/sieveplate-store", "crates/sieveplate-core", "crates/sievepla
 version = "0.1.1"
 edition = "2021"
 license = "Apache-2.0"
-description = "Sieveplate: a living cell-grid runtime where signals flow through capability-gated channels"
 
 [workspace.dependencies]
 # internal
 sieveplate-store   = { version = "0.1.1", path = "crates/sieveplate-store" }
-sieveplate-core    = { version = "0.1.0", path = "crates/sieveplate-core" }
+sieveplate-core    = { version = "0.1.1", path = "crates/sieveplate-core" }
 sieveplate-cells   = { version = "0.1.1", path = "crates/sieveplate-cells" }
 sieveplate-fabric  = { version = "0.1.1", path = "crates/sieveplate-fabric" }
 sieveplate-engine  = { version = "0.1.1", path = "crates/sieveplate-engine" }
 sieveplate-senses  = { version = "0.1.1", path = "crates/sieveplate-senses" }
 sieveplate-sysdef  = { version = "0.1.1", path = "crates/sieveplate-sysdef" }
 sieveplate-hearth  = { version = "0.1.1", path = "crates/sieveplate-hearth" }
-sieveplate-jail    = { version = "0.1.0", path = "crates/sieveplate-jail" }
+sieveplate-jail    = { version = "0.1.1", path = "crates/sieveplate-jail" }
 
 # external
 serde              = { version = "1", features = ["derive"] }

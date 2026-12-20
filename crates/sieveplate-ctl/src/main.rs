@@ -13,6 +13,7 @@
 mod bench;
 mod bus_cmd;
 mod demo;
+mod exec_cmd;
 mod hearth_cmd;
 mod metrics_cmd;
 mod run;
@@ -42,6 +43,27 @@ enum Cmd {
         /// JSON-encoded SandboxPolicy.
         #[arg(long)]
         sandbox: String,
+    },
+    /// Run a one-off command in an ephemeral Landlock + rlimit sandbox (AI agent tool mode)
+    Exec {
+        /// Timeout in seconds
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        /// Optional address-space memory limit in MiB
+        #[arg(long)]
+        mem_mb: Option<u64>,
+        /// Extra read-only paths
+        #[arg(long = "ro")]
+        ro: Vec<std::path::PathBuf>,
+        /// Read-write paths
+        #[arg(long = "rw")]
+        rw: Vec<std::path::PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Command and arguments to run (after --)
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
     },
     /// Run the Phase-1 vertical slice: sleep → wake → transact → persist → restore
     Demo {
@@ -446,6 +468,17 @@ async fn cli_main() -> anyhow::Result<()> {
             let mut stdin = std::io::stdin();
             sieveplate_jail::run_worker(&registry, &policy, &mut stdin)
                 .map_err(|e| anyhow::anyhow!("worker exited: {e}"))
+        }
+        Cmd::Exec {
+            timeout,
+            mem_mb,
+            ro,
+            rw,
+            json,
+            cmd,
+        } => {
+            init_logging(true);
+            exec_cmd::run(cmd, timeout, mem_mb, ro, rw, json)
         }
         Cmd::Demo { quiet } => {
             init_logging(quiet);
