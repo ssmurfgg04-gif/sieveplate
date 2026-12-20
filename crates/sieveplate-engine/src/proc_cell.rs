@@ -25,7 +25,7 @@ use sieveplate_jail::proto::ParentToWorker;
 use sieveplate_jail::{
     parent::{init_worker, spawn_process_only, spawn_worker},
     proto::WorkerToParent,
-    JailProc, SandboxPolicy,
+    JailPool, JailProc, SandboxPolicy,
 };
 use sieveplate_store::{ContentStore, Hash};
 use tokio::sync::{mpsc, oneshot};
@@ -184,6 +184,8 @@ pub struct ProcCellManager {
     /// exec+sandbox segment of spawn latency; the worker is still
     /// single-use (discarded after its cell dies, never reused).
     pool: Mutex<PooledWorkerMap>,
+    /// Optional external pre-warmed JailPool.
+    jail_pool: Option<JailPool>,
     refilling: AtomicBool,
     /// Set at host shutdown: no new warm workers are forked after it.
     closed: AtomicBool,
@@ -197,9 +199,24 @@ impl ProcCellManager {
             exe,
             cells: Mutex::new(HashMap::new()),
             pool: Mutex::new(HashMap::new()),
+            jail_pool: None,
             refilling: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }
+    }
+
+    /// Attach a pre-warmed [`JailPool`] to this manager.
+    pub fn with_pool(mut self, pool: JailPool) -> Self {
+        self.jail_pool = Some(pool);
+        self
+    }
+
+    /// Pre-warm the attached [`JailPool`], if any.
+    pub async fn prewarm_pool(&self) -> Result<(), CellError> {
+        if let Some(pool) = &self.jail_pool {
+            pool.prewarm().await?;
+        }
+        Ok(())
     }
 
     /// Attach the event log (once, at host start).
@@ -295,6 +312,15 @@ impl ProcCellManager {
         caps: Vec<Cap>,
         policy: &SandboxPolicy,
     ) -> Result<(JailProc, mpsc::Receiver<WorkerToParent>), CellError> {
+        if let Some(pool) = &self.jail_pool {
+            if let Ok((jp, rx)) = pool.acquire().await {
+                if let Ok(pair) =
+                    init_worker(jp, rx, template, restore_state.clone(), caps.clone()).await
+                {
+                    return Ok(pair);
+                }
+            }
+        }
         let key = Self::pool_key(policy);
         let pooled = {
             let mut g = self.pool.lock().unwrap_or_else(|p| p.into_inner());

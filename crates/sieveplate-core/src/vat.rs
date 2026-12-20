@@ -575,6 +575,8 @@ struct Vat {
     /// every same-vat send of a sender takes this queue). They never leave
     /// the vat, so they skip the fabric lookup and the mailbox round trip.
     local: VecDeque<Envelope>,
+    #[allow(dead_code)]
+    mvcc: crate::mvcc::MvccStore<String, Vec<u8>>,
 }
 
 /// Spawn a vat as a tokio task; returns its handle.
@@ -609,6 +611,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         audit_pending: Vec::new(),
         idle_hook: deps.idle_hook,
         local: VecDeque::new(),
+        mvcc: crate::mvcc::MvccStore::new(),
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));
     VatHandle {
@@ -619,6 +622,11 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
 }
 
 impl Vat {
+    #[allow(dead_code)]
+    pub fn mvcc(&self) -> &crate::mvcc::MvccStore<String, Vec<u8>> {
+        &self.mvcc
+    }
+
     fn live_entry(&self, name: &str) -> Option<&CellEntry> {
         match self.entries.get(name) {
             Some(VatEntry::Live(e)) => Some(e),
