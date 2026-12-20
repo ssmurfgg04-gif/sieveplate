@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 macro_rules! fixed {
     ($ty:ident, $names:ident, $index:ident; $($v:ident => $n:literal,)*) => {
@@ -226,10 +226,7 @@ impl Metrics {
 
     /// Record one sample into a fixed series.
     pub fn sample(&self, s: Ser, us: u64) {
-        self.fixed_series[s as usize]
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(us);
+        self.fixed_series[s as usize].lock().push(us);
     }
 
     /// Add to a fixed counter.
@@ -240,13 +237,10 @@ impl Metrics {
     /// Record one latency sample in microseconds.
     pub fn record_us(&self, series: &str, us: u64) {
         if let Some(i) = ser_index(series) {
-            self.fixed_series[i]
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(us);
+            self.fixed_series[i].lock().push(us);
             return;
         }
-        let mut map = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.samples.lock();
         // No key allocation once the series exists (hot path).
         let s = match map.get_mut(series) {
             Some(s) => s,
@@ -266,7 +260,7 @@ impl Metrics {
             self.fixed[i].fetch_add(by, Ordering::Relaxed);
             return;
         }
-        let mut c = self.counters.lock().unwrap_or_else(|p| p.into_inner());
+        let mut c = self.counters.lock();
         match c.get_mut(name) {
             Some(v) => *v += by,
             None => {
@@ -280,28 +274,14 @@ impl Metrics {
         if let Some(i) = ctr_index(name) {
             return self.fixed[i].load(Ordering::Relaxed);
         }
-        self.counters
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(name)
-            .copied()
-            .unwrap_or(0)
+        self.counters.lock().get(name).copied().unwrap_or(0)
     }
 
     /// Summarize a latency series.
     pub fn summarize(&self, series: &str) -> Option<Summary> {
         let mut v = match ser_index(series) {
-            Some(i) => self.fixed_series[i]
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .buf
-                .clone(),
-            None => self
-                .samples
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(series)
-                .map(|s| s.buf.clone())?,
+            Some(i) => self.fixed_series[i].lock().buf.clone(),
+            None => self.samples.lock().get(series).map(|s| s.buf.clone())?,
         };
         if v.is_empty() {
             return None;
@@ -328,26 +308,17 @@ impl Metrics {
     /// Number of samples currently kept for a series.
     pub fn sample_len(&self, series: &str) -> usize {
         if let Some(i) = ser_index(series) {
-            return self.fixed_series[i]
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .buf
-                .len();
+            return self.fixed_series[i].lock().buf.len();
         }
         self.samples
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .get(series)
             .map_or(0, |s| s.buf.len())
     }
 
     /// Typed snapshot (counters + all summaries).
     pub fn snapshot(&self) -> MetricsSnapshot {
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let mut counters = self.counters.lock().clone();
         for (i, n) in CTR_NAMES.iter().enumerate() {
             let v = self.fixed[i].load(Ordering::Relaxed);
             if v > 0 {
@@ -357,13 +328,7 @@ impl Metrics {
         // Copy the series names out first: `summarize` re-locks `samples`
         // and std Mutex is not reentrant (holding the guard across the loop
         // would deadlock).
-        let mut names: Vec<String> = self
-            .samples
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .cloned()
-            .collect();
+        let mut names: Vec<String> = self.samples.lock().keys().cloned().collect();
         names.extend(SER_NAMES.iter().map(|n| n.to_string()));
         let mut series: BTreeMap<String, Summary> = BTreeMap::new();
         for name in names {

@@ -19,6 +19,7 @@ futures.workspace = true
 # Seeded fast hasher for the vat's String-keyed maps (already in the lock
 # file through hashbrown).
 foldhash = "0.2"
+parking_lot = "0.12"
 
 [dev-dependencies]
 bincode.workspace = true

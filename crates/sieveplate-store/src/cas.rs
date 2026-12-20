@@ -61,6 +61,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(not(feature = "blake3"))]
 use sha2::{Digest, Sha256};
 
 use crate::error::StoreError;
@@ -68,10 +69,17 @@ use crate::error::StoreError;
 /// A content hash: lowercase hex SHA-256 (64 chars).
 pub type Hash = String;
 
-/// Compute the SHA-256 content hash of `data`.
+/// Compute the content hash of `data`.
+#[cfg(not(feature = "blake3"))]
 pub fn content_hash(data: &[u8]) -> Hash {
     let digest = Sha256::digest(data);
     hex::encode(digest)
+}
+
+/// Compute the BLAKE3 content hash of `data`.
+#[cfg(feature = "blake3")]
+pub fn content_hash(data: &[u8]) -> Hash {
+    blake3::hash(data).to_hex().to_string()
 }
 
 /// Statistics snapshot returned by [`ContentStore::stats`]: on-disk totals
@@ -1019,6 +1027,7 @@ impl ContentStore {
 /// Stream-hash an open object file and compare against the expected `hash`
 /// and length. Constant memory (64 KiB buffer): objects can be large. The
 /// file must be freshly opened (read position at 0).
+#[cfg(not(feature = "blake3"))]
 fn file_content_matches(f: &fs::File, hash: &str, len: u64) -> std::io::Result<bool> {
     if f.metadata()?.len() != len {
         return Ok(false);
@@ -1034,6 +1043,24 @@ fn file_content_matches(f: &fs::File, hash: &str, len: u64) -> std::io::Result<b
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()) == hash)
+}
+
+#[cfg(feature = "blake3")]
+fn file_content_matches(f: &fs::File, hash: &str, len: u64) -> std::io::Result<bool> {
+    if f.metadata()?.len() != len {
+        return Ok(false);
+    }
+    let mut file = f;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hasher = blake3::Hasher::new();
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().as_str() == hash)
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
