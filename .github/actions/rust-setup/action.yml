@@ -1,0 +1,9 @@
+name: 'Rust Toolchain & Cache'
+description: 'Install stable Rust toolchain with clippy/rustfmt and restore cargo cache'
+runs:
+  using: 'composite'
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+    - uses: Swatinem/rust-cache@v2
