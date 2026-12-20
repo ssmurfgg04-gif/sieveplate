@@ -569,10 +569,7 @@ impl ContentStore {
                     // already pending: its flush covers the object.
                     let ino = fd_inode(&f);
                     let already_pending = match ino {
-                        Some(ino) => self
-                            .pending_inodes
-                            .lock()
-                            .contains(&ino),
+                        Some(ino) => self.pending_inodes.lock().contains(&ino),
                         None => false,
                     };
                     if !already_pending {
@@ -580,19 +577,15 @@ impl ContentStore {
                             .parent()
                             .map(Path::to_path_buf)
                             .unwrap_or_else(|| self.root.join("objects"));
-                        self.pending
-                            .lock()
-                            .push(PendingFile {
-                                file: f,
-                                final_path: obj_path,
-                                dir: parent,
-                                data: Arc::new(data.to_vec()),
-                                hash: hash.clone(),
-                            });
+                        self.pending.lock().push(PendingFile {
+                            file: f,
+                            final_path: obj_path,
+                            dir: parent,
+                            data: Arc::new(data.to_vec()),
+                            hash: hash.clone(),
+                        });
                         if let Some(ino) = ino {
-                            self.pending_inodes
-                                .lock()
-                                .insert(ino);
+                            self.pending_inodes.lock().insert(ino);
                         }
                         self.counters
                             .puts_deferred_existing_requeued
@@ -639,19 +632,15 @@ impl ContentStore {
         }
         fs::rename(&tmp, &obj_path)?;
         let ino = fd_inode(&f);
-        self.pending
-            .lock()
-            .push(PendingFile {
-                file: f,
-                final_path: obj_path,
-                dir: parent,
-                data: Arc::new(data.to_vec()),
-                hash: hash.clone(),
-            });
+        self.pending.lock().push(PendingFile {
+            file: f,
+            final_path: obj_path,
+            dir: parent,
+            data: Arc::new(data.to_vec()),
+            hash: hash.clone(),
+        });
         if let Some(ino) = ino {
-            self.pending_inodes
-                .lock()
-                .insert(ino);
+            self.pending_inodes.lock().insert(ino);
         }
         Ok(hash)
     }
@@ -723,9 +712,7 @@ impl ContentStore {
             let taken = std::mem::take(&mut *g);
             // The taken handles left the queue; drop their dedup markers so
             // a later put_deferred (survivor path) can re-queue them.
-            self.pending_inodes
-                .lock()
-                .clear();
+            self.pending_inodes.lock().clear();
             taken
         };
         let mut dirs: HashSet<PathBuf> = HashSet::new();
@@ -820,9 +807,7 @@ impl ContentStore {
             let inodes: Vec<u64> = retry.iter().filter_map(|p| fd_inode(&p.file)).collect();
             let mut g = self.pending.lock();
             g.extend(retry);
-            self.pending_inodes
-                .lock()
-                .extend(inodes);
+            self.pending_inodes.lock().extend(inodes);
         }
         match first_err {
             Some(e) => Err(e),
@@ -1662,10 +1647,7 @@ mod tests {
                     for t in 0..20u8 {
                         st.put_deferred(&[v, t, 0xAB]).unwrap();
                         st.flush().unwrap();
-                        assert!(
-                            st.pending.lock().iter().count() <= 8,
-                            "pending bounded"
-                        );
+                        assert!(st.pending.lock().iter().count() <= 8, "pending bounded");
                     }
                 });
             }

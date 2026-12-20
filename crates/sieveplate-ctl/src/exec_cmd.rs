@@ -91,7 +91,11 @@ pub fn run(
 
     let output = child.wait_with_output()?;
     let duration_ms = start.elapsed().as_millis() as u64;
-    let exit_code = if timed_out { None } else { output.status.code() };
+    let exit_code = if timed_out {
+        None
+    } else {
+        output.status.code()
+    };
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 

@@ -658,9 +658,10 @@ fn turn_store(engine: &Engine, wasi: WasiP1Ctx, fuel: u64) -> Result<Store<TurnD
 }
 
 /// Process-wide AOT precompiled module cache keyed by `(fnv1a_64(bytes), bytes.len())`.
-fn aot_cache() -> &'static Mutex<HashMap<(u64, usize), Vec<u8>>> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<(u64, usize), Vec<u8>>>> =
-        std::sync::OnceLock::new();
+type AotCacheMap = HashMap<(u64, usize), Vec<u8>>;
+
+fn aot_cache() -> &'static Mutex<AotCacheMap> {
+    static CACHE: std::sync::OnceLock<Mutex<AotCacheMap>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

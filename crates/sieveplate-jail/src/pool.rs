@@ -17,11 +17,13 @@ use crate::sandbox::SandboxPolicy;
 
 /// A pre-warmed pool of [`JailProc`] workers sharing a [`SandboxPolicy`]
 /// and worker binary path.
+type PooledWorker = (JailProc, mpsc::Receiver<WorkerToParent>);
+
 pub struct JailPool {
     size: usize,
     policy: SandboxPolicy,
     worker_bin: PathBuf,
-    idle: Arc<Mutex<Vec<(JailProc, mpsc::Receiver<WorkerToParent>)>>>,
+    idle: Arc<Mutex<Vec<PooledWorker>>>,
 }
 
 impl JailPool {
@@ -88,9 +90,6 @@ impl JailPool {
 
     /// Number of idle workers currently in the pool.
     pub fn available(&self) -> usize {
-        self.idle
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len()
+        self.idle.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 }

@@ -30,10 +30,10 @@
 //! only its own batch, a log flush error fails the batches whose shards it
 //! covered. A failed batch is rolled back by its vat as before.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, OnceLock, Weak};
-use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 use sieveplate_store::{ContentStore, EventLog};

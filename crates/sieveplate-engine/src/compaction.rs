@@ -467,20 +467,9 @@ mod tests {
 
     #[test]
     fn plan_clamps_to_replay_checkpoints() {
-        let inp = |seq, cell: &'static str| {
-            rec(
-                seq,
-                REC_INPUT,
-                &[("vat", "core"), ("cell", cell)],
-            )
-        };
-        let ck = |seq, cell: &'static str| {
-            rec(
-                seq,
-                REC_CHECKPOINT,
-                &[("vat", "core"), ("cell", cell)],
-            )
-        };
+        let inp = |seq, cell: &'static str| rec(seq, REC_INPUT, &[("vat", "core"), ("cell", cell)]);
+        let ck =
+            |seq, cell: &'static str| rec(seq, REC_CHECKPOINT, &[("vat", "core"), ("cell", cell)]);
         let mut recs = vec![
             inp(1, "a"),
             ck(2, "a"),

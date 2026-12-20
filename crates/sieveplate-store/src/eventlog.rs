@@ -1265,12 +1265,7 @@ fn sync_shards(uniq: &[Arc<ShardSync>]) -> (usize, Vec<(usize, io::Result<()>)>)
         .iter()
         .enumerate()
         .filter(|(_, s)| s.dirty.swap(false, Ordering::AcqRel))
-        .map(|(i, s)| {
-            (
-                i,
-                Arc::clone(&s.file.lock()),
-            )
-        })
+        .map(|(i, s)| (i, Arc::clone(&s.file.lock())))
         .collect();
     let results: Vec<(usize, io::Result<()>)> = if todo.len() <= 1 {
         todo.iter().map(|(i, f)| (*i, f.sync_data())).collect()

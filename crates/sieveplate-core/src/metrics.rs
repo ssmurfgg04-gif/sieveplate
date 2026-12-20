@@ -8,9 +8,9 @@
 //! (`counter`, `summarize`, `snapshot_json`); `bump`/`record_us` with a
 //! fixed slot's name land in that slot.
 
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use parking_lot::Mutex;
 
 macro_rules! fixed {
     ($ty:ident, $names:ident, $index:ident; $($v:ident => $n:literal,)*) => {
@@ -310,10 +310,7 @@ impl Metrics {
         if let Some(i) = ser_index(series) {
             return self.fixed_series[i].lock().buf.len();
         }
-        self.samples
-            .lock()
-            .get(series)
-            .map_or(0, |s| s.buf.len())
+        self.samples.lock().get(series).map_or(0, |s| s.buf.len())
     }
 
     /// Typed snapshot (counters + all summaries).

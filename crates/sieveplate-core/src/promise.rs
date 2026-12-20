@@ -125,13 +125,7 @@ impl Promises {
     /// resolves before the caller registers its waiter.
     pub fn mint(&self) -> PromiseId {
         let pid = next_id();
-        self.inner
-            .state
-            .lock()
-            .live
-            .entry(pid)
-            .or_default()
-            .born = Some(std::time::Instant::now());
+        self.inner.state.lock().live.entry(pid).or_default().born = Some(std::time::Instant::now());
         pid
     }
 

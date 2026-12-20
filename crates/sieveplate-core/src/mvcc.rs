@@ -129,7 +129,8 @@ impl<K: Eq + Hash + Clone, V: Clone> Node<K, V> {
                         None,
                     )
                 } else {
-                    let (new_child, old) = Self::insert(&children[pos], hash, key, value, depth + 1);
+                    let (new_child, old) =
+                        Self::insert(&children[pos], hash, key, value, depth + 1);
                     let mut new_children = children.clone();
                     new_children[pos] = new_child;
                     (
@@ -187,7 +188,9 @@ impl<K: Eq + Hash + Clone, V: Clone> Node<K, V> {
                     }
                     let mut new_children = children.clone();
                     new_children.remove(pos);
-                    if new_children.len() == 1 && matches!(new_children[0].as_ref(), Node::Leaf { .. }) {
+                    if new_children.len() == 1
+                        && matches!(new_children[0].as_ref(), Node::Leaf { .. })
+                    {
                         return (new_children.into_iter().next().unwrap(), old);
                     }
                     (
