@@ -25,7 +25,12 @@ fn names(rows: Vec<Vec<Term>>) -> Vec<String> {
     out
 }
 
-fn ask(label: &str, facts: &[sieveplate_store::Fact], rules: &[sieveplate_store::Rule], goal: &str) {
+fn ask(
+    label: &str,
+    facts: &[sieveplate_store::Fact],
+    rules: &[sieveplate_store::Rule],
+    goal: &str,
+) {
     let t = Instant::now();
     let rows = datalog_query(facts, rules, goal).expect("query must parse and run");
     let took = t.elapsed();
@@ -33,11 +38,10 @@ fn ask(label: &str, facts: &[sieveplate_store::Fact], rules: &[sieveplate_store:
 }
 
 fn main() {
-    let rules = parse_program(
-        "reach(X, Y) :- grant(X, Y). reach(X, Y) :- grant(X, Z), reach(Z, Y).",
-    )
-    .unwrap()
-    .rules;
+    let rules =
+        parse_program("reach(X, Y) :- grant(X, Y). reach(X, Y) :- grant(X, Z), reach(Z, Y).")
+            .unwrap()
+            .rules;
 
     // Grant graph: intern -> manager -> money, intern -> vault,
     // auditor -> manager, temp -> money (direct holder).
@@ -55,12 +59,21 @@ fn main() {
     // Revoke manager -> money. Temp keeps its direct grant.
     let after: Vec<_> = facts
         .iter()
-        .filter(|f| !(f.terms.len() == 2 && f.terms[0] == Term::Sym("manager".into()) && f.terms[1] == Term::Sym("money".into())))
+        .filter(|f| {
+            !(f.terms.len() == 2
+                && f.terms[0] == Term::Sym("manager".into())
+                && f.terms[1] == Term::Sym("money".into()))
+        })
         .cloned()
         .collect();
 
     println!("== after revoking manager -> money ==");
     ask("who can reach money", &after, &rules, "reach(Who, money)?");
     ask("what can intern reach", &after, &rules, "reach(intern, X)?");
-    ask("what can auditor reach", &after, &rules, "reach(auditor, X)?");
+    ask(
+        "what can auditor reach",
+        &after,
+        &rules,
+        "reach(auditor, X)?",
+    );
 }

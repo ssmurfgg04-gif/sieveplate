@@ -75,14 +75,22 @@ struct Boot {
 
 async fn boot_host(base: &std::path::Path, tag: &str, root: std::path::PathBuf) -> Boot {
     let host = Host::start(host_cfg(tag), &root).unwrap();
-    host.create_cell(&spec("counter", "builtin:counter")).await.unwrap();
-    host.create_cell(&spec("echo", "builtin:echo")).await.unwrap();
-    let net = serve(host.fabric.clone(), "127.0.0.1:0", mk_link(base, tag)).await.unwrap();
+    host.create_cell(&spec("counter", "builtin:counter"))
+        .await
+        .unwrap();
+    host.create_cell(&spec("echo", "builtin:echo"))
+        .await
+        .unwrap();
+    let net = serve(host.fabric.clone(), "127.0.0.1:0", mk_link(base, tag))
+        .await
+        .unwrap();
     Boot { host, net, root }
 }
 
 async fn link(base: &std::path::Path, from: &Fabric, from_tag: &str, to_tag: &str, addr: &str) {
-    connect_peer(from, to_tag, addr, &mk_link(base, from_tag)).await.unwrap();
+    connect_peer(from, to_tag, addr, &mk_link(base, from_tag))
+        .await
+        .unwrap();
 }
 
 async fn await_route(from: &Host, dest: &str, hops: u32) {
@@ -130,7 +138,12 @@ async fn client(fabric: Fabric, pid: i64, iters: usize, hist: Arc<Hist>) -> (u64
             let delta: u64 = ((pid as u64) + (i % 3) as u64 + 1) % 5 + 1;
             hist.rec(pid, "invoke", "add", &delta.to_string());
             match fabric
-                .call(target.clone(), "add", delta.to_le_bytes().to_vec(), Duration::from_secs(3))
+                .call(
+                    target.clone(),
+                    "add",
+                    delta.to_le_bytes().to_vec(),
+                    Duration::from_secs(3),
+                )
                 .await
             {
                 Ok(_) => {
@@ -144,7 +157,10 @@ async fn client(fabric: Fabric, pid: i64, iters: usize, hist: Arc<Hist>) -> (u64
             }
         } else {
             hist.rec(pid, "invoke", "read", "nil");
-            match fabric.call(target.clone(), "get", vec![], Duration::from_secs(3)).await {
+            match fabric
+                .call(target.clone(), "get", vec![], Duration::from_secs(3))
+                .await
+            {
                 Ok(v) if v.len() >= 8 => {
                     let total = u64::from_le_bytes(v[..8].try_into().unwrap());
                     hist.rec(pid, "ok", "read", &total.to_string());
@@ -160,11 +176,7 @@ async fn client(fabric: Fabric, pid: i64, iters: usize, hist: Arc<Hist>) -> (u64
     (acked, info)
 }
 
-async fn run_phase(
-    clients: &[(i64, Fabric)],
-    iters: usize,
-    hist: Arc<Hist>,
-) -> (u64, u64) {
+async fn run_phase(clients: &[(i64, Fabric)], iters: usize, hist: Arc<Hist>) -> (u64, u64) {
     let mut handles = Vec::new();
     for (pid, fab) in clients {
         handles.push(tokio::spawn(client(fab.clone(), *pid, iters, hist.clone())));
@@ -229,27 +241,43 @@ async fn app(out_path: &str) {
     let (x, y) = run_phase(&clients, 30, hist.clone()).await;
     acked_total += x;
     info_total += y;
-    println!("phase1 acked_sum={x} info={y} final={:?}", get_total(&drv.host.fabric).await);
+    println!(
+        "phase1 acked_sum={x} info={y} final={:?}",
+        get_total(&drv.host.fabric).await
+    );
 
     println!("phase2: partition (b.crash_links)");
     b.host.fabric.crash_links();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let t0 = tokio::time::Instant::now();
-    let res = drv.host.fabric.call(
-        Port::new("clus-c", "core", "counter"),
-        "get",
-        vec![],
-        Duration::from_secs(10),
-    ).await;
+    let res = drv
+        .host
+        .fabric
+        .call(
+            Port::new("clus-c", "core", "counter"),
+            "get",
+            vec![],
+            Duration::from_secs(10),
+        )
+        .await;
     let fail_fast_ms = t0.elapsed().as_millis();
-    println!("partition call err={} elapsed_ms={fail_fast_ms}", res.is_err());
+    println!(
+        "partition call err={} elapsed_ms={fail_fast_ms}",
+        res.is_err()
+    );
     let (x, y) = run_phase(&clients, 12, hist.clone()).await;
     acked_total += x;
     info_total += y;
     println!("phase2 acked_sum={x} info={y}");
 
     println!("phase3: heal relay b");
-    let net_b2 = serve(b.host.fabric.clone(), "127.0.0.1:0", mk_link(&base, "clus-b")).await.unwrap();
+    let net_b2 = serve(
+        b.host.fabric.clone(),
+        "127.0.0.1:0",
+        mk_link(&base, "clus-b"),
+    )
+    .await
+    .unwrap();
     link(&base, &drv.host.fabric, "drv", "clus-b", &addr(&net_b2)).await;
     link(&base, &a.host.fabric, "clus-a", "clus-b", &addr(&net_b2)).await;
     link(&base, &b.host.fabric, "clus-b", "clus-a", &addr(&a.net)).await;
@@ -260,7 +288,10 @@ async fn app(out_path: &str) {
     let (x, y) = run_phase(&clients, 30, hist.clone()).await;
     acked_total += x;
     info_total += y;
-    println!("phase3 acked_sum={x} info={y} final={:?}", get_total(&drv.host.fabric).await);
+    println!(
+        "phase3 acked_sum={x} info={y} final={:?}",
+        get_total(&drv.host.fabric).await
+    );
 
     println!("phase4: kill c, restart from snapshot on same root");
     let snap = c.host.snapshot_cell("core", "counter").await.unwrap();
@@ -273,8 +304,17 @@ async fn app(out_path: &str) {
         .restore_cell("core", "counter", "builtin:counter", &snap, true)
         .await
         .unwrap();
-    c2_host.create_cell(&spec("echo", "builtin:echo")).await.unwrap();
-    let net_c2 = serve(c2_host.fabric.clone(), "127.0.0.1:0", mk_link(&base, "clus-c")).await.unwrap();
+    c2_host
+        .create_cell(&spec("echo", "builtin:echo"))
+        .await
+        .unwrap();
+    let net_c2 = serve(
+        c2_host.fabric.clone(),
+        "127.0.0.1:0",
+        mk_link(&base, "clus-c"),
+    )
+    .await
+    .unwrap();
     link(&base, &b.host.fabric, "clus-b", "clus-c", &addr(&net_c2)).await;
     link(&base, &c2_host.fabric, "clus-c", "clus-b", &addr(&net_b2)).await;
     await_route(&drv.host, "clus-c", 2).await;
