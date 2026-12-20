@@ -657,7 +657,23 @@ fn turn_store(engine: &Engine, wasi: WasiP1Ctx, fuel: u64) -> Result<Store<TurnD
     Ok(store)
 }
 
-/// One compiled module (cached per cell).
+/// Process-wide AOT precompiled module cache keyed by `(fnv1a_64(bytes), bytes.len())`.
+fn aot_cache() -> &'static Mutex<HashMap<(u64, usize), Vec<u8>>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<(u64, usize), Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// One compiled module (cached per cell, with process-wide AOT cache).
 fn compile(bytes: &[u8]) -> Result<WasmRuntime, CellError> {
     let mut config = Config::new();
     config.consume_fuel(true);
@@ -668,8 +684,30 @@ fn compile(bytes: &[u8]) -> Result<WasmRuntime, CellError> {
         .total_stacks(64);
     config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
     let engine = Engine::new(&config).map_err(|e| CellError::Other(format!("wasm engine: {e}")))?;
-    let module = Module::from_binary(&engine, bytes)
-        .map_err(|e| CellError::Other(format!("bad wasm module: {e}")))?;
+
+    let key = (fnv1a_64(bytes), bytes.len());
+    let cached = aot_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    let module = if let Some(aot_bytes) = cached {
+        // SAFETY: `aot_bytes` was produced by `Module::serialize` on an `Engine`
+        // with the identical `Config` in this process.
+        unsafe { Module::deserialize(&engine, &aot_bytes) }
+            .map_err(|e| CellError::Other(format!("bad cached wasm module: {e}")))?
+    } else {
+        let module = Module::from_binary(&engine, bytes)
+            .map_err(|e| CellError::Other(format!("bad wasm module: {e}")))?;
+        if let Ok(aot_bytes) = module.serialize() {
+            aot_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, aot_bytes);
+        }
+        module
+    };
+
     let mut linker: Linker<TurnData> = Linker::new(&engine);
     p1::add_to_linker_sync(&mut linker, |t| &mut t.wasi)
         .map_err(|e| CellError::Other(format!("linker: {e}")))?;

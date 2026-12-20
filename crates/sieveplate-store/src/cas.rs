@@ -1137,6 +1137,7 @@ fn walk_objects(dir: &Path) -> Result<Vec<(String, PathBuf)>, StoreError> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
 
     #[test]
     fn sync_mode_follows_serial_latency() {
