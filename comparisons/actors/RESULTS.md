@@ -60,7 +60,7 @@ that row is driver-bound and noisy (see below).
 
 ## Run to run
 
-Both runs used three fresh 4-thread GitHub runners and five passes; the
+Both runs used three fresh 4-thread GitHub runners and two passes (five timed iterations each); the
 runner CPUs differed (see the machine lists). Ratios moved by up to about a
 third between them (Actix pingpong 9.5× → 15.9×, Ractor fanout 11.5× →
 16.3×, Kameo supervision 1.7× → 2.35×) but no row changed sides, except the
