@@ -1,0 +1,20 @@
+# The web search add-on for agent cells (docs/web-search-addon.md).
+# Off unless `enabled = true`. Point `endpoint` at a SearXNG instance, e.g.
+#   docker run -p 8888:8080 searxng/searxng   (enable the json format)
+#   sieve run -f examples/web-search.toml --root ./runtime
+
+[system]
+name = "agents"
+
+[web_search]
+enabled = true
+provider = "searxng"
+endpoint = "http://127.0.0.1:8888"
+max_results = 5
+max_queries_per_minute = 30
+
+# Any agent cell that should search gets a CALL capability:
+# [[cell]]
+# name = "researcher"
+# template = "..."
+# caps = [{ to = "addons/web_search", rights = ["call"] }]

@@ -154,6 +154,15 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         });
     }
 
+    // Web search add-on (off by default). Registered before recovery so a
+    // search cell from an earlier run comes back: working when the add-on
+    // is on, refusing every search when it is off.
+    let web_search = web_search_config(spec)?;
+    match &web_search {
+        Some(cfg) => sieveplate_cells::web_search::register(&host.registry, cfg.clone()),
+        None => sieveplate_cells::web_search::register_disabled(&host.registry),
+    }
+
     // Restart recovery: cells committed by a previous run come back at
     // their last durable snapshot. A missing snapshot is fatal — silently
     // recreating the cell empty would lose state without telling anyone.
@@ -202,6 +211,29 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             audit: Default::default(),
         };
         host.create_cell(&cs).await?;
+    }
+
+    if let (Some(cfg), Some(w)) = (&web_search, spec.web_search_on()) {
+        use sieveplate_cells::web_search::{CELL_NAME, TEMPLATE};
+        if !already.contains(&format!("{}/{CELL_NAME}", w.vat)) {
+            host.create_cell(&sieveplate_engine::CellSpec {
+                name: CELL_NAME.into(),
+                vat: w.vat.clone(),
+                template: TEMPLATE.into(),
+                caps: Vec::new(),
+                sleep_after_ms: None,
+                persist_on_turn: false,
+                max_restarts: 3,
+                isolation: sieveplate_engine::Isolation::Thread,
+                sandbox: Default::default(),
+                audit: Default::default(),
+            })
+            .await?;
+        }
+        println!(
+            "\u{2713} web search add-on on: {}/{CELL_NAME} ({:?}, {} results, {} searches/min)",
+            w.vat, cfg.provider, cfg.max_results, cfg.max_queries_per_minute
+        );
     }
 
     // Network (Phase 4) if configured. Links are always secured (SIEVE1).
@@ -328,8 +360,48 @@ pub async fn run_file(file: &str, root: &str) -> Result<()> {
     Ok(())
 }
 
+/// The web search add-on's runtime config when the spec turns it on. The
+/// API key is read from the environment variable the spec names, here, at
+/// boot; it is never stored in the spec or the plan.
+pub fn web_search_config(
+    spec: &SystemSpec,
+) -> Result<Option<sieveplate_cells::web_search::WebSearchConfig>> {
+    use sieveplate_cells::web_search::{Provider, WebSearchConfig, BRAVE_ENDPOINT};
+    let Some(w) = spec.web_search_on() else {
+        return Ok(None);
+    };
+    let provider: Provider = w.provider.parse().map_err(|e: String| anyhow!(e))?;
+    let api_key = match w.api_key_env.as_deref() {
+        Some(var) => Some(std::env::var(var).map_err(|_| {
+            anyhow!("web search add-on: environment variable {var} (api_key_env) is not set")
+        })?),
+        None => None,
+    };
+    let endpoint = match (provider, &w.endpoint) {
+        (_, Some(e)) => e.clone(),
+        (Provider::Brave, None) => BRAVE_ENDPOINT.into(),
+        (Provider::Searxng, None) => {
+            return Err(anyhow!("web search add-on: searxng needs endpoint"))
+        }
+    };
+    Ok(Some(WebSearchConfig {
+        provider,
+        endpoint,
+        api_key,
+        max_results: w.max_results,
+        timeout: std::time::Duration::from_millis(w.timeout_ms),
+        max_queries_per_minute: w.max_queries_per_minute,
+    }))
+}
+
 fn dedup_vats(spec: &SystemSpec) -> Vec<String> {
     let mut vats: Vec<String> = spec.cells.iter().map(|c| c.vat.clone()).collect();
+    // The add-on's vat exists whenever the section does, also when it is
+    // switched off, so a search cell kept from an earlier run can be
+    // recovered (and refuse searches).
+    if let Some(w) = &spec.web_search {
+        vats.push(w.vat.clone());
+    }
     vats.push("core".into());
     vats.sort();
     vats.dedup();

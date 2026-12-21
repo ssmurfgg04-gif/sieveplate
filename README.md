@@ -341,6 +341,9 @@ What that buys, structurally:
   CPU and wakes in tens of microseconds, so one cell per user, device,
   document, or conversation is affordable at idle. The object *is* the
   compute; there is no separate container to keep warm.
+- **Web search for agents, opt-in.** A `[web_search]` add-on (SearXNG or
+  Brave), off by default, reachable only by cells given a capability for
+  it: [docs/web-search-addon.md](docs/web-search-addon.md).
 - **An agent runtime that is safe by structure.** Per-agent cells with
   transactional actions (roll a bad action back), capability keys checked
   at the parent boundary on every envelope (a cell can only do what it was
