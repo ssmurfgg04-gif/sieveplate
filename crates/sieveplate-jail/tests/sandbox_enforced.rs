@@ -232,6 +232,15 @@ fn driver() {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // cargo-nextest lists tests with `--list --format terse` and then runs
+    // each with `--exact <name>`: report this harness-less binary as one
+    // test named `sandbox_enforced` (it has no ignored tests).
+    if args.iter().any(|a| a == "--list") {
+        if !args.iter().any(|a| a == "--ignored") {
+            println!("sandbox_enforced: test");
+        }
+        return;
+    }
     match args.get(1).map(String::as_str) {
         Some("__probe") => probe(&policy_arg(&args)),
         Some("__worker") => {

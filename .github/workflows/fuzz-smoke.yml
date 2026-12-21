@@ -62,7 +62,7 @@ jobs:
           SECS: ${{ github.event.inputs.seconds_per_target || (github.event_name == 'pull_request' && '60') || '300' }}
         run: |
           set -euo pipefail
-          cd fuzz
+          # cargo-fuzz finds ./fuzz from the repository root
           cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time="$SECS" -timeout=10 -rss_limit_mb=2048
       - name: Upload crash artifacts
         if: failure()
