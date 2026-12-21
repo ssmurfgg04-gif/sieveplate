@@ -9,6 +9,9 @@
 //! - [`kv::KvCell`] — a small key/value store with a larger state
 //! - [`sender::SenderCell`] — forwards a payload to a target port
 //!   (durable-outbox relay fixture)
+//! - [`web_search::WebSearchCell`] — the opt-in web search add-on for
+//!   agent cells; NOT registered by [`register_all`] (off by default, see
+//!   [`web_search::register`])
 //!
 //! Each ships a [`CellFactory`](sieveplate_core::CellFactory) registered
 //! under `builtin:<name>`; template descriptors feed the L7 closure hash.
@@ -19,6 +22,7 @@ pub mod greeter;
 pub mod kv;
 pub mod probe;
 pub mod sender;
+pub mod web_search;
 
 use std::sync::Arc;
 

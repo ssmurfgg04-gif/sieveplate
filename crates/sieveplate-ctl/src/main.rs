@@ -19,6 +19,8 @@ mod metrics_cmd;
 mod run;
 mod store_cmd;
 mod top;
+#[cfg(test)]
+mod web_search_tests;
 
 use clap::{Parser, Subcommand};
 
