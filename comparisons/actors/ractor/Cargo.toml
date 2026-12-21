@@ -1,0 +1,11 @@
+[package]
+name = "bench-ractor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+actor-bench-common.workspace = true
+tokio.workspace = true
+ractor = { version = "=0.16.6", default-features = false, features = ["tokio_runtime"] }

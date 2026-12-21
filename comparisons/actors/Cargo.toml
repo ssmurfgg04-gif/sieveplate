@@ -1,0 +1,21 @@
+# Standalone workspace: the comparison frameworks (kameo, ractor, actix)
+# never enter the main workspace's dependency graph or Cargo.lock.
+[workspace]
+resolver = "2"
+members = ["common", "sieveplate", "kameo", "ractor", "actix"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+actor-bench-common = { path = "common" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = false

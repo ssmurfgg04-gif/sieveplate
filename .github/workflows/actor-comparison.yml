@@ -1,0 +1,163 @@
+# Apples-to-apples actor workloads: Sieveplate vs Kameo, Ractor, Actix and
+# Orleans (comparisons/actors/README.md has the method).
+#
+# Every `run` job is one GitHub-hosted machine that runs EVERY
+# implementation, interleaved and in a shuffled order per pass, so each
+# comparison row comes from the same hardware. Three such jobs (three
+# machines) give the cross-machine spread. Results: the `actor-compare-*`
+# artifacts (raw RESULT lines + summary.md) and the run's job summary.
+
+name: actor-comparison
+
+on:
+  push:
+    branches: ["bench/actor-*"]
+    paths:
+      - "comparisons/actors/**"
+      - "crates/sieveplate-core/**"
+      - "crates/sieveplate-engine/**"
+      - "crates/sieveplate-fabric/**"
+      - "crates/sieveplate-store/**"
+      - ".github/workflows/actor-comparison.yml"
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: workload size multiplier (1.0 = the published sizes)
+        default: "1.0"
+      passes:
+        description: interleaved passes per machine
+        default: "2"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SCALE: ${{ github.event.inputs.scale || '1.0' }}
+  PASSES: ${{ github.event.inputs.passes || '2' }}
+
+jobs:
+  build-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: comparisons/actors
+      - name: lint + unit tests
+        working-directory: comparisons/actors
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --release --all-targets -- -D warnings
+          cargo test --release
+      - name: build
+        working-directory: comparisons/actors
+        env:
+          SIEVEPLATE_REV: "0.1.1+${{ github.sha }}"
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bins-rust
+          path: |
+            comparisons/actors/target/release/bench-sieveplate
+            comparisons/actors/target/release/bench-kameo
+            comparisons/actors/target/release/bench-ractor
+            comparisons/actors/target/release/bench-actix
+
+  build-orleans:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: publish
+        working-directory: comparisons/actors/orleans
+        run: dotnet publish -c Release -o out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bins-orleans
+          path: comparisons/actors/orleans/out/
+
+  run:
+    needs: [build-rust, build-orleans]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-rust
+          path: bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-orleans
+          path: bin/orleans
+      - name: machine
+        run: |
+          chmod +x bin/bench-*
+          mkdir -p out
+          { nproc; grep -m1 'model name' /proc/cpuinfo; free -m | head -2; uname -r; } | tee out/machine.txt
+      - name: interleaved passes
+        run: |
+          set -o pipefail
+          # label|command; every config runs the whole suite each pass.
+          cat > configs.txt <<EOF
+          sieveplate|bin/bench-sieveplate all --variant vats=N
+          sieveplate-audit-none|bin/bench-sieveplate all --audit none --variant audit=none
+          sieveplate-1vat|bin/bench-sieveplate all --vats 1 --variant vats=1
+          kameo|bin/bench-kameo all
+          ractor|bin/bench-ractor all
+          actix|bin/bench-actix all --variant spread
+          actix-local|bin/bench-actix all --placement local --variant local
+          orleans|dotnet bin/orleans/bench-orleans.dll all
+          EOF
+          for pass in $(seq 1 "$PASSES"); do
+            shuf configs.txt > order.txt
+            while IFS='|' read -r label cmd; do
+              label=$(echo "$label" | xargs)
+              echo "::group::pass $pass $label"
+              $cmd --scale "$SCALE" --iters 5 --warmup 1 2>>"out/$label.err" \
+                | sed "s/^\(RESULT\|ERROR\) {/\1 {\"machine\":${{ matrix.machine }},\"pass\":$pass,\"config\":\"$label\",/" \
+                | tee -a out/results.log || echo "FAILED $label pass $pass" | tee -a out/failures.log
+              echo "::endgroup::"
+            done < order.txt
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: actor-compare-machine-${{ matrix.machine }}
+          path: out/
+
+  summarize:
+    needs: run
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: actor-compare-machine-*
+          path: raw
+      - name: summary
+        run: |
+          python3 -I comparisons/actors/summarize.py raw > summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: actor-compare-summary
+          path: |
+            summary.md
+            raw/
