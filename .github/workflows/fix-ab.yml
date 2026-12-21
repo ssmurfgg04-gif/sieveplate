@@ -83,12 +83,12 @@ jobs:
       - uses: ./.github/actions/rust-setup
       - name: build after
         run: |
-          cargo build --release -p sieveplate-validate --features cells -p sieveplate-store --example storage_bench
+          cargo build --release -p sieveplate-validate --features cells && cargo build --release -p sieveplate-store --example storage_bench
           cp target/release/sieveplate-validate /tmp/after-v; cp target/release/examples/storage_bench /tmp/after-s
       - name: build before
         run: |
           git worktree add /tmp/before-src "$BASE"
-          cd /tmp/before-src && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells -p sieveplate-store --example storage_bench
+          cd /tmp/before-src && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-store --example storage_bench
           cp $GITHUB_WORKSPACE/target-before/release/sieveplate-validate /tmp/before-v; cp $GITHUB_WORKSPACE/target-before/release/examples/storage_bench /tmp/before-s
       - name: run
         run: |
