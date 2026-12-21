@@ -138,7 +138,7 @@ jobs:
             while IFS='|' read -r label cmd; do
               label=$(echo "$label" | xargs)
               echo "::group::pass $pass $label"
-              $cmd --scale "$SCALE" --iters 5 --warmup 1 2>>"out/$label.err" \
+              timeout 1800 $cmd --scale "$SCALE" --iters 5 --warmup 1 2>>"out/$label.err" \
                 | sed "s/^\(RESULT\|ERROR\) {/\1 {\"machine\":${{ matrix.machine }},\"pass\":$pass,\"config\":\"$label\",/" \
                 | tee -a out/results.log || echo "FAILED $label pass $pass" | tee -a out/failures.log
               echo "::endgroup::"
@@ -197,12 +197,12 @@ jobs:
               echo "::group::pass $pass $label"
               docker run -d --name server --network bench --cpuset-cpus 2,3 -v "$PWD/bin:/b:ro" "$IMG" $srv > /dev/null
               for i in $(seq 1 120); do docker logs server 2>/dev/null | grep -q READY && break; sleep 0.5; done
-              docker run --rm --name client --network bench --cpuset-cpus 0,1 -v "$PWD/bin:/b:ro" "$IMG" \
+              timeout 1200 docker run --rm --name client --network bench --cpuset-cpus 0,1 -v "$PWD/bin:/b:ro" "$IMG" \
                   $cli --scale "$SCALE" --iters 5 --warmup 1 2>>"out/$label.err" \
                 | sed "s/^\(RESULT\|ERROR\) {/\1 {\"machine\":${{ matrix.machine }},\"pass\":$pass,\"config\":\"$label\",/" \
                 | tee -a out/results.log || echo "FAILED $label pass $pass" | tee -a out/failures.log
               docker logs server >> "out/$label.server.log" 2>&1 || true
-              docker rm -f server > /dev/null
+              docker rm -f server client > /dev/null 2>&1 || true
               echo "::endgroup::"
             done < order.txt
           done
@@ -224,11 +224,16 @@ jobs:
           path: raw
       - name: summary
         run: |
-          python3 -I comparisons/actors/summarize.py raw > summary.md
+          python3 -I comparisons/actors/summarize.py raw --json summary.json > summary.md
           cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          # Also in the log (artifacts are not readable everywhere).
+          cat summary.md
+          echo "=== RAW RESULT LINES ==="
+          cat raw/*/results.log
       - uses: actions/upload-artifact@v4
         with:
           name: actor-compare-summary
           path: |
             summary.md
+            summary.json
             raw/

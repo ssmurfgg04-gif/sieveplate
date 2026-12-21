@@ -220,7 +220,7 @@ async Task<It> Pressure()
     {
         for (long i = 0; i < per; i++)
         {
-            // Orleans has no bounded mailbox: a one-way call never waits.
+            // Awaited call: at most one message in flight per producer.
             await cons.Item(pi * per + i);
             Sig.Backlog.OnSend();
         }
@@ -231,7 +231,7 @@ async Task<It> Pressure()
     return new It(ms, total)
         .With("peak_rss_mib", rss.StopMib())
         .With("max_backlog", Sig.Backlog.Max)
-        .With("bounded", 0);
+        .With("bounded", 1);
 }
 
 async Task<It> Supervision()

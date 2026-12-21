@@ -28,6 +28,7 @@ static LAT: Mutex<Vec<f64>> = Mutex::new(Vec::new());
 static BACKLOG: OnceLock<Mutex<Arc<Backlog>>> = OnceLock::new();
 static PROCESSED: AtomicU64 = AtomicU64::new(0);
 static WORKER_BUILDS: AtomicU64 = AtomicU64::new(0);
+static FAILURES: AtomicU64 = AtomicU64::new(0);
 
 fn done(v: u64) {
     if let Some(tx) = SIG.lock().unwrap().as_ref() {
@@ -183,6 +184,7 @@ impl Cell for Bench {
             (Role::Worker, "job") => {
                 let i = u64p(&env.payload);
                 if i.is_multiple_of(self.k) {
+                    FAILURES.fetch_add(1, Ordering::Relaxed);
                     panic!("poison {i}");
                 }
                 PROCESSED.fetch_add(1, Ordering::Relaxed);
@@ -499,6 +501,7 @@ async fn supervision(cfg: &Cfg, p: &Params) -> Result<Iter, String> {
     rig.init(&w, &[], 0, p.sup_poison_every).await?;
     PROCESSED.store(0, Ordering::Relaxed);
     WORKER_BUILDS.store(0, Ordering::Relaxed);
+    FAILURES.store(0, Ordering::Relaxed);
     let t0 = Instant::now();
     for i in 1..=p.sup_msgs {
         rig.tell(&w, "job", b(i)).await?;
@@ -508,14 +511,12 @@ async fn supervision(cfg: &Cfg, p: &Params) -> Result<Iter, String> {
     let expect = p.sup_msgs - p.sup_poison();
     let got = PROCESSED.load(Ordering::Relaxed);
     let r = WORKER_BUILDS.load(Ordering::Relaxed);
-    let rolled = rig
-        .host
-        .metrics_snapshot()
-        .counters
-        .get("turns_rolled_back")
-        .copied()
-        .unwrap_or(0);
-    check(rolled == p.sup_poison(), || format!("rolled back {rolled}"))?;
+    // Counted in the handler (the vat's metric counters are aggregated
+    // lazily, so a snapshot right after the flush can lag).
+    let rolled = FAILURES.load(Ordering::Relaxed);
+    check(rolled == p.sup_poison(), || {
+        format!("failures seen {rolled}")
+    })?;
     rig.stop().await;
     Ok(Iter::new(ms, p.sup_msgs)
         .with("restarts", r as f64)

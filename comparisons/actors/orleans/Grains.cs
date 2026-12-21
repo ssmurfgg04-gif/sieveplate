@@ -190,7 +190,11 @@ public sealed class FanDGrain : Grain, IFanD
 public interface ICons : IGrainWithIntegerKey
 {
     Task Init(long work, long total);
-    [OneWay] Task Item(long v);
+    // Not [OneWay]: Orleans has no bounded mailbox, so producers await each
+    // call and the number in flight is bounded by the producer count. A
+    // one-way flood (first run, Dec 21) queued ~900k messages, grew RSS by
+    // ~600 MiB and fell to ~5k msgs/s.
+    Task Item(long v);
 }
 
 public sealed class ConsGrain : Grain, ICons
