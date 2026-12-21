@@ -83,10 +83,15 @@ Not yet provided: post-quantum **at-rest** encryption (see ADR-0004 §
 "Post-quantum storage note"), a general TLS replacement (SIEVE1 targets
 pinned fabric peers).
 
-## 4. Tamper evidence
+## 4. Integrity checks (not tamper-proofing)
 
 - **Event log**: hash-chained; opening verifies every record and the
-  chain; forged/rewritten/replayed records fail verification (tested).
+  chain; a damaged, edited or replayed record fails verification
+  (tested). The chain is **unkeyed**: anyone who can write the log files
+  can rewrite a record and recompute every later hash, and verification
+  passes. It catches accidents and partial edits, not an attacker with
+  write access to the data directory. Signing each segment's head with the
+  host identity key would close that and is not implemented.
 - **CAS**: verify-on-read; a flipped byte on disk is refused (tested).
 - **Hearth deltas**: applying a delta verifies the reconstructed content
   hash; a wrong base or tampered delta cannot materialize silently.
@@ -147,8 +152,9 @@ Remaining gaps (still open, not closed by the above):
   where Landlock is unavailable) a process cell runs without the
   Landlock filesystem restriction. This is documented behaviour, not a
   silent assumption, but it is a weaker sandbox on such kernels.
-- **The event log is plaintext.** The hash chain gives tamper
-  evidence only; it provides no confidentiality for logged records.
+- **The event log is plaintext.** The unkeyed hash chain detects damage
+  and partial edits only (§4); it provides no confidentiality for logged
+  records and no proof against someone who can rewrite the files.
 - **Sandbox report surfacing is landing:** reporting the applied
   sandbox back to the parent (`Ready{report}`) is part of a concurrent
   change, not yet the shipped behaviour described in §2.

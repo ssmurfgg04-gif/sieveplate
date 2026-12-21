@@ -50,7 +50,7 @@ Full tables, raw CSV/JSON, and caveats: [FINAL-BENCHMARK-REPORT.md](docs/FINAL-B
 
 | Claim | Measured |
 |---|---|
-| Sleeping footprint | **2,253 B/cell** (2.11 GiB for 1M), 1,765 B/cell on disk, 0 errors |
+| Sleeping footprint, realistic cells (500 B snapshot, 2 caps, timers each) | **2,253 B/cell** (2.11 GiB for 1M), 1,765 B/cell on disk, 0 errors |
 | Wake latency | 55 µs p50 wake cycle; sequential wake scale-flat ~124 µs to 1M cells |
 | 8 vats vs 1 | awake turns **8.1×** (50,089 vs 6,148/s @100k) |
 | Wake storm @1M | **0 dropped**; ~1,720 sustained wakes/s, 0 errors in ~1.28M cycles (sprint used blocking backpressure; now bounded, see below) |
@@ -94,7 +94,7 @@ section "Integration"):
 | YCSB A, one cell, durable (same-runner A/B) | 44 ops/s | **630 ops/s** |
 | Savina PingPong vs Akka, same runner | 2.1× slower | **1.0–1.6× slower**; audit off: **0.4× (faster)** |
 | Savina Counting vs Akka, same runner | 29× slower | **8–9× slower**; audit off at x0.1: 4–5× |
-| Cells on one 16 GB runner (scale ladder, 4 vats) | 25M; wake-all 80k cells/s | **25M** created, slept, woken, destroyed; 382 B/cell (same as main); wake-all **93k cells/s** |
+| Cells on one 16 GB runner (scale ladder, 4 vats, minimal cells: no app state) | 25M; wake-all 80k cells/s | **25M** created, slept, woken, destroyed; 382 B/cell (same as main); wake-all **93k cells/s** |
 | Bytes per sleeping cell, THP never / always | — | 544 / 543 (no effect) |
 
 Dec 17, same-job A/B against main `7c385dc` (details: section "Dec 17" of
@@ -252,7 +252,7 @@ CAS, so `sieve rollback` is applying the previous plan.
 | Kernel-enforced cell sandbox | seccomp default-deny allowlist (no `open`/`socket`/`exec`), Landlock FS on ≥ 5.13, empty environment, rlimits | `isolation = "process"` cells — enforced, tested |
 | Calls never hang | Promise failure on rollback; **peer crash detection fails in-flight calls fast** (link teardown → `peer_disconnected` → promise failure) | thread + process cells, TCP links |
 | Authenticated + encrypted links | SIEVE1: hybrid **X25519 ‖ ML-KEM-768** key exchange, hybrid **Ed25519 ∧ ML-DSA-65** signatures, ChaCha20-Poly1305 frames, sequence-bound AEAD (replay rejected) | every TCP link, always on |
-| Tamper-evident history | Hash-chained event log, verified on open, projected into Datalog | local log |
+| Integrity-checked history | Hash-chained event log (unkeyed: catches damage and partial edits, not a rewrite of the whole chain), verified on open, projected into Datalog | local log |
 | Corruption detection | CAS verify-on-read: a flipped byte on disk refuses to load | local store |
 | Versioned state | **Hearth**: content-addressed snapshots, branches, logical `diff` (branch level), byte-level `ddiff` (snapshot level, copy/insert delta with hash-verified apply) | hearth layer |
 | Multi-hop mesh | Distance-vector routing over sealed links: envelopes relay through hosts with no direct socket; poison-withdrawal on relay death, TTL loop guard, in-flight calls fail fast at ANY depth (`__fault` routed back to the caller) | `crates/sieveplate-ctl/tests/mesh.rs` |
@@ -260,7 +260,7 @@ CAS, so `sieve rollback` is applying the previous plan.
 | Identity rotation | Key format frozen at v1; rotation = statement signed by Ed25519+ML-DSA-65 under old AND new keys; peers re-pin on the next handshake; replays/downgrades rejected | `crates/sieveplate-ctl/tests/identity_rotation.rs` |
 | Searchable by meaning | Embedded Datalog over the event log | local log |
 | Bootable OS | Real Arch kernel + our static Rust **PID 1**; mounts, DHCP, cell grid, SIEVE1 loopback link, clean poweroff — all milestone-asserted in CI | `crates/sieveplate-os`, `os.yml` |
-| Arch package installs | **`spore`**: fetches real `.pkg.tar.zst` from the official mirrors, resolves deps/provides/constraints, extracts with tar metadata, records a local db. Installs and RUNS `ripgrep` inside the QEMU boot demo | `crates/sieveplate-os`, `os.yml` |
+| Arch package installs | **`spore`**: fetches real `.pkg.tar.zst` from the official mirrors, checks each against the repo database's SHA-256 (the database's PGP signature is not verified: demo use only), resolves deps/provides/constraints, extracts with tar metadata, records a local db. Installs and RUNS `ripgrep` inside the QEMU boot demo | `crates/sieveplate-os`, `os.yml` |
 | Links with no inbound ports | **Issue-comment bus**: the full SIEVE1 + mesh stack runs over a temporary GitHub issue (sealed frames as addressed comments); 3-runner demo with multi-hop routing and signed receipts | `sieve bus`, `three-host-demo.yml` |
 | Reproducible systems | Closure hash = f(spec, template descriptors); content-addressed plans; rollback | declarative layer |
 | Restart recovery | Event log carries cell specs + snapshot pointers; `recover_cells` brings back thread, process and wasm cells; 2PC participants journal `tx.prepared` and ask a remote coordinator for the verdict (presumed abort) | `restart_recovery.rs`, `out_of_vat_recovery.rs`, `tx_participant_crash.rs`, `tx_remote_inquiry.rs` |
@@ -395,7 +395,15 @@ Additional operational primitives:
 | [`sieveplate-senses`](crates/sieveplate-senses) | L1 | timer/TCP/inotify sources, real eBPF socket-filter loader |
 | [`sieveplate-sysdef`](crates/sieveplate-sysdef) | L7 | TOML spec, closure hash, plan diff, content-addressed rollback |
 | [`sieveplate-os`](crates/sieveplate-os) | L0-ish | bootable OS: static Rust PID 1, `spore` package manager (real Arch `.pkg.tar.zst`), initramfs builder, QEMU-asserted boot |
-| [`sieveplate-ctl`](crates/sieveplate-ctl) | — | `sieve` CLI: demo / run / top (Catppuccin Mocha live dashboard) / apply / plan / rollback / bench / store / hearth / identity (show · rotate) / **bus** (3-host demo) |
+| [`sieveplate-ctl`](crates/sieveplate-ctl) | — | `sieve` CLI: demo / run / top (Catppuccin Mocha live dashboard) / apply / plan / rollback / bench / store / hearth / identity (show · rotate) / **exec** (sandboxed one-off commands) / **bus** (3-host demo) |
+| [`sieveplate-testkit`](crates/sieveplate-testkit) | — | rehearsal: seeded, virtual-time, in-process multi-host fault tests |
+| [`sieveplate-validate`](crates/sieveplate-validate) | — | validation harness: durability matrix, SIGKILL recovery, million-cell and wake-storm probes |
+
+14 crates. `cargo build` and main CI cover the runtime (workspace
+`default-members`); `sieveplate-os`, `sieveplate-microvm` and
+`sieveplate-validate` are peripheral and are built and tested by
+`peripheral.yml` when their files change. See ARCHITECTURE.md for how the
+crates map onto the 7 spec layers.
 
 Documentation: [ARCHITECTURE.md](ARCHITECTURE.md) ·
 [PHASES.md](PHASES.md) · [BENCHMARKS.md](BENCHMARKS.md) ·

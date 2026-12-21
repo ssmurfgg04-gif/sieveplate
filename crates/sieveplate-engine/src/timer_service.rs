@@ -126,30 +126,32 @@ impl TimerService {
     ) -> Arc<Self> {
         let mut fired = HashSet::new();
         let mut epoch = 0u64;
-        if let Ok(records) = log.records() {
-            for r in &records {
-                let id = || {
-                    r.attrs
-                        .iter()
-                        .find(|(k, _)| k == "timer")
-                        .map(|(_, v)| v.clone())
-                };
-                match r.kind.as_str() {
-                    "timer.epoch" => epoch += 1,
-                    "timer.fired" => {
-                        if let Some(id) = id() {
-                            fired.insert(id);
-                        }
+        // Streamed one segment at a time (review N3). Every timer record
+        // is appended by this service through the host shard, so that
+        // shard's append order is the order these toggles happened in.
+        let _ = log.for_each_record_unordered(|r| {
+            let r = &r;
+            let id = || {
+                r.attrs
+                    .iter()
+                    .find(|(k, _)| k == "timer")
+                    .map(|(_, v)| v.clone())
+            };
+            match r.kind.as_str() {
+                "timer.epoch" => epoch += 1,
+                "timer.fired" => {
+                    if let Some(id) = id() {
+                        fired.insert(id);
                     }
-                    "timer.unfired" => {
-                        if let Some(id) = id() {
-                            fired.remove(&id);
-                        }
-                    }
-                    _ => {}
                 }
+                "timer.unfired" => {
+                    if let Some(id) = id() {
+                        fired.remove(&id);
+                    }
+                }
+                _ => {}
             }
-        }
+        });
         epoch += 1;
         let _ = log.append("timer.epoch", vec![("epoch".into(), epoch.to_string())]);
         Arc::new(Self {

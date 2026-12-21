@@ -14,11 +14,15 @@
 //! 5. record the installation in `<root>/var/lib/spore/installed.json`
 //!
 //! Honesty notes (do not oversell):
-//! - Signature verification is NOT done inside this tool. On a host with
-//!   `gpgv` + the Arch keyring you can verify the fetched `.sig` files —
-//!   the CI workflow does exactly that for host-side installs. Inside the
-//!   boot demo the packages come from the official mirror over HTTPS;
-//!   `pacman`'s full web-of-trust verification is out of scope here.
+//! - Every package is checked against the SHA-256 the repo database lists
+//!   for it (`%SHA256SUM%`), and refused on a mismatch or a missing
+//!   checksum (review N8). That proves the package matches the database;
+//!   the database itself is fetched over HTTPS and its PGP signature is
+//!   NOT verified here, so a compromised mirror can still serve a matching
+//!   database and package. On a host with `gpgv` + the Arch keyring you
+//!   can verify the `.sig` files (the CI workflow does that for host-side
+//!   installs). This is fine for the boot demo; do not use it for anything
+//!   that has to trust its packages.
 //! - No `.MTREE` validation, no hook system, no partial-file rollback.
 //!   This is an installer, not pacman.
 
@@ -47,6 +51,9 @@ pub struct PackageInfo {
     pub conflicts: Vec<String>,
     #[serde(default)]
     pub size: u64,
+    /// `%SHA256SUM%` from the repo database (hex).
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -144,7 +151,44 @@ fn parse_desc(body: &str, repo: &str) -> Option<PackageInfo> {
             .first()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0),
+        sha256: get("SHA256SUM").first().map(|s| s.to_ascii_lowercase()),
     })
+}
+
+/// A package file name from the repo database must be a plain file name:
+/// it is joined to the cache directory and put into a URL.
+fn safe_filename(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        bail!("unsafe package file name in repo database: {name:?}");
+    }
+    Ok(())
+}
+
+/// Check `bytes` against the database checksum of `pkg` (review N8).
+pub fn verify_package_bytes(pkg: &PackageInfo, bytes: &[u8]) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let Some(want) = &pkg.sha256 else {
+        bail!(
+            "{} {}: the repo database lists no SHA-256; refusing to install it unverified",
+            pkg.name,
+            pkg.version
+        );
+    };
+    let got = hex::encode(Sha256::digest(bytes));
+    if &got != want {
+        bail!(
+            "{} {}: SHA-256 mismatch (database {want}, downloaded {got}); refusing to install",
+            pkg.name,
+            pkg.version
+        );
+    }
+    Ok(())
 }
 
 /// Fetch all repo databases into a cache dir (returns name → info).
@@ -422,14 +466,15 @@ pub fn resolve(
 // ---------------------------------------------------------------------------
 
 pub fn fetch_package(pkg: &PackageInfo, cache: &Path, mirror: &str) -> Result<PathBuf> {
+    safe_filename(&pkg.filename)?;
     std::fs::create_dir_all(cache)?;
     let local = cache.join(&pkg.filename);
-    if local.exists()
-        && std::fs::metadata(&local)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
-    {
-        return Ok(local);
+    // A cached file is used only if it still matches the database.
+    if let Ok(cached) = std::fs::read(&local) {
+        if !cached.is_empty() && verify_package_bytes(pkg, &cached).is_ok() {
+            return Ok(local);
+        }
+        let _ = std::fs::remove_file(&local);
     }
     let url = format!(
         "{mirror}/{}/os/x86_64/{}",
@@ -437,6 +482,7 @@ pub fn fetch_package(pkg: &PackageInfo, cache: &Path, mirror: &str) -> Result<Pa
         urlencode(&pkg.filename)
     );
     let bytes = http_get(&url)?;
+    verify_package_bytes(pkg, &bytes)?;
     std::fs::write(&local, &bytes)?;
     Ok(local)
 }
@@ -647,6 +693,27 @@ fn _unused(_s: &BTreeSet<String>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review N8: packages are checked against the database checksum,
+    /// and file names from the database cannot escape the cache dir.
+    #[test]
+    fn package_checksum_and_filename_are_enforced() {
+        use sha2::{Digest, Sha256};
+        let desc = "%FILENAME%\nfoo-1-1-x86_64.pkg.tar.zst\n\n%NAME%\nfoo\n\n%VERSION%\n1-1\n\n%SHA256SUM%\n"
+            .to_string()
+            + &hex::encode(Sha256::digest(b"package bytes"))
+            + "\n";
+        let info = parse_desc(&desc, "core").unwrap();
+        assert!(verify_package_bytes(&info, b"package bytes").is_ok());
+        assert!(verify_package_bytes(&info, b"tampered bytes").is_err());
+        let mut no_sum = info.clone();
+        no_sum.sha256 = None;
+        assert!(verify_package_bytes(&no_sum, b"package bytes").is_err());
+        assert!(safe_filename("foo-1-1-x86_64.pkg.tar.zst").is_ok());
+        for bad in ["../etc/passwd", "a/b", "..", "", "x\\y"] {
+            assert!(safe_filename(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn term_parse_and_satisfaction() {
