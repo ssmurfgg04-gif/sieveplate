@@ -8,6 +8,12 @@
 Environment: release build, Linux x86-64, one containerized cloud core.
 Reproduce: `cargo run -p sieveplate-ctl --release -- bench --suite all`.
 
+> **Dec 21 update.** The review fixes (event log write and fsync
+> failures, content-store fsync handling, group-commit error routing) were
+> measured against main before them on two GitHub runners: nothing got
+> slower, durable turns are 2–23% faster and sleep rate about 2x. Tables:
+> [docs/benchmarks-review-fixes-2026-12-21.md](docs/benchmarks-review-fixes-2026-12-21.md).
+
 > **Dec 16 update.** Sections below are dated and kept as measured. The
 > latest numbers (all validation branches merged on main: Savina vs Akka
 > and Erlang with audit on and off, durable vats x senders A/B, delta

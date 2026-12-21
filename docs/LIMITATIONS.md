@@ -83,3 +83,19 @@ turns at 16 senders now rise from 2 to 8 vats and 8 vats beats 1 vat
 counters: Savina +10–23% (PingPong with audit full unchanged), still 3.8–38× behind
 Akka with audit on.
 Details: `docs/benchmarks-standard-2026-12-15.md` (section "Dec 17").
+Update, Dec 21 (code review, PRs #41, #42, #44): two critical bugs fixed
+with tests that failed before the fix. A failed event-log write (disk
+full) used to leave `flush()` returning Ok and lose acknowledged records
+on reopen; the shard is now poisoned, truncated to its last durable byte
+and every later append or flush fails (real 64 KiB tmpfs test in the
+`durability` workflow). `sieve exec` used to allow network, leave
+processes running after a timeout and report a false timeout on large
+output; it now blocks network by default (seccomp, Landlock net on ABI 4+),
+kills the whole process tree and refuses to run without Landlock unless
+told to. fsync is never retried on the same handle (event log poisons;
+content store rewrites into a fresh file). The content store's read-back
+after fsync is gone: it could not catch a lying disk (the page cache
+answers the read), so the "Fsync-lie detection: proven for CAS" line above
+no longer applies; fsync lies stay undetectable in software and are covered
+only by the dm-flakey power-loss runs. Measured cost of all fixes: none;
+durable turns +2–23%, sleep rate ~2x (`docs/benchmarks-review-fixes-2026-12-21.md`).
