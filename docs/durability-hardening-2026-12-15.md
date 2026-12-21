@@ -155,6 +155,8 @@ Commit `3259520`.
 
 ### 6. Lying devices: detection at ack time (was: explicitly limited)
 
+> **Superseded (2026-12-21, review I2):** the read-back verification described below was removed. It read the page cache, not the device, so it could not catch a dropped write, and it doubled the read work of every durable commit. A failed fsync is now never retried: the object is rewritten into a fresh file (review I1). See SECURITY.md and `crates/sieveplate-store/src/cas.rs`.
+
 Round 1's honest statement was: green CI does not prove zero
 acknowledged-write loss on a device that lies about fsync. The store now
 **verifies at ack time**: `sync_verify_and_repair` fsyncs, reads the

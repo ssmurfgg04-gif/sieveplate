@@ -38,6 +38,8 @@ Notes: `crash_harness` header (lines 1–44) explicitly states SIGKILL ≠ power
 
 ### 1D. fsync-lie detection — read-back verification (commit `a21ca69`)
 
+> Removed on 2026-12-21 (review I2): the read-back went through the page cache, so it could not detect a write the device dropped. Kept here as the record of what was measured.
+
 Implementation: `sync_verify_and_repair` in `crates/sieveplate-store/src/cas.rs:167` — `sync_all`, read content back through same handle, SHA-256 compare; on mismatch rewrite original bytes once (`flush_verify_repairs`), re-verify; on second mismatch inc `flush_verify_failures` and return error *"device is not honoring syncs; refusing to claim durability"*. Wired into: (a) deferred group-commit flush via `PendingFile::sync_and_verify` (`cas.rs:155`), (b) synchronous `put` path (`cas.rs:394`). **Scope: CAS objects only.** EventLog flush is fdatasync (`sync_data`) with no read-back — its lying-device defence is open-time chain verify + prefix repair (§1C).
 
 | Test | File | Failure injected | Asserts | CI |

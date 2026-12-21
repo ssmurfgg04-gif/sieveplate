@@ -47,6 +47,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::error::FabricError;
 use crate::identity::{HostIdentity, HostPublic, KnownPeers, RotationStatement};
 use ml_kem::KeyExport as _;
+use zeroize::Zeroize as _;
 
 pub const PROTOCOL: &str = "sieve1-hybrid";
 const OKM_LEN: usize = 32 + 32 + 12 + 12;
@@ -285,8 +286,10 @@ pub type DirectionalKeys = ([u8; 32], [u8; 12], [u8; 32], [u8; 12]);
 /// Derive directional keys. Returns (k_c2s, n_c2s, k_s2c, n_s2c).
 fn derive_channel(ikm: &[u8], transcript_hash: &[u8; 32]) -> Result<DirectionalKeys, FabricError> {
     let hk = Hkdf::<Sha256>::new(Some(transcript_hash), ikm);
-    let mut okm = [0u8; OKM_LEN];
-    hk.expand(PROTOCOL.as_bytes(), &mut okm)
+    // Wiped on drop (review N4): the expanded key block is never left on
+    // the stack after the keys are copied out.
+    let mut okm = zeroize::Zeroizing::new([0u8; OKM_LEN]);
+    hk.expand(PROTOCOL.as_bytes(), okm.as_mut())
         .map_err(|_| FabricError::Crypto("hkdf expand failed".into()))?;
     let mut k_c2s = [0u8; 32];
     let mut k_s2c = [0u8; 32];
@@ -417,10 +420,12 @@ where
         use ml_kem::kem::Decapsulate;
         dk.decapsulate(ct_ref)
     };
-    let mut ikm = Vec::with_capacity(64);
+    // Shared secrets and derived keys are wiped once the channel holds
+    // them (review N4).
+    let mut ikm = zeroize::Zeroizing::new(Vec::with_capacity(64));
     ikm.extend_from_slice(ss_x.as_bytes());
     ikm.extend_from_slice(ss_pq.as_slice());
-    let (k_c2s, n_c2s, k_s2c, n_s2c) = derive_channel(&ikm, &th1)?;
+    let (mut k_c2s, n_c2s, mut k_s2c, n_s2c) = derive_channel(&ikm, &th1)?;
 
     // ---- 4. ClientAuth --------------------------------------------------
     let ca_canon = hs_bytes(&HsFrame::ClientAuth {
@@ -447,11 +452,14 @@ where
         HsFrame::Abort { why } => return Err(FabricError::Handshake(why)),
         _ => return Err(FabricError::Handshake("expected Ready".into())),
     }
-    Ok(SecureChannel {
+    let ch = SecureChannel {
         tx: SecureTx(Direction::new(k_c2s, n_c2s, th1)),
         rx: SecureRx(Direction::new(k_s2c, n_s2c, th1)),
         peer: public,
-    })
+    };
+    k_c2s.zeroize();
+    k_s2c.zeroize();
+    Ok(ch)
 }
 
 /// Responder (listening host).
@@ -570,16 +578,21 @@ where
             "degenerate X25519 shared secret".into(),
         ));
     }
-    let mut ikm = Vec::with_capacity(64);
+    // Shared secrets and derived keys are wiped once the channel holds
+    // them (review N4).
+    let mut ikm = zeroize::Zeroizing::new(Vec::with_capacity(64));
     ikm.extend_from_slice(ss_x.as_bytes());
     ikm.extend_from_slice(ss_pq.as_slice());
-    let (k_c2s, n_c2s, k_s2c, n_s2c) = derive_channel(&ikm, &th1)?;
-    Ok(SecureChannel {
+    let (mut k_c2s, n_c2s, mut k_s2c, n_s2c) = derive_channel(&ikm, &th1)?;
+    let ch = SecureChannel {
         // Responder sends on s2c, receives on c2s.
         tx: SecureTx(Direction::new(k_s2c, n_s2c, th1)),
         rx: SecureRx(Direction::new(k_c2s, n_c2s, th1)),
         peer: public,
-    })
+    };
+    k_c2s.zeroize();
+    k_s2c.zeroize();
+    Ok(ch)
 }
 
 #[cfg(test)]

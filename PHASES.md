@@ -21,7 +21,7 @@ composition it proposed is what this codebase implements.
 | Spec task | Implementation | Verify |
 |---|---|---|
 | Capability-based isolation | `sieveplate-core::cap` — CapTable with insert/attenuate/revoke; enforced in `TurnCtx::send/call` | `cargo test -p sieveplate-core` |
-| Actor with transactional turn + rollback | `sieveplate-core::vat::turn` — pre-turn snapshot, rollback on Err **and panic** | `cargo test -p sieveplate-ctl --test vertical_slice` |
+| Actor with transactional turn + rollback | `sieveplate-core::vat::turn` (`Vat::run_turn`, `Vat::rollback`) — pre-turn snapshot, rollback on Err **and panic**; a failed rollback respawns the cell from its last commit | `cargo test -p sieveplate-ctl --test vertical_slice` |
 | Sleeping actors (evict → wake, measure latency) | `Vat::evict` / `rebuild_from_stub`, kernel-level `__ping` wake probe | same test, section 2–3 |
 | Persistence to content-addressed store | `Vat::evict` → `ContentStore::put`; wake reads + verifies | `cargo test -p sieveplate-store` |
 | Restore after "protection domain" destruction | `destroy_cell` → `restore_cell(hash)`; state proven intact | vertical_slice test, section 5 |

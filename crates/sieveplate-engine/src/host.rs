@@ -877,7 +877,12 @@ impl Host {
     /// Current cell table as replayed from the log (latest checkpoint, if
     /// any, plus everything after it).
     pub fn cell_table(&self) -> Result<crate::recovery::CellTable, CellError> {
-        let records = self.log.records()?;
+        // Read only from the newest checkpoint on (review N3): the
+        // checkpoint table already holds everything before it.
+        let records = match self.log.latest_in_shard(crate::recovery::KIND_CHECKPOINT)? {
+            Some(ck) => self.log.records_since(ck.seq)?,
+            None => self.log.records()?,
+        };
         crate::recovery::table_from_records(&records, &self.store)
     }
 
