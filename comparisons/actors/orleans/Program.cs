@@ -86,7 +86,11 @@ else
     await host.StartAsync();
 }
 var gf = host.Services.GetRequiredService<IGrainFactory>();
-var version = typeof(Grain).Assembly.GetName().Version?.ToString() ?? "?";
+// Package version (e.g. 9.1.2), not the assembly version (9.0.0.0).
+var version = (typeof(Grain).Assembly
+    .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+    .FirstOrDefault() as System.Reflection.AssemblyInformationalVersionAttribute)?.InformationalVersion?.Split('+')[0]
+    ?? typeof(Grain).Assembly.GetName().Version?.ToString() ?? "?";
 long keyBase = 0;
 bool failed = false;
 

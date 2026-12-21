@@ -19,6 +19,7 @@ on:
       - "crates/sieveplate-fabric/**"
       - "crates/sieveplate-store/**"
       - ".github/workflows/actor-comparison.yml"
+      - "!comparisons/actors/**/*.md"
   workflow_dispatch:
     inputs:
       scale:
@@ -27,6 +28,9 @@ on:
       passes:
         description: interleaved passes per machine
         default: "2"
+      workloads:
+        description: comma-separated single-node workloads, or all
+        default: "all"
 
 permissions:
   contents: read
@@ -35,6 +39,7 @@ env:
   CARGO_TERM_COLOR: always
   SCALE: ${{ github.event.inputs.scale || '1.0' }}
   PASSES: ${{ github.event.inputs.passes || '2' }}
+  WORKLOADS: ${{ github.event.inputs.workloads || 'all' }}
 
 jobs:
   build-rust:
@@ -124,14 +129,14 @@ jobs:
           set -o pipefail
           # label|command; every config runs the whole suite each pass.
           cat > configs.txt <<EOF
-          sieveplate|bin/bench-sieveplate all --variant vats=N
-          sieveplate-audit-none|bin/bench-sieveplate all --audit none --variant audit=none
-          sieveplate-1vat|bin/bench-sieveplate all --vats 1 --variant vats=1
-          kameo|bin/bench-kameo all
-          ractor|bin/bench-ractor all
-          actix|bin/bench-actix all --variant spread
-          actix-local|bin/bench-actix all --placement local --variant local
-          orleans|dotnet bin/orleans/bench-orleans.dll all
+          sieveplate|bin/bench-sieveplate $WORKLOADS --variant vats=N
+          sieveplate-audit-none|bin/bench-sieveplate $WORKLOADS --audit none --variant audit=none
+          sieveplate-1vat|bin/bench-sieveplate $WORKLOADS --vats 1 --variant vats=1
+          kameo|bin/bench-kameo $WORKLOADS
+          ractor|bin/bench-ractor $WORKLOADS
+          actix|bin/bench-actix $WORKLOADS --variant spread
+          actix-local|bin/bench-actix $WORKLOADS --placement local --variant local
+          orleans|dotnet bin/orleans/bench-orleans.dll $WORKLOADS
           EOF
           for pass in $(seq 1 "$PASSES"); do
             shuf configs.txt > order.txt
@@ -157,6 +162,7 @@ jobs:
   # not a physical network. Actix has no remote actors, so no row.
   distributed:
     needs: [build-rust, build-orleans]
+    if: ${{ (github.event.inputs.workloads || 'all') == 'all' || contains(github.event.inputs.workloads, 'distributed') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:

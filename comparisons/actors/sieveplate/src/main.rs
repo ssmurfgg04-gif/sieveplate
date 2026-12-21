@@ -29,6 +29,7 @@ static BACKLOG: OnceLock<Mutex<Arc<Backlog>>> = OnceLock::new();
 static PROCESSED: AtomicU64 = AtomicU64::new(0);
 static WORKER_BUILDS: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
+static POISON_EVERY: AtomicU64 = AtomicU64::new(1000);
 
 fn done(v: u64) {
     if let Some(tx) = SIG.lock().unwrap().as_ref() {
@@ -183,7 +184,10 @@ impl Cell for Bench {
             }
             (Role::Worker, "job") => {
                 let i = u64p(&env.payload);
-                if i.is_multiple_of(self.k) {
+                // A process-wide setting, as in the other Rust ports: a
+                // respawned non-durable cell starts from its template and
+                // has lost what `init` told it.
+                if i.is_multiple_of(POISON_EVERY.load(Ordering::Relaxed)) {
                     FAILURES.fetch_add(1, Ordering::Relaxed);
                     panic!("poison {i}");
                 }
@@ -493,15 +497,17 @@ async fn pressure(cfg: &Cfg, p: &Params) -> Result<Iter, String> {
 async fn supervision(cfg: &Cfg, p: &Params) -> Result<Iter, String> {
     let rig = Rig::start(cfg, 1024)?;
     let w = rig.port(0, "worker");
-    // A failed turn is rolled back and the cell keeps its mailbox. The vat
-    // supervisor respawns the cell (from its template) only when failures
-    // outnumber `max_restarts` with no successful turn in between, which a
-    // poison rate of 1 in 1,000 never reaches; `restarts` counts respawns.
+    // A failed turn is rolled back and the cell keeps its mailbox. With
+    // max_restarts = 0 the vat supervisor also respawns the cell from its
+    // template when a processing batch ends on a failed turn (a successful
+    // turn in the same batch resets the count first); `restarts` counts
+    // those respawns.
     rig.create_spec(&w, "bench:worker", &[], 0).await?;
     rig.init(&w, &[], 0, p.sup_poison_every).await?;
     PROCESSED.store(0, Ordering::Relaxed);
     WORKER_BUILDS.store(0, Ordering::Relaxed);
     FAILURES.store(0, Ordering::Relaxed);
+    POISON_EVERY.store(p.sup_poison_every, Ordering::Relaxed);
     let t0 = Instant::now();
     for i in 1..=p.sup_msgs {
         rig.tell(&w, "job", b(i)).await?;
