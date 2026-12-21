@@ -20,6 +20,9 @@ on:
     branches: ["failover-*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   SIEVE_S3_ENDPOINT: http://127.0.0.1:9000
@@ -32,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-setup
       - name: Start MinIO
         run: |
@@ -140,7 +143,7 @@ jobs:
           for r in rows:
               print(f"| {r['backend']} | {r['ttl_ms']}/{r['hold_ms']} | {r['cells']} | {r['mode']} | {r['durable_writes_s_median']:.0f} | {r['takeover_p50_ms']:.0f} ms | {r['takeover_p95_ms']:.0f} ms | {r['takeover_max_ms']:.0f} ms | {r['all_cells_back_max_ms']:.0f} ms | {r['acked']} | {r['uncertain']} | {r['acked_lost']} | {r['duplicates']} |")
           EOF
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: failover

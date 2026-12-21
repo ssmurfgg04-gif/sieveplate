@@ -8,6 +8,9 @@ on:
     branches: ["validation-*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - uses: ./.github/actions/rust-setup
@@ -44,7 +47,7 @@ jobs:
         run: |
           echo "== before (08e0cb4) =="; grep RESULT before.txt
           echo "== after ($GITHUB_SHA) =="; grep RESULT after.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vat-perf
           path: |

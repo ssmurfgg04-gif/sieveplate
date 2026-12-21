@@ -15,6 +15,8 @@ publish = false
 libfuzzer-sys = "0.4"
 serde_json = "1"
 sieveplate-store = { path = "../crates/sieveplate-store" }
+sieveplate-fabric = { path = "../crates/sieveplate-fabric" }
+sieveplate-senses = { path = "../crates/sieveplate-senses" }
 
 [[bin]]
 name = "eventlog_segment"
@@ -31,6 +33,30 @@ doc = false
 [[bin]]
 name = "compress_framing"
 path = "fuzz_targets/compress_framing.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "network_handshake"
+path = "fuzz_targets/network_handshake.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "network_sealed_frame"
+path = "fuzz_targets/network_sealed_frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "bus_batch"
+path = "fuzz_targets/bus_batch.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "modbus_response"
+path = "fuzz_targets/modbus_response.rs"
 test = false
 doc = false
 

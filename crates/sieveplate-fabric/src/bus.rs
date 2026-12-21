@@ -169,6 +169,11 @@ fn split_frames(mut buf: &[u8]) -> Result<Vec<RawFrame>, FabricError> {
     Ok(out)
 }
 
+/// [`split_frames`] for the fuzz hooks.
+pub(crate) fn split_frames_for_fuzz(buf: &[u8]) -> Result<usize, FabricError> {
+    split_frames(buf).map(|v| v.len())
+}
+
 /// A participant on the bus. One per process.
 pub struct BusNode {
     pub name: String,

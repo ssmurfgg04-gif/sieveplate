@@ -242,6 +242,13 @@ async fn read_hs<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<HsFrame, FabricEr
     bincode::deserialize(&body).map_err(|e| FabricError::Codec(e.to_string()))
 }
 
+/// [`read_hs`] for the fuzz hooks (the frame type stays private).
+pub(crate) async fn read_hs_for_fuzz<R: AsyncReadExt + Unpin>(
+    r: &mut R,
+) -> Result<(), FabricError> {
+    read_hs(r).await.map(|_| ())
+}
+
 fn hs_bytes(frame: &HsFrame) -> Vec<u8> {
     bincode::serialize(frame).unwrap_or_default()
 }

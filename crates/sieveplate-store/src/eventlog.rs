@@ -53,20 +53,11 @@
 //! may be lost, never silently corrupted. Deliberate tampering that leaves
 //! complete well-formed records (hash or chain mismatch) remains fatal.
 //!
-//! Sealed-segment compression: the active segment stays plain and
-//! appendable. The code can replace a sealed segment with a durable
-//! temp file plus rename into a zstd-compressed form behind
-//! [`crate::compress::SEGMENT_MAGIC`], but this is currently not wired
-//! into event log configuration (default off). Readers still detect the
-//! magic per segment, so compressed sealed segments and legacy plain
-//! segments read transparently in any mix. A sealed segment that no
-//! longer compresses smaller stays plain. Damage to a compressed sealed
-//! segment is segment-granular: it cannot be decoded partly, so
-//! power-loss repair rolls back to the start of that segment (plain
-//! segments still repair to their last valid record). Segment 0 is never
-//! compressed because it is the flock anchor. The rotation threshold is
-//! measured on the plain active segment; sealed segments count at their
-//! on-disk (compressed) size in accounting such as [`EventLog::total_bytes`].
+//! Segments are always plain JSON lines. (An unwired sealed-segment
+//! compression mode was removed, review I6: it was never enabled, yet its
+//! recovery branches lived in the most critical code. A segment that
+//! starts with [`crate::compress::SEGMENT_MAGIC`] is refused with an error
+//! on open and read, never "repaired" as damage.)
 //!
 //! Compaction: [`EventLog::compact`] deletes whole segments whose records
 //! are all before `keep_from_seq` (segment-granular — the active segment is
@@ -88,7 +79,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::cas::content_hash;
-use crate::compress::{compress_segment, decompress_segment, is_compressed_segment};
+use crate::compress::is_compressed_segment;
 use crate::datalog::{Fact, Term};
 use crate::error::StoreError;
 
@@ -502,8 +493,6 @@ struct Writer {
     seg_idx: u64,
     seg_bytes: u64,
     threshold: u64,
-    /// Seal segments with compression (see module docs).
-    compress_sealed: bool,
     /// Highest seq written to this shard.
     seq: u64,
     head: [u8; 32],
@@ -564,8 +553,7 @@ impl Writer {
     /// fdatasyncs the active file, which cannot recreate a lost creation
     /// — so the creation must already be on disk by then. The sealed
     /// segment's compression rename (if any) happens before the new
-    /// segment is created, so this same directory fsync also makes the
-    /// rename durable before rotation returns.
+    /// segment is created.
     fn rotate(&mut self, buf: &mut Vec<u8>, seq: u64) -> Result<(), CapturedErr> {
         if !buf.is_empty() {
             self.write_out(buf).map_err(|e| capture(&e))?;
@@ -574,19 +562,6 @@ impl Writer {
         self.sync_data_checked().map_err(|e| capture(&e))?;
         // The sealed segment is durable up to its last byte.
         self.sync.mark_synced((self.seg_idx, self.seg_bytes));
-        // Best-effort seal compression: a failure leaves the plain
-        // segment sealed and rotation continues (never lose records
-        // to an optimization). No directory fsync here: the rename is
-        // covered by the rotation fsync after the new segment opens.
-        if self.compress_sealed {
-            if let Err(e) = self.compress_sealed_segment() {
-                eprintln!(
-                    "eventlog: sealing segment {} uncompressed ({:?}: {}); \
-                     rotation continues with the plain segment",
-                    self.seg_idx, e.kind, e.msg
-                );
-            }
-        }
         self.seg_idx += 1;
         let path = segment_path(&self.base, self.seg_idx);
         self.file = OpenOptions::new()
@@ -611,42 +586,6 @@ impl Writer {
             ("prev_segment".into(), prev_seg.to_string()),
         ];
         self.push_frag(seq, &record_fragment("log.rotate", &attrs), buf);
-        Ok(())
-    }
-
-    /// Replace the just-sealed (already fdatasynced) segment file with
-    /// its compressed form, via a synced temp file renamed over it.
-    /// Segments that would not shrink, empty segments and segments
-    /// already compressed are left untouched. The rename is made
-    /// durable by the caller's rotation directory fsync, completing
-    /// before any record in the new segment is acknowledged.
-    fn compress_sealed_segment(&self) -> Result<(), CapturedErr> {
-        let path = segment_path(&self.base, self.seg_idx);
-        let plain = fs::read(&path).map_err(|e| capture(&e))?;
-        if plain.is_empty() || is_compressed_segment(&plain) {
-            return Ok(());
-        }
-        let compressed = compress_segment(&plain);
-        if compressed.len() >= plain.len() {
-            return Ok(());
-        }
-        // Segment 0 is the flock anchor for the host log; renaming a temp
-        // file over it would move the lock to a stale inode. Never compress it.
-        if self.seg_idx == 0 {
-            return Ok(());
-        }
-        let mut tmp_os = path.as_os_str().to_owned();
-        tmp_os.push(".zst-tmp");
-        let tmp = PathBuf::from(tmp_os);
-        let mut tmp_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|e| capture(&e))?;
-        tmp_file.write_all(&compressed).map_err(|e| capture(&e))?;
-        tmp_file.sync_all().map_err(|e| capture(&e))?;
-        fs::rename(&tmp, &path).map_err(|e| capture(&e))?;
         Ok(())
     }
 
@@ -890,15 +829,26 @@ fn discover_segments(base: &Path) -> Vec<(u64, PathBuf)> {
     out
 }
 
-/// Plain bytes of one segment file: transparently decompressing a
-/// compressed sealed segment, returning legacy plain bytes as-is. An
-/// error means the segment claims compression but does not decode.
+/// Bytes of one segment file. A segment in the removed compressed format
+/// is refused (never parsed as plain records, never "repaired").
 fn segment_plain_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
     let raw = fs::read(path)?;
-    match decompress_segment(&raw)? {
-        Some(plain) => Ok(plain),
-        None => Ok(raw),
+    refuse_compressed(path, &raw)?;
+    Ok(raw)
+}
+
+fn refuse_compressed(path: &Path, raw: &[u8]) -> Result<(), StoreError> {
+    if is_compressed_segment(raw) {
+        return Err(StoreError::Io(io::Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "{} is a compressed event-log segment; compressed segments are no \
+                 longer supported (this build reads plain segments only)",
+                path.display()
+            ),
+        )));
     }
+    Ok(())
 }
 
 fn segment_max_seq(path: &Path) -> Result<Option<u64>, StoreError> {
@@ -1146,17 +1096,6 @@ fn verify_all(base: &Path) -> Result<u64, StoreError> {
     Ok(n)
 }
 
-/// Rewrite `path` as exactly `prefix` (plain bytes), synced. Used when
-/// power-loss repair truncates a compressed segment: the repaired
-/// prefix becomes a plain segment again, so it stays appendable.
-fn rewrite_plain_prefix(path: &Path, prefix: &[u8]) -> Result<(), StoreError> {
-    let mut f = OpenOptions::new().write(true).open(path)?;
-    f.write_all(prefix)?;
-    f.set_len(prefix.len() as u64)?;
-    f.sync_all()?;
-    Ok(())
-}
-
 /// Replay one shard (all its segments) for writing: torn-tail truncation of
 /// the last segment, power-loss repair of sealed ones (see module docs).
 /// Returns `(active segment idx, active file, max seq, head)`.
@@ -1183,36 +1122,14 @@ fn replay_shard(path: &Path) -> Result<ReplayedShard, StoreError> {
     let mut repaired_at: Option<u64> = None;
     for (pos, (idx, segpath)) in segs.iter().enumerate() {
         let raw = fs::read(segpath)?;
-        // A compressed segment decodes whole or not at all: an
-        // undecodable one is sealed damage at offset 0 (rollback to
-        // the consistent prefix before it), never a partial decode.
-        let (bytes, decoded_compressed, outcome) = match decompress_segment(&raw) {
-            Ok(Some(plain)) => {
-                let o = replay_segment(&plain, &mut seq, &mut head, pos + 1 == n)?;
-                (plain, true, o)
-            }
-            Ok(None) => {
-                let o = replay_segment(&raw, &mut seq, &mut head, pos + 1 == n)?;
-                (raw, false, o)
-            }
-            Err(e) => {
-                eprintln!(
-                    "eventlog: compressed segment {} does not decode ({e}): power-loss repair",
-                    segpath.display()
-                );
-                (Vec::new(), true, ReplayOutcome::SealedDamage(0))
-            }
-        };
+        refuse_compressed(segpath, &raw)?;
+        let outcome = replay_segment(&raw, &mut seq, &mut head, pos + 1 == n)?;
         match outcome {
             ReplayOutcome::Clean => {}
             ReplayOutcome::Torn(at) => {
-                if decoded_compressed {
-                    rewrite_plain_prefix(segpath, &bytes[..at])?;
-                } else {
-                    let f = OpenOptions::new().write(true).open(segpath)?;
-                    f.set_len(at as u64)?;
-                    f.sync_all()?;
-                }
+                let f = OpenOptions::new().write(true).open(segpath)?;
+                f.set_len(at as u64)?;
+                f.sync_all()?;
                 eprintln!(
                     "eventlog: truncated torn tail at offset {at} in {} (crash mid-append); replayed to seq {seq}",
                     segpath.display()
@@ -1220,13 +1137,9 @@ fn replay_shard(path: &Path) -> Result<ReplayedShard, StoreError> {
             }
             ReplayOutcome::SealedDamage(at) => {
                 if at > 0 {
-                    if decoded_compressed {
-                        rewrite_plain_prefix(segpath, &bytes[..at])?;
-                    } else {
-                        let f = OpenOptions::new().write(true).open(segpath)?;
-                        f.set_len(at as u64)?;
-                        f.sync_all()?;
-                    }
+                    let f = OpenOptions::new().write(true).open(segpath)?;
+                    f.set_len(at as u64)?;
+                    f.sync_all()?;
                 } else if *idx == 0 {
                     // base file (segment 0) is never unlinked — the
                     // flock fd lives on it; truncate to empty instead
@@ -1651,7 +1564,6 @@ fn new_writer(base: PathBuf, threshold: u64) -> Result<Writer, StoreError> {
         seg_idx,
         seg_bytes,
         threshold,
-        compress_sealed: false,
         seq,
         head: head.unwrap_or(GENESIS_RAW),
     })
@@ -3816,6 +3728,34 @@ mod tests {
         }
         log.verify().unwrap();
         drop(log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Review I6: a segment in the removed compressed format is refused on
+    /// open (never parsed as damage and truncated away).
+    #[test]
+    fn compressed_segment_is_refused_not_repaired() {
+        let dir = tdir("i6-compressed");
+        let path = dir.join("events.jsonl");
+        {
+            let log = EventLog::open_with_threshold(path.clone(), 300).unwrap();
+            for i in 0..20 {
+                log.append("x", vec![("i".into(), i.to_string())]).unwrap();
+            }
+            log.flush().unwrap();
+        }
+        let seg1 = segment_path(&path, 1);
+        assert!(seg1.exists());
+        let mut fake = crate::compress::SEGMENT_MAGIC.to_vec();
+        fake.extend_from_slice(b"whatever");
+        let before = fs::read(&seg1).unwrap();
+        fs::write(&seg1, &fake).unwrap();
+        let err = EventLog::open(&path).err().expect("must refuse");
+        assert!(err.to_string().contains("compressed"), "{err}");
+        // nothing was truncated or deleted
+        assert_eq!(fs::read(&seg1).unwrap(), fake);
+        fs::write(&seg1, &before).unwrap();
+        EventLog::open(&path).unwrap().verify().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }
