@@ -3,8 +3,11 @@ name = "sieveplate-fuzz"
 version = "0.1.1"
 edition = "2021"
 license = "Apache-2.0"
-description = "libFuzzer targets for sieveplate-store parsers (eventlog segments, snapshot manifests, CAS compression framing)"
+description = "libFuzzer targets for sieveplate's hostile-input parsers (store files and network bytes)"
 publish = false
+
+[package.metadata]
+cargo-fuzz = true
 
 # Standalone workspace: this crate is deliberately not a member of the
 # root workspace, so `cargo build` at the repo root never tries to build
