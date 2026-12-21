@@ -243,3 +243,21 @@ flock -w 3600 /tmp/opencode/sievebench.lock bash /tmp/opencode/de-driver.sh    #
 - Caps lost on `restore_cell` recovery path (host.rs:753). Mailbox occupancy not directly observable.
 - RSS sampler crashed once on exit race in 1M run (internal /proc RSS unaffected).
 - Single-cell 210µs vs prior 41µs: different payload (500B vs empty) + load — not a like-for-like regression claim.
+
+## Latest validation run (2026-12-20, main)
+
+Source: GitHub Actions validation-benches run 50680861373 (commit , success). Artifact: .
+
+100k:
+- awake 388 B/cell, asleep 415 B/cell
+- create 4.0 us/cell (p50 2us), evict 136.9 us/cell, wake-all 7.7 us/cell (129410 cells/s), destroy 2.2 us/cell
+- RSS base 6680 kB -> awake 44576 kB -> asleep 47212 kB -> re-awake 48536 kB -> after-delete 41616 kB
+- disk 92234627 B total (922.3 B/cell), compact 25126297 B (removed 4 segments in 0.17s)
+
+1M:
+- awake 537 B/cell, asleep 562 B/cell
+- create 4.4 us/cell (p50 3us), evict 134.9 us/cell, wake-all 9.1 us/cell (109888 cells/s), destroy 2.7 us/cell
+- RSS base 6616 kB -> awake 531712 kB -> asleep 556276 kB -> re-awake 557756 kB -> after-delete 443952 kB
+- disk 928348762 B total (928.3 B/cell), compact 22387926 B (removed 54 segments in 2.16s)
+
+Crash harness (default fs, same run): 10 iterations, 10 passed, 0 failed.

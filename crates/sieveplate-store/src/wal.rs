@@ -159,6 +159,10 @@ impl PmemWal {
     #[allow(unexpected_cfgs)]
     fn clwb_range(ptr: *const u8, len: usize) {
         #[cfg(all(target_arch = "x86_64", target_feature = "clwb"))]
+        // SAFETY: `_mm_clwb`/`_mm_sfence` are x86_64 clwb intrinsics gated by cfg.
+        // `ptr..ptr+len` comes from a valid in-memory buffer owned by the caller for
+        // the duration of this call; cache-line aligned iteration may touch the final
+        // partial line but stays within the same allocation.
         unsafe {
             use core::arch::x86_64::{_mm_clwb, _mm_sfence};
             const CACHE_LINE: usize = 64;

@@ -15,7 +15,11 @@ pub struct SpscRing<T> {
     cap: usize,
 }
 
+// SAFETY: SpscRing enforces single-producer/single-consumer access through atomics;
+// moving it across threads is sound when T is Send.
 unsafe impl<T: Send> Send for SpscRing<T> {}
+// SAFETY: shared references only perform atomic index operations and disjoint slot
+// access (producer owns tail slot, consumer owns head slot), so Sync is sound when T: Send.
 unsafe impl<T: Send> Sync for SpscRing<T> {}
 
 impl<T> SpscRing<T> {
@@ -73,6 +77,8 @@ impl<T> SpscRing<T> {
         if next == head {
             return Err(value);
         }
+        // SAFETY: `tail` is a producer-owned slot and not equal to `head` (ring not full),
+        // so no consumer reads it concurrently. MaybeUninit<T> is valid to write.
         unsafe {
             (*self.buf[tail].get()).write(value);
         }
@@ -87,6 +93,8 @@ impl<T> SpscRing<T> {
         if head == tail {
             return None;
         }
+        // SAFETY: `head != tail` means producer initialized this slot before releasing tail.
+        // Consumer owns this slot now and reads it exactly once before advancing head.
         let val = unsafe { (*self.buf[head].get()).assume_init_read() };
         let next = (head + 1) % self.buf.len();
         self.head.0.store(next, Ordering::Release);
