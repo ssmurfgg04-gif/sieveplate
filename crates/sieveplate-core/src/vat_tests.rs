@@ -1380,3 +1380,39 @@ async fn failed_rollback_and_respawn_puts_cell_to_sleep() {
     let recs = tv.log.records().unwrap();
     assert!(recs.iter().any(|r| r.kind == "cell.fault"));
 }
+
+/// Review N3: waking a cell with `audit: none` appends no `cell.wake`
+/// record (it used to append one on every wake); `audit: full` still does.
+#[tokio::test]
+async fn audit_none_wakes_leave_no_wake_record() {
+    let tv = TestVat::new();
+    inject_audit(&tv, "quiet", false, AuditLevel::None).await;
+    inject_audit(&tv, "loud", false, AuditLevel::Full).await;
+    for name in ["quiet", "loud"] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::Evict {
+                name: name.into(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    }
+    incs(&tv, "quiet", 1).await;
+    incs(&tv, "loud", 1).await;
+    let wakes: Vec<String> = tv
+        .log
+        .records()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.kind == "cell.wake")
+        .flat_map(|r| {
+            r.attrs
+                .into_iter()
+                .filter(|(k, _)| k == "cell")
+                .map(|(_, v)| v)
+        })
+        .collect();
+    assert_eq!(wakes, vec!["loud".to_string()]);
+}

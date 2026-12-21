@@ -18,6 +18,17 @@ what runs today, and what is a port target.
 | L0 | Memory-Centric Hardware Path (+ quantum as a capability-guarded peripheral — a note, not a phase) | abstraction only | future |
 | — | Process isolation ("the membrane's teeth") | `sieveplate-jail` | **runs** — seccomp+Landlock, adversarially tested |
 | — | MicroVM cells | `sieveplate-microvm` | config-tested; launch gated on KVM + binary, honestly unavailable elsewhere |
+| — | Reference cells | `sieveplate-cells` | **runs** — counter, greeter, echo, kv |
+| — | CLI | `sieveplate-ctl` (`sieve`) | **runs** — demo, run, apply/plan/rollback, bench, store, hearth, exec, bus |
+| — | Bootable OS image | `sieveplate-os` | boots under QEMU in CI (peripheral) |
+| — | Validation harness | `sieveplate-validate` | durability matrix and scale probes (peripheral) |
+| — | Rehearsal testkit | `sieveplate-testkit` | seeded, virtual-time multi-host fault tests |
+
+The 7 spec layers map onto 7 of the 14 crates; the other 7 are the rows
+marked —. Main CI builds and tests the runtime (the workspace
+`default-members`); `sieveplate-os`, `sieveplate-microvm` and
+`sieveplate-validate` are peripheral and run in `peripheral.yml` when their
+files change.
 
 ## Design decisions that shape everything
 
@@ -118,7 +129,7 @@ error** rather than faking events; CI runs the load test as root.
 | Cell crash | same as eviction from the caller's view | wake-on-message |
 | Vat exit | cells' last snapshots live in CAS | re-attach vat → stubs wake |
 | Store corruption | detected on read (hash verify) | restore from replicas (operator) |
-| Event log tamper | verify() fails on open | restore from backup; chain proves where |
+| Event log damaged or partly edited | verify() fails on open | restore from backup; chain shows where (the chain is unkeyed: a full rewrite of every later hash is not detected) |
 | Network partition / **peer crash** | link teardown detected; **all in-flight calls to that peer fail immediately** (`peer_disconnected`) | retry at caller; promises fail fast with reason — never a silent hang |
 | Jailed worker crash / seccomp kill | pipe EOF observed by the parent; in-flight calls fail | scale-to-zero respawn from CAS on next message |
 | Promise never resolves | timeout at the call site | cancel; late replies ignored (foreign guard) |

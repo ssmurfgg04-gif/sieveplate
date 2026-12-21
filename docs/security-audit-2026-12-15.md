@@ -249,7 +249,7 @@ The length is checked against the limit AND a per-identity in-flight byte
 budget (`PeerBudget`, default 16 MiB, shared across all links of that
 identity) BEFORE allocating. An over-limit frame is streamed to a sink
 (never allocated), its AEAD sequence slot skipped, and counted; the link is
-closed after `DEFAULT_MAX_FRAME_VIOLATIONS` = 3. The writer refuses to send
+closed after `DEFAULT_MAX_FRAME_VIOLATIONS` violations (3 at the time of this audit; 1 since 2026-12-21, review N4: the first discarded frame closes the link so no message is dropped silently). The writer refuses to send
 frames over its own limit.
 **Tests:** `net::sa_tests::sa12_64mib_frame_rejected_without_allocation`,
 `sa12_peer_budget_bounds_in_flight_bytes`, `sa12_link_closed_after_repeated_violations`.

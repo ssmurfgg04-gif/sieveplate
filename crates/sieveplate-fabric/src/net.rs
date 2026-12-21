@@ -37,7 +37,14 @@ pub const DEFAULT_MAX_FRAME: u32 = 4 * 1024 * 1024;
 /// links) budget of sealed bytes allocated at once.
 pub const DEFAULT_PEER_INFLIGHT_BUDGET: usize = 16 * 1024 * 1024;
 /// SA-12: a link is closed after this many frame-limit violations.
-pub const DEFAULT_MAX_FRAME_VIOLATIONS: u32 = 3;
+///
+/// Default 1 (review N4): the first oversized or over-budget frame closes
+/// the link. A discarded frame was a message the peer meant to send, and
+/// dropping it while the link stays up loses it without notice; a closed
+/// link is visible to both sides and to the layers that retry (the outbox
+/// relay). Raise it with [`LinkConfig::with_max_violations`] to tolerate
+/// (and log) a few.
+pub const DEFAULT_MAX_FRAME_VIOLATIONS: u32 = 1;
 
 /// SA-12: in-flight sealed bytes per authenticated peer identity.
 #[derive(Debug)]
@@ -207,6 +214,14 @@ impl LinkConfig {
     /// Set the largest sealed frame accepted from peers (SA-12).
     pub fn with_max_frame(mut self, max_frame: u32) -> Self {
         self.frame_limits.max_frame = max_frame.min(MAX_FRAME);
+        self
+    }
+
+    /// Frame-limit violations tolerated (each discarded frame is logged)
+    /// before the link is closed; at least 1. See
+    /// [`DEFAULT_MAX_FRAME_VIOLATIONS`].
+    pub fn with_max_violations(mut self, n: u32) -> Self {
+        self.frame_limits.max_violations = n.max(1);
         self
     }
 
@@ -766,7 +781,8 @@ mod sa_tests {
                 .unwrap(),
             ),
         )
-        .with_max_frame(1024);
+        .with_max_frame(1024)
+        .with_max_violations(3);
         let auth = PeerAuth::new(&link, "mallory");
         let pump_task = tokio::spawn(pump(fabric, rd, srx, tx, "mallory".into(), auth));
         let mut client = client;
@@ -792,6 +808,39 @@ mod sa_tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), pump_task)
             .await
             .expect("link not closed after repeated violations")
+            .unwrap();
+        drop(client);
+    }
+
+    /// Review N4: by default the FIRST oversized frame closes the link
+    /// instead of being skipped while the link stays up (the peer's
+    /// message used to vanish without notice).
+    #[tokio::test]
+    async fn default_closes_link_on_first_oversized_frame() {
+        let (_stx, srx) = secure::test_pair();
+        let fabric = Fabric::new("beta", Promises::new());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (rd, _wr) = tokio::io::split(server);
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>(16);
+        let link = LinkConfig::new(
+            HostIdentity::generate("beta").unwrap(),
+            Arc::new(
+                KnownPeers::open(std::env::temp_dir().join(format!(
+                    "spx-n4-{}-{}.json",
+                    std::process::id(),
+                    sieveplate_core::ids::next_id()
+                )))
+                .unwrap(),
+            ),
+        )
+        .with_max_frame(1024);
+        let auth = PeerAuth::new(&link, "mallory");
+        let pump_task = tokio::spawn(pump(fabric, rd, srx, tx, "mallory".into(), auth));
+        let mut client = client;
+        write_discardable(&mut client, 4096).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), pump_task)
+            .await
+            .expect("link stayed up after an oversized frame")
             .unwrap();
         drop(client);
     }
