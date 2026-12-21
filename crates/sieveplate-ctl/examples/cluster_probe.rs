@@ -71,7 +71,7 @@ fn mk_link(base: &std::path::Path, tag: &str) -> LinkConfig {
 struct Boot {
     host: Host,
     net: sieveplate_fabric::Network,
-    root: std::path::PathBuf,
+    _root: std::path::PathBuf,
 }
 
 async fn boot_host(base: &std::path::Path, tag: &str, root: std::path::PathBuf) -> Boot {
@@ -85,7 +85,11 @@ async fn boot_host(base: &std::path::Path, tag: &str, root: std::path::PathBuf) 
     let net = serve(host.fabric.clone(), "127.0.0.1:0", mk_link(base, tag))
         .await
         .unwrap();
-    Boot { host, net, root }
+    Boot {
+        host,
+        net,
+        _root: root,
+    }
 }
 
 async fn link(base: &std::path::Path, from: &Fabric, from_tag: &str, to_tag: &str, addr: &str) {
@@ -300,7 +304,7 @@ async fn app(out_path: &str) {
     c.host.shutdown().await;
     drop(c.net);
     drop(c.host);
-    let c2_host = Host::start(host_cfg("clus-c"), &base.join("c")).unwrap();
+    let c2_host = Host::start(host_cfg("clus-c"), base.join("c")).unwrap();
     c2_host
         .restore_cell("core", "counter", "builtin:counter", &snap, true)
         .await
