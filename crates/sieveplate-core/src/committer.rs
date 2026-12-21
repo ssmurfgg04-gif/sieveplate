@@ -47,6 +47,23 @@ struct CommitReq {
     reply: oneshot::Sender<Result<(), CellError>>,
 }
 
+impl CommitReq {
+    /// Answer the vat, releasing this request's log handle FIRST. The
+    /// waiting vat may finish, shut its host down and reopen the log as
+    /// soon as the answer lands; a handle still held here would keep the
+    /// log's flock and fail that reopen with "already open".
+    fn answer(self, res: Result<(), CellError>) {
+        let CommitReq {
+            log,
+            turn_ok,
+            reply,
+        } = self;
+        drop(turn_ok);
+        drop(log);
+        let _ = reply.send(res);
+    }
+}
+
 /// One committer thread per content store, shared by every vat of it.
 pub(crate) struct Committer {
     tx: Mutex<mpsc::Sender<CommitReq>>,
@@ -351,7 +368,7 @@ fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
     if let Err(e) = flushed {
         let msg = e.to_string();
         for r in reqs {
-            let _ = r.reply.send(Err(CellError::Store(msg.clone())));
+            r.answer(Err(CellError::Store(msg.clone())));
         }
         return;
     }
@@ -366,7 +383,7 @@ fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
         if let Err(m) = sieveplate_store::failpoint::check("vat.commit.before_turn_ok")
             .and_then(|()| test_fail_before_turn_ok())
         {
-            let _ = r.reply.send(Err(CellError::Store(m)));
+            r.answer(Err(CellError::Store(m)));
             continue;
         }
         let mut err = None;
@@ -377,9 +394,7 @@ fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
             }
         }
         match err {
-            Some(e) => {
-                let _ = r.reply.send(Err(e));
-            }
+            Some(e) => r.answer(Err(e)),
             None => appended.push(r),
         }
     }
@@ -400,9 +415,7 @@ fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
             // failed turn cannot come back after a restart.
             Err(_) => r.log.flush(),
         };
-        let _ = r
-            .reply
-            .send(outcome.map_err(|e| CellError::Store(e.to_string())));
+        r.answer(outcome.map_err(|e| CellError::Store(e.to_string())));
     }
 }
 
