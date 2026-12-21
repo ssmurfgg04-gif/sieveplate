@@ -6,7 +6,7 @@ name: fix-ab
 
 on:
   push:
-    branches: ["validation-fix-ab*"]
+    branches: ["bench-ab-*"]
   workflow_dispatch:
     inputs:
       base:

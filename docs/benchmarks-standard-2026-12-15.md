@@ -159,7 +159,7 @@ What changed (branch `perf-group-committer`, merged here):
   1-sender rows on a fast runner: strace showed about seven thread spawns per
   durable turn.
 
-Same-runner A/B, `commit-ab.yml`: 4,000 durable turns per row, one counter
+Same-runner A/B, `commit-ab.yml` (retired Dec 21; `fix-ab.yml` runs the same matrix): 4,000 durable turns per row, one counter
 cell per vat, 5 interleaved runs, median turns/s. "before" is main
 (7c385dc) with the same harness; "after" is 4be143d.
 
