@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sieveplate_engine::{CellSpec, ClusterNode, Host, HostConfig, Isolation};
-use sieveplate_store::{FsBucket, LeaseConfig, ObjectStore};
+use sieveplate_store::fencing::wall_ms;
+use sieveplate_store::{FsBucket, LeaseConfig, LeaseManager, ObjectStore};
 
 fn tmp(tag: &str) -> std::path::PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -116,15 +117,39 @@ async fn survivors_adopt_a_crashed_nodes_cells() {
 
     let crash = Instant::now();
     a.crash().await;
+    // The safety property is per lease: no survivor may adopt a cell before
+    // that cell's last-written lease expired AND the confirmed-loss hold ran
+    // out. Expiry is measured from the holder's last renewal, which can land
+    // up to ttl/3 (plus the renewal's own latency) before the crash, so a
+    // fixed bound counted from the crash is not the guarantee.
+    let observer = LeaseManager::new(b.clone(), "observer", cfg);
+    let expires: Vec<u64> = mine
+        .iter()
+        .map(|cell| {
+            observer
+                .read(&format!("core/{cell}"))
+                .unwrap()
+                .expect("lease record")
+                .0
+                .expires_wall_ms
+        })
+        .collect();
+    let mut adopted_wall: Vec<Option<u64>> = vec![None; mine.len()];
     let deadline = Duration::from_secs(20);
     loop {
-        let all = mine.iter().all(|cell| {
-            [bn.as_ref(), c.as_ref()]
+        let now = wall_ms();
+        let mut all = true;
+        for (i, cell) in mine.iter().enumerate() {
+            let servers = [bn.as_ref(), c.as_ref()]
                 .iter()
                 .filter(|n| n.serves("core", cell))
-                .count()
-                == 1
-        });
+                .count();
+            if servers == 1 {
+                adopted_wall[i].get_or_insert(now);
+            } else {
+                all = false;
+            }
+        }
         if all {
             break;
         }
@@ -135,11 +160,18 @@ async fn survivors_adopt_a_crashed_nodes_cells() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let took = crash.elapsed();
-    // Never sooner than lease expiry + confirmed-loss hold.
-    assert!(
-        took >= cfg.ttl,
-        "adopted before the lease could expire: {took:?}"
-    );
+    // Never sooner than lease expiry + confirmed-loss hold. Each adoption is
+    // seen at most one 20 ms poll late, so this can only under-report a
+    // violation, never invent one.
+    let hold = cfg.loss_hold.as_millis() as u64;
+    for (i, cell) in mine.iter().enumerate() {
+        let seen = adopted_wall[i].unwrap();
+        assert!(
+            seen >= expires[i] + hold,
+            "{cell} adopted {} ms before its lease expiry + hold (took {took:?} after the crash)",
+            expires[i] + hold - seen
+        );
+    }
     for cell in &mine {
         let owner = if bn.serves("core", cell) { &bn } else { &c };
         assert_eq!(get(owner, cell, "k").await.unwrap(), format!("v-{cell}"));

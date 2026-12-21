@@ -1,0 +1,12 @@
+# cargo nextest configuration (review I8): each test runs in its own
+# process with a time limit, so a hung test fails fast instead of stalling
+# the whole run.
+
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.ci]
+# 60 s per period, killed after 5 periods (5 minutes).
+slow-timeout = { period = "60s", terminate-after = 5 }
+fail-fast = false
+failure-output = "immediate-final"

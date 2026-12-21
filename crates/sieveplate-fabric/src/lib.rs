@@ -11,13 +11,14 @@
 
 pub mod bus;
 pub mod error;
+#[doc(hidden)]
+pub mod fuzz_hooks;
 pub mod identity;
 pub mod mesh;
 pub mod net;
 pub mod peer_gate;
 pub mod router;
 pub mod secure;
-pub mod shm_ring;
 
 pub use error::FabricError;
 pub use identity::{

@@ -1,13 +1,17 @@
-# Sieveplate store parser fuzz targets
+# Sieveplate parser fuzz targets
 
-libFuzzer targets for the three hostile-input parsers in
-`crates/sieveplate-store`. Every target must return cleanly (Ok or Err)
+libFuzzer targets for the hostile-input parsers: three in
+`crates/sieveplate-store` and four that read bytes from the network. Every target must return cleanly (Ok or Err)
 on arbitrary bytes; a panic is a found bug.
 
 | Target | Parser surface | Entry points exercised |
 | --- | --- | --- |
 | `eventlog_segment` | event-log segment files (`events.log`, `events.log.seg-N`) | `EventRecord` serde parse per line; `EventLog::read_records`; `EventLog::verify_path` (segment discovery, chain walk, torn-tail handling) |
 | `snapshot_manifest` | chunk/snapshot manifests stored as CAS objects | `ChunkManifest` JSON parse (the `get_manifest` parser); `materialize` against an empty store; `chunk_hashes` (nonzero sizes only, zero is a documented caller-bug panic); private snapshot-manifest parser via public `get_snapshot` |
+| `network_handshake` | SIEVE1 handshake frames from a peer | `secure::read_hs` (length cap, bincode `HsFrame` decode) via `sieveplate_fabric::fuzz_hooks` |
+| `network_sealed_frame` | sealed link frames | `net::read_sealed` (length limit, per-peer budget, discard of oversized bodies) |
+| `bus_batch` | bus batch splitter | `bus::split_frames` (`u32-be len | frame`*) |
+| `modbus_response` | Modbus/TCP read-holding response from a field device | `sieveplate_senses::modbus::parse_read_holding_response` |
 | `compress_framing` | ZSP1 compressed-object framing | `decompress` on raw input and on a magic-biased variant (valid magic forced, first 4 bytes as the length header) so mutations reach the zstd decoder; round-trip assert on sane outputs |
 
 ## Layout

@@ -25,7 +25,6 @@ pub mod objstore;
 pub mod quorum;
 pub mod replog;
 pub mod scrub;
-pub mod wal;
 
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
 pub use chunkdedup::{

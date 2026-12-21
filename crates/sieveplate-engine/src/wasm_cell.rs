@@ -929,7 +929,6 @@ mod tests {
         assert!(none.is_empty());
     }
 
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     use sieveplate_core::Promises;
@@ -952,8 +951,7 @@ mod tests {
     }
 
     /// The wasm analogue of the vat's persist-failure regression test: after
-    /// a successful turn, make the CAS unwritable (read-only tmp dir →
-    /// put_deferred hits EACCES) and assert the next turn's reply is
+    /// a successful turn, make every CAS fsync fail and assert the next turn's reply is
     /// suppressed (the caller's promise FAILS) and the cell's durable state
     /// stays at the last flushed snapshot.
     #[tokio::test]
@@ -966,10 +964,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        // Host::start uses ContentStore::open(root/"objects"); mirror that
-        // layout so the tmp dir we chmod is exactly the store's staging dir.
+        // Host::start uses ContentStore::open(root/"objects"); mirror that.
         let store = Arc::new(ContentStore::open(root.join("objects")).unwrap());
-        let store_tmp = root.join("objects").join("tmp");
         let manager = Arc::new(WasmCellManager::new(
             Arc::clone(&store),
             &root,
@@ -1011,10 +1007,11 @@ mod tests {
         // Snapshot of the last durable state, for the rollback comparison.
         let h1 = manager.snapshot("core", "wctr").unwrap();
 
-        // Inject failure: the store's staging dir becomes read-only, so the
-        // next put_deferred fails with EACCES (the CAS object area is
-        // untouched — reads still work).
-        std::fs::set_permissions(&store_tmp, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Inject failure: every CAS fsync fails, so the turn's commit
+        // cannot be made durable (reads still work). This used to chmod the
+        // staging dir read-only, which root ignores: run as root the turn
+        // succeeded and the test hung (review I8).
+        store.inject_sync_faults(u64::MAX);
 
         // Turn 2: the guest runs (its live state file now says 7), but the
         // commit cannot be made durable — the turn must FAIL and the caller
@@ -1036,7 +1033,7 @@ mod tests {
         // Restore the store, then prove the cell rolled back to the last
         // DURABLE state: the next turn re-materializes from the CAS hash
         // that was current before the failure (5, not the uncommitted 7).
-        std::fs::set_permissions(&store_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        store.inject_sync_faults(0);
         let n = fabric
             .call(port.clone(), "get", vec![], Duration::from_secs(30))
             .await

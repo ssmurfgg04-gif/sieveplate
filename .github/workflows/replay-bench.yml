@@ -3,11 +3,14 @@ on:
   push:
     branches: [validation-wasm-replay, "validation-integration*"]
   workflow_dispatch:
+permissions:
+  contents: read
+
 jobs:
   bench:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-setup
       - shell: bash
         run: set -o pipefail; cargo run --release -p sieveplate-engine --example replay_bench | tee replay-bench.md

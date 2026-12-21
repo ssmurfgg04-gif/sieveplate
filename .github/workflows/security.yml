@@ -8,6 +8,9 @@ on:
   schedule:
     - cron: "17 3 * * 1"
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -16,9 +19,9 @@ jobs:
     name: cargo-audit (RustSec)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-setup
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-audit
       - name: cargo audit
@@ -28,12 +31,12 @@ jobs:
     name: cargo-deny (licenses, bans, sources, advisories)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Installed as a prebuilt binary: the Docker-based cargo-deny-action
       # builds from a Docker Hub image and fails whenever Docker Hub rate
       # limits the runner.
       - uses: ./.github/actions/rust-setup
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-deny
       - name: cargo deny
@@ -43,7 +46,7 @@ jobs:
     name: unsafe inventory
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Count unsafe blocks/fns/impls per crate (non-comment lines)
         run: |
           set -euo pipefail
@@ -69,18 +72,17 @@ jobs:
           # 21: +1 wasmtime Module::deserialize for AOT cache in
           # crates/sieveplate-engine/src/wasm_cell.rs (bytes come from Module::serialize
           # with identical Engine config in this process).
-          # 22-25: +4 lock-free SPSC ring in crates/sieveplate-fabric/src/shm_ring.rs
-          # (Send/Sync impls and producer/consumer slot access; disjoint atomic ownership).
-          # 26: +1 x86_64 clwb/sfence range flush in crates/sieveplate-store/src/wal.rs
-          # (PmemWal backend; cfg-gated intrinsics over caller-owned buffer).
-          # 27: +1 pre_exec landlock/rlimit/no_new_privs in crates/sieveplate-ctl/src/exec_cmd.rs
+          # (The SPSC ring in sieveplate-fabric/src/shm_ring.rs, 4 sites, and
+          # the clwb/sfence flush in sieveplate-store/src/wal.rs, 1 site, were
+          # deleted as unused, review I5/I6: -5.)
+          # 22: +1 pre_exec landlock/rlimit/no_new_privs in crates/sieveplate-ctl/src/exec_cmd.rs
           # (async-signal-safe syscalls in forked child before execve).
-          # 28-31: sieve exec sandbox (review C2) in
+          # 23-26: sieve exec sandbox (review C2) in
           # crates/sieveplate-ctl/src/exec_cmd.rs: the landlock ABI probe
           # syscall (integer-only), PR_SET_CHILD_SUBREAPER prctl (integer-only),
           # kill(-pgid) of the command's process group, and kill + waitpid of
           # re-parented leftovers (our own children; no memory passed).
-          budget=31
+          budget=26
           if [ "$total" -gt "$budget" ]; then
             echo "::error::unsafe sites grew from $budget to $total — review and update the audit + budget"
             exit 1
@@ -97,7 +99,7 @@ jobs:
         # enabled: restriction lifted, namespaces are REQUIRED.
         userns: [default, enabled]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-setup
       - name: Report userns settings
         run: |
@@ -116,7 +118,7 @@ jobs:
     name: clippy security lints
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-setup
       - name: Deny-level security lints (non-test code)
         run: |
@@ -133,7 +135,7 @@ jobs:
           for l in unwrap_used expect_used panic indexing_slicing arithmetic_side_effects; do
             printf '%s: %s\n' "$l" "$(grep -c "clippy::$l" clippy-report.txt || true)"
           done | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: clippy-security-report
           path: clippy-report.txt

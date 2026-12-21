@@ -6,12 +6,15 @@ on:
   push:
     branches: ["validation-sharded-log", "validation-integration*"]
   workflow_dispatch:
+permissions:
+  contents: read
+
 jobs:
   ab:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - uses: ./.github/actions/rust-setup
@@ -73,7 +76,7 @@ jobs:
               print(f"| {'on' if k[0] else 'off'} | {k[1]} | {k[2]} | {med(b,'turns_s'):,.0f} {rng(b,'turns_s')} | {med(a,'turns_s'):,.0f} {rng(a,'turns_s')} | {med(b,'p99_us'):,.0f} | {med(a,'p99_us'):,.0f} |")
           PY
           cat out/summary.md >> $GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: sharded-log-ab

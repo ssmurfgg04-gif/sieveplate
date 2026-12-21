@@ -77,6 +77,12 @@ impl Client {
     }
 }
 
+/// The NEW leader's lease in takeover tests. Only the old leader's lease
+/// has to run out for the takeover; the new leader must still hold its
+/// lease at its first append, which a 30-100 ms lease did not on a slower
+/// disk (review I7: two tests failed 3 of 3 runs on a 4-core VM).
+const NEW_LEADER_TTL_MS: u64 = 2000;
+
 fn lease(ttl_ms: u64, hold_ms: u64) -> LeaseConfig {
     LeaseConfig {
         ttl: Duration::from_millis(ttl_ms),
@@ -110,7 +116,7 @@ fn minority_down_writes_reads_and_takeover_continue() {
         // Takeover by B with the minority still down; a DIFFERENT minority
         // down for B than for A also works.
         b.down(&((n - n / 2)..n).collect::<Vec<_>>());
-        let lb = b.log("b", lease(100, 50));
+        let lb = b.log("b", lease(NEW_LEADER_TTL_MS, 50));
         let mut ldr_b = lb.elect(Duration::from_secs(5)).unwrap();
         assert!(ldr_b.ballot > ldr.ballot, "n={n}: takeover bumps ballot");
         let log = lb.entries().unwrap();
@@ -173,7 +179,7 @@ fn partitioned_old_leader_cannot_commit_after_new_ballot() {
     let a = c.client(4, QuorumMutation::None);
     let b = c.client(5, QuorumMutation::None);
     let la = a.log("a", lease(50, 20));
-    let lb = b.log("b", lease(50, 20));
+    let lb = b.log("b", lease(NEW_LEADER_TTL_MS, 20));
     let mut old = la.elect(Duration::from_secs(2)).unwrap();
     la.append(&mut old, b"a0").unwrap();
     old.check_lease = false; // a paused leader that still believes
@@ -214,7 +220,7 @@ fn old_leader_append_after_barrier_is_rejected() {
     let a = c.client(6, QuorumMutation::None);
     let b = c.client(7, QuorumMutation::None);
     let la = a.log("a", lease(30, 10));
-    let lb = b.log("b", lease(30, 10));
+    let lb = b.log("b", lease(NEW_LEADER_TTL_MS, 10));
     let mut old = la.elect(Duration::from_secs(2)).unwrap();
     old.check_lease = false;
     for i in 0..5 {
@@ -248,7 +254,7 @@ fn crash_between_majority_write_and_ack() {
     ));
     // New leader recovers from a majority: the decided entry is there, in
     // order, before the new barrier; the acked one too.
-    let lb = b.log("b", lease(50, 20));
+    let lb = b.log("b", lease(NEW_LEADER_TTL_MS, 20));
     let mut nb = lb.elect(Duration::from_secs(5)).unwrap();
     let log = lb.entries().unwrap();
     let pos = |d: &[u8]| log.iter().position(|(_, e)| e.data == d).unwrap();

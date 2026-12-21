@@ -5,6 +5,9 @@ on:
     branches: [main, "validation-*", "security-*"]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -12,18 +15,31 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: ./.github/actions/rust-setup
 
       - name: Format
         run: cargo fmt --all -- --check
 
+      # The runtime crates (workspace default-members). The OS image,
+      # microVM launcher and validation harness are gated by
+      # peripheral.yml when their files change (review I10).
       - name: Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-nextest
+
+      # nextest: every test in its own process with a time limit
+      # (.config/nextest.toml), so a hung test fails the run in minutes
+      # instead of stalling it (review I8). Doctests run separately.
       - name: Tests
-        run: cargo test --workspace
+        run: cargo nextest run --profile ci
+
+      - name: Doctests
+        run: cargo test --doc
 
       - name: Vertical slice smoke (release)
         run: |
@@ -54,7 +70,7 @@ jobs:
   sandbox:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: ./.github/actions/rust-setup
 
@@ -66,7 +82,7 @@ jobs:
   ebpf:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: ./.github/actions/rust-setup
 
@@ -77,44 +93,3 @@ jobs:
       # CARGO_HOME/RUSTUP_HOME are preserved so the cache applies.
       - name: eBPF load/attach test (as root)
         run: sudo env HOME=$HOME CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME $(which cargo) test -p sieveplate-senses -- --ignored --nocapture
-
-  sel4:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      # Actually BUILD a seL4 (Microkit) system and BOOT it under QEMU.
-      - name: Install QEMU + LLVM toolchain (aarch64)
-        run: |
-          sudo apt-get update || true
-          sudo apt-get install -y qemu-system-arm clang lld
-
-      - name: Install Microkit SDK
-        run: |
-          wget -q https://github.com/seL4/microkit/releases/download/2.3.1/microkit-sdk-2.3.1-linux-x86-64.tar.gz
-          tar xf microkit-sdk-2.3.1-linux-x86-64.tar.gz
-          echo "MICROKIT_SDK=$PWD/microkit-sdk-2.3.1" >> $GITHUB_ENV
-
-      # debug config: the release build silences the debug console, and
-      # the smoke test greps the console for the boot banner.
-      - name: Build seL4 system (qemu_virt_aarch64, debug)
-        working-directory: platforms/sel4
-        run: |
-          chmod +x build.sh
-          CONFIG=debug ./build.sh "$MICROKIT_SDK" qemu_virt_aarch64
-
-      - name: Boot seL4 under QEMU (smoke)
-        working-directory: platforms/sel4
-        run: |
-          chmod +x boot-smoke.sh
-          ./boot-smoke.sh
-
-  nix:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
-        with:
-          nix_path: nixpkgs=channel:nixos-unstable
-      - name: nix flake check
-        run: nix flake check --print-build-logs
