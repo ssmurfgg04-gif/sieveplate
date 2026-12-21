@@ -11,7 +11,9 @@
 //! error when the turn rolls back, so callers never hang.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use tokio::sync::oneshot;
 
@@ -123,14 +125,7 @@ impl Promises {
     /// resolves before the caller registers its waiter.
     pub fn mint(&self) -> PromiseId {
         let pid = next_id();
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .live
-            .entry(pid)
-            .or_default()
-            .born = Some(std::time::Instant::now());
+        self.inner.state.lock().live.entry(pid).or_default().born = Some(std::time::Instant::now());
         pid
     }
 
@@ -143,7 +138,7 @@ impl Promises {
         payload: Vec<u8>,
     ) -> Result<Vec<Continuation>, crate::session::SessionError> {
         {
-            let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let st = self.inner.state.lock();
             match st.live.get(&pid) {
                 Some(slot) if slot.done.is_some() => {
                     return Err(crate::session::SessionError::AlreadyResolved(pid))
@@ -165,7 +160,7 @@ impl Promises {
     pub fn expire_older_than(&self, max_age: std::time::Duration) -> Vec<PromiseId> {
         let now = std::time::Instant::now();
         let dead: Vec<PromiseId> = {
-            let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let st = self.inner.state.lock();
             st.live
                 .iter()
                 .filter(|(_, s)| s.done.is_none())
@@ -186,7 +181,7 @@ impl Promises {
     /// receiver is immediately ready.
     pub fn waiter(&self, pid: PromiseId) -> oneshot::Receiver<PromiseResult> {
         let (tx, rx) = oneshot::channel();
-        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock();
         if let Some(slot) = st.live.get_mut(&pid) {
             match &slot.done {
                 Some(done) => {
@@ -213,7 +208,7 @@ impl Promises {
     /// Pipe a continuation onto a promise. If already resolved, the
     /// continuation is returned to the caller for immediate delivery.
     pub fn pipe(&self, pid: PromiseId, cont: Continuation) -> Option<Continuation> {
-        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock();
         if let Some(slot) = st.live.get_mut(&pid) {
             return match &slot.done {
                 Some(Ok(_)) => Some(cont), // fire now
@@ -235,7 +230,7 @@ impl Promises {
     /// ids (promises minted by a *foreign* registry — e.g. a reply hopping
     /// through this host) are ignored without allocating state.
     pub fn resolve_notify(&self, pid: PromiseId, payload: Vec<u8>) -> Vec<Continuation> {
-        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock();
         if !st.live.contains_key(&pid) {
             return Vec::new();
         }
@@ -257,7 +252,7 @@ impl Promises {
     /// receives the error; piped continuations are dropped. Unknown ids are
     /// ignored (foreign registry).
     pub fn resolve_fail(&self, pid: PromiseId, reason: String) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock();
         if !st.live.contains_key(&pid) {
             return;
         }
@@ -277,7 +272,7 @@ impl Promises {
     /// Peek at a resolved promise's payload without registering a waiter.
     /// `None` for failed or pending promises.
     pub fn peek(&self, pid: PromiseId) -> Option<Vec<u8>> {
-        let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = self.inner.state.lock();
         st.live
             .get(&pid)
             .and_then(|s| s.done.clone())
@@ -287,12 +282,7 @@ impl Promises {
 
     /// Drop a promise (e.g. after timeout) so late continuations fail fast.
     pub fn cancel(&self, pid: PromiseId) {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .live
-            .remove(&pid);
+        self.inner.state.lock().live.remove(&pid);
     }
 }
 

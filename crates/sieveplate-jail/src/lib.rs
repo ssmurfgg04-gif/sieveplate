@@ -18,10 +18,12 @@
 //! the other (ADR-0005).
 
 pub mod parent;
+pub mod pool;
 pub mod proto;
 pub mod sandbox;
 pub mod worker;
 
 pub use parent::JailProc;
+pub use pool::JailPool;
 pub use sandbox::{LandlockStatus, SandboxError, SandboxPolicy, SandboxReport};
 pub use worker::run_worker;

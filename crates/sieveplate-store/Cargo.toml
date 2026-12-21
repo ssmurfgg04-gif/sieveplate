@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "L3: content-addressable semantic store — CAS, hash-chained event log, embedded Datalog engine"
 
+[features]
+blake3 = ["dep:blake3"]
+
 [dependencies]
+blake3 = { version = "1", optional = true }
 sha2.workspace = true
 hex.workspace = true
 serde.workspace = true
@@ -16,3 +20,4 @@ chacha20poly1305.workspace = true
 getrandom.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
+parking_lot = "0.12"

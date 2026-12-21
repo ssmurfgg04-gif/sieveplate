@@ -20,8 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - name: prepare baseline tree (08e0cb4 + this bench harness)
         run: |
           git worktree add "$RUNNER_TEMP/base" 08e0cb4

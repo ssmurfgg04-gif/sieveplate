@@ -14,7 +14,9 @@ pub mod relay;
 pub mod replication;
 pub mod timer_service;
 pub mod versioning;
+#[cfg(feature = "wasm")]
 pub mod wasm_cell;
+#[cfg(feature = "wasm")]
 pub mod wasm_replay;
 
 pub use cluster::{handoff, wake_placed, ClusterNode, HandoffOutcome, PlacementPolicy, Route};

@@ -23,8 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - run: cargo build --release -p sieveplate-store --example storage_bench
       - run: |
           ./target/release/examples/storage_bench /tmp/storage-bench | tee storage_bench.json
@@ -41,8 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - run: cargo build --release -p sieveplate-store --example economics_bench
       - run: |
           ./target/release/examples/economics_bench /tmp/econ | tee economics_bench.json
@@ -59,8 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - run: cargo build --release -p sieveplate-engine --example million_cells
       - run: |
           ./target/release/examples/million_cells 100000 | tee million_cells_100k.json
@@ -77,8 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - run: cargo build --release -p sieveplate-store --example crash_harness
       - run: |
           ./target/release/examples/crash_harness 10 | tee harness.log

@@ -67,9 +67,7 @@ async fn write_manifest(
 
 type ManifestEntry = (String, String, u64);
 
-fn read_manifest(
-    root: &std::path::Path,
-) -> Result<Vec<ManifestEntry>, Box<dyn std::error::Error>> {
+fn read_manifest(root: &std::path::Path) -> Result<Vec<ManifestEntry>, Box<dyn std::error::Error>> {
     let s = std::fs::read_to_string(manifest_path(root))?;
     let mut out = Vec::new();
     for line in s.lines() {

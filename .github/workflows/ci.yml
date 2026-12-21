@@ -14,13 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -62,11 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
 
       # seccomp works unprivileged; these spawn REAL jailed worker
       # processes and assert socket()/open() denial inside them.
@@ -78,11 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
 
       - name: Build senses
         run: cargo build -p sieveplate-senses

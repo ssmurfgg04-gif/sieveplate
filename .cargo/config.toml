@@ -1,0 +1,2 @@
+# For maximum local benchmark performance (PGO / native SIMD / SHA-NI):
+#   RUSTFLAGS="-C target-cpu=native" cargo build --release

@@ -58,9 +58,10 @@ use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(not(feature = "blake3"))]
 use sha2::{Digest, Sha256};
 
 use crate::error::StoreError;
@@ -68,10 +69,17 @@ use crate::error::StoreError;
 /// A content hash: lowercase hex SHA-256 (64 chars).
 pub type Hash = String;
 
-/// Compute the SHA-256 content hash of `data`.
+/// Compute the content hash of `data`.
+#[cfg(not(feature = "blake3"))]
 pub fn content_hash(data: &[u8]) -> Hash {
     let digest = Sha256::digest(data);
     hex::encode(digest)
+}
+
+/// Compute the BLAKE3 content hash of `data`.
+#[cfg(feature = "blake3")]
+pub fn content_hash(data: &[u8]) -> Hash {
+    blake3::hash(data).to_hex().to_string()
 }
 
 /// Statistics snapshot returned by [`ContentStore::stats`]: on-disk totals
@@ -315,18 +323,18 @@ type SyncOutcome = (
 #[derive(Debug, Clone)]
 pub struct ContentStore {
     root: PathBuf,
-    pending: Arc<Mutex<Vec<PendingFile>>>,
+    pending: Arc<parking_lot::Mutex<Vec<PendingFile>>>,
     /// Inodes currently queued in `pending`, so `put_deferred` can skip
     /// re-queueing a duplicate handle for an object whose original handle is
     /// still pending (flush clears the set when it takes the list).
-    pending_inodes: Arc<Mutex<HashSet<u64>>>,
+    pending_inodes: Arc<parking_lot::Mutex<HashSet<u64>>>,
     /// Serializes `flush` calls: a flush that begins after a `put_deferred`
     /// returned must have synced that object when it returns, even if other
     /// threads flush concurrently. Without this, a racing flush could take
     /// the just-enqueued handle and this caller's flush would return before
     /// that sync completes — breaking "durable on return" for the deferred
     /// path.
-    flush_lock: Arc<Mutex<()>>,
+    flush_lock: Arc<parking_lot::Mutex<()>>,
     /// Group commit across callers (e.g. every vat of a host): each
     /// `flush` takes a ticket before waiting for `flush_lock`; a flush
     /// covers every ticket issued before it took the pending list, and
@@ -354,9 +362,9 @@ impl ContentStore {
         fs::create_dir_all(root.join("tmp"))?;
         Ok(Self {
             root,
-            pending: Arc::new(Mutex::new(Vec::new())),
-            pending_inodes: Arc::new(Mutex::new(HashSet::new())),
-            flush_lock: Arc::new(Mutex::new(())),
+            pending: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            pending_inodes: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            flush_lock: Arc::new(parking_lot::Mutex::new(())),
             flush_tickets: Arc::new(AtomicU64::new(0)),
             flush_done: Arc::new(AtomicU64::new(0)),
             maintenance: Arc::new(RwLock::new(())),
@@ -561,11 +569,7 @@ impl ContentStore {
                     // already pending: its flush covers the object.
                     let ino = fd_inode(&f);
                     let already_pending = match ino {
-                        Some(ino) => self
-                            .pending_inodes
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .contains(&ino),
+                        Some(ino) => self.pending_inodes.lock().contains(&ino),
                         None => false,
                     };
                     if !already_pending {
@@ -573,21 +577,15 @@ impl ContentStore {
                             .parent()
                             .map(Path::to_path_buf)
                             .unwrap_or_else(|| self.root.join("objects"));
-                        self.pending
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .push(PendingFile {
-                                file: f,
-                                final_path: obj_path,
-                                dir: parent,
-                                data: Arc::new(data.to_vec()),
-                                hash: hash.clone(),
-                            });
+                        self.pending.lock().push(PendingFile {
+                            file: f,
+                            final_path: obj_path,
+                            dir: parent,
+                            data: Arc::new(data.to_vec()),
+                            hash: hash.clone(),
+                        });
                         if let Some(ino) = ino {
-                            self.pending_inodes
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .insert(ino);
+                            self.pending_inodes.lock().insert(ino);
                         }
                         self.counters
                             .puts_deferred_existing_requeued
@@ -634,21 +632,15 @@ impl ContentStore {
         }
         fs::rename(&tmp, &obj_path)?;
         let ino = fd_inode(&f);
-        self.pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(PendingFile {
-                file: f,
-                final_path: obj_path,
-                dir: parent,
-                data: Arc::new(data.to_vec()),
-                hash: hash.clone(),
-            });
+        self.pending.lock().push(PendingFile {
+            file: f,
+            final_path: obj_path,
+            dir: parent,
+            data: Arc::new(data.to_vec()),
+            hash: hash.clone(),
+        });
         if let Some(ino) = ino {
-            self.pending_inodes
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(ino);
+            self.pending_inodes.lock().insert(ino);
         }
         Ok(hash)
     }
@@ -702,7 +694,7 @@ impl ContentStore {
         // caller's flush could return while the earlier one's syncs are
         // still in flight.
         let ticket = self.flush_tickets.fetch_add(1, Ordering::SeqCst) + 1;
-        let _flush_guard = self.flush_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _flush_guard = self.flush_lock.lock();
         if self.flush_done.load(Ordering::SeqCst) >= ticket {
             self.counters.flush_calls.fetch_add(1, Ordering::Relaxed);
             // a flush that started after our ticket already completed:
@@ -716,14 +708,11 @@ impl ContentStore {
         let _maintenance = self.maintenance.read().unwrap_or_else(|p| p.into_inner());
         self.counters.flush_calls.fetch_add(1, Ordering::Relaxed);
         let pending: Vec<PendingFile> = {
-            let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.pending.lock();
             let taken = std::mem::take(&mut *g);
             // The taken handles left the queue; drop their dedup markers so
             // a later put_deferred (survivor path) can re-queue them.
-            self.pending_inodes
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
+            self.pending_inodes.lock().clear();
             taken
         };
         let mut dirs: HashSet<PathBuf> = HashSet::new();
@@ -816,12 +805,9 @@ impl ContentStore {
         }
         if !retry.is_empty() {
             let inodes: Vec<u64> = retry.iter().filter_map(|p| fd_inode(&p.file)).collect();
-            let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.pending.lock();
             g.extend(retry);
-            self.pending_inodes
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .extend(inodes);
+            self.pending_inodes.lock().extend(inodes);
         }
         match first_err {
             Some(e) => Err(e),
@@ -897,7 +883,7 @@ impl ContentStore {
     pub fn gc(&self, reachable: &HashSet<Hash>) -> Result<(usize, u64), StoreError> {
         let _maintenance = self.maintenance.write().unwrap_or_else(|p| p.into_inner());
         let pending_paths: HashSet<PathBuf> = {
-            let g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let g = self.pending.lock();
             g.iter().map(|p| p.final_path.clone()).collect()
         };
         let mut deleted = 0usize;
@@ -944,7 +930,7 @@ impl ContentStore {
             }
         }
         if !deleted_paths.is_empty() {
-            let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.pending.lock();
             g.retain(|p| !deleted_paths.contains(&p.final_path));
         }
         for dir in deleted_dirs {
@@ -1019,6 +1005,7 @@ impl ContentStore {
 /// Stream-hash an open object file and compare against the expected `hash`
 /// and length. Constant memory (64 KiB buffer): objects can be large. The
 /// file must be freshly opened (read position at 0).
+#[cfg(not(feature = "blake3"))]
 fn file_content_matches(f: &fs::File, hash: &str, len: u64) -> std::io::Result<bool> {
     if f.metadata()?.len() != len {
         return Ok(false);
@@ -1034,6 +1021,24 @@ fn file_content_matches(f: &fs::File, hash: &str, len: u64) -> std::io::Result<b
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()) == hash)
+}
+
+#[cfg(feature = "blake3")]
+fn file_content_matches(f: &fs::File, hash: &str, len: u64) -> std::io::Result<bool> {
+    if f.metadata()?.len() != len {
+        return Ok(false);
+    }
+    let mut file = f;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hasher = blake3::Hasher::new();
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().as_str() == hash)
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -1117,6 +1122,7 @@ fn walk_objects(dir: &Path) -> Result<Vec<(String, PathBuf)>, StoreError> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
 
     #[test]
     fn sync_mode_follows_serial_latency() {
@@ -1328,7 +1334,7 @@ mod tests {
         // is still pending add no second handle.
         store.put_deferred(&data).unwrap();
         store.put_deferred(&data).unwrap();
-        assert_eq!(store.pending.lock().unwrap().len(), 1);
+        assert_eq!(store.pending.lock().len(), 1);
         assert_eq!(store.flush().unwrap(), 1);
         assert_eq!(store.get(&h).unwrap().unwrap(), data);
     }
@@ -1366,7 +1372,7 @@ mod tests {
         // Nothing left pending, nothing lost: every object written by every
         // thread is present and correct.
         assert_eq!(store.flush().unwrap(), 0);
-        assert_eq!(store.pending.lock().unwrap().len(), 0);
+        assert_eq!(store.pending.lock().len(), 0);
         for (h, data) in all.lock().unwrap().iter() {
             assert_eq!(store.get(h).unwrap().unwrap(), *data);
         }
@@ -1641,15 +1647,12 @@ mod tests {
                     for t in 0..20u8 {
                         st.put_deferred(&[v, t, 0xAB]).unwrap();
                         st.flush().unwrap();
-                        assert!(
-                            st.pending.lock().unwrap().iter().count() <= 8,
-                            "pending bounded"
-                        );
+                        assert!(st.pending.lock().iter().count() <= 8, "pending bounded");
                     }
                 });
             }
         });
-        assert!(store.pending.lock().unwrap().is_empty(), "every put synced");
+        assert!(store.pending.lock().is_empty(), "every put synced");
         let s = store.stats().unwrap();
         assert_eq!(s.flush_calls, 2 + 160);
         let _ = fs::remove_dir_all(&dir);

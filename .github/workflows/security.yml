@@ -66,7 +66,16 @@ jobs:
           # 20: +1 glibc `malloc_trim` FFI call in Host::trim_allocator
           # (crates/sieveplate-engine/src/host.rs; returns freed heap pages
           # to the OS after bulk eviction; no arguments beyond an integer).
-          budget=20
+          # 21: +1 wasmtime Module::deserialize for AOT cache in
+          # crates/sieveplate-engine/src/wasm_cell.rs (bytes come from Module::serialize
+          # with identical Engine config in this process).
+          # 22-25: +4 lock-free SPSC ring in crates/sieveplate-fabric/src/shm_ring.rs
+          # (Send/Sync impls and producer/consumer slot access; disjoint atomic ownership).
+          # 26: +1 x86_64 clwb/sfence range flush in crates/sieveplate-store/src/wal.rs
+          # (PmemWal backend; cfg-gated intrinsics over caller-owned buffer).
+          # 27: +1 pre_exec landlock/rlimit/no_new_privs in crates/sieveplate-ctl/src/exec_cmd.rs
+          # (async-signal-safe syscalls in forked child before execve).
+          budget=27
           if [ "$total" -gt "$budget" ]; then
             echo "::error::unsafe sites grew from $budget to $total — review and update the audit + budget"
             exit 1
@@ -84,8 +93,7 @@ jobs:
         userns: [default, enabled]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - name: Report userns settings
         run: |
           sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo "no apparmor userns sysctl"
@@ -104,10 +112,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - name: Deny-level security lints (non-test code)
         run: |
           cargo clippy --workspace --lib --bins -- -D warnings \

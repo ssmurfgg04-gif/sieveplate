@@ -14,8 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
       - name: build after
         run: cargo build --release -p sieveplate-store --example evlog_ab --example storage_bench
       - name: build before (08e0cb4)

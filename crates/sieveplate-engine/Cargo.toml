@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "L4: cell instantiation engine — create/destroy/snapshot/restore/scale-to-zero with latency targets"
 
+[features]
+default = ["wasm"]
+wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
+
+[[example]]
+name = "replay_bench"
+required-features = ["wasm"]
+
 [dependencies]
 sieveplate-core.workspace = true
 sieveplate-store.workspace = true
@@ -18,7 +26,7 @@ thiserror.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
 bincode.workspace = true
-wasmtime = "51.0.1"
-wasmtime-wasi = "51.0.1"
+wasmtime = { version = "51.0.2", optional = true }
+wasmtime-wasi = { version = "51.0.2", optional = true }
 wat = "1.261.0"
 base64 = "0.23.1"

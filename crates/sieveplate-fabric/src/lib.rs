@@ -17,6 +17,7 @@ pub mod net;
 pub mod peer_gate;
 pub mod router;
 pub mod secure;
+pub mod shm_ring;
 
 pub use error::FabricError;
 pub use identity::{

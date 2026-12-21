@@ -563,7 +563,7 @@ impl Writer {
         self.file.sync_all().map_err(|e| capture(&e))?;
         fsync_dir(&segment_parent_dir(&self.base)).map_err(|e| capture(&e))?;
         let dup = self.file.try_clone().map_err(|e| capture(&e))?;
-        *self.sync.file.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(dup);
+        *self.sync.file.lock() = Arc::new(dup);
         self.seg_bytes = 0;
         let prev_seg = self.seg_idx - 1;
         let attrs = vec![
@@ -1218,7 +1218,7 @@ fn replay_shard(path: &Path) -> Result<ReplayedShard, StoreError> {
 pub(crate) struct ShardSync {
     /// Active segment fd (a dup of the writer's), replaced on rotation;
     /// the sealed segment was already fdatasynced by the rotation itself.
-    file: Mutex<Arc<fs::File>>,
+    file: parking_lot::Mutex<Arc<fs::File>>,
     /// Set by the writer after each write, cleared by the coordinator just
     /// before it syncs (rounds are sequential, so a cleared flag means a
     /// completed sync covers everything written before the clear).
@@ -1242,7 +1242,7 @@ struct CoordStats {
     /// device so batching is deterministic in tests).
     delay_us: AtomicU64,
     /// Held for the duration of every round (coordinator or inline).
-    round: Mutex<()>,
+    round: parking_lot::Mutex<()>,
 }
 
 /// Counters of the host-wide fsync coordinator (see [`EventLog::fsync_stats`]).
@@ -1265,12 +1265,7 @@ fn sync_shards(uniq: &[Arc<ShardSync>]) -> (usize, Vec<(usize, io::Result<()>)>)
         .iter()
         .enumerate()
         .filter(|(_, s)| s.dirty.swap(false, Ordering::AcqRel))
-        .map(|(i, s)| {
-            (
-                i,
-                Arc::clone(&s.file.lock().unwrap_or_else(|e| e.into_inner())),
-            )
-        })
+        .map(|(i, s)| (i, Arc::clone(&s.file.lock())))
         .collect();
     let results: Vec<(usize, io::Result<()>)> = if todo.len() <= 1 {
         todo.iter().map(|(i, f)| (*i, f.sync_data())).collect()
@@ -1296,7 +1291,7 @@ fn sync_shards(uniq: &[Arc<ShardSync>]) -> (usize, Vec<(usize, io::Result<()>)>)
 
 fn run_coordinator(rx: mpsc::Receiver<SyncReq>, stats: Arc<CoordStats>) {
     while let Ok(first) = rx.recv() {
-        let _round = stats.round.lock().unwrap_or_else(|e| e.into_inner());
+        let _round = stats.round.lock();
         let d = stats.delay_us.load(Ordering::Relaxed);
         if d > 0 {
             std::thread::sleep(std::time::Duration::from_micros(d));
@@ -1433,7 +1428,7 @@ fn new_writer(base: PathBuf, threshold: u64) -> Result<Writer, StoreError> {
         base,
         file,
         sync: Arc::new(ShardSync {
-            file: Mutex::new(Arc::new(dup)),
+            file: parking_lot::Mutex::new(Arc::new(dup)),
             dirty: AtomicBool::new(false),
         }),
         seg_idx,
@@ -1772,7 +1767,7 @@ impl EventLog {
         // Fast path: no round in progress -> fdatasync inline on the
         // caller (no thread hop). The coordinator only coalesces requests
         // that arrive while a round runs.
-        if let Ok(_round) = self.inner.stats.round.try_lock() {
+        if let Some(_round) = self.inner.stats.round.try_lock() {
             let (n, results) = sync_shards(&shards);
             let mut res = Ok(());
             for (i, r) in results {

@@ -21,6 +21,7 @@ pub mod envelope;
 pub mod error;
 pub mod ids;
 pub mod metrics;
+pub mod mvcc;
 pub mod port;
 pub mod promise;
 pub mod relay;
