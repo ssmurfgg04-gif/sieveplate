@@ -59,6 +59,10 @@ pub struct Params {
     pub mix_sessions: u64,
     /// mixed: xorshift iterations in each session's ask.
     pub mix_work: u64,
+    /// distributed: sequential remote asks (request/reply) node A -> node B.
+    pub dist_asks: u64,
+    /// distributed: one-way messages node A -> node B, then one ask.
+    pub dist_flood: u64,
 }
 
 impl Params {
@@ -80,6 +84,8 @@ impl Params {
             mix_clients: 64,
             mix_sessions: 1_000,
             mix_work: 1_000,
+            dist_asks: 20_000,
+            dist_flood: 200_000,
         }
     }
 
@@ -94,6 +100,8 @@ impl Params {
             pr_msgs: s(d.pr_msgs).max(d.pr_producers),
             sup_msgs: s(d.sup_msgs).max(d.sup_poison_every),
             mix_sessions: s(d.mix_sessions),
+            dist_asks: s(d.dist_asks),
+            dist_flood: s(d.dist_flood),
             ..d
         }
     }

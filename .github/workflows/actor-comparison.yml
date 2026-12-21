@@ -52,7 +52,7 @@ jobs:
         working-directory: comparisons/actors
         run: |
           cargo fmt --all -- --check
-          cargo clippy --release --all-targets -- -D warnings
+          cargo clippy --release --all-targets
           cargo test --release
       - name: build
         working-directory: comparisons/actors

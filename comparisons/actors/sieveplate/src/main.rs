@@ -540,7 +540,8 @@ async fn mixed(cfg: &Cfg, p: &Params) -> Result<Iter, String> {
             for si in 0..n {
                 let t = Instant::now();
                 let port = rig.port(ci as usize, &format!("s{ci}-{si}"));
-                rig.create(&port, "bench:session", std::slice::from_ref(&stats)).await?;
+                rig.create(&port, "bench:session", std::slice::from_ref(&stats))
+                    .await?;
                 for k in 1..=3 {
                     rig.tell(&port, "add", b(ci * 1_000_003 + si * 7 + k))
                         .await?;
@@ -573,6 +574,162 @@ async fn mixed(cfg: &Cfg, p: &Params) -> Result<Iter, String> {
         .with("peak_rss_mib", mib))
 }
 
+// -------------------------------------------------------------- distributed
+
+/// Node B: a host with an echo cell and a sink cell, serving SIEVE1 links
+/// (hybrid post-quantum handshake, ChaCha20-Poly1305 frames: the only
+/// mode Sieveplate links have) until killed.
+async fn dist_server(cfg: &Cfg, listen: &str) -> Result<(), String> {
+    let host = Host::start(
+        HostConfig {
+            host: "b".into(),
+            vats: (0..cfg.vats).map(|i| format!("v{i}")).collect(),
+            mailbox_capacity: 4096,
+            worker_exe: None,
+            drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
+        },
+        cfg.root.join("node-b"),
+    )
+    .map_err(e)?;
+    for (t, r) in ROLES {
+        host.registry.register(*t, Arc::new(Factory(*r)));
+    }
+    let rig = Rig {
+        host: Arc::new(host),
+        vats: (0..cfg.vats).map(|i| format!("v{i}")).collect(),
+        audit: cfg.audit,
+        root: cfg.root.join("node-b"),
+    };
+    let echo = Port::new("b", "v0", "echo");
+    let sink = Port::new("b", "v1", "sink");
+    let sink = if cfg.vats > 1 {
+        sink
+    } else {
+        Port::new("b", "v0", "sink")
+    };
+    rig.create(&echo, "bench:pp", &[]).await?;
+    rig.create(&sink, "bench:stats", &[]).await?;
+    let link = link_cfg(&cfg.root, "b")?;
+    let net = sieveplate_fabric::serve(rig.host.fabric.clone(), listen, link)
+        .await
+        .map_err(e)?;
+    eprintln!("sieveplate node b listening on {}", net.local_addr);
+    println!("READY");
+    loop {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+fn link_cfg(root: &std::path::Path, tag: &str) -> Result<sieveplate_fabric::LinkConfig, String> {
+    let dir = root.join(format!("identity-{tag}"));
+    let identity = sieveplate_fabric::HostIdentity::load_or_create(&dir, tag).map_err(e)?;
+    let peers =
+        Arc::new(sieveplate_fabric::KnownPeers::open(dir.join("known_peers.json")).map_err(e)?);
+    Ok(sieveplate_fabric::LinkConfig::new(identity, peers))
+}
+
+/// Node A: the driver host. One link to node B (trust on first use).
+struct Dist {
+    _net: sieveplate_fabric::Network,
+    host: Arc<Host>,
+    echo: Port,
+    sink: Port,
+}
+
+async fn dist_connect(cfg: &Cfg, peer: &str) -> Result<Dist, String> {
+    let host = Host::start(
+        HostConfig {
+            host: "a".into(),
+            vats: vec!["v0".into()],
+            mailbox_capacity: 4096,
+            worker_exe: None,
+            drain_on_shutdown: true,
+            max_blocked_senders_per_vat: sieveplate_engine::DEFAULT_MAX_BLOCKED_SENDERS,
+        },
+        cfg.root.join("node-a"),
+    )
+    .map_err(e)?;
+    // Every host serves (that also starts its route announcements, which
+    // the reply path to node a depends on), even one that only dials out.
+    let net = sieveplate_fabric::serve(
+        host.fabric.clone(),
+        "127.0.0.1:0",
+        link_cfg(&cfg.root, "a")?,
+    )
+    .await
+    .map_err(e)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    eprintln!("node a started; connecting to {peer}");
+    loop {
+        let link = link_cfg(&cfg.root, "a")?;
+        let r = tokio::time::timeout(
+            Duration::from_secs(15),
+            sieveplate_fabric::connect_peer(&host.fabric, "b", peer, &link),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(sieveplate_fabric::FabricError::Codec(
+                "connect timed out".into(),
+            ))
+        });
+        match r {
+            Ok(()) => {
+                eprintln!("linked to node b at {peer}");
+                break;
+            }
+            Err(err) if Instant::now() < deadline => {
+                eprintln!("connect {peer}: {err:?}; retrying");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(err) => return Err(e(err)),
+        }
+    }
+    while host.fabric.mesh().hops("b") != Some(1) {
+        if Instant::now() > deadline {
+            return Err("route to node b never converged".into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let sink = if cfg.vats > 1 { "v1" } else { "v0" };
+    Ok(Dist {
+        _net: net,
+        host: Arc::new(host),
+        echo: Port::new("b", "v0", "echo"),
+        sink: Port::new("b", sink, "sink"),
+    })
+}
+
+async fn distributed(d: &Dist, p: &Params) -> Result<Iter, String> {
+    let f = &d.host.fabric;
+    let mut lat = Lat::with_capacity(p.dist_asks as usize);
+    let t0 = Instant::now();
+    for i in 0..p.dist_asks {
+        let t = Instant::now();
+        let v = u64p(&f.call(d.echo.clone(), "echo", b(i), T).await.map_err(e)?);
+        lat.push(t);
+        check(v == i + 1, || "remote echo value".into())?;
+    }
+    let ms = ms_since(t0);
+    let before = u64p(&f.call(d.sink.clone(), "get", vec![], T).await.map_err(e)?);
+    let t1 = Instant::now();
+    for i in 0..p.dist_flood {
+        f.deliver(Envelope::new(d.sink.clone(), "rec", b(i)))
+            .await
+            .map_err(e)?;
+    }
+    // One link, one sink vat: the ask is handled after every earlier send.
+    let after = u64p(&f.call(d.sink.clone(), "get", vec![], T).await.map_err(e)?);
+    let flood_s = t1.elapsed().as_secs_f64();
+    check(after - before == p.dist_flood, || {
+        format!("sink saw {} of {}", after - before, p.dist_flood)
+    })?;
+    Ok(Iter::new(ms, p.dist_asks)
+        .with("ask_p50_us", lat.p(0.5))
+        .with("ask_p99_us", lat.p(0.99))
+        .with("flood_msgs_per_s", p.dist_flood as f64 / flood_s))
+}
+
 // ------------------------------------------------------------------ driver
 
 fn e(x: impl std::fmt::Debug) -> String {
@@ -581,6 +738,12 @@ fn e(x: impl std::fmt::Debug) -> String {
 
 fn main() {
     let args = c::Args::parse();
+    if std::env::var_os("RUST_LOG").is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .init();
+    }
     std::panic::set_hook(Box::new(|i| {
         if !i.to_string().contains("poison") {
             eprintln!("{i}");
@@ -601,6 +764,27 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
+    if args.workloads == ["dist-server"] {
+        let listen: String = args
+            .get("--listen")
+            .unwrap_or_else(|| "0.0.0.0:7400".into());
+        if let Err(err) = rt.block_on(dist_server(&cfg, &listen)) {
+            eprintln!("dist-server: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let dist = if args.workloads.iter().any(|w| w == "distributed") {
+        let peer: String = args
+            .get("--peer")
+            .unwrap_or_else(|| "127.0.0.1:7400".into());
+        Some(
+            rt.block_on(dist_connect(&cfg, &peer))
+                .expect("connect to node b"),
+        )
+    } else {
+        None
+    };
     c::run(
         "sieveplate",
         option_env!("SIEVEPLATE_REV").unwrap_or("0.1.1"),
@@ -614,6 +798,7 @@ fn main() {
                     "pressure" => pressure(&cfg, p).await,
                     "supervision" => supervision(&cfg, p).await,
                     "mixed" => mixed(&cfg, p).await,
+                    "distributed" => distributed(dist.as_ref().ok_or("no peer")?, p).await,
                     _ => Err(format!("unknown workload {w}")),
                 }
             })
