@@ -2749,6 +2749,7 @@ dependencies = [
  "sieveplate-store",
  "tokio",
  "tracing",
+ "ureq",
 ]
 
 [[package]]

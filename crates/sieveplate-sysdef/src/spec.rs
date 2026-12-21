@@ -59,6 +59,137 @@ pub struct SystemSpec {
     /// Skipped when absent so existing specs keep their closure hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gc: Option<GcCfg>,
+    /// Optional web search add-on for agent cells. Off when absent and off
+    /// unless `enabled = true`; a cell uses it only with a CALL capability
+    /// for its port. Skipped when absent so existing specs keep their
+    /// closure hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<WebSearchCfg>,
+}
+
+/// `[web_search]`: the opt-in web search add-on (see
+/// `docs/web-search-addon.md`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebSearchCfg {
+    /// The switch. `false` (the default) keeps the settings but runs no
+    /// search cell, and capabilities for it are rejected.
+    #[serde(default)]
+    pub enabled: bool,
+    /// `searxng` (default; self-hosted, no key) or `brave`.
+    #[serde(default = "default_ws_provider")]
+    pub provider: String,
+    /// SearXNG base URL (required for `searxng`); for `brave`, optional
+    /// override of the API URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// NAME of the environment variable that holds the API key (`brave`).
+    /// The key itself never goes in the spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default = "default_ws_max_results")]
+    pub max_results: usize,
+    #[serde(default = "default_ws_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_ws_qpm")]
+    pub max_queries_per_minute: u32,
+    /// Vat the search cell runs in (default `addons`, its own vat, so a
+    /// slow provider never holds up other cells).
+    #[serde(default = "default_ws_vat")]
+    pub vat: String,
+}
+
+fn default_ws_provider() -> String {
+    "searxng".into()
+}
+fn default_ws_max_results() -> usize {
+    5
+}
+fn default_ws_timeout_ms() -> u64 {
+    5000
+}
+fn default_ws_qpm() -> u32 {
+    30
+}
+fn default_ws_vat() -> String {
+    sieveplate_cells::web_search::DEFAULT_VAT.into()
+}
+
+impl SystemSpec {
+    /// The web search add-on's config when it is switched on.
+    pub fn web_search_on(&self) -> Option<&WebSearchCfg> {
+        self.web_search.as_ref().filter(|w| w.enabled)
+    }
+
+    /// The add-on stays off unless switched on, and nothing can reach it
+    /// while it is off: a capability for the search cell is an error then.
+    fn validate_web_search(&self) -> Result<(), SpecError> {
+        use sieveplate_cells::web_search::{CELL_NAME, MAX_RESULTS_CAP};
+        let err = |m: String| Err(SpecError::Validation(m));
+        let targets_search = |to: &str| to.rsplit('/').next() == Some(CELL_NAME);
+        let Some(w) = self.web_search_on() else {
+            for c in &self.cells {
+                if c.caps.iter().any(|cap| targets_search(&cap.to)) {
+                    return err(format!(
+                        "cell '{}' has a capability for the web search add-on, which is off; \
+                         set [web_search] enabled = true to turn it on",
+                        c.name
+                    ));
+                }
+            }
+            return Ok(());
+        };
+        if w.vat.trim().is_empty() {
+            return err("web_search.vat must not be empty".into());
+        }
+        if let Some(c) = self
+            .cells
+            .iter()
+            .find(|c| c.name == CELL_NAME && c.vat == w.vat)
+        {
+            return err(format!(
+                "cell '{}/{}' uses the name the web search add-on needs",
+                c.vat, c.name
+            ));
+        }
+        match w.provider.as_str() {
+            "searxng" => {
+                if w.endpoint.is_none() {
+                    return err(
+                        "web_search: provider searxng needs endpoint (the SearXNG base URL)".into(),
+                    );
+                }
+            }
+            "brave" => {
+                if w.api_key_env.as_deref().is_none_or(str::is_empty) {
+                    return err("web_search: provider brave needs api_key_env (the NAME of the variable holding the key)".into());
+                }
+            }
+            other => {
+                return err(format!(
+                    "web_search: unknown provider '{other}' (searxng | brave)"
+                ))
+            }
+        }
+        if let Some(e) = &w.endpoint {
+            if !(e.starts_with("https://") || e.starts_with("http://")) {
+                return err(format!(
+                    "web_search.endpoint must be an http(s) URL, got '{e}'"
+                ));
+            }
+        }
+        if w.max_results == 0 || w.max_results > MAX_RESULTS_CAP {
+            return err(format!(
+                "web_search.max_results must be 1..={MAX_RESULTS_CAP}"
+            ));
+        }
+        if w.timeout_ms == 0 || w.timeout_ms > 60_000 {
+            return err("web_search.timeout_ms must be 1..=60000".into());
+        }
+        if w.max_queries_per_minute == 0 {
+            return err("web_search.max_queries_per_minute must be > 0".into());
+        }
+        Ok(())
+    }
 }
 
 /// `[scrub]`: periodic re-hash of every reachable object (bitrot finder).
@@ -255,6 +386,7 @@ impl SystemSpec {
                     .map_err(|e| SpecError::Validation(format!("cell '{}': {e}", c.name)))?;
             }
         }
+        self.validate_web_search()?;
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.senses {
             if !seen.insert(format!("sense:{}", s.name)) {

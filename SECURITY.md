@@ -56,6 +56,16 @@ descriptors other than stdio passed in by the caller, CPU/disk-space
 exhaustion and reading files under the read-only paths are out of scope.
 Regression tests: `crates/sieveplate-ctl/tests/exec_sandbox.rs`.
 
+## 2b. Web search add-on (opt-in)
+
+Off by default. When a spec turns it on, one cell (`addons/web_search`)
+makes outbound HTTPS/HTTP requests to the configured provider, and only
+cells holding a CALL capability for it can ask it to (a capability for it
+is rejected while it is off). Queries leave the host; results are
+untrusted input, trimmed but not filtered. The API key comes from an
+environment variable at boot and is never stored. Details:
+docs/web-search-addon.md.
+
 ## 3. Secure host links (SIEVE1)
 
 See [ADR-0004](docs/adr/0004-sieve1-hybrid-pq-links.md). Every TCP link:
