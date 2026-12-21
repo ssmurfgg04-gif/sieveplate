@@ -70,3 +70,17 @@ pub fn check(name: &str) -> Result<(), String> {
         }
     }
 }
+
+/// Decrement a test fault counter if it is above zero; true when a fault
+/// was consumed (used by the per-instance fault-injection knobs).
+pub(crate) fn take_one(n: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut cur = n.load(Ordering::Acquire);
+    while cur > 0 {
+        match n.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(c) => cur = c,
+        }
+    }
+    false
+}

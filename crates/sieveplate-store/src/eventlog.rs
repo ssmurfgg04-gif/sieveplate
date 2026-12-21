@@ -518,12 +518,7 @@ impl Writer {
         if self.sync.is_failed() {
             return Err(io::Error::other("event log shard already failed"));
         }
-        if self
-            .sync
-            .fault_writes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if crate::failpoint::take_one(&self.sync.fault_writes) {
             // Injected fault: model a disk that fills up mid-write (a
             // torn record on disk, then ENOSPC).
             let half = buf.len() / 2;
@@ -1369,9 +1364,7 @@ impl ShardSync {
 
     /// Consume one injected fsync fault, if any are armed.
     fn take_sync_fault(&self) -> bool {
-        self.fault_syncs
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok()
+        crate::failpoint::take_one(&self.fault_syncs)
     }
 
     /// Mark the shard failed (first error wins) and cut its active

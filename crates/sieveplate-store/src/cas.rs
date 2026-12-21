@@ -139,11 +139,7 @@ struct Counters {
 
 impl Counters {
     fn sync_file(&self, f: &fs::File) -> std::io::Result<()> {
-        if self
-            .fault_syncs
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if crate::failpoint::take_one(&self.fault_syncs) {
             return Err(std::io::Error::other("injected fsync fault"));
         }
         f.sync_all()

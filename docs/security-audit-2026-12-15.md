@@ -319,3 +319,21 @@ only source, no git deps, bans `openssl-sys`, and fails on RustSec
 vulnerabilities, unsound and yanked crates. `cargo audit --deny warnings`
 runs in the same workflow (weekly schedule too). Runner results for the
 final commit are listed in the PR / branch report.
+
+## Addendum 2026-12-21: `sieve exec` sandbox (review C2)
+
+`sieve exec` was rebuilt after a review showed it left the network open,
+let `setsid` children outlive the timeout and reported large output as a
+timeout. What it now enforces is listed in SECURITY.md §2a. Four new
+`unsafe` sites, all in `crates/sieveplate-ctl/src/exec_cmd.rs`, all plain
+syscalls with integer arguments or on our own child processes:
+
+1. `landlock_create_ruleset(NULL, 0, VERSION)` to read the kernel's ABI.
+2. `prctl(PR_SET_CHILD_SUBREAPER)` so orphaned descendants come back to us.
+3. `kill(-pgid, SIGKILL)` on the command's own process group.
+4. `kill` + `waitpid` of re-parented leftover children.
+
+The existing `pre_exec` site now runs in a single-threaded process
+(`exec` dispatches before the Tokio runtime starts), so the allocations in
+the Landlock setup after `fork` are safe. Regression tests:
+`crates/sieveplate-ctl/tests/exec_sandbox.rs`.
