@@ -1,0 +1,894 @@
+{
+ "actix-local/fanout": {
+  "max": 4318154.0,
+  "min": 3265913.0,
+  "ops_per_s": 4111952.5,
+  "params": {
+   "rounds": 100,
+   "work": 100,
+   "workers": 1000
+  },
+  "ratio": 11.395531318593331,
+  "ratio_max": 15.847568822096603,
+  "ratio_min": 11.211471982588456,
+  "round_p50_us": 482.11199999999997,
+  "round_p99_us": 507.083,
+  "runs": 6,
+  "version": "0.13.6"
+ },
+ "actix-local/mixed": {
+  "max": 357479.0,
+  "min": 275618.0,
+  "ops_per_s": 324210.5,
+  "params": {
+   "clients": 64,
+   "sessions_per_client": 1000,
+   "work": 1000
+  },
+  "peak_rss_mib": 0.36328125,
+  "ratio": 3.8225591894956503,
+  "ratio_max": 3.8796110393627297,
+  "ratio_min": 3.710178093071466,
+  "runs": 6,
+  "session_p50_us": 193.996,
+  "session_p99_us": 222.93,
+  "version": "0.13.6"
+ },
+ "actix-local/pingpong": {
+  "ask_p50_us": 17.9635,
+  "ask_p99_us": 29.695,
+  "max": 11106616.0,
+  "min": 6174918.0,
+  "ops_per_s": 8229368.0,
+  "params": {
+   "asks": 20000,
+   "roundtrips": 200000
+  },
+  "ratio": 9.525061029919419,
+  "ratio_max": 16.52330108497885,
+  "ratio_min": 9.165647606939556,
+  "runs": 6,
+  "version": "0.13.6"
+ },
+ "actix-local/pressure": {
+  "bounded": 1.0,
+  "max": 2582152.0,
+  "max_backlog": 1039.0,
+  "min": 2031624.0,
+  "ops_per_s": 2250901.0,
+  "params": {
+   "capacity": 1024,
+   "msgs": 1000000,
+   "producers": 16,
+   "work": 200
+  },
+  "peak_rss_mib": 0.0,
+  "ratio": 3.952112567539245,
+  "ratio_max": 4.1250046148783674,
+  "ratio_min": 3.8662178080653726,
+  "runs": 6,
+  "version": "0.13.6"
+ },
+ "actix-local/ring": {
+  "max": 11237858.0,
+  "min": 7681232.0,
+  "ops_per_s": 10641690.0,
+  "params": {
+   "actors": 1000,
+   "hops": 1000000
+  },
+  "ratio": 43.05594312506549,
+  "ratio_max": 52.58412255746051,
+  "ratio_min": 31.677423581046074,
+  "runs": 6,
+  "setup_ms": 18.57075,
+  "version": "0.13.6"
+ },
+ "actix-local/supervision": {
+  "failures_handled": 200.0,
+  "lost": 0.0,
+  "max": 2489025.0,
+  "min": 1933171.0,
+  "ops_per_s": 2200363.0,
+  "params": {
+   "msgs": 200000,
+   "poison_every": 1000
+  },
+  "ratio": 2.931367546988641,
+  "ratio_max": 3.305419855559696,
+  "ratio_min": 2.3628073486219807,
+  "resent": 0.0,
+  "restarts": 200.0,
+  "runs": 6,
+  "version": "0.13.6"
+ },
+ "actix/fanout": {
+  "max": 1077093.0,
+  "min": 802064.0,
+  "ops_per_s": 978884.5,
+  "params": {
+   "rounds": 100,
+   "work": 100,
+   "workers": 1000
+  },
+  "ratio": 2.836294615672805,
+  "ratio_max": 3.7770028838310146,
+  "ratio_min": 2.7260049542204943,
+  "round_p50_us": 2056.708,
+  "round_p99_us": 2495.5789999999997,
+  "runs": 6,
+  "version": "0.13.6"
+ },
+ "actix/mixed": {
+  "max": 881325.0,
+  "min": 630489.0,
+  "ops_per_s": 739408.5,
+  "params": {
+   "clients": 64,
+   "sessions_per_client": 1000,
+   "work": 1000
+  },
+  "peak_rss_mib": 0.36328125,
+  "ratio": 8.581139779817985,
+  "ratio_max": 10.368773382903127,
+  "ratio_min": 7.946106109981824,
+  "runs": 6,
+  "session_p50_us": 67.382,
+  "session_p99_us": 137.6245,
+  "version": "0.13.6"
+ },
+ "actix/pingpong": {
+  "ask_p50_us": 18.0935,
+  "ask_p99_us": 32.0945,
+  "max": 11303461.0,
+  "min": 6059364.0,
+  "ops_per_s": 8442900.0,
+  "params": {
+   "asks": 20000,
+   "roundtrips": 200000
+  },
+  "ratio": 9.488220664567695,
+  "ratio_max": 16.81614718698442,
+  "ratio_min": 9.402540814568951,
+  "runs": 6,
+  "version": "0.13.6"
+ },
+ "actix/pressure": {
+  "bounded": 1.0,
+  "max": 1420774.0,
+  "max_backlog": 1036.0,
+  "min": 1065431.0,
+  "ops_per_s": 1090385.0,
+  "params": {
+   "capacity": 1024,
+   "msgs": 1000000,
+   "producers": 16,
+   "work": 200
+  },
+  "peak_rss_mib": 0.0,
+  "ratio": 2.0316046999737725,
+  "ratio_max": 2.5088671925354182,
+  "ratio_min": 1.7173284040488737,
+  "runs": 6,
+  "version": "0.13.6"
+ },
+ "actix/ring": {
+  "max": 204301.0,
+  "min": 73115.0,
+  "ops_per_s": 95924.0,
+  "params": {
+   "actors": 1000,
+   "hops": 1000000
+  },
+  "ratio": 0.44584486481286667,
+  "ratio_max": 0.613126079447323,
+  "ratio_min": 0.4081416631750722,
+  "runs": 6,
+  "setup_ms": 24.612117500000004,
+  "version": "0.13.6"
+ },
+ "actix/supervision": {
+  "failures_handled": 200.0,
+  "lost": 0.0,
+  "max": 2278563.0,
+  "min": 1856972.0,
+  "ops_per_s": 2159840.0,
+  "params": {
+   "msgs": 200000,
+   "poison_every": 1000
+  },
+  "ratio": 2.6807535493605865,
+  "ratio_max": 3.132122392848957,
+  "ratio_min": 2.269673550754308,
+  "resent": 0.0,
+  "restarts": 200.0,
+  "runs": 6,
+  "version": "0.13.6"
+ },
+ "kameo/distributed": {
+  "ask_p50_us": 216.47899999999998,
+  "ask_p99_us": 262.666,
+  "flood_msgs_per_s": 16557.995599144924,
+  "max": 6864.0,
+  "min": 2744.0,
+  "ops_per_s": 4549.5,
+  "params": {
+   "asks": 20000,
+   "flood": 200000
+  },
+  "ratio": 0.3299637746996136,
+  "ratio_max": 0.44360653568829794,
+  "ratio_min": 0.3139588100686499,
+  "runs": 6,
+  "version": "0.22.2"
+ },
+ "kameo/fanout": {
+  "max": 1889801.0,
+  "min": 1323786.0,
+  "ops_per_s": 1554388.5,
+  "params": {
+   "rounds": 100,
+   "work": 100,
+   "workers": 1000
+  },
+  "ratio": 4.5763267655560576,
+  "ratio_max": 7.237538824484606,
+  "ratio_min": 4.023715456331787,
+  "round_p50_us": 1280.502,
+  "round_p99_us": 1395.1685,
+  "runs": 6,
+  "version": "0.22.2"
+ },
+ "kameo/mixed": {
+  "max": 422929.0,
+  "min": 311791.0,
+  "ops_per_s": 377555.5,
+  "params": {
+   "clients": 64,
+   "sessions_per_client": 1000,
+   "work": 1000
+  },
+  "peak_rss_mib": 0.0,
+  "ratio": 4.283323877121775,
+  "ratio_max": 4.975752370644015,
+  "ratio_min": 4.068263460056651,
+  "runs": 6,
+  "session_p50_us": 157.96749999999997,
+  "session_p99_us": 418.6195,
+  "version": "0.22.2"
+ },
+ "kameo/pingpong": {
+  "ask_p50_us": 24.930999999999997,
+  "ask_p99_us": 39.5435,
+  "max": 1700337.0,
+  "min": 1224456.0,
+  "ops_per_s": 1459903.5,
+  "params": {
+   "asks": 20000,
+   "roundtrips": 200000
+  },
+  "ratio": 1.9062208497718012,
+  "ratio_max": 2.259915885500737,
+  "ratio_min": 1.8174388816637697,
+  "runs": 6,
+  "version": "0.22.2"
+ },
+ "kameo/pressure": {
+  "bounded": 1.0,
+  "max": 1168476.0,
+  "max_backlog": 1024.0,
+  "min": 855175.0,
+  "ops_per_s": 899942.5,
+  "params": {
+   "capacity": 1024,
+   "msgs": 1000000,
+   "producers": 16,
+   "work": 200
+  },
+  "peak_rss_mib": 0.0,
+  "ratio": 1.6400588854525915,
+  "ratio_max": 2.0526539773018238,
+  "ratio_min": 1.4236691408371527,
+  "runs": 6,
+  "version": "0.22.2"
+ },
+ "kameo/ring": {
+  "max": 1297816.0,
+  "min": 863161.0,
+  "ops_per_s": 1207914.0,
+  "params": {
+   "actors": 1000,
+   "hops": 1000000
+  },
+  "ratio": 4.89592104829298,
+  "ratio_max": 5.62184908865949,
+  "ratio_min": 3.801219493880003,
+  "runs": 6,
+  "setup_ms": 1.7926895,
+  "version": "0.22.2"
+ },
+ "kameo/supervision": {
+  "failures_handled": 200.0,
+  "lost": 0.0,
+  "max": 2207124.0,
+  "min": 1151230.0,
+  "ops_per_s": 1303353.0,
+  "params": {
+   "msgs": 200000,
+   "poison_every": 1000
+  },
+  "ratio": 1.667171855525166,
+  "ratio_max": 2.801885930168789,
+  "ratio_min": 1.4885123234825406,
+  "resent": 0.0,
+  "restarts": 200.0,
+  "runs": 6,
+  "version": "0.22.2"
+ },
+ "orleans/distributed": {
+  "ask_p50_us": 40.1,
+  "ask_p99_us": 60.25,
+  "flood_msgs_per_s": 41712.017048942944,
+  "max": 29615,
+  "min": 14143,
+  "ops_per_s": 23712.0,
+  "params": {
+   "asks": 20000,
+   "flood": 200000
+  },
+  "ratio": 1.71981384177384,
+  "ratio_max": 1.9043791396051701,
+  "ratio_min": 1.618192219679634,
+  "runs": 6,
+  "version": "9.1.2"
+ },
+ "orleans/fanout": {
+  "max": 1355967,
+  "min": 1063909,
+  "ops_per_s": 1100138.5,
+  "params": {
+   "rounds": 100,
+   "work": 100,
+   "workers": 1000
+  },
+  "ratio": 3.7036867659190236,
+  "ratio_max": 4.272006924258266,
+  "ratio_min": 3.4034188302186545,
+  "round_p50_us": 1643.15,
+  "round_p99_us": 2287.95,
+  "runs": 6,
+  "version": "9.1.2"
+ },
+ "orleans/mixed": {
+  "max": 63331,
+  "min": 36214,
+  "ops_per_s": 49386.0,
+  "params": {
+   "clients": 64,
+   "sessions_per_client": 1000,
+   "work": 1000
+  },
+  "peak_rss_mib": 190.921875,
+  "ratio": 0.6280166594794712,
+  "ratio_max": 0.687312112694399,
+  "ratio_min": 0.42605708369608697,
+  "runs": 6,
+  "session_p50_us": 864.85,
+  "session_p99_us": 2864.05,
+  "version": "9.1.2"
+ },
+ "orleans/pingpong": {
+  "ask_p50_us": 4.05,
+  "ask_p99_us": 7.55,
+  "max": 284826,
+  "min": 240938,
+  "ops_per_s": 249509.5,
+  "params": {
+   "asks": 20000,
+   "roundtrips": 200000
+  },
+  "ratio": 0.36378223339403604,
+  "ratio_max": 0.37864406095844605,
+  "ratio_min": 0.3078521647117701,
+  "runs": 6,
+  "version": "9.1.2"
+ },
+ "orleans/pressure": {
+  "bounded": 1.0,
+  "max": 574713,
+  "max_backlog": 0.0,
+  "min": 472319,
+  "ops_per_s": 484785.0,
+  "params": {
+   "capacity": 1024,
+   "msgs": 1000000,
+   "producers": 16,
+   "work": 200
+  },
+  "peak_rss_mib": 33.552734375,
+  "ratio": 0.9143347690272957,
+  "ratio_max": 0.9275201802496671,
+  "ratio_min": 0.8305029711819788,
+  "runs": 6,
+  "version": "9.1.2"
+ },
+ "orleans/ring": {
+  "max": 472836,
+  "min": 377556,
+  "ops_per_s": 410651.5,
+  "params": {
+   "actors": 1000,
+   "hops": 1000000
+  },
+  "ratio": 2.103567242949473,
+  "ratio_max": 2.207278954855132,
+  "ratio_min": 1.2078690828534506,
+  "runs": 6,
+  "setup_ms": 7.30105,
+  "version": "9.1.2"
+ },
+ "orleans/supervision": {
+  "failures_handled": 200.0,
+  "lost": 0.0,
+  "max": 1749709,
+  "min": 1164342,
+  "ops_per_s": 1298473.5,
+  "params": {
+   "msgs": 200000,
+   "poison_every": 1000
+  },
+  "ratio": 1.7488475496288447,
+  "ratio_max": 2.221209605346008,
+  "ratio_min": 1.3553816944512025,
+  "resent": 0.0,
+  "restarts": 0.0,
+  "runs": 6,
+  "version": "9.1.2"
+ },
+ "ractor/distributed": {
+  "ask_p50_us": 86.114,
+  "ask_p99_us": 108.0315,
+  "flood_msgs_per_s": 254774.77478407393,
+  "max": 16704.0,
+  "min": 7427.0,
+  "ops_per_s": 11410.5,
+  "params": {
+   "asks": 20000,
+   "flood": 200000
+  },
+  "ratio": 0.8472134820747521,
+  "ratio_max": 1.0929417212409869,
+  "ratio_min": 0.8262062987575846,
+  "runs": 6,
+  "version": "0.16.6"
+ },
+ "ractor/fanout": {
+  "max": 5006562.0,
+  "min": 3322104.0,
+  "ops_per_s": 3749953.0,
+  "params": {
+   "rounds": 100,
+   "work": 100,
+   "workers": 1000
+  },
+  "ratio": 11.460647238195726,
+  "ratio_max": 19.174295693735925,
+  "ratio_min": 9.813903173209582,
+  "round_p50_us": 529.921,
+  "round_p99_us": 606.8015,
+  "runs": 6,
+  "version": "0.16.6"
+ },
+ "ractor/mixed": {
+  "max": 693586.0,
+  "min": 550936.0,
+  "ops_per_s": 683264.0,
+  "params": {
+   "clients": 64,
+   "sessions_per_client": 1000,
+   "work": 1000
+  },
+  "peak_rss_mib": 0.005859375,
+  "ratio": 7.514272130572186,
+  "ratio_max": 8.140497423468787,
+  "ratio_min": 7.422875313371607,
+  "runs": 6,
+  "session_p50_us": 79.93950000000001,
+  "session_p99_us": 175.63750000000002,
+  "version": "0.16.6"
+ },
+ "ractor/pingpong": {
+  "ask_p50_us": 25.122,
+  "ask_p99_us": 40.78099999999999,
+  "max": 2717184.0,
+  "min": 1892875.0,
+  "ops_per_s": 2121058.0,
+  "params": {
+   "asks": 20000,
+   "roundtrips": 200000
+  },
+  "ratio": 2.987351400846399,
+  "ratio_max": 3.3788901468210106,
+  "ratio_min": 2.8952473880148912,
+  "runs": 6,
+  "version": "0.16.6"
+ },
+ "ractor/pressure": {
+  "bounded": 0.0,
+  "max": 1609329.0,
+  "max_backlog": 995275.5,
+  "min": 1320517.0,
+  "ops_per_s": 1517870.5,
+  "params": {
+   "capacity": 1024,
+   "msgs": 1000000,
+   "producers": 16,
+   "work": 200
+  },
+  "peak_rss_mib": 39.064453125,
+  "ratio": 2.520517145667169,
+  "ratio_max": 2.8094061825723244,
+  "ratio_min": 2.38113182977453,
+  "runs": 6,
+  "version": "0.16.6"
+ },
+ "ractor/ring": {
+  "max": 2073062.0,
+  "min": 1367778.0,
+  "ops_per_s": 1952854.0,
+  "params": {
+   "actors": 1000,
+   "hops": 1000000
+  },
+  "ratio": 7.667382932734704,
+  "ratio_max": 9.700260163210302,
+  "ratio_min": 5.787744978353174,
+  "runs": 6,
+  "setup_ms": 2.044368,
+  "version": "0.16.6"
+ },
+ "ractor/supervision": {
+  "failures_handled": 200.0,
+  "lost": 93955.5,
+  "max": 4961958.0,
+  "min": 2259447.0,
+  "ops_per_s": 3560058.0,
+  "params": {
+   "msgs": 200000,
+   "poison_every": 1000
+  },
+  "ratio": 4.983918721777808,
+  "ratio_max": 6.18390738935267,
+  "ratio_min": 2.6301663114297056,
+  "resent": 199.0,
+  "restarts": 200.0,
+  "runs": 6,
+  "version": "0.16.6"
+ },
+ "sieveplate-1vat/fanout": {
+  "max": 489128.0,
+  "min": 243857.0,
+  "ops_per_s": 332662.0,
+  "params": {
+   "rounds": 100,
+   "work": 100,
+   "workers": 1000
+  },
+  "ratio": 1.1467033337446255,
+  "ratio_max": 1.2888714390739417,
+  "ratio_min": 0.9339208229450311,
+  "round_p50_us": 5999.237999999999,
+  "round_p99_us": 6346.813999999999,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-1vat/mixed": {
+  "max": 64906.0,
+  "min": 47254.0,
+  "ops_per_s": 55920.0,
+  "params": {
+   "clients": 64,
+   "sessions_per_client": 1000,
+   "work": 1000
+  },
+  "peak_rss_mib": 0.751953125,
+  "ratio": 0.6593082979542914,
+  "ratio_max": 0.7017787569321597,
+  "ratio_min": 0.6491914987154652,
+  "runs": 6,
+  "session_p50_us": 1033.06,
+  "session_p99_us": 1731.5189999999998,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-1vat/pingpong": {
+  "ask_p50_us": 24.4365,
+  "ask_p99_us": 50.2335,
+  "max": 892019.0,
+  "min": 656172.0,
+  "ops_per_s": 676400.5,
+  "params": {
+   "asks": 20000,
+   "roundtrips": 200000
+  },
+  "ratio": 1.0033828607995157,
+  "ratio_max": 1.0253584900975887,
+  "ratio_min": 0.976186402729035,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-1vat/pressure": {
+  "bounded": 1.0,
+  "max": 644692.0,
+  "max_backlog": 1024.5,
+  "min": 517506.0,
+  "ops_per_s": 571013.5,
+  "params": {
+   "capacity": 1024,
+   "msgs": 1000000,
+   "producers": 16,
+   "work": 200
+  },
+  "peak_rss_mib": 0.0,
+  "ratio": 1.0060006143685585,
+  "ratio_max": 1.0260359398701413,
+  "ratio_min": 0.9831395890049223,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-1vat/ring": {
+  "max": 793395.0,
+  "min": 591208.0,
+  "ops_per_s": 605186.5,
+  "params": {
+   "actors": 1000,
+   "hops": 1000000
+  },
+  "ratio": 2.799544048566071,
+  "ratio_max": 3.369475531903,
+  "ratio_min": 2.341503341593452,
+  "runs": 6,
+  "setup_ms": 68.00867149999999,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-1vat/supervision": {
+  "failures_handled": 200.0,
+  "lost": 0.0,
+  "max": 896674.0,
+  "min": 710474.0,
+  "ops_per_s": 791413.5,
+  "params": {
+   "msgs": 200000,
+   "poison_every": 1000
+  },
+  "ratio": 1.0033581690228728,
+  "ratio_max": 1.1378635158679904,
+  "ratio_min": 0.976787135144781,
+  "resent": 0.0,
+  "restarts": 0.0,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-audit-none/fanout": {
+  "max": 433578.0,
+  "min": 286256.0,
+  "ops_per_s": 318994.5,
+  "params": {
+   "rounds": 100,
+   "work": 100,
+   "workers": 1000
+  },
+  "ratio": 1.107115874817852,
+  "ratio_max": 1.142495013188371,
+  "ratio_min": 1.0948915383057387,
+  "round_p50_us": 6185.282,
+  "round_p99_us": 7122.843,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-audit-none/mixed": {
+  "max": 113290.0,
+  "min": 85089.0,
+  "ops_per_s": 108073.5,
+  "params": {
+   "clients": 64,
+   "sessions_per_client": 1000,
+   "work": 1000
+  },
+  "peak_rss_mib": 0.947265625,
+  "ratio": 1.2228893033690023,
+  "ratio_max": 1.2855831901927104,
+  "ratio_min": 1.145409021766931,
+  "runs": 6,
+  "session_p50_us": 409.6925,
+  "session_p99_us": 1991.4435,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-audit-none/pingpong": {
+  "ask_p50_us": 27.5325,
+  "ask_p99_us": 45.7505,
+  "max": 1730166.0,
+  "min": 1224819.0,
+  "ops_per_s": 1391525.0,
+  "params": {
+   "asks": 20000,
+   "roundtrips": 200000
+  },
+  "ratio": 1.9323207295623654,
+  "ratio_max": 2.179376170591786,
+  "ratio_min": 1.8198336203399803,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-audit-none/pressure": {
+  "bounded": 1.0,
+  "max": 729645.0,
+  "max_backlog": 1024.5,
+  "min": 608727.0,
+  "ops_per_s": 714549.5,
+  "params": {
+   "capacity": 1024,
+   "msgs": 1000000,
+   "producers": 16,
+   "work": 200
+  },
+  "peak_rss_mib": 0.0,
+  "ratio": 1.1580725143101305,
+  "ratio_max": 1.2884402464413802,
+  "ratio_min": 1.1327905403474001,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-audit-none/ring": {
+  "max": 620705.0,
+  "min": 219500.0,
+  "ops_per_s": 229543.5,
+  "params": {
+   "actors": 1000,
+   "hops": 1000000
+  },
+  "ratio": 1.2742943436007748,
+  "ratio_max": 1.8643988886385823,
+  "ratio_min": 1.0228065963694115,
+  "runs": 6,
+  "setup_ms": 69.88354799999999,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate-audit-none/supervision": {
+  "failures_handled": 200.0,
+  "lost": 0.0,
+  "max": 653470.0,
+  "min": 420157.0,
+  "ops_per_s": 530708.0,
+  "params": {
+   "msgs": 200000,
+   "poison_every": 1000
+  },
+  "ratio": 0.6682811372269795,
+  "ratio_max": 0.826970731013751,
+  "ratio_min": 0.5701605608980143,
+  "resent": 0.0,
+  "restarts": 0.0,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate/distributed": {
+  "ask_p50_us": 70.07650000000001,
+  "ask_p99_us": 118.184,
+  "flood_msgs_per_s": 322224.3286420539,
+  "max": 15551.0,
+  "min": 8740.0,
+  "ops_per_s": 13788.0,
+  "params": {
+   "asks": 20000,
+   "flood": 200000
+  },
+  "ratio": 1.0,
+  "ratio_max": 1.0,
+  "ratio_min": 1.0,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate/fanout": {
+  "max": 382704.0,
+  "min": 261108.0,
+  "ops_per_s": 290095.0,
+  "params": {
+   "rounds": 100,
+   "work": 100,
+   "workers": 1000
+  },
+  "ratio": 1.0,
+  "ratio_max": 1.0,
+  "ratio_min": 1.0,
+  "round_p50_us": 6899.4725,
+  "round_p99_us": 7912.9259999999995,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate/mixed": {
+  "max": 92979.0,
+  "min": 72789.0,
+  "ops_per_s": 84815.0,
+  "params": {
+   "clients": 64,
+   "sessions_per_client": 1000,
+   "work": 1000
+  },
+  "peak_rss_mib": 0.724609375,
+  "ratio": 1.0,
+  "ratio_max": 1.0,
+  "ratio_min": 1.0,
+  "runs": 6,
+  "session_p50_us": 472.484,
+  "session_p99_us": 3705.7155000000002,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate/pingpong": {
+  "ask_p50_us": 24.398000000000003,
+  "ask_p99_us": 49.492000000000004,
+  "max": 891181.0,
+  "min": 644439.0,
+  "ops_per_s": 672609.0,
+  "params": {
+   "asks": 20000,
+   "roundtrips": 200000
+  },
+  "ratio": 1.0,
+  "ratio_max": 1.0,
+  "ratio_min": 1.0,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate/pressure": {
+  "bounded": 1.0,
+  "max": 629706.0,
+  "max_backlog": 1024.5,
+  "min": 525481.0,
+  "ops_per_s": 569568.5,
+  "params": {
+   "capacity": 1024,
+   "msgs": 1000000,
+   "producers": 16,
+   "work": 200
+  },
+  "peak_rss_mib": 0.0078125,
+  "ratio": 1.0,
+  "ratio_max": 1.0,
+  "ratio_min": 1.0,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate/ring": {
+  "max": 335846.0,
+  "min": 178886.0,
+  "ops_per_s": 215158.0,
+  "params": {
+   "actors": 1000,
+   "hops": 1000000
+  },
+  "ratio": 1.0,
+  "ratio_max": 1.0,
+  "ratio_min": 1.0,
+  "runs": 6,
+  "setup_ms": 71.0002475,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ },
+ "sieveplate/supervision": {
+  "failures_handled": 200.0,
+  "lost": 0.0,
+  "max": 859051.0,
+  "min": 698080.0,
+  "ops_per_s": 787880.5,
+  "params": {
+   "msgs": 200000,
+   "poison_every": 1000
+  },
+  "ratio": 1.0,
+  "ratio_max": 1.0,
+  "ratio_min": 1.0,
+  "resent": 0.0,
+  "restarts": 0.0,
+  "runs": 6,
+  "version": "0.1.1+5e0378e1221765ff12f2279c5e33e1a2f8afbf7a"
+ }
+}

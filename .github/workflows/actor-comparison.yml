@@ -20,6 +20,8 @@ on:
       - "crates/sieveplate-store/**"
       - ".github/workflows/actor-comparison.yml"
       - "!comparisons/actors/**/*.md"
+      - "!comparisons/actors/summarize.py"
+      - "!comparisons/actors/results/**"
   workflow_dispatch:
     inputs:
       scale:

@@ -47,7 +47,7 @@ wrong.
 | **pingpong** | two actors exchange 200,000 ping/pong round trips (tells); then an outside caller makes 20,000 sequential asks to one of them | msgs/s, ask p50/p99 |
 | **ring** | 1,000 actors in a ring pass one token 1,000,000 hops | hops/s, time to spawn the 1,000 actors |
 | **fanout** | one dispatcher scatters work to 1,000 workers (100 xorshift steps each), gathers 1,000 replies, 100 rounds | msgs/s, round p50/p99 |
-| **pressure** | 16 producers flood one consumer with 1,000,000 messages (200 xorshift steps each); mailbox capacity 1,024 where the framework has bounded mailboxes | msgs/s, max backlog, peak RSS growth |
+| **pressure** | 16 producers flood one consumer with 1,000,000 messages (200 xorshift steps each); mailbox capacity 1,024 where the framework has bounded mailboxes (Sieveplate, Kameo, Actix; Ractor's are unbounded); Orleans has none, so its producers await each call | msgs/s, max backlog, peak RSS growth |
 | **supervision** | one supervised worker gets 200,000 messages; every 1,000th is poison and makes the handler fail; the driver then asks for a flush | msgs/s, failures handled, restarts, messages lost |
 | **mixed** | 64 clients each run 1,000 sessions: spawn an actor, 3 tells, 1 ask (1,000 xorshift steps, plus a tell to a shared stats actor), stop the actor | sessions/s, session p50/p99, peak RSS growth |
 | **distributed** | two nodes: node A makes 20,000 sequential asks to an actor on node B, then sends 200,000 one-way messages to another actor there | remote asks/s, ask p50/p99, one-way msgs/s |
@@ -62,7 +62,7 @@ The failure semantics differ, and the numbers only make sense with them:
 
 | framework | failure | what happens | queued messages |
 |---|---|---|---|
-| Sieveplate | handler panics | the turn rolls back (state restored, its sends dropped); the cell keeps running; the vat supervisor respawns a cell only on repeated failures with no success in between | kept |
+| Sieveplate | handler panics | the turn rolls back (state restored, its sends dropped) and the cell keeps its mailbox; with `max_restarts = 0`, when a processing batch ends on a failed turn the vat also respawns the cell from its template, so a non-durable cell loses whatever its `init` message set (the port keeps its poison rate process-wide for that reason) | kept |
 | Kameo | handler panics | `Spawn::supervise` restarts the actor (one-for-one, unlimited) on the same `ActorRef` | kept (mailbox reused) |
 | Ractor | handler panics | the supervisor gets `ActorFailed` and spawns a new worker; the driver resends to the new ref after the first failed send | **lost**: they die with the old mailbox, poison included |
 | Actix | `ctx.stop()` | `Supervisor` restarts the actor on the same `Addr` (actix cannot recover from a panic in a handler; it unwinds the arbiter) | kept |

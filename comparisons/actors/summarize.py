@@ -7,8 +7,9 @@ RAW_DIR holds one folder per machine (the `actor-compare-machine-N`
 artifacts), each with `results.log` (RESULT/ERROR lines tagged with
 machine, pass and config) and `machine.txt`. Every (config, workload) cell
 is the median over all machine x pass medians; the range shows the lowest
-and highest of those medians, so a wide range means the rows are not stable
-enough to rank.
+and highest of those medians (machines differ, so ranges are wide). The
+ratio to Sieveplate is computed per machine and pass (same hardware, same
+pass) and then the median is taken, so it does not mix machines.
 """
 
 import collections
@@ -55,9 +56,13 @@ def load(raw):
                 rows.append(json.loads(line[7:]))
             elif line.startswith("ERROR "):
                 errors.append(json.loads(line[6:]))
-        mt = log.parent / "machine.txt"
-        if mt.exists():
-            machines[log.parent.name] = " / ".join(mt.read_text().split("\n")[:2])
+        cpus = {}
+        for line in log.read_text().splitlines():
+            if line.startswith("RESULT "):
+                j = json.loads(line[7:])
+                cpus[j.get("machine")] = f"{j.get('threads')} threads, {j.get('cpu')}"
+        for m, d in cpus.items():
+            machines[f"{log.parent.name} (machine {m})"] = d
     return rows, errors, machines
 
 
@@ -71,6 +76,9 @@ def main():
     configs = [c for c in CONFIG_ORDER if any(k[0] == c for k in cells)]
     configs += sorted({k[0] for k in cells} - set(configs))
 
+    # Per (machine, pass) throughput, for same-hardware ratios.
+    by_run = {(r.get("config") or r["impl"], r["workload"], r.get("machine"), r.get("pass")): r["ops_per_s"] for r in rows}
+
     agg = {}
     for (cfg, w), rs in cells.items():
         ops = [r["ops_per_s"] for r in rs]
@@ -79,9 +87,18 @@ def main():
             "min": min(ops),
             "max": max(ops),
             "runs": len(rs),
-            "version": rs[0].get("version", ""),
+            # Orleans' informational version carries ". Commit Hash: ...".
+            "version": rs[0].get("version", "").split(". Commit")[0].split(" ")[0],
             "params": rs[0].get("params", {}),
         }
+        ratios = []
+        for r in rs:
+            base = by_run.get(("sieveplate", w, r.get("machine"), r.get("pass")))
+            if base:
+                ratios.append(r["ops_per_s"] / base)
+        a["ratio"] = statistics.median(ratios) if ratios else None
+        a["ratio_min"] = min(ratios) if ratios else None
+        a["ratio_max"] = max(ratios) if ratios else None
         for k, _ in EXTRA.get(w, []):
             vals = [r[k] for r in rs if k in r and r[k] == r[k]]
             a[k] = statistics.median(vals) if vals else None
@@ -100,7 +117,8 @@ def main():
     print("Each cell: median over every machine × pass (each itself the median of 5 timed "
           "iterations after 1 warmup); the bracket is the lowest–highest of those medians. "
           "`× sieveplate` is that row's throughput divided by the default Sieveplate row "
-          "(above 1 = faster than Sieveplate).\n")
+          "(above 1 = faster than Sieveplate), computed on the same machine and pass and then "
+          "the median taken; the bracket after it is the lowest–highest of those ratios.\n")
 
     for w in WORKLOADS:
         present = [c for c in configs if (c, w) in agg]
@@ -111,10 +129,10 @@ def main():
         ex = EXTRA.get(w, [])
         print("| config | " + UNIT[w] + " | range | × sieveplate | " + " | ".join(h for _, h in ex) + " |")
         print("|---|---|---|---|" + "---|" * len(ex))
-        base = agg.get(("sieveplate", w), {}).get("ops_per_s")
         for c in present:
             a = agg[(c, w)]
-            ratio = f"{a['ops_per_s'] / base:.2f}×" if base else "—"
+            ratio = (f"{a['ratio']:.2f}× ({a['ratio_min']:.2f}–{a['ratio_max']:.2f})"
+                     if a.get("ratio") is not None else "—")
             extras = " | ".join(fmt(a.get(k)) for k, _ in ex)
             print(f"| {c} | {fmt(a['ops_per_s'])} | {fmt(a['min'])}–{fmt(a['max'])} | {ratio} | {extras} |")
         print()

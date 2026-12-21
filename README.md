@@ -150,6 +150,23 @@ record can set `audit: none` (or `sampled:N`): PingPong then runs in 0.4× of
 Akka's time, and the other benches 1.5–24× behind it (x0.1 sizes). Before
 this round's fixes the PingPong gap to Akka was 148×.
 
+**Against Rust and .NET actor frameworks** (Dec 21, three GitHub runners,
+every framework on the same machine; method and full tables in
+[comparisons/actors](comparisons/actors/RESULTS.md)): on six single-node
+workloads (ping-pong, ring, fan-out, mailbox pressure, supervision, mixed
+spawn/message/stop) Sieveplate has **not** shown superiority. Kameo moved
+messages 1.6–4.9× and Ractor 2.5–11.5× faster than default Sieveplate;
+Actix was 2.9–43× faster with its actors on one arbiter and 0.45–9.5× with
+them spread over cores. Sieveplate was ahead of Orleans on ping-pong (2.8×)
+and mixed (1.6×), lost no queued messages under supervised failures
+(Ractor lost about 47%), and kept memory bounded under overload where
+Ractor's mailbox grew to about a million messages. Between two nodes, after
+a link fix this suite found (no `TCP_NODELAY`: ~88 ms per remote call, now
+70 µs p50), Sieveplate's remote asks were slightly faster than Ractor's
+(70 vs 86 µs p50) and 3× faster than Kameo's, with the highest one-way rate; Orleans' client-to-silo asks
+were faster. The remaining gap is per-message turn overhead (allocation
+heavy) and cross-vat delivery.
+
 ---
 
 ## What it is
