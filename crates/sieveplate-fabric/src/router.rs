@@ -698,16 +698,18 @@ impl Fabric {
         // Per-cell proxies (process cells) take precedence over the
         // whole-vat mailbox: envelopes for a jailed cell never enter the
         // vat — the parent mediates them.
-        let cell_key = format!("{}/{}", env.to.vat, env.to.cell);
-        let proxy = self
-            .inner
-            .proxies
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&cell_key)
-            .cloned();
-        if let Some(tx) = proxy {
-            let ck = cell_key.clone();
+        // Hot path: hosts without process cells have no proxies, so skip
+        // building the "vat/cell" key (an allocation per delivery).
+        let proxy = {
+            let proxies = self.inner.proxies.read().unwrap_or_else(|p| p.into_inner());
+            if proxies.is_empty() {
+                None
+            } else {
+                let cell_key = format!("{}/{}", env.to.vat, env.to.cell);
+                proxies.get(&cell_key).cloned().map(|tx| (tx, cell_key))
+            }
+        };
+        if let Some((tx, ck)) = proxy {
             return self
                 .admit_send(&tx, env, &vat_name, move || CellError::VatClosed(ck), admit)
                 .await;
