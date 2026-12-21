@@ -55,7 +55,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -111,13 +111,13 @@ pub struct StoreStats {
     pub flush_calls: u64,
     /// `flush` calls answered by a concurrent flush's round (group commit).
     pub flush_coalesced: u64,
-    /// Read-back verifications that found a dropped write and repaired it
-    /// by rewriting the original content (a device that acked the sync but
-    /// lost the data — a lying device).
-    pub flush_verify_repairs: u64,
-    /// Read-back verifications that still failed after one rewrite: the
-    /// flush fails loudly instead of claiming durability.
-    pub flush_verify_failures: u64,
+    /// Deferred objects whose fsync failed. The failed handle is never
+    /// synced again: on Linux a failed writeback marks the pages clean,
+    /// so a second fsync can succeed over lost data ("fsyncgate").
+    pub flush_fsync_failures: u64,
+    /// Objects rewritten from their in-memory bytes into a fresh file
+    /// (synced, then renamed over the object) after a failed fsync.
+    pub flush_fsync_rewrites: u64,
 }
 
 /// Atomic write-path counters shared by all clones of one [`ContentStore`].
@@ -130,8 +130,20 @@ struct Counters {
     puts_deferred_existing_requeued: AtomicU64,
     flush_calls: AtomicU64,
     flush_coalesced: AtomicU64,
-    flush_verify_repairs: AtomicU64,
-    flush_verify_failures: AtomicU64,
+    flush_fsync_failures: AtomicU64,
+    flush_fsync_rewrites: AtomicU64,
+    /// Test knob: fail the next N object fsyncs (see
+    /// [`ContentStore::inject_sync_faults`]).
+    fault_syncs: AtomicU64,
+}
+
+impl Counters {
+    fn sync_file(&self, f: &fs::File) -> std::io::Result<()> {
+        if crate::failpoint::take_one(&self.fault_syncs) {
+            return Err(std::io::Error::other("injected fsync fault"));
+        }
+        f.sync_all()
+    }
 }
 
 /// Outcome of inspecting an existing object during [`ContentStore::put`].
@@ -153,18 +165,70 @@ struct PendingFile {
     file: fs::File,
     final_path: PathBuf,
     dir: PathBuf,
-    /// Original content, kept so `flush` can rewrite when the read-back
-    /// verification detects a write the device dropped.
+    /// Original content, kept so a failed fsync can be answered by a
+    /// rewrite into a fresh file instead of a retried fsync (review I1).
     data: Arc<Vec<u8>>,
-    /// Expected content hash (hex) — the read-back comparison target.
-    hash: String,
+    /// Set after an fsync of `file` failed: that handle must never be
+    /// synced again, the object is rewritten instead.
+    needs_rewrite: bool,
 }
 
 impl PendingFile {
-    /// fsync + read-back verification through the same handle (see
-    /// [`sync_verify_and_repair`]).
-    fn sync_and_verify(&self, counters: &Counters) -> std::io::Result<()> {
-        sync_verify_and_repair(&self.file, &self.data, &self.hash, counters)
+    fn new(file: fs::File, final_path: PathBuf, dir: PathBuf, data: Arc<Vec<u8>>) -> Self {
+        PendingFile {
+            file,
+            final_path,
+            dir,
+            data,
+            needs_rewrite: false,
+        }
+    }
+
+    /// Make the object durable. A fresh handle is fsynced. After a failed
+    /// fsync the handle is never synced again (on Linux the failed
+    /// writeback marked the pages clean, so a retry can report lost data
+    /// as durable): the object is rewritten from `data` into a new temp
+    /// file in `tmp_dir`, that file is fsynced and renamed over the object.
+    /// The caller's directory-sync phase covers `tmp_dir` and the object's
+    /// directory, so the rename is durable before the flush returns.
+    fn make_durable(&mut self, tmp_dir: &Path, counters: &Counters) -> std::io::Result<()> {
+        if !self.needs_rewrite {
+            match counters.sync_file(&self.file) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    self.needs_rewrite = true;
+                    counters
+                        .flush_fsync_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "cas: fsync of {} failed ({e}); rewriting it from memory \
+                         instead of retrying the fsync",
+                        self.final_path.display()
+                    );
+                }
+            }
+        }
+        let tmp = tmp_dir.join(format!("{}.{}", std::process::id(), unique_suffix()));
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        let res = f
+            .write_all(&self.data)
+            .and_then(|()| counters.sync_file(&f))
+            .and_then(|()| fs::rename(&tmp, &self.final_path));
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        self.file = f;
+        self.needs_rewrite = false;
+        counters
+            .flush_fsync_rewrites
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -256,56 +320,6 @@ fn par_buckets<T: Send, R: Send>(
             })
             .collect()
     })
-}
-
-/// fsync a handle, then read the content BACK through it and hash-compare.
-/// A device that acks the sync but drops the write — a lying device — is
-/// caught at ack time instead of at the next read. On mismatch the original
-/// content is rewritten once and re-verified; if that fails too, the error
-/// propagates and the flush fails loudly: the caller must never be told
-/// data is durable when the device is not honoring its acks. (A device that
-/// lies about READS as well — serving stale bytes that happen to match the
-/// expected hash — is beyond what any software layer can detect here.)
-fn sync_verify_and_repair(
-    f: &fs::File,
-    data: &[u8],
-    hash: &str,
-    counters: &Counters,
-) -> std::io::Result<()> {
-    let read_back = |f: &fs::File| -> std::io::Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(data.len());
-        (&*f).seek(std::io::SeekFrom::Start(0))?;
-        (&*f).read_to_end(&mut buf)?;
-        Ok(buf)
-    };
-    f.sync_all()?;
-    if content_hash(&read_back(f)?) == hash {
-        return Ok(());
-    }
-    counters
-        .flush_verify_repairs
-        .fetch_add(1, Ordering::Relaxed);
-    // One rewrite attempt through the same handle.
-    {
-        let mut f = f;
-        f.seek(std::io::SeekFrom::Start(0))?;
-        f.write_all(data)?;
-        f.set_len(data.len() as u64)?;
-        f.sync_all()?;
-    }
-    if content_hash(&read_back(f)?) == hash {
-        Ok(())
-    } else {
-        counters
-            .flush_verify_failures
-            .fetch_add(1, Ordering::Relaxed);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "device verification failed after rewrite (hash {hash}): the device is not honoring syncs; refusing to claim durability"
-            ),
-        ))
-    }
 }
 
 /// Per-worker flush outcome: files synced, files to retry, first error seen.
@@ -499,7 +513,6 @@ impl ContentStore {
             .join("tmp")
             .join(format!("{}.{}", std::process::id(), unique_suffix()));
         {
-            // Read+write: read-back verification reads through this handle.
             let mut f = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -507,9 +520,9 @@ impl ContentStore {
                 .truncate(true)
                 .open(&tmp)?;
             f.write_all(data)?;
-            // Read-back verification: the synchronous put path gets the same
-            // lying-device guard as the group-commit flush.
-            sync_verify_and_repair(&f, data, &content_hash(data), &self.counters)?;
+            // A failed fsync fails the put: the temp file is never renamed
+            // and a retry writes a fresh one (no fsync is ever retried).
+            self.counters.sync_file(&f)?;
         }
         if let Some(parent) = obj_path.parent() {
             if !parent.exists() {
@@ -577,13 +590,12 @@ impl ContentStore {
                             .parent()
                             .map(Path::to_path_buf)
                             .unwrap_or_else(|| self.root.join("objects"));
-                        self.pending.lock().push(PendingFile {
-                            file: f,
-                            final_path: obj_path,
-                            dir: parent,
-                            data: Arc::new(data.to_vec()),
-                            hash: hash.clone(),
-                        });
+                        self.pending.lock().push(PendingFile::new(
+                            f,
+                            obj_path,
+                            parent,
+                            Arc::new(data.to_vec()),
+                        ));
                         if let Some(ino) = ino {
                             self.pending_inodes.lock().insert(ino);
                         }
@@ -632,13 +644,12 @@ impl ContentStore {
         }
         fs::rename(&tmp, &obj_path)?;
         let ino = fd_inode(&f);
-        self.pending.lock().push(PendingFile {
-            file: f,
-            final_path: obj_path,
-            dir: parent,
-            data: Arc::new(data.to_vec()),
-            hash: hash.clone(),
-        });
+        self.pending.lock().push(PendingFile::new(
+            f,
+            obj_path,
+            parent,
+            Arc::new(data.to_vec()),
+        ));
         if let Some(ino) = ino {
             self.pending_inodes.lock().insert(ino);
         }
@@ -749,13 +760,14 @@ impl ContentStore {
         } else {
             workers
         };
+        let tmp_dir = self.root.join("tmp");
         let results: Vec<SyncOutcome> = par_buckets(pending, file_workers, |bucket| {
             let mut ok = 0usize;
             let mut failed: Vec<PendingFile> = Vec::new();
             let mut err: Option<(std::io::ErrorKind, String)> = None;
-            for p in bucket {
+            for mut p in bucket {
                 let t0 = Instant::now();
-                let r = p.sync_and_verify(counters);
+                let r = p.make_durable(&tmp_dir, counters);
                 if let (Some(avg), 1) = (avg, file_workers) {
                     note_sync(avg, t0.elapsed());
                 }
@@ -969,9 +981,15 @@ impl ContentStore {
                 .load(Ordering::Relaxed),
             flush_calls: c.flush_calls.load(Ordering::Relaxed),
             flush_coalesced: c.flush_coalesced.load(Ordering::Relaxed),
-            flush_verify_repairs: c.flush_verify_repairs.load(Ordering::Relaxed),
-            flush_verify_failures: c.flush_verify_failures.load(Ordering::Relaxed),
+            flush_fsync_failures: c.flush_fsync_failures.load(Ordering::Relaxed),
+            flush_fsync_rewrites: c.flush_fsync_rewrites.load(Ordering::Relaxed),
         })
+    }
+
+    /// Test knob: make the next `n` object fsyncs fail with EIO.
+    #[doc(hidden)]
+    pub fn inject_sync_faults(&self, n: u64) {
+        self.counters.fault_syncs.store(n, Ordering::Release);
     }
 
     /// All hashes currently stored (used by `sieve store gc`).
@@ -1558,15 +1576,16 @@ mod tests {
         }
     }
 
-    /// The lying-device guard, repair path: the device acks the sync but
-    /// dropped the write (read-back shows same-length garbage). flush()
-    /// detects the mismatch at ack time and rewrites the original content
-    /// it retained, then verifies again — the caller still sees a normal,
-    /// honest `Ok`.
+    /// Review I1 regression: a failed fsync of a deferred object is never
+    /// retried on the same handle. The old flush re-queued the handle and
+    /// the next flush's fsync could succeed over pages the kernel had
+    /// already dropped. Now the object is rewritten from memory into a
+    /// fresh file (synced, renamed over it) and the flush succeeds only
+    /// once that new file is durable.
     #[test]
-    fn flush_readback_verify_repairs_a_dropped_write() {
+    fn failed_fsync_rewrites_the_object_instead_of_retrying() {
         let dir = std::env::temp_dir().join(format!(
-            "sp-verify-repair-{}-{}",
+            "sp-fsync-rewrite-{}-{}",
             std::process::id(),
             unique_suffix()
         ));
@@ -1574,54 +1593,42 @@ mod tests {
         let data = b"snapshot bytes that must survive".to_vec();
         let h = store.put_deferred(&data).unwrap();
         let path = store.object_path(&h);
-        // Simulate the dropped write: same-length garbage on disk (derived
-        // from the original so lengths match by construction).
-        let mut garbage = data.clone();
-        garbage[8] = b'X';
-        garbage[9] = b'X';
-        fs::write(&path, &garbage).unwrap();
+        let before = fd_inode(&fs::File::open(&path).unwrap());
+        store.inject_sync_faults(1);
         assert_eq!(store.flush().unwrap(), 1);
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            data,
-            "rewrite must restore the original bytes"
-        );
+        let st = store.stats().unwrap();
+        assert_eq!(st.flush_fsync_failures, 1);
+        assert_eq!(st.flush_fsync_rewrites, 1);
+        let after = fd_inode(&fs::File::open(&path).unwrap());
+        assert_ne!(before, after, "the object must be a freshly written file");
         assert_eq!(store.get(&h).unwrap().unwrap(), data);
-        assert_eq!(store.stats().unwrap().flush_verify_repairs, 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The lying-device guard, fail-stop path: when the read-back can never
-    /// match (here simulated with a deliberately wrong expected hash), the
-    /// flush fails loudly instead of claiming durability. A device that
-    /// lies on reads as well — serving stale bytes that hash to the
-    /// expected value — is beyond any software layer and documented.
+    /// When the rewrite fails as well, the flush fails and the object
+    /// stays queued for a REWRITE (never an fsync of the failed handle);
+    /// the next flush makes it durable.
     #[test]
-    fn verify_fails_loudly_when_content_never_matches() {
+    fn failed_rewrite_fails_the_flush_and_retries_by_rewriting() {
         let dir = std::env::temp_dir().join(format!(
-            "sp-verify-fail-{}-{}",
+            "sp-fsync-rewrite2-{}-{}",
             std::process::id(),
             unique_suffix()
         ));
-        fs::create_dir_all(&dir).unwrap();
         let store = ContentStore::open(&dir).unwrap();
-        let data = b"the bytes that must be durable".to_vec();
-        let path = dir.join("probe");
-        let f = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap();
-        (&f).write_all(&data).unwrap();
-        // Expected hash deliberately wrong: no rewrite can make the device
-        // return content matching it.
-        let bogus_hash = "f".repeat(64);
-        let err = sync_verify_and_repair(&f, &data, &bogus_hash, &store.counters).unwrap_err();
-        assert!(err.to_string().contains("not honoring syncs"), "got: {err}");
-        let stats = store.stats().unwrap();
-        assert_eq!(stats.flush_verify_repairs, 1, "one rewrite attempted");
-        assert_eq!(stats.flush_verify_failures, 1, "then the loud failure");
+        let data = b"more bytes that must survive".to_vec();
+        let h = store.put_deferred(&data).unwrap();
+        store.inject_sync_faults(2); // the fsync and the rewrite's fsync
+        assert!(store.flush().is_err());
+        assert_eq!(store.flush().unwrap(), 1);
+        let st = store.stats().unwrap();
+        assert_eq!(
+            st.flush_fsync_failures, 1,
+            "the failed handle is not synced again"
+        );
+        assert_eq!(st.flush_fsync_rewrites, 1);
+        assert_eq!(store.get(&h).unwrap().unwrap(), data);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Group commit across vats: a flush answered by another caller's

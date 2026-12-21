@@ -75,7 +75,12 @@ jobs:
           # (PmemWal backend; cfg-gated intrinsics over caller-owned buffer).
           # 27: +1 pre_exec landlock/rlimit/no_new_privs in crates/sieveplate-ctl/src/exec_cmd.rs
           # (async-signal-safe syscalls in forked child before execve).
-          budget=27
+          # 28-31: sieve exec sandbox (review C2) in
+          # crates/sieveplate-ctl/src/exec_cmd.rs: the landlock ABI probe
+          # syscall (integer-only), PR_SET_CHILD_SUBREAPER prctl (integer-only),
+          # kill(-pgid) of the command's process group, and kill + waitpid of
+          # re-parented leftovers (our own children; no memory passed).
+          budget=31
           if [ "$total" -gt "$budget" ]; then
             echo "::error::unsafe sites grew from $budget to $total — review and update the audit + budget"
             exit 1

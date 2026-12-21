@@ -34,6 +34,7 @@ ml-dsa.workspace = true
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 landlock.workspace = true
+seccompiler.workspace = true
 libc.workspace = true
 mimalloc = "0.1"
 

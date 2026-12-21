@@ -510,6 +510,38 @@ struct Writer {
 }
 
 impl Writer {
+    /// Write `buf` (everything pushed since the last write) to the active
+    /// segment and publish the new written mark. Serialized with
+    /// [`ShardSync::poison`]; refuses to write to a failed shard.
+    fn write_out(&mut self, buf: &[u8]) -> io::Result<()> {
+        let _io = self.sync.io.lock();
+        if self.sync.is_failed() {
+            return Err(io::Error::other("event log shard already failed"));
+        }
+        if crate::failpoint::take_one(&self.sync.fault_writes) {
+            // Injected fault: model a disk that fills up mid-write (a
+            // torn record on disk, then ENOSPC).
+            let half = buf.len() / 2;
+            self.file.write_all(&buf[..half])?;
+            return Err(io::Error::new(
+                ErrorKind::StorageFull,
+                "injected write fault (disk full)",
+            ));
+        }
+        self.file.write_all(buf)?;
+        self.sync.state.lock().written = (self.seg_idx, self.seg_bytes);
+        Ok(())
+    }
+
+    /// fdatasync the active segment on the writer thread (rotation and
+    /// compaction), honouring injected fsync faults.
+    fn sync_data_checked(&self) -> io::Result<()> {
+        if self.sync.take_sync_fault() {
+            return Err(io::Error::other("injected fsync fault"));
+        }
+        self.file.sync_data()
+    }
+
     /// Append one record line for `frag` (host-wide `seq`) to `buf` and
     /// advance head/segment size (single serialization, single hash).
     fn push_frag(&mut self, seq: u64, frag: &[u8], buf: &mut Vec<u8>) {
@@ -536,10 +568,12 @@ impl Writer {
     /// rename durable before rotation returns.
     fn rotate(&mut self, buf: &mut Vec<u8>, seq: u64) -> Result<(), CapturedErr> {
         if !buf.is_empty() {
-            self.file.write_all(buf).map_err(|e| capture(&e))?;
+            self.write_out(buf).map_err(|e| capture(&e))?;
             buf.clear();
         }
-        self.file.sync_data().map_err(|e| capture(&e))?;
+        self.sync_data_checked().map_err(|e| capture(&e))?;
+        // The sealed segment is durable up to its last byte.
+        self.sync.mark_synced((self.seg_idx, self.seg_bytes));
         // Best-effort seal compression: a failure leaves the plain
         // segment sealed and rotation continues (never lose records
         // to an optimization). No directory fsync here: the rename is
@@ -563,7 +597,13 @@ impl Writer {
         self.file.sync_all().map_err(|e| capture(&e))?;
         fsync_dir(&segment_parent_dir(&self.base)).map_err(|e| capture(&e))?;
         let dup = self.file.try_clone().map_err(|e| capture(&e))?;
-        *self.sync.file.lock() = Arc::new(dup);
+        {
+            let _io = self.sync.io.lock();
+            let mut st = self.sync.state.lock();
+            st.file = Arc::new(dup);
+            st.written = (self.seg_idx, 0);
+            st.synced = (self.seg_idx, 0);
+        }
         self.seg_bytes = 0;
         let prev_seg = self.seg_idx - 1;
         let attrs = vec![
@@ -613,7 +653,16 @@ impl Writer {
     fn compact(&mut self, keep_from_seq: u64) -> Result<u64, StoreError> {
         // Seal-side anchor durability first: the retained tail's first
         // `prev` points into a segment we are about to delete.
-        self.file.sync_data()?;
+        if let Some(e) = self.sync.failure_error() {
+            return Err(e);
+        }
+        if let Err(e) = self.sync_data_checked() {
+            self.sync
+                .poison(e.kind(), format!("fdatasync during compaction: {e}"));
+            return Err(StoreError::Io(e));
+        }
+        let w = self.sync.state.lock().written;
+        self.sync.mark_synced(w);
         let mut deleted = 0u64;
         for (idx, path) in discover_segments(&self.base) {
             if idx == self.seg_idx {
@@ -737,7 +786,9 @@ fn run_writer(rx: mpsc::Receiver<Msg>, mut ws: Vec<Writer>) {
     }
     // Clean shutdown: channel closed and drained — one last fdatasync.
     for w in &ws {
-        let _ = w.file.sync_data();
+        if !w.sync.is_failed() {
+            let _ = w.file.sync_data();
+        }
     }
 }
 
@@ -749,6 +800,13 @@ impl Writer {
     fn process_batch(&mut self, frags: &mut Vec<Pending>, buf: &mut Vec<u8>) {
         buf.clear();
         let n = frags.len();
+        if self.sync.is_failed() {
+            // A failed shard writes nothing more: its head no longer
+            // matches the file. Every flush covering it returns the
+            // stored error, so none of these records is acknowledged.
+            frags.clear();
+            return;
+        }
         let mut failure: Option<CapturedErr> = None;
         for (seq, frag, rotate) in frags.drain(..) {
             // Rotation was decided by the sender (see `EventLog::append`)
@@ -763,7 +821,7 @@ impl Writer {
             self.push_frag(seq, &frag, buf);
         }
         if failure.is_none() && !buf.is_empty() {
-            if let Err(e) = self.file.write_all(buf) {
+            if let Err(e) = self.write_out(buf) {
                 failure = Some(capture(&e));
             }
         }
@@ -772,10 +830,13 @@ impl Writer {
         buf.clear();
         if let Some(cap) = failure {
             frags.clear();
-            eprintln!(
-                "eventlog: writer batch failed ({:?}: {}); \
-                 up to {n} fire-and-forget record(s) lost",
-                cap.kind, cap.msg
+            // C1: never carry on past a failed write. The head and segment
+            // size already moved over records that are not (fully) on
+            // disk, so the shard is poisoned and cut back to its last
+            // durable byte; every later flush on it fails.
+            self.sync.poison(
+                cap.kind,
+                format!("write of a {n}-record batch failed: {}", cap.msg),
             );
         }
     }
@@ -1216,13 +1277,134 @@ fn replay_shard(path: &Path) -> Result<ReplayedShard, StoreError> {
 // fsyncs behind one writer.
 
 pub(crate) struct ShardSync {
-    /// Active segment fd (a dup of the writer's), replaced on rotation;
-    /// the sealed segment was already fdatasynced by the rotation itself.
-    file: parking_lot::Mutex<Arc<fs::File>>,
+    /// Active segment fd (a dup of the writer's) plus the written/synced
+    /// high-water marks; the fd is replaced on rotation (the sealed
+    /// segment was already fdatasynced by the rotation itself).
+    state: parking_lot::Mutex<SyncState>,
     /// Set by the writer after each write, cleared by the coordinator just
     /// before it syncs (rounds are sequential, so a cleared flag means a
     /// completed sync covers everything written before the clear).
     dirty: AtomicBool,
+    /// Serializes every write to the shard's active file with poisoning
+    /// (which truncates that file): a write can never land after the
+    /// truncation of a failed shard.
+    io: parking_lot::Mutex<()>,
+    /// Fast-path flag for `failure` (checked on every append/flush).
+    failed: AtomicBool,
+    /// The first write or fsync error of this shard. Once set it is never
+    /// cleared: every later append/flush on the shard returns it, and the
+    /// log must be reopened (which replays and repairs the files). After a
+    /// failed write the writer's chain head and segment size no longer
+    /// match the file, and after a failed fsync Linux may have dropped the
+    /// dirty pages and marked them clean, so a retried fsync could report
+    /// lost data as durable ("fsyncgate"). Neither is recoverable in place.
+    failure: parking_lot::Mutex<Option<(ErrorKind, String)>>,
+    /// Test knobs (see [`EventLog::inject_write_faults`] and
+    /// [`EventLog::inject_sync_faults`]): fail the next N writes / fsyncs.
+    fault_writes: AtomicU64,
+    fault_syncs: AtomicU64,
+}
+
+/// A position in a shard: `(segment index, byte length of that segment)`.
+type Mark = (u64, u64);
+
+struct SyncState {
+    file: Arc<fs::File>,
+    /// Bytes handed to the OS (published by the writer after each write).
+    written: Mark,
+    /// Bytes known durable: covered by a successful fdatasync. Never
+    /// moves backwards; a failed shard is truncated back to it.
+    synced: Mark,
+}
+
+impl ShardSync {
+    fn new(file: Arc<fs::File>, at: Mark) -> ShardSync {
+        ShardSync {
+            state: parking_lot::Mutex::new(SyncState {
+                file,
+                written: at,
+                synced: at,
+            }),
+            dirty: AtomicBool::new(false),
+            io: parking_lot::Mutex::new(()),
+            failed: AtomicBool::new(false),
+            failure: parking_lot::Mutex::new(None),
+            fault_writes: AtomicU64::new(0),
+            fault_syncs: AtomicU64::new(0),
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// The stored failure as a fresh error (never cleared once set).
+    fn failure_error(&self) -> Option<StoreError> {
+        if !self.is_failed() {
+            return None;
+        }
+        let f = self.failure.lock();
+        let (kind, msg) = f.as_ref()?;
+        Some(StoreError::Io(io::Error::new(
+            *kind,
+            format!(
+                "event log shard failed earlier and accepts no more writes \
+                 (reopen the log to recover): {msg}"
+            ),
+        )))
+    }
+
+    /// Advance the synced mark to `m` (never backwards).
+    fn mark_synced(&self, m: Mark) {
+        let mut st = self.state.lock();
+        if m > st.synced {
+            st.synced = m;
+        }
+    }
+
+    /// Consume one injected fsync fault, if any are armed.
+    fn take_sync_fault(&self) -> bool {
+        crate::failpoint::take_one(&self.fault_syncs)
+    }
+
+    /// Mark the shard failed (first error wins) and cut its active
+    /// segment back to the last durable byte, so nothing that was never
+    /// acknowledged (a torn record, records of a failed turn whose fsync
+    /// failed but whose pages the page cache still serves) survives into
+    /// the next open. Caller must NOT hold `io` or `state`.
+    fn poison(&self, kind: ErrorKind, msg: String) {
+        let _io = self.io.lock();
+        {
+            let mut f = self.failure.lock();
+            if f.is_none() {
+                *f = Some((kind, msg.clone()));
+            }
+        }
+        self.failed.store(true, Ordering::Release);
+        let st = self.state.lock();
+        // `synced` and `written` are always in the same (active) segment:
+        // rotation moves both to the new segment once the sealed one is
+        // fdatasynced.
+        let target = if st.synced.0 == st.written.0 {
+            st.synced.1
+        } else {
+            0
+        };
+        match st.file.set_len(target) {
+            Ok(()) => {
+                let _ = st.file.sync_all();
+            }
+            Err(e) => eprintln!(
+                "eventlog: could not truncate failed shard to its last durable \
+                 offset {target}: {e} (recovery will repair the tail on reopen)"
+            ),
+        }
+        eprintln!(
+            "eventlog: shard failed ({kind:?}: {msg}); truncated segment {} to its \
+             last durable offset {target}; further appends and flushes return this error",
+            st.written.0
+        );
+    }
 }
 
 struct SyncReq {
@@ -1261,19 +1443,32 @@ pub struct FsyncStats {
 /// files share one journal commit. Returns how many were synced and the
 /// per-shard (index into `uniq`) results. The caller holds the round lock.
 fn sync_shards(uniq: &[Arc<ShardSync>]) -> (usize, Vec<(usize, io::Result<()>)>) {
-    let todo: Vec<(usize, Arc<fs::File>)> = uniq
+    // Capture each dirty shard's fd and written mark together AFTER
+    // clearing its dirty flag: everything up to the mark was handed to
+    // the OS before the mark was published, so a successful fdatasync of
+    // that fd covers it.
+    let todo: Vec<(usize, Arc<fs::File>, Mark)> = uniq
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.dirty.swap(false, Ordering::AcqRel))
-        .map(|(i, s)| (i, Arc::clone(&s.file.lock())))
+        .filter(|(_, s)| !s.is_failed() && s.dirty.swap(false, Ordering::AcqRel))
+        .map(|(i, s)| {
+            let st = s.state.lock();
+            (i, Arc::clone(&st.file), st.written)
+        })
         .collect();
+    let one = |i: usize, f: &fs::File| -> io::Result<()> {
+        if uniq[i].take_sync_fault() {
+            return Err(io::Error::other("injected fsync fault"));
+        }
+        f.sync_data()
+    };
     let results: Vec<(usize, io::Result<()>)> = if todo.len() <= 1 {
-        todo.iter().map(|(i, f)| (*i, f.sync_data())).collect()
+        todo.iter().map(|(i, f, _)| (*i, one(*i, f))).collect()
     } else {
         std::thread::scope(|sc| {
             let hs: Vec<_> = todo
                 .iter()
-                .map(|(i, f)| (*i, sc.spawn(move || f.sync_data())))
+                .map(|(i, f, _)| (*i, sc.spawn(move || one(*i, f))))
                 .collect();
             hs.into_iter()
                 .map(|(i, h)| {
@@ -1286,7 +1481,22 @@ fn sync_shards(uniq: &[Arc<ShardSync>]) -> (usize, Vec<(usize, io::Result<()>)>)
                 .collect()
         })
     };
+    // Successful syncs advance the durable mark; a failed fdatasync is
+    // never retried (I1, "fsyncgate"): the shard is poisoned and cut
+    // back to what the last successful sync covered.
+    for (i, r) in &results {
+        let (_, _, mark) = todo.iter().find(|(j, _, _)| j == i).expect("synced shard");
+        match r {
+            Ok(()) => uniq[*i].mark_synced(*mark),
+            Err(e) => uniq[*i].poison(e.kind(), format!("fdatasync failed: {e}")),
+        }
+    }
     (todo.len(), results)
+}
+
+/// The first stored failure among `shards`, if any.
+fn first_failure(shards: &[Arc<ShardSync>]) -> Option<StoreError> {
+    shards.iter().find_map(|s| s.failure_error())
 }
 
 fn run_coordinator(rx: mpsc::Receiver<SyncReq>, stats: Arc<CoordStats>) {
@@ -1320,9 +1530,18 @@ fn run_coordinator(rx: mpsc::Receiver<SyncReq>, stats: Arc<CoordStats>) {
         for (i, r) in results {
             if let Err(e) = r {
                 eprintln!("eventlog: fdatasync failed in coordinator round: {e}");
-                // keep it dirty: the next round retries the sync
-                uniq[i].dirty.store(true, Ordering::Release);
+                // Poisoned in `sync_shards`; NOT retried (I1).
                 failed.push((i, (e.kind(), e.to_string())));
+            }
+        }
+        // A shard that failed before or during this round (a failed write
+        // on the writer thread, an earlier failed sync) fails every
+        // request that covers it.
+        for (i, s) in uniq.iter().enumerate() {
+            if !failed.iter().any(|(j, _)| *j == i) {
+                if let Some(StoreError::Io(e)) = s.failure_error() {
+                    failed.push((i, (e.kind(), e.to_string())));
+                }
             }
         }
         stats.rounds.fetch_add(1, Ordering::Relaxed);
@@ -1427,10 +1646,8 @@ fn new_writer(base: PathBuf, threshold: u64) -> Result<Writer, StoreError> {
     Ok(Writer {
         base,
         file,
-        sync: Arc::new(ShardSync {
-            file: parking_lot::Mutex::new(Arc::new(dup)),
-            dirty: AtomicBool::new(false),
-        }),
+        // Replay leaves the active segment fully synced.
+        sync: Arc::new(ShardSync::new(Arc::new(dup), (seg_idx, seg_bytes))),
         seg_idx,
         seg_bytes,
         threshold,
@@ -1686,6 +1903,9 @@ impl EventLog {
         kind: &str,
         attrs: Vec<(String, String)>,
     ) -> Result<EventRecord, StoreError> {
+        if let Some(e) = self.shard.sync.failure_error() {
+            return Err(e);
+        }
         let frag = record_fragment(kind, &attrs);
         let sh = &self.shard;
         let counter = &self.inner.counter;
@@ -1729,9 +1949,33 @@ impl EventLog {
     /// records; `_host` handle: every shard. The sync itself runs in the
     /// host-wide coordinator's next round, shared with concurrent flushes
     /// of other vats (cross-vat group commit).
+    ///
+    /// Fails (and keeps failing) once any covered shard has had a write
+    /// or fsync error: see [`EventLog::failure`].
     pub fn flush(&self) -> Result<(), StoreError> {
         self.shard.barrier()?;
         self.sync_now(self.sync_set())
+    }
+
+    /// The stored error of this handle's shard (or, for a vat handle, of
+    /// the `_host` shard its flushes cover), once a write or fsync on it
+    /// failed. A failed shard never recovers in place: reopen the log.
+    pub fn failure(&self) -> Option<StoreError> {
+        first_failure(&self.sync_set())
+    }
+
+    /// Test knob: make the next `n` writes of this handle's shard fail
+    /// half-way with `StorageFull` (a torn record, as on a full disk).
+    #[doc(hidden)]
+    pub fn inject_write_faults(&self, n: u64) {
+        self.shard.sync.fault_writes.store(n, Ordering::Release);
+    }
+
+    /// Test knob: make the next `n` fdatasyncs of this handle's shard
+    /// fail with EIO.
+    #[doc(hidden)]
+    pub fn inject_sync_faults(&self, n: u64) {
+        self.shard.sync.fault_syncs.store(n, Ordering::Release);
     }
 
     /// One durable flush covering several handles of the SAME log (e.g.
@@ -1764,15 +2008,29 @@ impl EventLog {
     /// Sync `shards` (writers already barriered): inline on the caller when
     /// no round is running, else in the coordinator's next round.
     fn sync_now(&self, shards: Vec<Arc<ShardSync>>) -> Result<(), StoreError> {
+        let res = self.sync_now_inner(&shards);
+        // A covered shard that failed (now or earlier, on the writer or in
+        // a sync) means the records this flush promises may not be on
+        // disk: never report success over it.
+        match first_failure(&shards) {
+            Some(e) => Err(e),
+            None => res,
+        }
+    }
+
+    fn sync_now_inner(&self, shards: &[Arc<ShardSync>]) -> Result<(), StoreError> {
+        if let Some(e) = first_failure(shards) {
+            return Err(e);
+        }
         // Fast path: no round in progress -> fdatasync inline on the
         // caller (no thread hop). The coordinator only coalesces requests
         // that arrive while a round runs.
         if let Some(_round) = self.inner.stats.round.try_lock() {
-            let (n, results) = sync_shards(&shards);
+            let (n, results) = sync_shards(shards);
             let mut res = Ok(());
-            for (i, r) in results {
+            for (_, r) in results {
                 if let Err(e) = r {
-                    shards[i].dirty.store(true, Ordering::Release);
+                    // poisoned in `sync_shards`; never retried
                     if res.is_ok() {
                         res = Err(StoreError::Io(e));
                     }
@@ -1793,7 +2051,7 @@ impl EventLog {
                 .unwrap_or_else(|e| e.into_inner());
             let ctx = g.as_ref().ok_or_else(writer_stopped)?;
             ctx.send(SyncReq {
-                shards,
+                shards: shards.to_vec(),
                 reply: tx,
                 barrier: None,
             })
@@ -1831,9 +2089,13 @@ impl EventLog {
     /// and return without waiting (for audit-only records: the caller
     /// acknowledges nothing on it). Records appended before the call are
     /// covered: the coordinator barriers the writer before syncing.
-    /// A failed sync keeps the shard dirty and is reported on stderr.
+    /// A failed sync poisons the shard (see [`EventLog::failure`]) and is
+    /// reported on stderr; a shard that already failed returns its error.
     pub fn flush_async(&self) -> Result<(), StoreError> {
         let shards = self.sync_set();
+        if let Some(e) = first_failure(&shards) {
+            return Err(e);
+        }
         let (tx, _rx) = mpsc::channel();
         let g = self
             .inner
@@ -3401,6 +3663,159 @@ mod tests {
         log.verify().unwrap();
         assert!(log.records().unwrap().iter().all(|r| r.seq >= 20));
         drop((v, log));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------
+    // Write/fsync failures (review C1, I1, I3)
+
+    fn kinds(path: &Path) -> Vec<String> {
+        read_all_records(path)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.kind)
+            .collect()
+    }
+
+    /// C1 regression: the original bug let every flush after a failed
+    /// write return Ok (25 of 25 here) while reopen kept only the records
+    /// before the failure. Now the first flush after the failure errors,
+    /// every later append/flush errors too, and every record whose flush
+    /// returned Ok survives a reopen with an intact chain.
+    #[test]
+    fn write_failure_fails_flush_and_never_loses_acked_records() {
+        let dir = tdir("c1-write");
+        let path = dir.join("events.jsonl");
+        let mut acked: Vec<String> = Vec::new();
+        let mut first_err: Option<usize> = None;
+        {
+            let log = EventLog::open(&path).unwrap();
+            for i in 0..25usize {
+                if i == 3 {
+                    // the disk fills up half-way through the next write
+                    log.inject_write_faults(1);
+                }
+                let kind = format!("rec.{i}");
+                let ok = log.append(&kind, vec![]).is_ok() && log.flush().is_ok();
+                if ok {
+                    acked.push(kind);
+                } else if first_err.is_none() {
+                    first_err = Some(i);
+                }
+            }
+            assert_eq!(first_err, Some(3), "the failed write must fail its flush");
+            assert_eq!(acked.len(), 3, "nothing is acknowledged after the failure");
+            assert!(log.failure().is_some());
+            assert!(log.flush_async().is_err());
+        }
+        // Reopen: the torn tail is gone, every acked record is there and
+        // the chain verifies.
+        let log = EventLog::open(&path).unwrap();
+        assert_eq!(kinds(&path), acked);
+        log.verify().unwrap();
+        // The reopened log is healthy and appendable again.
+        log.append("after.reopen", vec![]).unwrap();
+        log.flush().unwrap();
+        drop(log);
+        let mut want = acked.clone();
+        want.push("after.reopen".into());
+        assert_eq!(kinds(&path), want);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// I1 + I3 regression: a failed fdatasync is never retried. The old
+    /// code kept the shard dirty and a second flush returned Ok over
+    /// pages the kernel may have dropped. Now the failure sticks, and the
+    /// records the failed flush covered (e.g. a `turn.ok` whose turn was
+    /// reported failed) are cut, so they cannot come back on reopen.
+    #[test]
+    fn failed_fsync_is_sticky_and_its_records_do_not_come_back() {
+        let dir = tdir("i1-fsync");
+        let path = dir.join("events.jsonl");
+        {
+            let log = EventLog::open(&path).unwrap();
+            let vat = log.for_shard("v1").unwrap();
+            vat.append("turn.ok", vec![("n".into(), "1".into())])
+                .unwrap();
+            vat.flush().unwrap();
+            vat.append("turn.ok", vec![("n".into(), "2".into())])
+                .unwrap();
+            vat.inject_sync_faults(1);
+            assert!(vat.flush().is_err(), "the failed fsync fails its flush");
+            // the retry that used to report success
+            assert!(
+                vat.flush().is_err(),
+                "a failed fsync must never be retried into Ok"
+            );
+            assert!(vat.append("turn.ok", vec![]).is_err());
+            // other shards keep working (the host shard did not fail)
+            log.append("host.tick", vec![]).unwrap();
+        }
+        let log = EventLog::open(&path).unwrap();
+        let turns: Vec<String> = log
+            .records()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == "turn.ok")
+            .map(|r| r.attrs[0].1.clone())
+            .collect();
+        assert_eq!(turns, vec!["1".to_string()], "the failed turn came back");
+        log.verify().unwrap();
+        drop(log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed `_host` shard fails every vat flush too: a vat flush
+    /// promises the host records that may be causally before its own.
+    #[test]
+    fn host_shard_failure_fails_vat_flushes() {
+        let dir = tdir("c1-host");
+        let path = dir.join("events.jsonl");
+        let log = EventLog::open(&path).unwrap();
+        let vat = log.for_shard("v1").unwrap();
+        log.inject_write_faults(1);
+        log.append("host.event", vec![]).unwrap();
+        vat.append("turn.ok", vec![]).unwrap();
+        assert!(vat.flush().is_err());
+        assert!(log.flush().is_err());
+        drop((vat, log));
+        let log = EventLog::open(&path).unwrap();
+        log.verify().unwrap();
+        drop(log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A write failure during segment rotation (the sealed segment's last
+    /// write) fails the shard the same way, and reopen keeps every
+    /// acknowledged record across the segment boundary.
+    #[test]
+    fn write_failure_during_rotation_keeps_acked_records() {
+        let dir = tdir("c1-rotate");
+        let path = dir.join("events.jsonl");
+        let mut acked = Vec::new();
+        {
+            let log = EventLog::open_with_threshold(path.clone(), 600).unwrap();
+            for i in 0..12usize {
+                let kind = format!("rec.{i}");
+                log.append(&kind, vec![("pad".into(), "x".repeat(60))])
+                    .unwrap();
+                log.flush().unwrap();
+                acked.push(kind);
+            }
+            // queue several records so the next batch rotates, then fail it
+            log.inject_write_faults(1);
+            for i in 12..20usize {
+                let _ = log.append(&format!("rec.{i}"), vec![("pad".into(), "x".repeat(60))]);
+            }
+            assert!(log.flush().is_err());
+        }
+        let log = EventLog::open_with_threshold(path.clone(), 600).unwrap();
+        let got = kinds(&path);
+        for k in &acked {
+            assert!(got.contains(k), "acked record {k} lost");
+        }
+        log.verify().unwrap();
+        drop(log);
         let _ = fs::remove_dir_all(&dir);
     }
 }

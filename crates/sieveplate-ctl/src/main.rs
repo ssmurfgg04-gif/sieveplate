@@ -47,7 +47,9 @@ enum Cmd {
         #[arg(long)]
         sandbox: String,
     },
-    /// Run a one-off command in an ephemeral Landlock + rlimit sandbox (AI agent tool mode)
+    /// Run a one-off command in an ephemeral sandbox (AI agent tool mode):
+    /// Landlock filesystem limits, no network, no leftover processes,
+    /// rlimits. See `sieve exec --help` and SECURITY.md for what it enforces.
     Exec {
         /// Timeout in seconds
         #[arg(long, default_value_t = 30)]
@@ -55,6 +57,21 @@ enum Cmd {
         /// Optional address-space memory limit in MiB
         #[arg(long)]
         mem_mb: Option<u64>,
+        /// Optional cap on processes (RLIMIT_NPROC; the kernel counts every
+        /// process of the user, not only the sandbox's)
+        #[arg(long)]
+        max_procs: Option<u64>,
+        /// Bytes kept per output stream; the rest is dropped and reported
+        /// as truncated
+        #[arg(long, default_value_t = exec_cmd::DEFAULT_MAX_OUTPUT)]
+        max_output: usize,
+        /// Allow network access (off by default)
+        #[arg(long)]
+        net: bool,
+        /// Run even when the kernel cannot enforce Landlock (no filesystem
+        /// limits at all)
+        #[arg(long)]
+        allow_unsandboxed: bool,
         /// Extra read-only paths
         #[arg(long = "ro")]
         ro: Vec<std::path::PathBuf>,
@@ -431,6 +448,38 @@ fn main() -> anyhow::Result<()> {
     if argv.get(1).map(|a| a == "__worker").unwrap_or(false) {
         return worker_main(&argv[2..]);
     }
+    // `sieve exec` forks the sandboxed command: do it before the Tokio
+    // runtime starts any thread, so the forked child is a copy of a
+    // single-threaded process and its pre_exec hook may allocate.
+    if argv.get(1).map(|a| a == "exec").unwrap_or(false) {
+        if let Cmd::Exec {
+            timeout,
+            mem_mb,
+            max_procs,
+            max_output,
+            net,
+            allow_unsandboxed,
+            ro,
+            rw,
+            json,
+            cmd,
+        } = Cli::parse().cmd
+        {
+            init_logging(true);
+            return exec_cmd::run(exec_cmd::ExecOpts {
+                cmd,
+                timeout_secs: timeout,
+                mem_mb,
+                max_procs,
+                max_output,
+                ro_paths: ro,
+                rw_paths: rw,
+                allow_net: net,
+                allow_unsandboxed,
+                json,
+            });
+        }
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -472,17 +521,7 @@ async fn cli_main() -> anyhow::Result<()> {
             sieveplate_jail::run_worker(&registry, &policy, &mut stdin)
                 .map_err(|e| anyhow::anyhow!("worker exited: {e}"))
         }
-        Cmd::Exec {
-            timeout,
-            mem_mb,
-            ro,
-            rw,
-            json,
-            cmd,
-        } => {
-            init_logging(true);
-            exec_cmd::run(cmd, timeout, mem_mb, ro, rw, json)
-        }
+        Cmd::Exec { .. } => unreachable!("dispatched before the runtime starts"),
         Cmd::Demo { quiet } => {
             init_logging(quiet);
             demo::run().await

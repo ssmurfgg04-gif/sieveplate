@@ -1585,13 +1585,13 @@ impl Vat {
         let mut respawn = false;
         if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
             let undo = match rollback_point {
-                RollbackPoint::Full(Ok(bytes)) => {
-                    if let Err(e) = entry.cell.restore(bytes) {
-                        tracing::error!(cell = %cname, error = %e, "rollback restore failed");
-                    }
-                    Ok(None)
-                }
-                RollbackPoint::Full(Err(_)) => Ok(None),
+                // A restore that fails, or a pre-turn snapshot that was
+                // never taken, leaves the turn's partial writes in memory:
+                // fall through to the respawn below (review I4).
+                RollbackPoint::Full(Ok(bytes)) => entry.cell.restore(bytes).map(|()| None),
+                RollbackPoint::Full(Err(e)) => Err(CellError::Other(format!(
+                    "no pre-turn snapshot to roll back to: {e}"
+                ))),
                 RollbackPoint::Tracked => match entry.cell.take_delta() {
                     Some(Ok(d)) => Ok(Some(d.undo)),
                     Some(Err(e)) => Err(e),
@@ -1611,7 +1611,13 @@ impl Vat {
             }
         }
         if respawn {
-            let _ = self.respawn(cname).await;
+            if let Err(e) = self.respawn(cname).await {
+                // Never serve a cell whose memory holds a failed turn's
+                // partial changes: put it to sleep on its last committed
+                // snapshot (the next message rebuilds it from there), or
+                // drop it from the vat when it never committed one.
+                self.fault_cell(cname, &e);
+            }
         }
         if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
             entry.fail_count += 1;
@@ -2080,6 +2086,51 @@ impl Vat {
     }
 
     /// Supervisor respawn: rebuild from template + last persisted snapshot.
+    /// A cell whose rollback AND respawn failed: its memory may hold a
+    /// failed turn's partial changes, so it must not stay live (review
+    /// I4). With a committed snapshot it becomes a sleeping stub on that
+    /// snapshot (a later message wakes it from committed state); without
+    /// one (it never committed) it is removed from the vat.
+    fn fault_cell(&mut self, cname: &str, why: &CellError) {
+        let Some(VatEntry::Live(entry)) = self.entries.remove(cname) else {
+            return;
+        };
+        let snapshot = entry.last_snapshot;
+        if let Some(snap) = snapshot {
+            self.entries.insert(
+                cname.to_string(),
+                VatEntry::Stub(CellStub {
+                    template: entry.template,
+                    caps: std::sync::Arc::new(entry.caps),
+                    policy: entry.policy,
+                    snapshot: snap,
+                    last_activity: entry.last_activity,
+                }),
+            );
+        }
+        let _ = self.log.append(
+            "cell.fault",
+            vec![
+                ("cell".into(), cname.to_string()),
+                ("error".into(), why.to_string()),
+                (
+                    "action".into(),
+                    if snapshot.is_some() {
+                        "sleep"
+                    } else {
+                        "remove"
+                    }
+                    .into(),
+                ),
+            ],
+        );
+        tracing::error!(
+            cell = %cname,
+            error = %why,
+            "rollback and respawn both failed; cell taken out of service"
+        );
+    }
+
     async fn respawn(&mut self, cname: &str) -> Result<(), CellError> {
         let (template, last_snapshot) = {
             let e = self

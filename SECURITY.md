@@ -29,6 +29,33 @@ Verification: `cargo test -p sieveplate-ctl --test jail` spawns real
 workers and asserts that `socket()` and `open()` are denied inside them;
 `--test adversarial` checks capability denial at the parent boundary.
 
+## 2a. `sieve exec` (one-off commands, AI agent tool mode)
+
+`sieve exec -- <cmd>` runs one command in an ephemeral sandbox. Enforced:
+
+- **Filesystem (Landlock):** read-only `/usr`, `/lib`, `/lib64`, `/bin`,
+  `/etc` plus `--ro` paths; read-write only under `--rw` paths. If the kernel
+  does not enforce Landlock, `sieve exec` refuses to run unless
+  `--allow-unsandboxed` is passed.
+- **Network:** off by default. A seccomp filter fails `socket()` with EPERM
+  (`socketpair()` still works) and denies the io_uring syscalls; on Landlock
+  ABI 4+ kernels TCP bind/connect are also denied by Landlock. `--net`
+  turns both off.
+- **Processes:** own process group, `sieve` is the child subreaper, and
+  `PR_SET_PDEATHSIG` ties the command to `sieve`. On timeout and on exit the
+  group and every remaining descendant (including ones that called
+  `setsid`) are killed and reaped. `--max-procs` sets `RLIMIT_NPROC`
+  (per user, kernel-counted).
+- **Other:** `no_new_privs`, `ptrace` and `process_vm_*` denied, stdin is
+  `/dev/null`, optional `RLIMIT_AS` (`--mem-mb`), stdout/stderr read
+  concurrently and capped (`--max-output`, default 16 MiB, `truncated` is
+  reported).
+
+Not claimed: this is not a VM or container boundary. Kernel bugs, file
+descriptors other than stdio passed in by the caller, CPU/disk-space
+exhaustion and reading files under the read-only paths are out of scope.
+Regression tests: `crates/sieveplate-ctl/tests/exec_sandbox.rs`.
+
 ## 3. Secure host links (SIEVE1)
 
 See [ADR-0004](docs/adr/0004-sieve1-hybrid-pq-links.md). Every TCP link:
