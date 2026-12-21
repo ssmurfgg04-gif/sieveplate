@@ -1277,3 +1277,106 @@ async fn durable_cell_with_audit_none_keeps_commit_records() {
         .expect("committed snapshot is in the store");
     assert_eq!(bytes, 3u64.to_le_bytes().to_vec(), "recovers n = 3");
 }
+
+/// A MirrorCell whose `restore` always fails (models a corrupt or
+/// incompatible pre-turn snapshot), so rollback cannot undo in place.
+struct NoRestoreCell(MirrorCell);
+
+#[async_trait::async_trait]
+impl Cell for NoRestoreCell {
+    async fn handle(&mut self, env: &Envelope, ctx: &mut TurnCtx<'_>) -> Result<(), CellError> {
+        self.0.handle(env, ctx).await
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, CellError> {
+        self.0.snapshot()
+    }
+    fn restore(&mut self, _data: &[u8]) -> Result<(), CellError> {
+        Err(CellError::Other("restore refused".into()))
+    }
+}
+
+impl TestVat {
+    async fn inject_no_restore(&self) {
+        let cell: BoxedCell = Box::new(NoRestoreCell(MirrorCell {
+            n: 0,
+            mirror: Arc::clone(&self.mirror),
+        }));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.handle
+            .ctrl(VatCtrl::Inject {
+                name: "ctr".into(),
+                template: "test:mirror".into(),
+                cell,
+                caps: CapTable::default(),
+                policy: SleepPolicy {
+                    after_idle_ms: None,
+                    persist_on_turn: true,
+                    ..Default::default()
+                },
+                restart: RestartPolicy::default(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    }
+}
+
+/// Review I4 regression: when the in-place rollback fails (the restore of
+/// the pre-turn snapshot errors), the cell must be respawned from its
+/// last commit. The old code only logged the error and kept serving the
+/// failed turn's partial changes (the mirror stayed at 2).
+#[tokio::test]
+async fn failed_rollback_restore_respawns_from_last_commit() {
+    let tv = TestVat::new();
+    tv.inject_no_restore().await;
+    let pid1 = tv.promises.mint();
+    tv.send("inc", pid1).await;
+    assert_eq!(
+        tv.promises.waiter(pid1).await.unwrap().unwrap(),
+        1u64.to_le_bytes().to_vec()
+    );
+
+    // The commit of turn 2 fails at the event-log fsync; the store is
+    // healthy, so the respawn can rebuild from turn 1's snapshot.
+    tv.log.inject_sync_faults(1);
+    let pid2 = tv.promises.mint();
+    tv.send("inc", pid2).await;
+    let reason = tv.promises.waiter(pid2).await.unwrap().unwrap_err();
+    assert!(reason.contains("durable persistence failed"), "{reason}");
+    assert_eq!(
+        tv.mirror.load(Ordering::SeqCst),
+        1,
+        "the cell kept the failed turn's memory instead of respawning"
+    );
+    let st = tv.status().await;
+    assert!(st.active.contains(&"ctr".to_string()));
+}
+
+/// Review I4 regression: when rollback AND respawn both fail, the cell
+/// is taken out of service (asleep on its last committed snapshot)
+/// instead of staying live with half-changed memory.
+#[tokio::test]
+async fn failed_rollback_and_respawn_puts_cell_to_sleep() {
+    let tv = TestVat::new();
+    tv.inject_no_restore().await;
+    let pid1 = tv.promises.mint();
+    tv.send("inc", pid1).await;
+    tv.promises.waiter(pid1).await.unwrap().unwrap();
+    // Break the store: the commit fails AND the respawn cannot read the
+    // committed snapshot back.
+    std::fs::remove_dir_all(&tv.store_root).unwrap();
+    std::fs::write(&tv.store_root, b"not-a-dir").unwrap();
+    let pid2 = tv.promises.mint();
+    tv.send("inc", pid2).await;
+    assert!(tv.promises.waiter(pid2).await.unwrap().is_err());
+    let st = tv.status().await;
+    assert!(
+        !st.active.contains(&"ctr".to_string()),
+        "a cell with unrolled-back memory must not stay live: {:?}",
+        st.active
+    );
+    assert!(st.sleeping.contains(&"ctr".to_string()), "{st:?}");
+    let recs = tv.log.records().unwrap();
+    assert!(recs.iter().any(|r| r.kind == "cell.fault"));
+}

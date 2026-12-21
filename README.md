@@ -31,7 +31,9 @@ cargo run -p sieveplate-engine --release --example million_cells -- 100000
 # every benchmark row, reproducible (each row states what it measures)
 cargo run -p sieveplate-ctl --release -- bench --suite all
 
-# run an untrusted command in an ephemeral Landlock + rlimit sandbox (AI agent mode)
+# run a command in an ephemeral sandbox (AI agent mode): Landlock file limits,
+# no network (--net to allow), nothing left running after it, rlimits.
+# Refuses to run if the kernel cannot enforce Landlock. See SECURITY.md §2a.
 cargo run -p sieveplate-ctl -- exec --json --timeout 10 --mem-mb 256 -- echo "hello from sandbox"
 ```
 

@@ -14,6 +14,8 @@
 #    (btrfs check --repair before mount, where ext4 uses fsck.ext4 -y -f).
 #  - store-tests: fast release-mode store unit tests incl. GC concurrency,
 #    repair-on-put, rotation/compaction durability.
+#  - disk-full: the event log on a 64 KiB tmpfs: every record whose flush
+#    returned Ok must survive a reopen (review C1).
 
 name: durability
 
@@ -204,3 +206,19 @@ jobs:
       - uses: ./.github/actions/rust-setup
       - run: cargo test --release -p sieveplate-store
       - run: cargo test --release -p sieveplate-core
+
+  disk-full:
+    name: event log on a full disk (64 KiB tmpfs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-setup
+      - name: Mount a tiny tmpfs
+        run: |
+          sudo mkdir -p /mnt/sieve-tmpfs
+          sudo mount -t tmpfs -o size=64k tmpfs /mnt/sieve-tmpfs
+          sudo chown "$(id -u):$(id -g)" /mnt/sieve-tmpfs
+      - name: Acknowledged records survive a full disk (review C1)
+        env:
+          SIEVE_TMPFS_DIR: /mnt/sieve-tmpfs
+        run: cargo test --release -p sieveplate-store --test disk_full -- --nocapture

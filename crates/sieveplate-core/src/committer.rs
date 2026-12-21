@@ -360,9 +360,14 @@ fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
         // Crash-model injection site: state objects (snapshots, delta
         // links, outboxes) are durable, no `turn.ok` names them yet.
         // One hit fails one vat's group commit, as before.
-        if let Err(m) = sieveplate_store::failpoint::check("vat.commit.before_turn_ok") {
+        // Only this request fails; the rest of the round goes on (the old
+        // `return` dropped the reply channels of every later request,
+        // which no real failure does: review N5).
+        if let Err(m) = sieveplate_store::failpoint::check("vat.commit.before_turn_ok")
+            .and_then(|()| test_fail_before_turn_ok())
+        {
             let _ = r.reply.send(Err(CellError::Store(m)));
-            return;
+            continue;
         }
         let mut err = None;
         for a in &r.turn_ok {
@@ -382,19 +387,125 @@ fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
         return;
     }
     let logs: Vec<&EventLog> = appended.iter().map(|r| r.log.as_ref()).collect();
-    let res = EventLog::flush_many(&logs).map_err(|e| e.to_string());
+    let res = EventLog::flush_many(&logs);
     drop(logs);
     for r in appended {
-        let _ = r.reply.send(match &res {
+        let outcome = match &res {
             Ok(()) => Ok(()),
-            Err(m) => Err(CellError::Store(m.clone())),
-        });
+            // The shared flush failed for SOME shard. Answer each vat by
+            // its own shards (review I3): a vat whose shards are healthy
+            // gets a flush of its own (its turn.ok is durable once that
+            // returns Ok), and a vat whose shard failed is told so; its
+            // unsynced turn.ok records were cut by the failure, so the
+            // failed turn cannot come back after a restart.
+            Err(_) => r.log.flush(),
+        };
+        let _ = r
+            .reply
+            .send(outcome.map_err(|e| CellError::Store(e.to_string())));
     }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn test_fail_before_turn_ok() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Thread-local twin of the global `vat.commit.before_turn_ok`
+    /// failpoint, so a unit test that calls `commit_round` directly cannot
+    /// interfere with other tests' commits running in parallel.
+    static FAIL_BEFORE_TURN_OK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn test_fail_before_turn_ok() -> Result<(), String> {
+    FAIL_BEFORE_TURN_OK.with(|c| match c.get() {
+        0 => Ok(()),
+        n => {
+            c.set(n - 1);
+            Err("failpoint vat.commit.before_turn_ok (thread-local)".into())
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn req(log: &Arc<EventLog>, n: &str) -> (CommitReq, oneshot::Receiver<Result<(), CellError>>) {
+        let (reply, rx) = oneshot::channel();
+        (
+            CommitReq {
+                log: Arc::clone(log),
+                turn_ok: vec![vec![("n".into(), n.into())]],
+                reply,
+            },
+            rx,
+        )
+    }
+
+    /// Review I3: one vat's failed shard fsync in a shared round must fail
+    /// only that vat's commit. The old code failed every vat of the round,
+    /// so a turn whose `turn.ok` WAS made durable was reported failed and
+    /// came back after a restart.
+    #[test]
+    fn a_failed_shard_fails_only_its_own_vat_in_a_shared_round() {
+        let dir = std::env::temp_dir().join(format!("sp-commit-i3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ContentStore::open(dir.join("store")).unwrap();
+        let host = EventLog::open(dir.join("events.jsonl")).unwrap();
+        let a = Arc::new(host.for_shard("va").unwrap());
+        let b = Arc::new(host.for_shard("vb").unwrap());
+        a.inject_sync_faults(1);
+        let (ra, mut rxa) = req(&a, "a");
+        let (rb, mut rxb) = req(&b, "b");
+        commit_round(&store, vec![ra, rb]);
+        assert!(rxa.try_recv().unwrap().is_err(), "vat a's fsync failed");
+        assert!(rxb.try_recv().unwrap().is_ok(), "vat b's turn is durable");
+        drop((a, b, host));
+        let host = EventLog::open(dir.join("events.jsonl")).unwrap();
+        let ns: Vec<String> = host
+            .records()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == "turn.ok")
+            .map(|r| r.attrs[0].1.clone())
+            .collect();
+        assert_eq!(
+            ns,
+            vec!["b".to_string()],
+            "only the acknowledged turn survives"
+        );
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review N5: the crash-model failpoint fails one request; every
+    /// other request of the round still gets an answer (the old early
+    /// `return` dropped their reply channels).
+    #[test]
+    fn failpoint_fails_one_request_and_answers_the_rest() {
+        let dir = std::env::temp_dir().join(format!("sp-commit-n5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ContentStore::open(dir.join("store")).unwrap();
+        let host = EventLog::open(dir.join("events.jsonl")).unwrap();
+        let a = Arc::new(host.for_shard("va").unwrap());
+        let b = Arc::new(host.for_shard("vb").unwrap());
+        FAIL_BEFORE_TURN_OK.with(|c| c.set(1));
+        let (ra, mut rxa) = req(&a, "a");
+        let (rb, mut rxb) = req(&b, "b");
+        commit_round(&store, vec![ra, rb]);
+        assert!(rxa.try_recv().unwrap().is_err());
+        assert!(
+            rxb.try_recv().unwrap().is_ok(),
+            "the second request lost its reply"
+        );
+        drop((a, b, host));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     const MS: Duration = Duration::from_millis(1);
 
