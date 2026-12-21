@@ -1,0 +1,175 @@
+# Same-runner A/B for the review-fix stack (PRs #41, #42, #44, #45) against
+# main before it (8a0676b). Each job builds both trees on one runner and
+# interleaves 5 runs, so runner-to-runner noise cancels. Harnesses are
+# unchanged between the two trees.
+name: fix-ab
+
+on:
+  push:
+    branches: ["bench-ab-*"]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "commit to compare against"
+        default: "8a0676b"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE: ${{ inputs.base || '8a0676b' }}
+
+jobs:
+  durable-turns:
+    name: durable and fast turns, vats x senders (5 interleaved runs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build after
+        run: cargo build --release -p sieveplate-validate --features cells && cp target/release/sieveplate-validate /tmp/after
+      - name: build before
+        run: |
+          git worktree add /tmp/before-src "$BASE"
+          cd /tmp/before-src && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells
+          cp $GITHUB_WORKSPACE/target-before/release/sieveplate-validate /tmp/before
+      - name: run
+        env:
+          GAPS_MATRIX_ONLY: "1"
+          GAPS_CASES: "1:1:1,8:1:1,1:4:1,2:4:1,4:4:1,8:4:1,1:16:1,2:16:1,4:16:1,8:16:1,8:16:0"
+        run: |
+          mkdir -p out; nproc | tee out/nproc.txt; grep -m1 'model name' /proc/cpuinfo | tee out/cpu.txt; df -T /tmp | tee out/fs.txt
+          for i in 1 2 3 4 5; do
+            for v in before after; do
+              rm -rf /tmp/sv-$v; mkdir -p /tmp/sv-$v
+              /tmp/$v gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^RESULT //" | sed "s/^/$v run$i /" | tee -a out/ab.log
+            done
+          done
+      - name: summary (median of 5)
+        run: |
+          python3 - <<'PY' | tee out/summary.md
+          import json, statistics, collections
+          rows = collections.defaultdict(list)
+          for line in open("out/ab.log"):
+              who, run, js = line.split(" ", 2)
+              j = json.loads(js.split("RESULT ", 1)[-1])
+              rows[(j["persist_on_turn"], j["vats"], j["senders"], who)].append(j)
+          med = lambda xs, f: statistics.median([x[f] for x in xs])
+          print("| durable | vats | senders | before turns/s | after turns/s | change | before p99 us | after p99 us |")
+          print("|---|---|---|---|---|---|---|---|")
+          for k in sorted({k[:3] for k in rows}, key=lambda k: (not k[0], k[2], k[1])):
+              b, a = rows[k + ("before",)], rows[k + ("after",)]
+              print(f"| {'on' if k[0] else 'off'} | {k[1]} | {k[2]} | {med(b,'turns_s'):,.0f} | {med(a,'turns_s'):,.0f} | {100*(med(a,'turns_s')/med(b,'turns_s')-1):+.0f}% | {med(b,'p99_us'):,.0f} | {med(a,'p99_us'):,.0f} |")
+          PY
+          cat out/summary.md >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: fix-ab-durable-turns
+          path: out/
+
+  storage:
+    name: event log and storage bench (5 interleaved runs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build after
+        run: |
+          cargo build --release -p sieveplate-validate --features cells && cargo build --release -p sieveplate-store --example storage_bench
+          cp target/release/sieveplate-validate /tmp/after-v; cp target/release/examples/storage_bench /tmp/after-s
+      - name: build before
+        run: |
+          git worktree add /tmp/before-src "$BASE"
+          cd /tmp/before-src && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-store --example storage_bench
+          cp $GITHUB_WORKSPACE/target-before/release/sieveplate-validate /tmp/before-v; cp $GITHUB_WORKSPACE/target-before/release/examples/storage_bench /tmp/before-s
+      - name: run
+        run: |
+          mkdir -p out; nproc | tee out/nproc.txt; df -T /tmp | tee out/fs.txt
+          for i in 1 2 3 4 5; do
+            for v in before after; do
+              rm -rf /tmp/ev-$v /tmp/sb-$v
+              /tmp/$v-v evlog-bench /tmp/ev-$v 2>/dev/null | grep RESULT | sed "s/^RESULT //" | sed "s/^/$v run$i /" | tee -a out/evlog.log
+              /tmp/$v-s /tmp/sb-$v 2>>out/sb-$v.err > out/sb-$v-run$i.json
+            done
+          done
+      - name: summary (median of 5)
+        run: |
+          python3 - <<'PY' | tee out/summary.md
+          import json, statistics, collections, glob
+          rows = collections.defaultdict(list)
+          for line in open("out/evlog.log"):
+              who, run, js = line.split(" ", 2)
+              j = json.loads(js)
+              rows[(j["durable_each"], j["writers"], who)].append(j)
+          med = lambda xs, f: statistics.median([x[f] for x in xs])
+          print("### event log appends")
+          print("| flush each | writers | before rec/s | after rec/s | change | before p99 ms | after p99 ms |")
+          print("|---|---|---|---|---|---|---|")
+          for k in sorted({k[:2] for k in rows}):
+              b, a = rows[k + ("before",)], rows[k + ("after",)]
+              print(f"| {k[0]} | {k[1]} | {med(b,'ops_s'):,.0f} | {med(a,'ops_s'):,.0f} | {100*(med(a,'ops_s')/med(b,'ops_s')-1):+.0f}% | {med(b,'p99_ms'):.3f} | {med(a,'p99_ms'):.3f} |")
+          def flat(o, p=""):
+              if isinstance(o, dict):
+                  for k, v in o.items(): yield from flat(v, f"{p}.{k}" if p else k)
+              elif isinstance(o, list):
+                  for i, v in enumerate(o): yield from flat(v, f"{p}[{i}]")
+              elif isinstance(o, (int, float)) and not isinstance(o, bool):
+                  yield p, float(o)
+          vals = collections.defaultdict(lambda: collections.defaultdict(list))
+          for who in ("before", "after"):
+              for f in sorted(glob.glob(f"out/sb-{who}-run*.json")):
+                  try: d = json.load(open(f))
+                  except Exception: continue
+                  for k, v in flat(d): vals[k][who].append(v)
+          print("\n### storage_bench (median of 5)")
+          print("| metric | before | after | change |")
+          print("|---|---|---|---|")
+          for k in sorted(vals):
+              b, a = vals[k]["before"], vals[k]["after"]
+              if not b or not a: continue
+              mb, ma = statistics.median(b), statistics.median(a)
+              ch = f"{100*(ma/mb-1):+.0f}%" if mb else "-"
+              print(f"| {k} | {mb:,.2f} | {ma:,.2f} | {ch} |")
+          PY
+          cat out/summary.md >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: fix-ab-storage
+          path: out/
+
+  vat-perf:
+    name: idle CPU, sleep rate, turns in flight (before vs after)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build after
+        run: cargo build --release -p sieveplate-validate --features cells
+      - name: build before
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "$BASE"
+          cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-base" cargo build --release -p sieveplate-validate --features cells
+      - name: run
+        run: |
+          mkdir -p bench-disk out
+          ./target-base/release/sieveplate-validate vat-perf "$GITHUB_WORKSPACE/bench-disk/before" 10000,100000 5000 5000 2>/dev/null | tee out/before.txt
+          ./target/release/sieveplate-validate vat-perf "$GITHUB_WORKSPACE/bench-disk/after" 10000,100000 5000 5000 2>/dev/null | tee out/after.txt
+          { echo "== before ($BASE) =="; grep RESULT out/before.txt; echo "== after ($GITHUB_SHA) =="; grep RESULT out/after.txt; } | tee out/summary.txt
+          { echo '```'; cat out/summary.txt; echo '```'; } >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: fix-ab-vat-perf
+          path: out/

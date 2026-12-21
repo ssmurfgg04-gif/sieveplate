@@ -50,7 +50,7 @@ so compare ratios within a run, not absolutes across machines.
 | Idle CPU 30.9% of a core @1M (O(N) sweep) | **Fixed.** Deadline index; sleeping cells cost nothing per tick. 100k sleeping: 1.6% → 0.1% of a core (counter floor) | `vat-perf` workflow; `vat::tests` sweep-cost test |
 | Sleep-to-disk 35/s (per-cell flush) | **Fixed.** Batched eviction, one flush per batch: 1,028 → 16,047 cells/s; 100k cells asleep 32.9 s → 2.3 s (ext4 runner; btrfs not re-run) | `vat-perf` |
 | Per-turn log flush dominates durable numbers | **Fixed.** Group commit: durable bursts 2.2k → 12.6k turns/s, fast bursts 7.0k → 116k turns/s; serial unchanged (6.9k fast / 2.2k durable) | `docs/durability-classes.md` |
-| EventLog double record build, decline with senders | **Fixed** (single pass, backpressure instead of forced flush): 1 writer 181k → 1.60M rec/s, 4 writers ~310k → ~1.6M rec/s | `eventlog-ab` workflow |
+| EventLog double record build, decline with senders | **Fixed** (single pass, backpressure instead of forced flush): 1 writer 181k → 1.60M rec/s, 4 writers ~310k → ~1.6M rec/s | `eventlog-ab` workflow (retired Dec 21; `fix-ab` reruns it) |
 | Caps lost on restore (host.rs:753) | **Fixed**, also across restart and for snapshot hashes of destroyed cells | `caps_survive_snapshot_destroy_restore_and_restart` |
 | Storm: 959k blocked senders, +3.5 GiB, blocking-only | **Fixed.** Per-vat waiter limit (default 65,536); beyond it typed `Overloaded`; relay retries. Bounded waiters and zero loss are tested; the 1M-storm RSS has not been re-measured | `storm_is_shed_with_bounded_waiters_and_no_loss`, `relay_retries_overloaded_until_all_arrive` |
 | Timers on SystemTime, no clock-jump tests | **Fixed.** Monotonic scheduling, wall deadlines persisted, `timer.fired` fencing | `wall_jump_forward_does_not_fire_early`, `wall_jump_backward_does_not_stall`, `restart_with_overdue_timer_fires_exactly_once`, `fence_blocks_double_fire_after_restart` |
@@ -83,3 +83,19 @@ turns at 16 senders now rise from 2 to 8 vats and 8 vats beats 1 vat
 counters: Savina +10–23% (PingPong with audit full unchanged), still 3.8–38× behind
 Akka with audit on.
 Details: `docs/benchmarks-standard-2026-12-15.md` (section "Dec 17").
+Update, Dec 21 (code review, PRs #41, #42, #44): two critical bugs fixed
+with tests that failed before the fix. A failed event-log write (disk
+full) used to leave `flush()` returning Ok and lose acknowledged records
+on reopen; the shard is now poisoned, truncated to its last durable byte
+and every later append or flush fails (real 64 KiB tmpfs test in the
+`durability` workflow). `sieve exec` used to allow network, leave
+processes running after a timeout and report a false timeout on large
+output; it now blocks network by default (seccomp, Landlock net on ABI 4+),
+kills the whole process tree and refuses to run without Landlock unless
+told to. fsync is never retried on the same handle (event log poisons;
+content store rewrites into a fresh file). The content store's read-back
+after fsync is gone: it could not catch a lying disk (the page cache
+answers the read), so the "Fsync-lie detection: proven for CAS" line above
+no longer applies; fsync lies stay undetectable in software and are covered
+only by the dm-flakey power-loss runs. Measured cost of all fixes: none;
+durable turns +2–23%, sleep rate ~2x (`docs/benchmarks-review-fixes-2026-12-21.md`).

@@ -107,6 +107,21 @@ the benchmarks doc):
 | Savina, audit full, 5 of 6 benches (PingPong unchanged) | — | **+10–22%** msgs/s |
 | Savina, audit none, all 6 benches | — | **+11–23%** msgs/s |
 
+Dec 21, review fixes (two critical, 19 smaller; same-job A/B against
+`8a0676b`, two runners, details in
+[docs/benchmarks-review-fixes-2026-12-21.md](docs/benchmarks-review-fixes-2026-12-21.md)).
+The fixes made writes safer without slowing anything; dropping the
+content store's read-back after fsync made the durable path faster:
+
+| Row | Before | After |
+|---|---|---|
+| Durable turns/s, 1 / 8 / 16 senders (1, 8, 1 vats; runner A) | 1,873 / 2,453 / 6,614 | **2,255 / 3,008 / 7,508** (+20% / +23% / +14%) |
+| Durable turns/s, 8 vats x 16 senders, runner A / B | 6,562 / 3,332 | **7,043 / 3,502** |
+| Sleep rate, 1 KiB state, runner A / B | 4,246 / 8,334 cells/s | **8,273 / 21,009** cells/s |
+| Durable turn, 1 in flight, p99, runner A / B | 5.4 / 2.3 ms | **1.3 / 1.4 ms** |
+| Event log, 1 writer, rec/s, runner A / B | 3.48M / 2.19M | 3.48M / 2.18M (unchanged) |
+| Fast turns/s, 8 vats x 16 senders, runner A / B | 373,667 / 376,239 | 381,452 / 377,200 (unchanged) |
+
 Economics at 1M assets (10 durable changes/day): **$17–$1,173/month total**
 ($0.00002–$0.00117 per asset) vs ~$40,000/month for a conventional
 per-site MQTT+TSDB shape — model-estimated, assumptions in ECONOMICS.md.
