@@ -1,0 +1,13 @@
+[package]
+name = "dist-kameo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+actor-bench-common.workspace = true
+tokio.workspace = true
+kameo = { version = "=0.22.2", default-features = false, features = ["macros", "remote"] }
+libp2p = { version = "0.56", features = ["tcp", "noise", "yamux", "tokio", "macros"] }
+serde = { version = "1", features = ["derive"] }

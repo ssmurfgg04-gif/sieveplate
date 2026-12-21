@@ -121,6 +121,7 @@ impl Params {
             "mixed" => {
                 json!({"clients": self.mix_clients, "sessions_per_client": self.mix_sessions, "work": self.mix_work})
             }
+            "distributed" => json!({"asks": self.dist_asks, "flood": self.dist_flood}),
             _ => json!({}),
         }
     }

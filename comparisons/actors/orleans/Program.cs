@@ -3,11 +3,14 @@
 // One co-hosted silo (localhost clustering) and its in-process client.
 
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Orleans;
+using Orleans.Configuration;
 using Orleans.Hosting;
 using OrleansBench;
 
@@ -22,16 +25,66 @@ int warmup = int.Parse(Flag("--warmup") ?? "1");
 string variant = Flag("--variant") ?? "";
 var p = P.Scaled(scale);
 
-using var host = Host.CreateDefaultBuilder()
-    .UseOrleans(s => s.UseLocalhostClustering())
-    .ConfigureLogging(l =>
+void Logs(ILoggingBuilder l)
+{
+    l.SetMinimumLevel(LogLevel.Warning);
+    // The supervision workload throws on purpose; keep stderr readable.
+    l.AddFilter("Orleans", LogLevel.Critical);
+}
+void Cluster(ClusterOptions o) { o.ClusterId = "actor-compare"; o.ServiceId = "actor-compare"; }
+
+if (first == "dist-server")
+{
+    // Node B: one silo; its gateway port is what node A's client dials.
+    var listen = Flag("--listen") ?? "0.0.0.0:7430";
+    int gw = int.Parse(listen.Split(':')[^1]);
+    var me = Dns.GetHostAddresses(Dns.GetHostName())
+        .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a))
+        ?? IPAddress.Loopback;
+    using var silo = Host.CreateDefaultBuilder()
+        .UseOrleans(s => s
+            .UseDevelopmentClustering(new IPEndPoint(me, 11111))
+            .ConfigureEndpoints(me, 11111, gw, listenOnAnyHostAddress: true)
+            .Configure<ClusterOptions>(Cluster))
+        .ConfigureLogging(Logs)
+        .Build();
+    await silo.StartAsync();
+    Console.Error.WriteLine($"orleans node b: silo {me}:11111, gateway {gw}");
+    Console.WriteLine("READY");
+    await Task.Delay(Timeout.Infinite);
+    return 0;
+}
+
+bool dist = workloads.Contains("distributed");
+IHost host;
+if (dist)
+{
+    // Node A: an Orleans client (the usual way an application reaches a
+    // remote silo), connected through the silo's gateway.
+    var peer = Flag("--peer") ?? "127.0.0.1:7430";
+    var hostPart = peer[..peer.LastIndexOf(':')];
+    int port = int.Parse(peer[(peer.LastIndexOf(':') + 1)..]);
+    var ip = (await Dns.GetHostAddressesAsync(hostPart)).First(a => a.AddressFamily == AddressFamily.InterNetwork);
+    host = Host.CreateDefaultBuilder()
+        .UseOrleansClient(c => c
+            .UseStaticClustering(new IPEndPoint(ip, port))
+            .Configure<ClusterOptions>(Cluster))
+        .ConfigureLogging(Logs)
+        .Build();
+    for (int attempt = 0; ; attempt++)
     {
-        l.SetMinimumLevel(LogLevel.Warning);
-        // The supervision workload throws on purpose; keep stderr readable.
-        l.AddFilter("Orleans", LogLevel.Critical);
-    })
-    .Build();
-await host.StartAsync();
+        try { await host.StartAsync(); break; }
+        catch when (attempt < 30) { await Task.Delay(1000); }
+    }
+}
+else
+{
+    host = Host.CreateDefaultBuilder()
+        .UseOrleans(s => s.UseLocalhostClustering())
+        .ConfigureLogging(Logs)
+        .Build();
+    await host.StartAsync();
+}
 var gf = host.Services.GetRequiredService<IGrainFactory>();
 var version = typeof(Grain).Assembly.GetName().Version?.ToString() ?? "?";
 long keyBase = 0;
@@ -54,6 +107,7 @@ foreach (var w in workloads)
                 "pressure" => await Pressure(),
                 "supervision" => await Supervision(),
                 "mixed" => await Mixed(),
+                "distributed" => await Distributed(),
                 _ => throw new ArgumentException($"unknown workload {w}"),
             };
             Console.Error.WriteLine($"orleans {w} it={it} ms={r.Ms:F1} ops={r.Ops}");
@@ -234,6 +288,35 @@ async Task<It> Mixed()
         .With("peak_rss_mib", mib);
 }
 
+async Task<It> Distributed()
+{
+    var echo = gf.GetGrain<IPP>(1);
+    var sink = gf.GetGrain<IStats>(2);
+    var lat = new List<double>((int)p.DistAsks);
+    var sw = Stopwatch.StartNew();
+    for (long i = 0; i < p.DistAsks; i++)
+    {
+        var t = Stopwatch.GetTimestamp();
+        var v = await echo.Echo(i);
+        lat.Add(Stopwatch.GetElapsedTime(t).TotalMicroseconds);
+        Util.Check(v == i + 1, "remote echo value");
+    }
+    var ms = sw.Elapsed.TotalMilliseconds;
+    long before = await sink.Get();
+    var fl = Stopwatch.StartNew();
+    for (long i = 0; i < p.DistFlood; i++) await sink.Record();
+    // One-way calls carry no ordering promise relative to the next call:
+    // poll until all of them have been handled.
+    long after;
+    while ((after = await sink.Get()) - before < p.DistFlood && fl.Elapsed.TotalSeconds < 120) await Task.Delay(1);
+    var floodS = fl.Elapsed.TotalSeconds;
+    Util.Check(after - before == p.DistFlood, $"sink saw {after - before} of {p.DistFlood}");
+    return new It(ms, p.DistAsks)
+        .With("ask_p50_us", Util.Pct(lat, 0.5))
+        .With("ask_p99_us", Util.Pct(lat, 0.99))
+        .With("flood_msgs_per_s", p.DistFlood / floodS);
+}
+
 // ------------------------------------------------------------------- helpers
 
 record It(double Ms, long Ops)
@@ -244,14 +327,15 @@ record It(double Ms, long Ops)
 
 record P(long PpRoundtrips, long PpAsks, long RingActors, long RingHops, long FanWorkers,
          long FanRounds, long FanWork, long PrProducers, long PrMsgs, long PrWork, long PrCapacity,
-         long SupMsgs, long SupPoisonEvery, long MixClients, long MixSessions, long MixWork)
+         long SupMsgs, long SupPoisonEvery, long MixClients, long MixSessions, long MixWork,
+         long DistAsks, long DistFlood)
 {
     public static P Scaled(double f)
     {
         long S(long v) => Math.Max(1, (long)Math.Round(v * f, MidpointRounding.AwayFromZero));
         return new P(S(200_000), S(20_000), 1_000, S(1_000_000), 1_000, S(100), 100, 16,
                      Math.Max(S(1_000_000), 16), 200, 1_024, Math.Max(S(200_000), 1_000), 1_000,
-                     64, S(1_000), 1_000);
+                     64, S(1_000), 1_000, S(20_000), S(200_000));
     }
 
     public JsonObject Json(string w) => w switch
@@ -262,6 +346,7 @@ record P(long PpRoundtrips, long PpAsks, long RingActors, long RingHops, long Fa
         "pressure" => new() { ["producers"] = PrProducers, ["msgs"] = PrMsgs, ["work"] = PrWork, ["capacity"] = PrCapacity },
         "supervision" => new() { ["msgs"] = SupMsgs, ["poison_every"] = SupPoisonEvery },
         "mixed" => new() { ["clients"] = MixClients, ["sessions_per_client"] = MixSessions, ["work"] = MixWork },
+        "distributed" => new() { ["asks"] = DistAsks, ["flood"] = DistFlood },
         _ => new(),
     };
 }

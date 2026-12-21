@@ -47,7 +47,9 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: comparisons/actors
+          workspaces: |
+            comparisons/actors
+            comparisons/actors/distributed
       - name: lint + unit tests
         working-directory: comparisons/actors
         run: |
@@ -59,6 +61,11 @@ jobs:
         env:
           SIEVEPLATE_REV: "0.1.1+${{ github.sha }}"
         run: cargo build --release
+      - name: build two-node ports (separate workspace)
+        working-directory: comparisons/actors/distributed
+        run: |
+          cargo fmt --all -- --check
+          cargo build --release
       - uses: actions/upload-artifact@v4
         with:
           name: bins-rust
@@ -67,6 +74,8 @@ jobs:
             comparisons/actors/target/release/bench-kameo
             comparisons/actors/target/release/bench-ractor
             comparisons/actors/target/release/bench-actix
+            comparisons/actors/distributed/target/release/dist-ractor
+            comparisons/actors/distributed/target/release/dist-kameo
 
   build-orleans:
     runs-on: ubuntu-latest
@@ -141,15 +150,77 @@ jobs:
           name: actor-compare-machine-${{ matrix.machine }}
           path: out/
 
+  # Two nodes = two containers on a Docker bridge network, each pinned to
+  # its own half of the runner's cores (node B: cpus 2-3, node A: 0-1).
+  # One VM, so this measures the remote path (serialization, framing,
+  # encryption where the framework has it, TCP through a veth + bridge),
+  # not a physical network. Actix has no remote actors, so no row.
+  distributed:
+    needs: [build-rust, build-orleans]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-rust
+          path: bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-orleans
+          path: bin/orleans
+      - name: two-node passes
+        env:
+          IMG: mcr.microsoft.com/dotnet/runtime:8.0-noble
+        run: |
+          set -o pipefail
+          chmod +x bin/bench-* bin/dist-*
+          mkdir -p out
+          { nproc; grep -m1 'model name' /proc/cpuinfo; } | tee out/machine.txt
+          docker pull -q "$IMG"
+          docker network create bench
+          # label|port|server command|client command (paths inside /b)
+          cat > pairs.txt <<'EOF'
+          sieveplate|7400|/b/bench-sieveplate dist-server --listen 0.0.0.0:7400|/b/bench-sieveplate distributed --peer server:7400
+          ractor|7410|/b/dist-ractor dist-server --listen 0.0.0.0:7410|/b/dist-ractor distributed --peer server:7410
+          kameo|7420|/b/dist-kameo dist-server --listen 0.0.0.0:7420|/b/dist-kameo distributed --peer server:7420
+          orleans|7430|dotnet /b/orleans/bench-orleans.dll dist-server --listen 0.0.0.0:7430|dotnet /b/orleans/bench-orleans.dll distributed --peer server:7430
+          EOF
+          for pass in $(seq 1 "$PASSES"); do
+            shuf pairs.txt > order.txt
+            while IFS='|' read -r label port srv cli; do
+              label=$(echo "$label" | xargs)
+              echo "::group::pass $pass $label"
+              docker run -d --name server --network bench --cpuset-cpus 2,3 -v "$PWD/bin:/b:ro" "$IMG" $srv > /dev/null
+              for i in $(seq 1 120); do docker logs server 2>/dev/null | grep -q READY && break; sleep 0.5; done
+              docker run --rm --name client --network bench --cpuset-cpus 0,1 -v "$PWD/bin:/b:ro" "$IMG" \
+                  $cli --scale "$SCALE" --iters 5 --warmup 1 2>>"out/$label.err" \
+                | sed "s/^\(RESULT\|ERROR\) {/\1 {\"machine\":${{ matrix.machine }},\"pass\":$pass,\"config\":\"$label\",/" \
+                | tee -a out/results.log || echo "FAILED $label pass $pass" | tee -a out/failures.log
+              docker logs server >> "out/$label.server.log" 2>&1 || true
+              docker rm -f server > /dev/null
+              echo "::endgroup::"
+            done < order.txt
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: actor-compare-dist-machine-${{ matrix.machine }}
+          path: out/
+
   summarize:
-    needs: run
+    needs: [run, distributed]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: actor-compare-machine-*
+          pattern: actor-compare-*machine-*
           path: raw
       - name: summary
         run: |
