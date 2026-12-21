@@ -66,16 +66,16 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo build --release
+      - name: stage binaries
+        run: |
+          mkdir -p stage
+          cp comparisons/actors/target/release/bench-{sieveplate,kameo,ractor,actix} stage/
+          cp comparisons/actors/distributed/target/release/dist-{ractor,kameo} stage/
+          ls -la stage
       - uses: actions/upload-artifact@v4
         with:
           name: bins-rust
-          path: |
-            comparisons/actors/target/release/bench-sieveplate
-            comparisons/actors/target/release/bench-kameo
-            comparisons/actors/target/release/bench-ractor
-            comparisons/actors/target/release/bench-actix
-            comparisons/actors/distributed/target/release/dist-ractor
-            comparisons/actors/distributed/target/release/dist-kameo
+          path: stage/
 
   build-orleans:
     runs-on: ubuntu-latest
