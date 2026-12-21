@@ -180,3 +180,8 @@ cargo run --release -p sieveplate-store --example crash_harness -- 8   # SIGKILL
 
 - `sudo dmsetup version` works on this host (driver 4.50.0); `/dev/loop0` free at audit time. Non-sudo `dmsetup` correctly fails (`/dev/mapper/control` permission denied). So dm-flakey was *not* blocked by sandbox privileges locally — but the local dm-flakey run itself was **NOT RUN at cutoff** (§3); only the privilege pre-flight was verified.
 - `/tmp` is tmpfs: `cargo test` unit tests using `std::env::temp_dir()` exercise tmpfs semantics (fsync ≈ no-op), so §1C/§1D units prove software logic, not disk-fsync behaviour. `crash_harness`/solar local runs use a btrfs scratch dir under `docs/benchmark-sprint-2026-12-15/raw/G/scratch` for real-fs semantics (still SIGKILL, page cache survives).
+
+## Latest validation run (2026-12-20, main)
+
+Source: GitHub Actions validation-benches run 50680861373 (commit ef67732, success), job crash-harness-default.
+- crash_harness: 10 iterations, 10 passed, 0 failed (SIGKILL model, runner default fs). Every iteration: acked puts/deferred batches/event flushes present and hash-verified, EventLog verify ok on reopen, torn journal tail 0.

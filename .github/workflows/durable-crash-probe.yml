@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-setup
       - name: Build probe
         run: cargo build --release -p sieveplate-engine --example durable_crash_probe
       - name: Kill/recover loop (durable mode)

@@ -346,3 +346,10 @@ Missing measurements ranked by impact on the answer:
 - Do not publish the LOW column without a retention/GC policy attached:
   LOW assumes identical-snapshot dedup that real growing asset state
   will not fully exhibit [M basis #4, E transfer].
+
+## Latest validation run (2026-12-20, main)
+
+Source: GitHub Actions validation-benches run 50680861373 (commit ef67732, success), artifact economics_bench.json (5000 iterations, 4096 B state, zstd level 3, 1024 B chunks).
+- Workload A random unique: raw 20,480,000 B, compressed 20,585,000 B, ratio 0.995 (not compressible), 4793 ms.
+- Workload B structured: raw 20,480,000 B, compressed 834,981 B, ratio 24.53x, avg 167.0 B/state, 4666 ms.
+- Workload C incremental: full 4096 B/revision, chunked 1100.2 B/revision, dedup hit rate 73.15%, bytes saved 73.15%, final state verified true, 4964 ms.

@@ -21,11 +21,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-setup
         with:
           targets: x86_64-unknown-linux-musl
-
-      - uses: Swatinem/rust-cache@v2
 
       - name: Install musl toolchain + QEMU
         run: |
