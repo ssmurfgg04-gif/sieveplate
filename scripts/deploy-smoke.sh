@@ -36,7 +36,7 @@ echo "after SIGKILL of n$o: value 3 on n$other ($(( $(date +%s) - t0 )) s)"
 call "779$other" add /tmp/one > /dev/null
 o2=$(owner)
 $C stop -t 20 "n$o2"
-last=$(for i in 1 2 3; do [ "$i" != "$o" ] && [ "$i" != "$o2" ] && echo "$i"; done)
+last=$(for i in 1 2 3; do if [ "$i" != "$o" ] && [ "$i" != "$o2" ]; then echo "$i"; fi; done)
 [ "$(get "779$last")" = 4 ] || { echo "value lost after SIGTERM"; exit 1; }
 echo "after SIGTERM of n$o2: value 4 on n$last"
 echo "DEPLOY SMOKE OK"
