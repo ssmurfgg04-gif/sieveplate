@@ -15,7 +15,7 @@ for p in "${ports[@]}"; do
   curl -sf "http://127.0.0.1:$p/v1/ready"
 done
 call() { # port kind [payload-file]
-  curl -sfL --retry 30 --retry-delay 1 --retry-all-errors -X POST "${auth[@]}" \
+  curl -sf --location-trusted --retry 30 --retry-delay 1 --retry-all-errors -X POST "${auth[@]}" \
     ${3:+--data-binary @$3} "http://127.0.0.1:$1/v1/call/core/orders/$2"
 }
 printf '\x01\0\0\0\0\0\0\0' > /tmp/one

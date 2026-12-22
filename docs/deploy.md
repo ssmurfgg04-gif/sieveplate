@@ -22,7 +22,7 @@ over one MinIO, with `deploy/cluster.toml` as the shared spec:
 ```bash
 export SIEVE_API_TOKEN=$(head -c 24 /dev/urandom | base64)
 docker compose -f deploy/docker-compose.yml up -d --build
-curl -sL -X POST -H "Authorization: Bearer $SIEVE_API_TOKEN" \
+curl -s --location-trusted -X POST -H "Authorization: Bearer $SIEVE_API_TOKEN" \
   http://127.0.0.1:7791/v1/call/core/orders/get | od -An -tu8
 ```
 
