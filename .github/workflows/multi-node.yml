@@ -177,12 +177,25 @@ jobs:
           Q=quorum-fast:s3@10.77.0.1:9101/q,s3@10.77.0.1:9102/q,s3@10.77.0.1:9103/q
           S=s3@10.77.0.1:9000/fo
           port=7400
-          run() { # label bin bucket ttl hold mode
-            echo "== $1 $3 ttl=$4 hold=$5 mode=$6"
+          once() { # label bin bucket ttl hold mode
             as_root "$PWD/bin/$2" failover "$3" 3 "$4" "$5" 16 $((16 * N)) 10 "$N" $port "$6" \
               2> >(grep -E "LOSS|DUP|STALE|rror" >&2) \
               | sed "s/^RESULT {/RESULT {\"build\":\"$1\",/" | tee -a results.txt
+          }
+          run() { # label bin bucket ttl hold mode
+            echo "== $1 $3 ttl=$4 hold=$5 mode=$6"
+            before=$(grep -c '^RESULT' results.txt 2>/dev/null || true)
+            rc=0; once "$@" || rc=$?
             port=$((port + 50))
+            # The shared MinIO sometimes resets connections while 8 nodes
+            # start at once; a case that produced no result at all is run
+            # once more (a result with any failure is never re-run).
+            if [ "$(grep -c '^RESULT' results.txt 2>/dev/null || true)" = "$before" ]; then
+              echo "== no result, running the case once more"
+              rc=0; once "$@" || rc=$?
+              port=$((port + 50))
+            fi
+            return $rc
           }
           # Every case runs and is recorded; the gate below is correctness,
           # checked across all of them, not the first slow case.
