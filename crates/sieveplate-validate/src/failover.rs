@@ -832,7 +832,17 @@ async fn run_trial(
             stale_serves += stale_probe(&mut probe, victim, &victim_cells).await;
         }
         crate::netns::partition("heal", victim)?;
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // A silent partition leaves the victim's pooled bucket connections
+        // stuck in TCP retransmit back-off; the S3 client's socket timeout
+        // (10 s by default) bounds how long a request can stay stuck. Give
+        // the healed node that long to get its bucket I/O moving again
+        // before asking it to take part in an adoption.
+        let settle = std::env::var("SIEVE_S3_IO_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10_000)
+            + 2_000;
+        tokio::time::sleep(Duration::from_millis(settle)).await;
         stale_serves += stale_probe(&mut probe, victim, &victim_cells).await;
         // Rejoin: kill another node; the healed one must take part in
         // adopting its cells.
