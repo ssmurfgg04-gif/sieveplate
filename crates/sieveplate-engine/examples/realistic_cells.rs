@@ -12,7 +12,7 @@
 //! today and the timer-schedule seconds are reported separately below.
 //! Output: human table on stderr, JSON on stdout.
 
-use sieveplate_core::{DurableTimer, Envelope, Port, Route as _};
+use sieveplate_core::{DurableTimer, Envelope, Port};
 use sieveplate_engine::{CapSpec, CellSpec, Host, HostConfig, Isolation};
 use std::time::Instant;
 

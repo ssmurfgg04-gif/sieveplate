@@ -205,7 +205,6 @@ async fn capsession_forged_reply_for_unknown_promise_rejected() {
         b"evil".to_vec(),
     );
     forged.id = pid;
-    use sieveplate_core::Route;
     m.deliver(forged).await.unwrap();
     let r = tokio::time::timeout(Duration::from_millis(700), rx).await;
     assert!(r.is_err(), "forged reply must not resolve the promise");
@@ -224,7 +223,6 @@ async fn capsession_spoofed_sender_host_rejected() {
         5u64.to_le_bytes().to_vec(),
     );
     env.from = Some(Port::new("node-b", "core", "x"));
-    use sieveplate_core::Route;
     m.deliver(env).await.unwrap();
     // A legit send from node-m itself is admitted.
     let mut ok = Envelope::new(
