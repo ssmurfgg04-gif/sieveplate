@@ -11,6 +11,7 @@
 //! semantics here are intentionally identical so the port is mechanical.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::port::Port;
 use crate::CellError;
@@ -88,31 +89,161 @@ pub struct Cap {
 }
 
 /// Per-cell capability table (the CNode analogue).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// Lookups by target ([`Self::grants`], run on every send) scan the slots
+/// while the table is small and use a target index once it holds
+/// [`CapTable::INDEX_MIN`] slots or more, so a cell holding caps to many
+/// peers (a dispatcher, a router) pays one hash lookup per send instead
+/// of a scan of every slot. The index is derived state: it is not
+/// serialized (the wire form is exactly `{ slots }`, as before) and is
+/// rebuilt on deserialization.
+#[derive(Debug, Clone)]
 pub struct CapTable {
+    repr: Repr,
+}
+
+type TargetIndex = HashMap<Port, u8, foldhash::fast::RandomState>;
+
+/// Small tables are a bare slot vector; from `INDEX_MIN` slots the vector
+/// moves into one boxed allocation next to its index. The enum is the
+/// size of a `Vec` (niche in its capacity), so cells without an index pay
+/// nothing for it.
+#[derive(Debug, Clone)]
+enum Repr {
+    Small(Vec<Option<Cap>>),
+    Large(Box<Large>),
+}
+
+#[derive(Debug, Clone)]
+struct Large {
     slots: Vec<Option<Cap>>,
+    /// Union of the rights of every live slot naming each target.
+    index: TargetIndex,
+}
+
+impl Default for CapTable {
+    fn default() -> Self {
+        CapTable {
+            repr: Repr::Small(Vec::new()),
+        }
+    }
+}
+
+/// Wire form of [`CapTable`] (unchanged bytes for bincode and JSON).
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "CapTable")]
+struct CapTableWire<S> {
+    slots: S,
+}
+
+impl Serialize for CapTable {
+    fn serialize<Se: serde::Serializer>(&self, s: Se) -> Result<Se::Ok, Se::Error> {
+        CapTableWire {
+            slots: self.slots(),
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for CapTable {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let w = CapTableWire::<Vec<Option<Cap>>>::deserialize(d)?;
+        Ok(CapTable::from_slots(w.slots))
+    }
+}
+
+fn build_index(slots: &[Option<Cap>]) -> TargetIndex {
+    let mut m = TargetIndex::with_capacity_and_hasher(slots.len(), Default::default());
+    for c in slots.iter().flatten() {
+        *m.entry(c.target.clone()).or_insert(0) |= c.rights.0;
+    }
+    m.retain(|_, r| *r != 0);
+    m
 }
 
 impl CapTable {
+    /// Slot count from which [`Self::grants`] uses the target index
+    /// (below it a scan of a few slots is cheaper than hashing a port).
+    pub const INDEX_MIN: usize = 16;
+
     pub fn from_caps(caps: Vec<Cap>) -> Self {
-        CapTable {
-            slots: caps.into_iter().map(Some).collect(),
+        Self::from_slots(caps.into_iter().map(Some).collect())
+    }
+
+    fn from_slots(slots: Vec<Option<Cap>>) -> Self {
+        let mut t = CapTable {
+            repr: Repr::Small(slots),
+        };
+        t.maybe_index();
+        t
+    }
+
+    fn slots(&self) -> &Vec<Option<Cap>> {
+        match &self.repr {
+            Repr::Small(v) => v,
+            Repr::Large(l) => &l.slots,
+        }
+    }
+
+    fn slots_mut(&mut self) -> &mut Vec<Option<Cap>> {
+        match &mut self.repr {
+            Repr::Small(v) => v,
+            Repr::Large(l) => &mut l.slots,
+        }
+    }
+
+    /// Switch to the indexed form once the table reaches `INDEX_MIN`.
+    fn maybe_index(&mut self) {
+        if let Repr::Small(v) = &mut self.repr {
+            if v.len() >= Self::INDEX_MIN {
+                let slots = std::mem::take(v);
+                let index = build_index(&slots);
+                self.repr = Repr::Large(Box::new(Large { slots, index }));
+            }
+        }
+    }
+
+    /// Recompute one target's union after a slot naming it changed.
+    fn reindex_target(&mut self, target: &Port) {
+        let Repr::Large(l) = &mut self.repr else {
+            return;
+        };
+        let union = l
+            .slots
+            .iter()
+            .flatten()
+            .filter(|c| &c.target == target)
+            .fold(0u8, |a, c| a | c.rights.0);
+        if union == 0 {
+            l.index.remove(target);
+        } else if let Some(r) = l.index.get_mut(target) {
+            *r = union;
+        } else {
+            l.index.insert(target.clone(), union);
         }
     }
 
     /// Insert a capability into the next free slot; returns the slot index
     /// (the CPtr the cell uses to refer to it).
     pub fn insert(&mut self, cap: Cap) -> u32 {
-        if let Some((i, _)) = self.slots.iter().enumerate().find(|(_, s)| s.is_none()) {
-            self.slots[i] = Some(cap);
+        if let Repr::Large(l) = &mut self.repr {
+            if cap.rights.0 != 0 {
+                *l.index.entry(cap.target.clone()).or_insert(0) |= cap.rights.0;
+            }
+        }
+        let slots = self.slots_mut();
+        if let Some((i, _)) = slots.iter().enumerate().find(|(_, s)| s.is_none()) {
+            slots[i] = Some(cap);
             return i as u32;
         }
-        self.slots.push(Some(cap));
-        (self.slots.len() - 1) as u32
+        slots.push(Some(cap));
+        let idx = (slots.len() - 1) as u32;
+        self.maybe_index();
+        idx
     }
 
     pub fn get(&self, idx: u32) -> Option<&Cap> {
-        self.slots.get(idx as usize).and_then(|s| s.as_ref())
+        self.slots().get(idx as usize).and_then(|s| s.as_ref())
     }
 
     /// Attenuation: derive a narrower capability from slot `idx`.
@@ -137,38 +268,50 @@ impl CapTable {
     /// Narrow a slot's rights in place to `rights ∩ current` (slot index
     /// unchanged — used when re-validating imported tables, SA-10).
     pub fn restrict(&mut self, idx: u32, rights: Rights) -> bool {
-        match self.slots.get_mut(idx as usize).and_then(|s| s.as_mut()) {
+        let target = match self
+            .slots_mut()
+            .get_mut(idx as usize)
+            .and_then(|s| s.as_mut())
+        {
             Some(cap) => {
                 cap.rights = Rights(cap.rights.0 & rights.0);
+                cap.target.clone()
+            }
+            None => return false,
+        };
+        self.reindex_target(&target);
+        true
+    }
+
+    /// Revocation: remove the slot. Immediate and propagates by construction
+    /// (any later resolution of this slot fails).
+    pub fn revoke(&mut self, idx: u32) -> bool {
+        let Some(slot) = self.slots_mut().get_mut(idx as usize) else {
+            return false;
+        };
+        match slot.take() {
+            Some(cap) => {
+                self.reindex_target(&cap.target);
                 true
             }
             None => false,
         }
     }
 
-    /// Revocation: remove the slot. Immediate and propagates by construction
-    /// (any later resolution of this slot fails).
-    pub fn revoke(&mut self, idx: u32) -> bool {
-        if let Some(slot) = self.slots.get_mut(idx as usize) {
-            let existed = slot.is_some();
-            *slot = None;
-            existed
-        } else {
-            false
-        }
-    }
-
     /// Does this table grant `bit` on `target`?
     pub fn grants(&self, target: &Port, bit: u8) -> bool {
-        self.slots
-            .iter()
-            .flatten()
-            .any(|c| &c.target == target && c.rights.has(bit))
+        match &self.repr {
+            Repr::Large(l) => l.index.get(target).is_some_and(|r| r & bit != 0),
+            Repr::Small(v) => v
+                .iter()
+                .flatten()
+                .any(|c| &c.target == target && c.rights.has(bit)),
+        }
     }
 
     /// Snapshot of all live caps (for status/audit output).
     pub fn list(&self) -> Vec<(u32, Cap)> {
-        self.slots
+        self.slots()
             .iter()
             .enumerate()
             .filter_map(|(i, s)| s.as_ref().map(|c| (i as u32, c.clone())))
@@ -207,5 +350,134 @@ mod tests {
         assert!(t.revoke(0));
         assert!(!t.grants(&port("counter"), Rights::SEND));
         assert!(!t.revoke(0));
+    }
+    /// The index answers exactly as a scan of the slots would, through
+    /// inserts, attenuation, restriction and revocation, on both sides of
+    /// `INDEX_MIN`, and after a serialize/deserialize round trip.
+    #[test]
+    fn index_matches_scan() {
+        fn scan(t: &CapTable, target: &Port, bit: u8) -> bool {
+            t.slots()
+                .iter()
+                .flatten()
+                .any(|c| &c.target == target && c.rights.has(bit))
+        }
+        let targets: Vec<Port> = (0..40).map(|i| port(&format!("p{i}"))).collect();
+        let bits = [
+            Rights::SEND,
+            Rights::CALL,
+            Rights::PERSIST,
+            Rights::SPAWN,
+            Rights::CONTROL,
+        ];
+        let mut t = CapTable::default();
+        // xorshift: deterministic op sequence
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for step in 0..1500 {
+            let r = next();
+            let target = targets[(r % 40) as usize].clone();
+            let len = t.slots().len().max(1) as u64;
+            match (r >> 8) % 6 {
+                0 | 1 => {
+                    t.insert(Cap {
+                        target,
+                        rights: Rights((r >> 16) as u8 & 0b1_1111),
+                    });
+                }
+                2 => {
+                    t.revoke(((r >> 16) % (len + 4)) as u32);
+                }
+                3 => {
+                    t.restrict(((r >> 16) % (len + 4)) as u32, Rights((r >> 24) as u8));
+                }
+                4 => {
+                    let _ = t.attenuate(((r >> 16) % (len + 4)) as u32, Rights((r >> 24) as u8));
+                }
+                _ => {
+                    let bytes = bincode::serialize(&t).unwrap();
+                    t = bincode::deserialize(&bytes).unwrap();
+                }
+            }
+            for p in &targets {
+                for b in bits {
+                    assert_eq!(t.grants(p, b), scan(&t, p, b), "step {step} {p:?} bit {b}");
+                }
+            }
+        }
+        assert!(
+            matches!(t.repr, Repr::Large(_)),
+            "the sequence should cross INDEX_MIN"
+        );
+        assert_eq!(
+            std::mem::size_of::<CapTable>(),
+            std::mem::size_of::<Vec<Option<Cap>>>()
+        );
+    }
+
+    /// The index is not part of the wire form: bytes are what the plain
+    /// `{ slots }` struct produced before it existed.
+    #[test]
+    fn wire_form_unchanged() {
+        #[derive(Serialize)]
+        struct Old {
+            slots: Vec<Option<Cap>>,
+        }
+        for n in [0usize, 3, CapTable::INDEX_MIN + 5] {
+            let caps: Vec<Cap> = (0..n)
+                .map(|i| Cap {
+                    target: port(&format!("c{i}")),
+                    rights: Rights::all(),
+                })
+                .collect();
+            let mut t = CapTable::from_caps(caps.clone());
+            t.revoke(0);
+            let mut slots: Vec<Option<Cap>> = caps.into_iter().map(Some).collect();
+            if let Some(s) = slots.get_mut(0) {
+                *s = None;
+            }
+            let old = Old { slots };
+            assert_eq!(
+                bincode::serialize(&t).unwrap(),
+                bincode::serialize(&old).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_string(&t).unwrap(),
+                serde_json::to_string(&old).unwrap()
+            );
+            let back: CapTable = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+            assert_eq!(back.list().len(), n.saturating_sub(1));
+        }
+    }
+    /// Regression guard for the fan-out finding: a cell holding caps to
+    /// many peers checks a send with one lookup, not a scan of every slot
+    /// (50,000 checks on a 50,000-slot table were ~1.25e9 port compares
+    /// with the scan; with the index they take milliseconds).
+    #[test]
+    fn grants_is_not_a_scan_on_large_tables() {
+        let n = 50_000;
+        let t = CapTable::from_caps(
+            (0..n)
+                .map(|i| Cap {
+                    target: port(&format!("w{i}")),
+                    rights: Rights(Rights::SEND),
+                })
+                .collect(),
+        );
+        assert!(matches!(t.repr, Repr::Large(_)));
+        let probes: Vec<Port> = (0..n).map(|i| port(&format!("w{i}"))).collect();
+        let t0 = std::time::Instant::now();
+        assert!(probes.iter().all(|p| t.grants(p, Rights::SEND)));
+        assert!(!t.grants(&port("nobody"), Rights::SEND));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "{n} grants took {:?}",
+            t0.elapsed()
+        );
     }
 }

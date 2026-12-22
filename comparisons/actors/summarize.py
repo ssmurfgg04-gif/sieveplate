@@ -20,7 +20,7 @@ import sys
 
 WORKLOADS = ["pingpong", "ring", "fanout", "pressure", "supervision", "mixed", "distributed"]
 CONFIG_ORDER = [
-    "sieveplate", "sieveplate-audit-none", "sieveplate-1vat",
+    "sieveplate", "sieveplate-audit-none", "sieveplate-1vat", "sieveplate-base",
     "kameo", "ractor", "actix", "actix-local", "orleans",
 ]
 EXTRA = {
