@@ -3,6 +3,8 @@ name = "sieveplate-microvm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "MicroVM cell kind: Firecracker / cloud-hypervisor launch templates, hypervisor detection, and honest capability gating"
 
 [dependencies]

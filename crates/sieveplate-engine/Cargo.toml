@@ -3,6 +3,8 @@ name = "sieveplate-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "L4: cell instantiation engine — create/destroy/snapshot/restore/scale-to-zero with latency targets"
 
 [features]

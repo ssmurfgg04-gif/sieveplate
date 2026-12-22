@@ -3,6 +3,8 @@ name = "sieveplate-sysdef"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "L7: declarative system definition — spec → plan → closure hash → diff/rollback (the DNA)"
 
 [dependencies]

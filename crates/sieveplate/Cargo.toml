@@ -1,0 +1,18 @@
+[package]
+name = "sieveplate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Durable cell runtime: transactional, sleeping, capability-checked actors that survive restarts and fail over across nodes (umbrella crate)"
+readme = "README.md"
+keywords = ["actor", "durable", "runtime", "distributed", "capabilities"]
+categories = ["concurrency", "asynchronous", "network-programming"]
+
+[dependencies]
+sieveplate-core.workspace = true
+sieveplate-engine.workspace = true
+sieveplate-fabric.workspace = true
+sieveplate-store.workspace = true
+sieveplate-cells.workspace = true
