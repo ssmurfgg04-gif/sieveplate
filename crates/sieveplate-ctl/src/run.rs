@@ -488,6 +488,8 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
 
 pub async fn run_file(file: &str, root: &str) -> Result<()> {
     let spec = read_spec(file)?;
+    // Refuse a newer data format before anything is written (plan record).
+    sieveplate_engine::check_data_format(std::path::Path::new(root))?;
 
     // Record the plan first (apply semantics).
     {

@@ -269,6 +269,67 @@ pub struct Host {
     gc_candidates: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
+/// On-disk data format this build writes and the newest it can read.
+/// Bump it whenever a change makes data unreadable to the previous
+/// release, and keep reading every older format (the upgrade gate,
+/// `scripts/upgrade-check.sh`, tests the last releases' data in CI).
+pub const DATA_FORMAT: u32 = 2;
+
+/// `<root>/FORMAT`: which data format a directory holds and which build
+/// wrote it last.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DataFormat {
+    pub format: u32,
+    pub written_by: String,
+}
+
+/// Refuse a data directory written in a NEWER format than this build
+/// reads (a downgrade), with a message that says so, instead of failing
+/// later on an unreadable record. Records the format for directories that
+/// have none yet (anything written before this check is format 2 or
+/// older, and readable).
+pub fn check_data_format(root: &Path) -> Result<(), CellError> {
+    let path = root.join("FORMAT");
+    let here = DataFormat {
+        format: DATA_FORMAT,
+        written_by: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    match std::fs::read(&path) {
+        Ok(b) => {
+            let found: DataFormat = serde_json::from_slice(&b).map_err(|e| {
+                CellError::Store(format!(
+                    "{}: unreadable data format marker: {e}",
+                    path.display()
+                ))
+            })?;
+            if found.format > DATA_FORMAT {
+                return Err(CellError::Store(format!(
+                    "{} holds data format {} (written by sieveplate {}); this build ({}) reads up to \
+                     format {DATA_FORMAT}. Run a newer sieveplate, or restore a backup taken before \
+                     the upgrade. The data was not changed.",
+                    root.display(),
+                    found.format,
+                    found.written_by,
+                    here.written_by
+                )));
+            }
+            if found == here {
+                return Ok(());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    std::fs::create_dir_all(root)?;
+    let tmp = root.join("FORMAT.tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec(&here).map_err(|e| CellError::Store(e.to_string()))?,
+    )?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 impl Host {
     /// Boot a host: store + log + registry + fabric + vats.
     pub fn start(cfg: HostConfig, root: impl AsRef<Path>) -> Result<Self, CellError> {
@@ -276,6 +337,7 @@ impl Host {
         for v in &cfg.vats {
             sieveplate_core::validate_name("vat", v)?;
         }
+        check_data_format(&root)?;
         let store = Arc::new(ContentStore::open(root.join("objects"))?);
         let log = Arc::new(EventLog::open(root.join("events.jsonl"))?);
         let metrics = Arc::new(Metrics::new());
