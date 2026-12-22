@@ -11,4 +11,4 @@ mod spec;
 
 pub use error::SpecError;
 pub use plan::{Plan, PlanDiff, PlanStore};
-pub use spec::{CapCfg, CellCfg, NetworkCfg, RouteCfg, SenseCfg, SystemSpec};
+pub use spec::{ApiAllow, ApiCfg, CapCfg, CellCfg, NetworkCfg, RouteCfg, SenseCfg, SystemSpec};

@@ -10,6 +10,7 @@
 //! - `sieve store ...`  : put/get/gc/Datalog-query the content store
 //! - `sieve metrics export` : snapshot host metrics (Prometheus text or JSON)
 
+mod api;
 mod bench;
 mod bus_cmd;
 mod demo;

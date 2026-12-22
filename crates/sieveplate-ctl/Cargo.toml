@@ -37,6 +37,9 @@ landlock.workspace = true
 seccompiler.workspace = true
 libc.workspace = true
 mimalloc = "0.1"
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
 
 [dev-dependencies]
 futures.workspace = true

@@ -1,0 +1,20 @@
+# A counter applications can call over HTTP (see docs/http-api.md).
+#   export SIEVE_API_TOKEN=$(head -c 24 /dev/urandom | base64)
+#   sieve run -f examples/api.toml --root ./runtime
+
+[system]
+name = "api-demo"
+
+[[cell]]
+name = "counter"
+vat = "core"
+template = "builtin:counter"
+durability = "durable"
+
+[api]
+listen = "127.0.0.1:7790"
+token_env = "SIEVE_API_TOKEN"
+
+[[api.allow]]
+cell = "core/counter"
+kinds = ["add", "get"]

@@ -46,6 +46,10 @@ zstd               = "0.13"
 # inline short strings: port names and message kinds without a heap
 # allocation per send (turn-path allocation work)
 compact_str        = { version = "0.9", features = ["serde"] }
+# request/reply HTTP API of `sieve run` (server side only, HTTP/1.1)
+hyper              = { version = "1", features = ["server", "http1"] }
+hyper-util         = { version = "0.1", features = ["tokio"] }
+http-body-util     = "0.1"
 
 # crypto — secure host-to-host links (ADR-0004: hybrid post-quantum)
 x25519-dalek       = { version = "3", features = ["getrandom"] }
