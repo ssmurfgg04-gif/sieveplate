@@ -25,8 +25,8 @@ for p in "${ports[@]}"; do [ "$(get "$p")" = 3 ] || { echo "node $p disagrees"; 
 echo "3 writes, every node answers 3"
 owner() { for i in 1 2 3; do
   s=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${auth[@]}" "http://127.0.0.1:779$i/v1/call/core/orders/get")
-  [ "$s" = 200 ] && echo "$i"; done; }
-o=$(owner | head -1); echo "owner: n$o"
+  if [ "$s" = 200 ]; then echo "$i"; return 0; fi; done; return 1; }
+o=$(owner); echo "owner: n$o"
 curl -sf "${auth[@]}" "http://127.0.0.1:779$o/metrics" | grep -E "^sieveplate_(up|cluster_owned_cells)"
 $C kill -s SIGKILL "n$o"
 other=$(( o % 3 + 1 ))
@@ -34,7 +34,7 @@ t0=$(date +%s)
 [ "$(get "779$other")" = 3 ] || { echo "value lost after SIGKILL"; exit 1; }
 echo "after SIGKILL of n$o: value 3 on n$other ($(( $(date +%s) - t0 )) s)"
 call "779$other" add /tmp/one > /dev/null
-o2=$(owner | head -1)
+o2=$(owner)
 $C stop -t 20 "n$o2"
 last=$(for i in 1 2 3; do [ "$i" != "$o" ] && [ "$i" != "$o2" ] && echo "$i"; done)
 [ "$(get "779$last")" = 4 ] || { echo "value lost after SIGTERM"; exit 1; }

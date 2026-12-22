@@ -211,14 +211,24 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
     assert!(c.adopt_orphans("core/l", 4).await.is_empty());
     // a gives the lease up but keeps running (and renewing its alive record).
     let mgr = LeaseManager::new(b.clone(), "la", cfg);
-    let held = mgr.read("core/lx").unwrap().unwrap();
-    let h = sieveplate_store::Held {
-        id: "core/lx".into(),
-        incarnation: held.0.incarnation,
-        etag: held.1,
-        valid_until: tokio::time::Instant::now().into_std() + Duration::from_millis(100),
-    };
-    mgr.release(&h).unwrap();
+    // a's own renewal can rewrite the lease between our read and release
+    // (a new etag): read again and retry.
+    let mut released = false;
+    for _ in 0..50 {
+        let held = mgr.read("core/lx").unwrap().unwrap();
+        let h = sieveplate_store::Held {
+            id: "core/lx".into(),
+            incarnation: held.0.incarnation,
+            etag: held.1,
+            valid_until: tokio::time::Instant::now().into_std() + Duration::from_millis(100),
+        };
+        if mgr.release(&h).is_ok() {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(released, "could not release the lease");
     let t = Instant::now();
     let mut adopted = false;
     while t.elapsed() < Duration::from_secs(8) {
