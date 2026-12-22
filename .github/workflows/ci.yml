@@ -41,6 +41,11 @@ jobs:
       - name: Doctests
         run: cargo test --doc
 
+      - name: README example matches hello_cell.rs, and runs
+        run: |
+          scripts/check-readme-example.sh
+          cargo run -p sieveplate-engine --no-default-features --example hello_cell
+
       - name: Vertical slice smoke (release)
         run: |
           cargo build --release -p sieveplate-ctl

@@ -13,6 +13,10 @@
 mod bench;
 mod bus_cmd;
 mod demo;
+#[cfg(target_os = "linux")]
+mod exec_cmd;
+#[cfg(not(target_os = "linux"))]
+#[path = "exec_cmd_unsupported.rs"]
 mod exec_cmd;
 mod hearth_cmd;
 mod metrics_cmd;

@@ -79,6 +79,11 @@ inherits = "release"
 lto = false
 codegen-units = 16
 
+# The bundled zstd C library is the longest single step of a cold build;
+# at -O1 it builds in half the time, which the demo cannot notice.
+[profile.quick.package.zstd-sys]
+opt-level = 1
+
 # Dev builds carry no debug info: the wasmtime dependency makes debug
 # objects enormous (and slow to link) for no benefit in CI/test runs.
 [profile.dev]
