@@ -33,6 +33,12 @@ on:
       workloads:
         description: comma-separated single-node workloads, or all
         default: "all"
+      baseline_ref:
+        description: >-
+          optional git ref (branch, tag or sha) whose Sieveplate is built too
+          and run as the `sieveplate-base` row on the same machines, for a
+          same-hardware before/after
+        default: ""
 
 permissions:
   contents: read
@@ -69,6 +75,16 @@ jobs:
         env:
           SIEVEPLATE_REV: "0.1.1+${{ github.sha }}"
         run: cargo build --release
+      - name: build baseline Sieveplate (same-machine before/after)
+        if: ${{ github.event.inputs.baseline_ref != '' && github.event.inputs.baseline_ref != null }}
+        env:
+          BASE_REF: ${{ github.event.inputs.baseline_ref }}
+        run: |
+          git fetch --depth=1 origin "$BASE_REF"
+          git worktree add "$RUNNER_TEMP/base" FETCH_HEAD
+          BASE_SHA=$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)
+          cd "$RUNNER_TEMP/base/comparisons/actors"
+          SIEVEPLATE_REV="0.1.1+$BASE_SHA" cargo build --release -p bench-sieveplate
       - name: build two-node ports (separate workspace)
         working-directory: comparisons/actors/distributed
         run: |
@@ -79,6 +95,9 @@ jobs:
           mkdir -p stage
           cp comparisons/actors/target/release/bench-{sieveplate,kameo,ractor,actix} stage/
           cp comparisons/actors/distributed/target/release/dist-{ractor,kameo} stage/
+          if [ -f "$RUNNER_TEMP/base/comparisons/actors/target/release/bench-sieveplate" ]; then
+            cp "$RUNNER_TEMP/base/comparisons/actors/target/release/bench-sieveplate" stage/bench-sieveplate-base
+          fi
           ls -la stage
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -141,6 +160,9 @@ jobs:
           actix-local|bin/bench-actix $WORKLOADS --placement local --variant local
           orleans|dotnet bin/orleans/bench-orleans.dll $WORKLOADS
           EOF
+          if [ -x bin/bench-sieveplate-base ]; then
+            echo "sieveplate-base|bin/bench-sieveplate-base $WORKLOADS --variant vats=N,base" >> configs.txt
+          fi
           for pass in $(seq 1 "$PASSES"); do
             shuf configs.txt > order.txt
             while IFS='|' read -r label cmd; do
