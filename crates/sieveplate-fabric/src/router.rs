@@ -902,7 +902,14 @@ impl Fabric {
 
 #[async_trait]
 impl Route for Fabric {
-    async fn deliver(&self, env: Envelope) -> Result<(), CellError> {
+    async fn deliver(&self, mut env: Envelope) -> Result<(), CellError> {
+        // In-process cell runtimes (Wasm cells) settle a promise with a
+        // reply addressed to no host at all: that means this host.
+        if env.to.host.is_empty()
+            && (env.kind == Envelope::KIND_REPLY || env.kind == Envelope::KIND_FAULT)
+        {
+            env.to.host = self.inner.host.as_str().into();
+        }
         // Faults from the mesh resolve their promise as a FAILURE (the
         // caller gets an error, never a fabricated value) and keep
         // routing home when this host is only a transit stop.
@@ -1028,6 +1035,21 @@ impl Route for Fabric {
 mod admission_tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// Wasm and process cells answer with a reply addressed to no host;
+    /// that settles the promise on this host and is not routed onward.
+    #[tokio::test]
+    async fn hostless_reply_settles_on_this_host() {
+        use sieveplate_core::Route;
+        let promises = Promises::new();
+        let fabric = Fabric::new("h", promises.clone());
+        let pid = promises.mint();
+        let waiter = promises.waiter(pid);
+        let mut env = Envelope::new(Port::new("", "", ""), Envelope::KIND_REPLY, b"w".to_vec());
+        env.id = pid;
+        Route::deliver(&fabric, env).await.unwrap();
+        assert_eq!(waiter.await.unwrap().unwrap(), b"w".to_vec());
+    }
 
     /// A local driver's reply is settled by the non-blocking path; one with
     /// a continuation piped onto it goes back to `deliver`, which fires it.
