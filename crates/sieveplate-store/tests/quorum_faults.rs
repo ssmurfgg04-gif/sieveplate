@@ -83,6 +83,12 @@ impl Client {
 /// disk (review I7: two tests failed 3 of 3 runs on a 4-core VM).
 const NEW_LEADER_TTL_MS: u64 = 2000;
 
+/// The OLD leader's lease where it must still lead for its own appends
+/// before the takeover. 50-100 ms ran out mid-test on a loaded machine
+/// (8 test binaries on 4 cores: NotLeader in 197 of 200 runs); the
+/// takeover only waits this long once.
+const OLD_LEADER_TTL_MS: u64 = 1000;
+
 fn lease(ttl_ms: u64, hold_ms: u64) -> LeaseConfig {
     LeaseConfig {
         ttl: Duration::from_millis(ttl_ms),
@@ -108,7 +114,7 @@ fn minority_down_writes_reads_and_takeover_continue() {
         );
         b.store.put("k", b"v2", PutCond::IfMatch(e)).unwrap();
         // Log: A leads and appends, then "crashes" (stops renewing).
-        let la = a.log("a", lease(100, 50));
+        let la = a.log("a", lease(OLD_LEADER_TTL_MS, 50));
         let mut ldr = la.elect(Duration::from_secs(2)).unwrap();
         let acked: Vec<u64> = (0..10)
             .map(|i| la.append(&mut ldr, format!("a{i}").as_bytes()).unwrap())
@@ -178,7 +184,7 @@ fn partitioned_old_leader_cannot_commit_after_new_ballot() {
     let c = Cluster::new(3);
     let a = c.client(4, QuorumMutation::None);
     let b = c.client(5, QuorumMutation::None);
-    let la = a.log("a", lease(50, 20));
+    let la = a.log("a", lease(OLD_LEADER_TTL_MS, 20));
     let lb = b.log("b", lease(NEW_LEADER_TTL_MS, 20));
     let mut old = la.elect(Duration::from_secs(2)).unwrap();
     la.append(&mut old, b"a0").unwrap();
@@ -243,7 +249,7 @@ fn crash_between_majority_write_and_ack() {
     let c = Cluster::new(3);
     let a = c.client(8, QuorumMutation::None);
     let b = c.client(9, QuorumMutation::None);
-    let la = a.log("a", lease(50, 20));
+    let la = a.log("a", lease(OLD_LEADER_TTL_MS, 20));
     let mut ldr = la.elect(Duration::from_secs(2)).unwrap();
     la.append(&mut ldr, b"acked").unwrap();
     a.store.crash_after_accept(1);
@@ -281,20 +287,7 @@ fn stale_backend_never_serves_an_old_value() {
     // may still be in flight. Freeze the snapshot only after every backend
     // holds v1, or the frozen etag is older than the real one and backend 2
     // (correctly) rejects the next prepare, leaving no majority.
-    let t0 = std::time::Instant::now();
-    while !(0..3).all(|i| {
-        c.shared[i]
-            .get("k")
-            .ok()
-            .flatten()
-            .is_some_and(|(v, _)| v.ends_with(b"v1"))
-    }) {
-        assert!(
-            t0.elapsed() < Duration::from_secs(10),
-            "v1 never reached all backends"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_everywhere(&c, "k", b"v1");
     // Backend 2 starts serving a frozen snapshot (v1) to everybody; backend
     // 1 misses the next write.
     let r = c.client(11, QuorumMutation::None);
@@ -314,6 +307,60 @@ fn stale_backend_never_serves_an_old_value() {
         raw.ends_with(b"v2"),
         "read repair should have written v2 to the laggard"
     );
+}
+
+/// Wait until every shared backend's record for `key` ends with `val`.
+fn wait_everywhere(c: &Cluster, key: &str, val: &[u8]) {
+    let t0 = std::time::Instant::now();
+    while !c.shared.iter().all(|b| {
+        b.get(key)
+            .ok()
+            .flatten()
+            .is_some_and(|(v, _)| v.ends_with(val))
+    }) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "{key} never reached all backends"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn late_straggler_cannot_cost_a_stale_backend() {
+    // The cause of the rare failure of the test above, replayed on demand.
+    // A phase returns at a majority and its stragglers finish in the
+    // background. A straggler that updated the client's etag cache AFTER a
+    // later step put back an etag the backend no longer had. A backend
+    // serving stale GETs cannot be re-read past that, so it was lost to
+    // this client: with one other backend down, no majority, and the next
+    // write failed. Fixed in the store (cache updates only replace the
+    // entry they started from), not in this test.
+    let c = Cluster::new(3);
+    let w = c.client(14, QuorumMutation::None);
+    // v1's steps on backend 2 (the stragglers) hold their cache update.
+    let gate = w.store.hold_cache_updates(2);
+    w.store.put("k", b"v1", PutCond::None).unwrap();
+    assert!(
+        gate.wait_settled(Duration::from_secs(10)) >= 1,
+        "backend 2's accept of v1 should be held"
+    );
+    w.store.clear_cache_gate(2);
+    wait_everywhere(&c, "k", b"v1");
+    // Backend 2 now serves a frozen snapshot; backend 1 is down.
+    w.wraps[2].set_mode(FaultMode::StaleReads);
+    w.wraps[1].set_mode(FaultMode::Down);
+    // A later step writes backend 2 (a read's prepare round) and caches
+    // the new etag...
+    assert_eq!(w.store.get("k").unwrap().unwrap().0, b"v1");
+    // ...then the stragglers finish their cache updates.
+    gate.release();
+    // Backends 0 and 2 are a majority: the write must go through.
+    w.store.put("k", b"v2", PutCond::None).unwrap();
+    assert_eq!(w.store.get("k").unwrap().unwrap().0, b"v2");
+    w.wraps[1].set_mode(FaultMode::Up);
+    let r = c.client(15, QuorumMutation::None);
+    assert_eq!(r.store.get("k").unwrap().unwrap().0, b"v2");
 }
 
 #[test]
