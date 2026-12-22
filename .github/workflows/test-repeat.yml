@@ -1,0 +1,89 @@
+# Runs one test binary many times, on several runners, to measure how often
+# a test fails at random (a flake). Compares the commit under test with a
+# baseline commit on the same runner, with and without CPU overload (N test
+# binaries at once on the runner's cores). Failure counts per test are
+# printed in the job log and the job summary.
+# Trigger: push to a `flake/**` branch (defaults below), or dispatch.
+
+name: test-repeat
+
+on:
+  push:
+    branches: ["flake/**"]
+  workflow_dispatch:
+    inputs:
+      package:
+        description: cargo package
+        default: sieveplate-store
+      test:
+        description: integration test target (tests/<name>.rs)
+        default: quorum_faults
+      runs:
+        description: runs per runner, per commit, per load level
+        default: "300"
+      baseline_ref:
+        description: commit to compare against (empty = none)
+        default: 8bfd75eb5f8102302d49f1dcca8161a69ca065d2
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PKG: ${{ github.event.inputs.package || 'sieveplate-store' }}
+  TEST: ${{ github.event.inputs.test || 'quorum_faults' }}
+  RUNS: ${{ github.event.inputs.runs || '300' }}
+  BASE: ${{ github.event.inputs.baseline_ref || '8bfd75eb5f8102302d49f1dcca8161a69ca065d2' }}
+  # Seeded rehearsal runs per binary run (the default is 200; the
+  # 1,000-seed run is objstore-fencing's job).
+  QUORUM_SEEDS: "20"
+
+jobs:
+  repeat:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build
+        run: |
+          nproc; grep -m1 'model name' /proc/cpuinfo
+          build() {
+            cargo test --release -p "$PKG" --test "$TEST" --no-run --message-format=json 2>/dev/null \
+              | jq -r 'select(.profile.test == true and .target.name == env.TEST) | .executable' | tail -1
+          }
+          cp "$(build)" /tmp/head-bin
+          if [ -n "$BASE" ]; then
+            git worktree add -q /tmp/base "$BASE"
+            (cd /tmp/base && cp "$(build)" /tmp/base-bin)
+          fi
+          ls -la /tmp/*-bin
+      - name: repeat
+        run: |
+          set +e
+          echo "| commit | parallel binaries | runs | failed runs | failures by test |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          P2=$(( $(nproc) * 2 ))
+          for bin in head base; do
+            [ -x "/tmp/$bin-bin" ] || continue
+            for par in 1 "$P2"; do
+              rm -rf /tmp/out && mkdir -p /tmp/out
+              start=$(date +%s)
+              seq 1 "$RUNS" | xargs -P "$par" -I{} sh -c "/tmp/$bin-bin -q > /tmp/out/{}.log 2>&1 || touch /tmp/out/{}.fail"
+              failed=$(ls /tmp/out/*.fail 2>/dev/null | wc -l)
+              bytest=$(grep -h "panicked at" /tmp/out/*.log 2>/dev/null \
+                | sed -E "s/^thread '([^']+)'.*/\1/" | sort | uniq -c \
+                | awk '{printf "%s %s; ", $2, $1}')
+              echo "RESULT commit=$bin par=$par runs=$RUNS failed=$failed secs=$(( $(date +%s) - start )) tests: ${bytest:-none}"
+              grep -h -A1 "panicked at" /tmp/out/*.log 2>/dev/null | grep -v "panicked at" \
+                | cut -c1-200 | sort | uniq -c | sort -rn | head -5
+              echo "| $bin | $par | $RUNS | $failed | ${bytest:-none} |" >> "$GITHUB_STEP_SUMMARY"
+            done
+          done
+          exit 0

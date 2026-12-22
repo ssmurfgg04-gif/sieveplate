@@ -1,7 +1,7 @@
 # GitHub workflows index
 
 What each workflow does and when it runs. Triggers checked against the
-workflow files on Dec 22 2026 (34 workflows). Branch-specific workflows
+workflow files on Dec 22 2026 (35 workflows). Branch-specific workflows
 only run on their named branches, which is most of the confusion in this
 list. Every workflow pins its actions to commit SHAs and declares
 `permissions: contents: read` unless a job needs more (noted below);
@@ -35,6 +35,7 @@ Dependabot keeps the pins current (`.github/dependabot.yml`).
 | `bench-vs-linux` | Push to main on ctl/engine/fabric/jail paths, manual, weekly Mondays | Sieveplate bench suites vs stock Linux primitives on the same runner. Results in the job summary. |
 | `actor-comparison` | Push to bench/actor-* branches that touches the comparison, core, engine, fabric or store, manual (scale, passes and workloads inputs) | Same workloads on Sieveplate, Kameo, Ractor, Actix and Orleans (`comparisons/actors`): three runners each run every framework interleaved; a two-node job runs Sieveplate, Ractor, Kameo and Orleans in two containers. Summary and raw RESULT lines in the job log and artifacts; published numbers in `comparisons/actors/RESULTS.md`. |
 | `actor-profile` | Push to prof/** branches, manual (workloads and implementations inputs) | `perf` CPU profiles of the actor-comparison workloads (Sieveplate, Kameo, Ractor) on one GitHub runner: `perf stat`, self and inclusive symbol tables, and caller chains of hot libc/kernel leaves (`tools/perf_callers.py`), printed in the job log. Added Dec 22 for the ring/mixed work. |
+| `test-repeat` | Push to flake/** branches, manual (package, test target, run count and baseline commit inputs) | Runs one test binary hundreds of times on 4 runners, alone and with twice as many copies as cores at once, for the commit under test and a baseline commit; failure counts per test in the job log and summary. Added Dec 22 to prove the quorum store flake fix. |
 | `standard-benches` | Push to bench-suites and validation-integration* branches, manual (iteration count input) | Savina vs Akka/Erlang, YCSB-style workloads, gap rows, workerd counter, huge-page memory. Results as artifacts (no longer committed back to the repository). |
 | `vat-perf` | Push to validation-* branches, manual | Pinned vat performance baseline (idle CPU, sleep rate, turns in flight) against 08e0cb4. |
 | `validation-probes` | Push to validation-* and security-* branches, manual (cell count input, default 250k) | Population and wake-storm probes at configurable cell counts, fsync audit. |
