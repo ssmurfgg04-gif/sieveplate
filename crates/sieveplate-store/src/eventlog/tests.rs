@@ -1372,7 +1372,8 @@ fn push_turn_batch_entry_matches_packed_format() {
 /// top of the writer round-trip itself if each barrier waited out the
 /// window. The round-trip (channel, unpark, write) is measured first with
 /// barrier-only rounds, because it differs a lot between machines: about
-/// 20 µs on the Linux runners, about 150 µs on GitHub's Intel macOS runner.
+/// 20 µs on the Linux runners, about 120 µs on GitHub's Intel macOS runner,
+/// where an append's own write adds another ~150 µs.
 #[test]
 fn barrier_is_not_delayed_by_append_coalescing() {
     let dir = std::env::temp_dir().join(format!("sp-coalesce-{}", std::process::id()));
@@ -1394,10 +1395,10 @@ fn barrier_is_not_delayed_by_append_coalescing() {
         log.shard.barrier().unwrap();
     }
     let took = t0.elapsed();
-    // Waiting out the window would add rounds x APPEND_COALESCE; allow
-    // half of that for the appends' own writes.
+    // Waiting out the window would add at least rounds x APPEND_COALESCE
+    // (plus the appends' own writes) to the baseline.
     assert!(
-        took < baseline + APPEND_COALESCE * rounds / 2,
+        took < baseline + APPEND_COALESCE * rounds,
         "{rounds} append+barrier rounds took {took:?} (barrier-only baseline {baseline:?})"
     );
     // and every append is written by then

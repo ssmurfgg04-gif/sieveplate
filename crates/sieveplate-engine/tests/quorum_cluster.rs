@@ -117,9 +117,14 @@ async fn one_bucket_down_durable_acks_and_takeover_continue() {
     let bs = Buckets::new("takeover");
     let (qa, wa) = bs.view(1);
     let (qb, wb) = bs.view(100);
-    let a = ClusterNode::new(host("hA", &tmp("ha")), qa, lease());
+    let a = Arc::new(ClusterNode::new(host("hA", &tmp("ha")), qa, lease()));
     let b = ClusterNode::new(host("hB", &tmp("hb")), qb, lease());
     a.create(&kv("c")).await.unwrap();
+    // A renews like a live owner: the ten puts and checkpoints below (with
+    // a bucket timing out) can outlast one 1.5 s lease on a slow runner,
+    // and the test is about takeover after a crash, not lease expiry
+    // while A is alive. The renewal stops when A crashes.
+    let _renew_a = a.start_renewal();
     // Bucket 0 dies for everyone mid-run.
     let mut acked = String::new();
     for i in 0..10 {
