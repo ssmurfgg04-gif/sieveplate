@@ -1428,3 +1428,22 @@ fn unflushed_appends_are_written_after_the_window() {
     drop(log);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn turn_batch_full_entry_matches_generic_entry() {
+    for (first, cell, msg, us) in [
+        (true, "r1", "tok", "12"),
+        (false, "a,b", "k=v;x", "0"),
+        (false, "50%", "", "18446744073709551615"),
+    ] {
+        let mut a = String::from("x");
+        let mut b = String::from("x");
+        crate::eventlog::push_turn_batch_entry(
+            &mut a,
+            first,
+            [("cell", cell), ("msg", msg), ("us", us)],
+        );
+        crate::eventlog::push_turn_batch_full(&mut b, first, cell, msg, us);
+        assert_eq!(a, b);
+    }
+}

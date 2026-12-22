@@ -276,6 +276,20 @@ impl Promises {
             .unwrap_or_default()
     }
 
+    /// [`Promises::resolve_notify`] for a promise with nothing piped onto
+    /// it: settles it (or ignores an unknown id, as `resolve_notify` does)
+    /// and returns `None`. A promise with piped continuations is left
+    /// untouched and the payload handed back, so the caller can take the
+    /// path that fires them.
+    pub fn resolve_unpiped(&self, pid: PromiseId, payload: Vec<u8>) -> Option<Vec<u8>> {
+        let mut st = self.inner.shard(pid).lock();
+        if st.live.get(&pid).is_some_and(|s| !s.piped.is_empty()) {
+            return Some(payload);
+        }
+        let _ = st.settle(pid, Ok(payload));
+        None
+    }
+
     /// Fail a promise (rolled-back turn, unknown cell, ...). The waiter
     /// receives the error; piped continuations are dropped. Unknown ids are
     /// ignored (foreign registry).

@@ -903,7 +903,24 @@ impl Route for Fabric {
         }
     }
 
-    fn deliver_now(&self, env: Envelope) -> Option<Envelope> {
+    fn deliver_now(&self, mut env: Envelope) -> Option<Envelope> {
+        // A reply to a driver on this host (a `call` waiting here): settle
+        // its promise now, as `deliver` does, unless continuations are
+        // piped onto it (firing them needs the async path).
+        if env.kind == Envelope::KIND_REPLY
+            && env.to.cell.is_empty()
+            && env.to.host == self.inner.host
+        {
+            self.forget_inflight(env.id);
+            let payload = std::mem::take(&mut env.payload);
+            return match self.inner.promises.resolve_unpiped(env.id, payload) {
+                None => None,
+                Some(payload) => {
+                    env.payload = payload;
+                    Some(env)
+                }
+            };
+        }
         // Same admission as `deliver` -> `deliver_local` when the first,
         // non-blocking `try_send` succeeds; anything else (remote host,
         // reply/fault bookkeeping, process-cell proxies, a full or closed
@@ -956,6 +973,54 @@ impl Route for Fabric {
 mod admission_tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// A local driver's reply is settled by the non-blocking path; one with
+    /// a continuation piped onto it goes back to `deliver`, which fires it.
+    #[tokio::test]
+    async fn local_reply_settles_now_unless_piped() {
+        use sieveplate_core::Route;
+        let promises = Promises::new();
+        let fabric = Fabric::new("h", promises.clone());
+        let (tx, mut rx) = mpsc::channel::<VatInput>(8);
+        fabric.attach_local_vat("core", tx);
+        let reply = |pid| Envelope {
+            id: pid,
+            from: Some(Port::new("h", "core", "c")),
+            to: Port::new("h", "", ""),
+            reply_to: None,
+            depends_on: None,
+            kind: sieveplate_core::Name::const_new(Envelope::KIND_REPLY),
+            payload: b"v".to_vec(),
+            ttl: 0,
+            dedup: None,
+        };
+
+        let plain = promises.mint();
+        let waiter = promises.waiter(plain);
+        assert!(fabric.deliver_now(reply(plain)).is_none());
+        assert_eq!(waiter.await.unwrap().unwrap(), b"v".to_vec());
+
+        let piped = promises.mint();
+        let _ = promises.pipe(
+            piped,
+            sieveplate_core::Continuation {
+                to: Port::new("h", "core", "next"),
+                kind: "k".into(),
+                next: None,
+            },
+        );
+        let back = fabric
+            .deliver_now(reply(piped))
+            .expect("piped reply takes the async path");
+        fabric.deliver(back).await.unwrap();
+        match rx.recv().await {
+            Some(VatInput::Env(e)) => {
+                assert_eq!(e.to.cell, "next");
+                assert_eq!(e.payload, b"v".to_vec());
+            }
+            _ => panic!("continuation not fired"),
+        }
+    }
 
     /// Storm: N ≫ limit concurrent senders into one vat whose mailbox is
     /// full. Waiters stay bounded, the excess is shed with a typed

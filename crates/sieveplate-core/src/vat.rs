@@ -370,7 +370,14 @@ impl AuditBuf {
     fn push_full(&mut self, cell: &str, kind: &str, us: u64) {
         let mut buf = [0u8; 20];
         let num = fmt_u64(us, &mut buf);
-        self.push([("cell", cell), ("msg", kind), ("us", num)]);
+        if self.cur_n == AUDIT_RECORD_MAX_ENTRIES {
+            let cap = self.cur.len();
+            self.full
+                .push(std::mem::replace(&mut self.cur, String::with_capacity(cap)));
+            self.cur_n = 0;
+        }
+        sieveplate_store::push_turn_batch_full(&mut self.cur, self.cur_n == 0, cell, kind, num);
+        self.cur_n += 1;
     }
 
     /// Every pending chunk with its entry count, oldest first; the buffer is

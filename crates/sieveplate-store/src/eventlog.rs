@@ -1775,6 +1775,22 @@ pub fn push_turn_batch_entry<'a>(
     }
 }
 
+/// [`push_turn_batch_entry`] for the `audit: full` entry of one turn
+/// (`cell`, `msg`, `us`): the same text, written without the generic
+/// attribute loop (this runs once per audited turn).
+pub fn push_turn_batch_full(out: &mut String, first: bool, cell: &str, msg: &str, us: &str) {
+    out.reserve(cell.len() + msg.len() + us.len() + 16);
+    if !first {
+        out.push(';');
+    }
+    out.push_str("cell=");
+    push_escaped_turn_batch_value(out, cell);
+    out.push_str(",msg=");
+    push_escaped_turn_batch_value(out, msg);
+    out.push_str(",us=");
+    push_escaped_turn_batch_value(out, us);
+}
+
 fn push_escaped_turn_batch_value(out: &mut String, v: &str) {
     // Fast path: most values (cell names, kinds, numbers) need no escape.
     if !v.bytes().any(|b| matches!(b, b'%' | b',' | b';' | b'=')) {
