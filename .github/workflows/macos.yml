@@ -14,12 +14,26 @@ on:
 permissions:
   contents: read
 
+# macOS runners are scarce: a newer push to the same branch or pull
+# request replaces the older run instead of queueing behind it.
+concurrency:
+  group: macos-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   macos:
-    runs-on: macos-latest
+    # Apple silicon and Intel. GitHub's arm64 macOS pool runs short at
+    # times ("job was not acquired ... after multiple attempts"); the Intel
+    # pool is separate, so at least one Mac check gets a runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    name: macos (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

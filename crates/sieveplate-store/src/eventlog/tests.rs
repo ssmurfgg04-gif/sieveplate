@@ -1368,8 +1368,12 @@ fn push_turn_batch_entry_matches_packed_format() {
 
 /// The append coalescing window never delays a barrier (the step every
 /// flush and sync waits on): the barrier unparks the writer. 200 rounds of
-/// append + barrier would take at least 200 x APPEND_COALESCE (40 ms) if
-/// each barrier waited out the window.
+/// append + barrier would take at least 200 x APPEND_COALESCE (40 ms) on
+/// top of the writer round-trip itself if each barrier waited out the
+/// window. The round-trip (channel, unpark, write) is measured first with
+/// barrier-only rounds, because it differs a lot between machines: about
+/// 20 µs on the Linux runners, about 120 µs on GitHub's Intel macOS runner,
+/// where an append's own write adds another ~150 µs.
 #[test]
 fn barrier_is_not_delayed_by_append_coalescing() {
     let dir = std::env::temp_dir().join(format!("sp-coalesce-{}", std::process::id()));
@@ -1379,15 +1383,23 @@ fn barrier_is_not_delayed_by_append_coalescing() {
     log.append("w", vec![]).unwrap();
     log.shard.barrier().unwrap();
     let rounds = 200u32;
+    // Baseline: the writer round-trip with nothing to coalesce.
+    let t0 = std::time::Instant::now();
+    for _ in 0..rounds {
+        log.shard.barrier().unwrap();
+    }
+    let baseline = t0.elapsed();
     let t0 = std::time::Instant::now();
     for i in 0..rounds {
         log.append("x", vec![("i".into(), i.to_string())]).unwrap();
         log.shard.barrier().unwrap();
     }
     let took = t0.elapsed();
+    // Waiting out the window would add at least rounds x APPEND_COALESCE
+    // (plus the appends' own writes) to the baseline.
     assert!(
-        took < APPEND_COALESCE * rounds / 2,
-        "{rounds} append+barrier rounds took {took:?}"
+        took < baseline + APPEND_COALESCE * rounds,
+        "{rounds} append+barrier rounds took {took:?} (barrier-only baseline {baseline:?})"
     );
     // and every append is written by then
     assert_eq!(log.records().unwrap().len(), rounds as usize + 1);
