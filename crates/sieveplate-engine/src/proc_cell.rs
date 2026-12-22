@@ -179,6 +179,10 @@ pub struct ProcCellManager {
     log: std::sync::OnceLock<Arc<LogGate>>,
     pub exe: PathBuf,
     cells: Mutex<HashMap<String, Arc<ProcCell>>>,
+    /// Set by the first process cell ever registered: until then every
+    /// "is this a process cell?" check (each destroy of a thread cell)
+    /// answers without the lock or a key string.
+    any: std::sync::atomic::AtomicBool,
     /// Warm workers that have exec'd + sandboxed but not yet received
     /// Init, keyed by serialized SandboxPolicy. Checkout skips the
     /// exec+sandbox segment of spawn latency; the worker is still
@@ -198,6 +202,7 @@ impl ProcCellManager {
             log: std::sync::OnceLock::new(),
             exe,
             cells: Mutex::new(HashMap::new()),
+            any: std::sync::atomic::AtomicBool::new(false),
             pool: Mutex::new(HashMap::new()),
             jail_pool: None,
             refilling: AtomicBool::new(false),
@@ -273,6 +278,9 @@ impl ProcCellManager {
     }
 
     pub fn get(&self, vat: &str, name: &str) -> Option<Arc<ProcCell>> {
+        if !self.any.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         self.cells
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -480,10 +488,11 @@ impl ProcCellManager {
         // Outbound pump: worker stdout → capability check → fabric.
         self.start_out_pump(Arc::clone(&cell), out_rx, fabric);
 
-        self.cells
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(cell.full_name(), Arc::clone(&cell));
+        {
+            let mut cells = self.cells.lock().unwrap_or_else(|p| p.into_inner());
+            cells.insert(cell.full_name(), Arc::clone(&cell));
+            self.any.store(true, std::sync::atomic::Ordering::Release);
+        }
         Ok(cell)
     }
 

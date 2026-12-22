@@ -225,8 +225,17 @@ const MAX_TURN_BATCH: usize = 64;
 /// Same-vat fast-path turns run per batch before the vat looks at its
 /// mailbox (and control commands) again.
 const MAX_LOCAL_TURNS: usize = 1024;
+/// Deferred cross-vat sends (see `Vat::remote_out`) are released at the
+/// latest after this many are queued or this many same-vat turns ran, so
+/// deferral never holds a send longer than about one mailbox batch.
+const REMOTE_FLUSH_AT: usize = 64;
 
 fn is_special(env: &Envelope) -> bool {
+    // Every runtime kind starts with "__" (`Envelope::is_reserved_kind`):
+    // one byte compare rejects every ordinary message.
+    if !env.kind.as_bytes().starts_with(b"__") {
+        return false;
+    }
     env.kind == Envelope::KIND_REPLY
         || env.kind == Envelope::KIND_FAULT
         || env.kind == Envelope::KIND_PING
@@ -319,8 +328,22 @@ struct AuditBuf {
     /// The chunk being filled, and its entry count.
     cur: String,
     cur_n: usize,
-    /// Scratch for formatting the turn time.
-    num: String,
+}
+
+/// Decimal digits of `v` in `buf`, without the `fmt` machinery (same text
+/// as `v.to_string()`; this runs once per audited turn).
+fn fmt_u64(mut v: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    // Only ASCII digits were written.
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
 }
 
 impl AuditBuf {
@@ -345,12 +368,16 @@ impl AuditBuf {
 
     /// The `audit: full` entry of one turn: `cell`, `msg`, `us`.
     fn push_full(&mut self, cell: &str, kind: &str, us: u64) {
-        use std::fmt::Write;
-        let mut num = std::mem::take(&mut self.num);
-        num.clear();
-        let _ = write!(num, "{us}");
-        self.push([("cell", cell), ("msg", kind), ("us", num.as_str())]);
-        self.num = num;
+        let mut buf = [0u8; 20];
+        let num = fmt_u64(us, &mut buf);
+        if self.cur_n == AUDIT_RECORD_MAX_ENTRIES {
+            let cap = self.cur.len();
+            self.full
+                .push(std::mem::replace(&mut self.cur, String::with_capacity(cap)));
+            self.cur_n = 0;
+        }
+        sieveplate_store::push_turn_batch_full(&mut self.cur, self.cur_n == 0, cell, kind, num);
+        self.cur_n += 1;
     }
 
     /// Every pending chunk with its entry count, oldest first; the buffer is
@@ -649,6 +676,13 @@ struct Vat {
     /// every same-vat send of a sender takes this queue). They never leave
     /// the vat, so they skip the fabric lookup and the mailbox round trip.
     local: VecDeque<Envelope>,
+    /// Cross-vat sends of committed non-durable turns, released in order
+    /// at the end of the batch (or earlier, see [`REMOTE_FLUSH_AT`])
+    /// instead of mid-turn. Waking the receiving vat as the LAST thing this
+    /// vat does before it yields lets the scheduler run the receiver on
+    /// this same worker thread; a wake-up followed by more work on this
+    /// vat hands the receiver to another (often parked) thread instead.
+    remote_out: Vec<Envelope>,
     #[allow(dead_code)]
     mvcc: crate::mvcc::MvccStore<String, Vec<u8>>,
 }
@@ -689,6 +723,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         batch_buf: Vec::new(),
         idle_hook: deps.idle_hook,
         local: VecDeque::new(),
+        remote_out: Vec::new(),
         mvcc: crate::mvcc::MvccStore::new(),
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));

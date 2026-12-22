@@ -13,6 +13,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+
 use parking_lot::Mutex;
 
 use tokio::sync::oneshot;
@@ -47,7 +49,7 @@ impl Slot {
     fn settle(&mut self, outcome: PromiseResult) -> Vec<Continuation> {
         // First settlement wins (success or failure).
         if self.done.is_none() {
-            self.done = Some(outcome.clone());
+            self.done = Some(outcome);
         }
         if let (Some(tx), Some(done)) = (self.waiter.take(), &self.done) {
             let _ = tx.send(done.clone());
@@ -70,17 +72,26 @@ impl Slot {
 /// leaked before) while preserving late pipe/peek semantics.
 const SETTLED_CAP: usize = 4096;
 
+/// The registry is split into this many independently locked shards (by
+/// promise id): every call takes the lock 3–4 times (mint, waiter, resolve,
+/// cancel), and with one lock for the whole host, concurrent callers and
+/// vats queued on it. The settled cache keeps `SETTLED_CAP` entries in
+/// total, `SETTLED_CAP / SHARDS` per shard.
+const SHARDS: usize = 16;
+const SETTLED_CAP_PER_SHARD: usize = SETTLED_CAP / SHARDS;
+
+#[derive(Default)]
 struct State {
-    live: HashMap<PromiseId, Slot>,
-    settled: HashMap<PromiseId, PromiseResult>,
+    live: FastMap<PromiseId, Slot>,
+    settled: FastMap<PromiseId, PromiseResult>,
     settled_order: std::collections::VecDeque<PromiseId>,
 }
 
 impl State {
-    fn remember_settled(&mut self, pid: PromiseId, outcome: &PromiseResult) {
-        if self.settled.insert(pid, outcome.clone()).is_none() {
+    fn remember_settled(&mut self, pid: PromiseId, outcome: PromiseResult) {
+        if self.settled.insert(pid, outcome).is_none() {
             self.settled_order.push_back(pid);
-            while self.settled.len() > SETTLED_CAP {
+            while self.settled.len() > SETTLED_CAP_PER_SHARD {
                 if let Some(old) = self.settled_order.pop_front() {
                     self.settled.remove(&old);
                 } else {
@@ -89,10 +100,34 @@ impl State {
             }
         }
     }
+
+    /// Settle `pid` (first settlement wins). A slot whose waiter was handed
+    /// the outcome is consumed into the settled cache, moving the outcome
+    /// instead of cloning it again. Unknown ids: `None` (foreign registry).
+    fn settle(&mut self, pid: PromiseId, outcome: PromiseResult) -> Option<Vec<Continuation>> {
+        let slot = self.live.get_mut(&pid)?;
+        let had_waiter = slot.waiter.is_some();
+        let conts = slot.settle(outcome);
+        if had_waiter {
+            if let Some(done) = self.live.remove(&pid).and_then(|s| s.done) {
+                self.remember_settled(pid, done);
+            }
+        }
+        Some(conts)
+    }
 }
 
 struct Inner {
-    state: Mutex<State>,
+    shards: Box<[Mutex<State>]>,
+}
+
+impl Inner {
+    fn shard(&self, pid: PromiseId) -> &Mutex<State> {
+        // Ids come from per-thread blocks (`ids::next_id`): mix the bits so
+        // consecutive ids of one thread spread over the shards.
+        let h = pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59;
+        &self.shards[h as usize % SHARDS]
+    }
 }
 
 /// Registry of in-flight promises. Share via `Arc`/clone.
@@ -111,11 +146,7 @@ impl Promises {
     pub fn new() -> Self {
         Promises {
             inner: Arc::new(Inner {
-                state: Mutex::new(State {
-                    live: HashMap::new(),
-                    settled: HashMap::new(),
-                    settled_order: std::collections::VecDeque::new(),
-                }),
+                shards: (0..SHARDS).map(|_| Mutex::new(State::default())).collect(),
             }),
         }
     }
@@ -125,7 +156,13 @@ impl Promises {
     /// resolves before the caller registers its waiter.
     pub fn mint(&self) -> PromiseId {
         let pid = next_id();
-        self.inner.state.lock().live.entry(pid).or_default().born = Some(std::time::Instant::now());
+        self.inner
+            .shard(pid)
+            .lock()
+            .live
+            .entry(pid)
+            .or_default()
+            .born = Some(std::time::Instant::now());
         pid
     }
 
@@ -138,7 +175,7 @@ impl Promises {
         payload: Vec<u8>,
     ) -> Result<Vec<Continuation>, crate::session::SessionError> {
         {
-            let st = self.inner.state.lock();
+            let st = self.inner.shard(pid).lock();
             match st.live.get(&pid) {
                 Some(slot) if slot.done.is_some() => {
                     return Err(crate::session::SessionError::AlreadyResolved(pid))
@@ -159,15 +196,17 @@ impl Promises {
     /// periodically (default limit 15 min).
     pub fn expire_older_than(&self, max_age: std::time::Duration) -> Vec<PromiseId> {
         let now = std::time::Instant::now();
-        let dead: Vec<PromiseId> = {
-            let st = self.inner.state.lock();
-            st.live
-                .iter()
-                .filter(|(_, s)| s.done.is_none())
-                .filter(|(_, s)| s.born.is_some_and(|b| now.duration_since(b) >= max_age))
-                .map(|(pid, _)| *pid)
-                .collect()
-        };
+        let mut dead: Vec<PromiseId> = Vec::new();
+        for shard in self.inner.shards.iter() {
+            let st = shard.lock();
+            dead.extend(
+                st.live
+                    .iter()
+                    .filter(|(_, s)| s.done.is_none())
+                    .filter(|(_, s)| s.born.is_some_and(|b| now.duration_since(b) >= max_age))
+                    .map(|(pid, _)| *pid),
+            );
+        }
         for pid in &dead {
             self.resolve_fail(
                 *pid,
@@ -181,14 +220,14 @@ impl Promises {
     /// receiver is immediately ready.
     pub fn waiter(&self, pid: PromiseId) -> oneshot::Receiver<PromiseResult> {
         let (tx, rx) = oneshot::channel();
-        let mut st = self.inner.state.lock();
+        let mut st = self.inner.shard(pid).lock();
         if let Some(slot) = st.live.get_mut(&pid) {
             match &slot.done {
                 Some(done) => {
                     let _ = tx.send(done.clone());
-                    let done = slot.done.clone().unwrap();
-                    st.live.remove(&pid);
-                    st.remember_settled(pid, &done);
+                    if let Some(done) = st.live.remove(&pid).and_then(|s| s.done) {
+                        st.remember_settled(pid, done);
+                    }
                 }
                 None => slot.waiter = Some(tx),
             }
@@ -208,7 +247,7 @@ impl Promises {
     /// Pipe a continuation onto a promise. If already resolved, the
     /// continuation is returned to the caller for immediate delivery.
     pub fn pipe(&self, pid: PromiseId, cont: Continuation) -> Option<Continuation> {
-        let mut st = self.inner.state.lock();
+        let mut st = self.inner.shard(pid).lock();
         if let Some(slot) = st.live.get_mut(&pid) {
             return match &slot.done {
                 Some(Ok(_)) => Some(cont), // fire now
@@ -230,49 +269,38 @@ impl Promises {
     /// ids (promises minted by a *foreign* registry — e.g. a reply hopping
     /// through this host) are ignored without allocating state.
     pub fn resolve_notify(&self, pid: PromiseId, payload: Vec<u8>) -> Vec<Continuation> {
-        let mut st = self.inner.state.lock();
-        if !st.live.contains_key(&pid) {
-            return Vec::new();
+        self.inner
+            .shard(pid)
+            .lock()
+            .settle(pid, Ok(payload))
+            .unwrap_or_default()
+    }
+
+    /// [`Promises::resolve_notify`] for a promise with nothing piped onto
+    /// it: settles it (or ignores an unknown id, as `resolve_notify` does)
+    /// and returns `None`. A promise with piped continuations is left
+    /// untouched and the payload handed back, so the caller can take the
+    /// path that fires them.
+    pub fn resolve_unpiped(&self, pid: PromiseId, payload: Vec<u8>) -> Option<Vec<u8>> {
+        let mut st = self.inner.shard(pid).lock();
+        if st.live.get(&pid).is_some_and(|s| !s.piped.is_empty()) {
+            return Some(payload);
         }
-        let had_waiter = st
-            .live
-            .get(&pid)
-            .map(|s| s.waiter.is_some())
-            .unwrap_or(false);
-        let conts = st.live.get_mut(&pid).unwrap().settle(Ok(payload));
-        if had_waiter {
-            let done = st.live.get(&pid).and_then(|s| s.done.clone()).unwrap();
-            st.live.remove(&pid);
-            st.remember_settled(pid, &done);
-        }
-        conts
+        let _ = st.settle(pid, Ok(payload));
+        None
     }
 
     /// Fail a promise (rolled-back turn, unknown cell, ...). The waiter
     /// receives the error; piped continuations are dropped. Unknown ids are
     /// ignored (foreign registry).
     pub fn resolve_fail(&self, pid: PromiseId, reason: String) {
-        let mut st = self.inner.state.lock();
-        if !st.live.contains_key(&pid) {
-            return;
-        }
-        let had_waiter = st
-            .live
-            .get(&pid)
-            .map(|s| s.waiter.is_some())
-            .unwrap_or(false);
-        st.live.get_mut(&pid).unwrap().settle(Err(reason));
-        if had_waiter {
-            let done = st.live.get(&pid).and_then(|s| s.done.clone()).unwrap();
-            st.live.remove(&pid);
-            st.remember_settled(pid, &done);
-        }
+        let _ = self.inner.shard(pid).lock().settle(pid, Err(reason));
     }
 
     /// Peek at a resolved promise's payload without registering a waiter.
     /// `None` for failed or pending promises.
     pub fn peek(&self, pid: PromiseId) -> Option<Vec<u8>> {
-        let st = self.inner.state.lock();
+        let st = self.inner.shard(pid).lock();
         st.live
             .get(&pid)
             .and_then(|s| s.done.clone())
@@ -282,7 +310,7 @@ impl Promises {
 
     /// Drop a promise (e.g. after timeout) so late continuations fail fast.
     pub fn cancel(&self, pid: PromiseId) {
-        self.inner.state.lock().live.remove(&pid);
+        self.inner.shard(pid).lock().live.remove(&pid);
     }
 }
 

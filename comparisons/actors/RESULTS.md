@@ -1,127 +1,155 @@
 # Results: Sieveplate vs Kameo, Ractor, Actix and Orleans
 
-Run [50986783191](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/50986783191)
+Run [51034078262](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51034078262)
 of the `actor-comparison` workflow, Dec 22 2026, Sieveplate at commit
-`72a1c74` (the fan-out work, pull requests #59 and #61). Same workflow,
-workloads, settings, three machines and two passes as before, plus one new
-row: `sieveplate-base` is the previous code (`df308f5`, main after #57)
-built and run interleaved on the same machines, so the before/after below
-compares code, not runner CPUs. Method, workload definitions, framework
-settings and fairness rules: [README.md](README.md). Raw RESULT lines:
-[results/run-50986783191.log](results/run-50986783191.log); aggregated:
-[results/run-50986783191.json](results/run-50986783191.json). The run of
-the fan-out commit alone (#59, `3701da3`, also with the baseline row) is
-[50986780099](results/run-50986780099.json); earlier runs are kept beside
-them ([50973282377](results/run-50973282377.json),
+`2a81532` (the ring and mixed work, pull request #63). Same workflow,
+workloads, settings, three machines and two passes as before, with the
+`sieveplate-base` row: the previous code (`7653fb5`, main after #59, #60
+and #61) built and run interleaved on the same machines, so the
+before/after below compares code, not runner CPUs. Method, workload
+definitions, framework settings and fairness rules: [README.md](README.md).
+Raw RESULT lines: [results/run-51034078262.log](results/run-51034078262.log);
+aggregated: [results/run-51034078262.json](results/run-51034078262.json).
+Earlier runs are kept beside them
+([50986783191](results/run-50986783191.json),
+[50986780099](results/run-50986780099.json),
+[50973282377](results/run-50973282377.json),
 [50886872586](results/run-50886872586.json),
 [50880549804](results/run-50880549804.json)).
 
 ## In short
 
-On the same machines, Sieveplate now moves **7.1× more messages in
-`fanout`** than the previous code, and 6–18% more on the other single-node
-workloads. Kameo's lead on fan-out fell from about 8.9× to 1.25× and
-Ractor's from about 23× to 3.2×. Kameo and Ractor are still faster on
-ring, fan-out, pressure, supervision and mixed; Sieveplate stays ahead of
-Kameo on ping-pong and within 6% of Ractor there:
+On the same machines, Sieveplate now passes **1.31× more ring hops** and
+completes **1.27× more mixed sessions** than the previous code, and 5–13%
+more on the other single-node workloads. Kameo's lead on ring fell from
+2.7× to 2.0× and on mixed from 2.2× to 1.75×; Ractor's from 3.7× to 2.8×
+(ring) and from 3.7× to 3.0× (mixed). Kameo and Ractor are still faster on
+ring and mixed. Sieveplate is now **ahead of Kameo on fan-out** (Kameo
+0.85×) and ping-pong (0.68×), **level with Kameo on mailbox pressure**
+(0.99×) and **level with Ractor on ping-pong** (0.99×):
 
 | workload | Kameo | Ractor | Actix (spread / one arbiter) | Orleans |
 |---|---|---|---|---|
-| pingpong | 0.79× (old code 0.92×) | 1.06× (1.23×) | 6.3× / 6.4× | 0.14× |
-| ring | 3.5× (4.0×) | 5.5× (6.4×) | 0.27× / 32× | 1.33× |
-| fanout | 1.25× (8.9×) | 3.2× (23×) | 0.59× / 2.7× | 0.71× |
-| pressure | 1.25× (1.33×) | 1.72× (1.83×) | 1.56× / 2.45× | 0.52× |
-| supervision | 1.35× (1.48×) | 3.3× (3.6×) | 1.38× / 2.0× | 1.21× |
-| mixed (spawn, message, stop) | 2.8× (3.3×) | 4.6× (5.4×) | 5.0× / 2.2× | 0.24× |
+| pingpong | 0.68× (old code 0.76×) | 0.99× (1.10×) | 3.3× / 3.2× | 0.11× |
+| ring | 2.0× (2.7×) | 2.8× (3.7×) | 0.17× / 15.9× | 0.71× |
+| fanout | 0.85× (0.96×) | 2.1× (2.4×) | 0.53× / 2.1× | 0.64× |
+| pressure | 0.99× (1.04×) | 1.58× (1.65×) | 1.33× / 2.35× | 0.50× |
+| supervision | 1.21× (1.33×) | 3.1× (3.1×) | 1.71× / 1.73× | 1.02× |
+| mixed (spawn, message, stop) | 1.75× (2.2×) | 3.0× (3.7×) | 3.55× / 1.57× | 0.21× |
 
 (Throughput relative to default Sieveplate, same machine and pass, median
 of six machine × pass pairs; above 1 means faster than Sieveplate. In
 brackets: the same ratio against the previous Sieveplate code on the same
-machines, derived from the `sieveplate-base` row. This run's machines
-were slower on cross-vat hand-offs than run 50973282377's, so its ring
-and fan-out ratios for the old code are higher than that run published;
-the bracketed figures are the like-for-like ones.)
+machines, from the `sieveplate-base` row. These machines differ from run
+50986783191's, so the bracketed figures, not that run's table, are the
+like-for-like "before".)
+
+Ring depends a lot on the CPU. On the Xeon 6975P-C runner the new code is
+1.08× the old and Kameo leads by 1.34×; on the Xeon 8370C, 1.31× and 2.0×;
+on the EPYC 7763, 1.79× and 2.0×. The gain was largest where the old
+code's ring was slowest.
 
 Where Sieveplate does hold up:
 
 - **Message semantics under failure.** In `supervision` Sieveplate rolls
   the failed turn back and keeps every queued message (0 lost). Ractor's
-  restart drops the failed actor's mailbox: about 119,000 messages lost
+  restart drops the failed actor's mailbox: about 97,000 messages lost
   per 200,000 sent in this run. Kameo, Actix and Orleans also lost none.
 - **Bounded memory under overload.** In `pressure` Sieveplate's vat mailbox
   held the backlog at about 1,030 messages with no RSS growth. Ractor's
-  unbounded mailbox reached about 993,000 queued messages (+38 MiB).
-- **Against Kameo** on ping-pong (Sieveplate 1.27× faster), **against
-  Orleans** on ping-pong, fan-out, pressure and mixed, and against Actix
-  with spread placement on ring and fan-out.
+  unbounded mailbox reached about 994,000 queued messages (+39 MiB).
+- **Against Kameo** on ping-pong (Sieveplate 1.47× faster) and fan-out
+  (1.18×), **against Orleans** on ping-pong, ring, fan-out, pressure and
+  mixed, and against Actix with spread placement on ring and fan-out.
 - **Between two nodes** Sieveplate's remote asks/s on an always-encrypted
-  link were level with Ractor's plain TCP (0.99×), and 2.3× Kameo's;
-  Orleans' client-to-silo asks were 2.0×. This work did not change the
-  two-node path.
+  link were 1.2× Ractor's plain TCP (Ractor 0.82×) and 3.1× Kameo's;
+  Orleans' client-to-silo asks were 1.64×. The two-node machines differ
+  from the last run's (two EPYC 7763 and a Xeon 8370C) and there is no
+  before/after row for this workload; this work did not change the link,
+  only the promise registry its replies resolve in.
 
-Turning the per-message audit record off (`audit: none`) adds 9–19% on the
+Turning the per-message audit record off (`audit: none`) adds 6–17% on the
 single-node workloads.
 
 ## What changed
 
 Sieveplate against its previous code on the same machines and passes (the
-`sieveplate-base` row; ratio = new ÷ old, median of six pairs):
+`sieveplate-base` row; ratio = new ÷ old, median of six pairs, range in
+brackets):
 
-| workload | old code (`df308f5`) | new (`72a1c74`) | change | fan-out commit alone (#59) |
-|---|---|---|---|---|
-| pingpong | 1,571,664 msgs/s | 1,747,862 msgs/s | 1.16× | 1.12× |
-| ring | 298,305 hops/s | 350,426 hops/s | 1.16× | 1.06× |
-| fanout | 216,109 msgs/s | 1,517,166 msgs/s | 7.1× | 5.3× |
-| pressure | 864,141 msgs/s | 917,955 msgs/s | 1.06× | 1.05× |
-| supervision | 1,300,796 msgs/s | 1,420,762 msgs/s | 1.10× | 1.12× |
-| mixed | 127,258 sessions/s | 148,506 sessions/s | 1.18× | 1.02× |
+| workload | old code (`7653fb5`) | new (`2a81532`) | change |
+|---|---|---|---|
+| pingpong | 1,994,380 msgs/s | 2,287,414 msgs/s | 1.12× (1.11–1.15) |
+| ring | 395,449 hops/s | 641,544 hops/s | 1.31× (1.07–1.81) |
+| fanout | 1,505,176 msgs/s | 1,718,276 msgs/s | 1.13× (1.08–1.16) |
+| pressure | 918,412 msgs/s | 962,894 msgs/s | 1.05× (1.03–1.06) |
+| supervision | 1,165,717 msgs/s | 1,288,132 msgs/s | 1.09× (0.86–1.12) |
+| mixed | 152,998 sessions/s | 202,224 sessions/s | 1.27× (1.21–1.33) |
 
-(The last column is run 50986780099, the same comparison for #59 before
-#61's two changes.)
+Two earlier same-machine runs of only ring and mixed separate the steps:
+[51022797072](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51022797072)
+(the hand-off change alone: ring +13% on an EPYC 9V74, −2% on two Xeon
+6975P-C, mixed unchanged) and
+[51027286359](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51027286359)
+(plus the turn, promise and logging changes: ring 1.46×, mixed 1.09× on
+three AMD runners).
 
 What was slow, and what changed:
 
 | issue | fix | where it showed |
 |---|---|---|
-| Every send scanned the sender's whole capability table: the fan-out dispatcher holds 1,000 caps, so one round was ~1,000,000 port compares | `CapTable` keeps a target index from 16 slots (small tables stay a bare `Vec`, so a cell entry does not grow; serialized bytes unchanged) | fanout round 9.2 ms → 1.3 ms |
-| Every turn on every vat added to the same metrics counters and took the same series mutex | fixed counters and series striped per thread (8 shards) | all workloads |
-| Every send took its id from one process-wide atomic | ids handed out from per-thread blocks of 1,024 | all workloads |
-| Every turn cloned (and dropped) the shared fabric and promise `Arc`s | the turn context borrows them | all workloads |
-| Every delivery took the fabric's mailbox-table read lock and the proxy-table read lock, both shared by all vats | mailbox table behind a per-thread-sharded read lock; "no proxies" is an atomic load | cross-vat delivery |
-| Every turn looked its cell up twice more for its policy and read the clock twice more | policy read once; one clock read at the end of the turn | all workloads |
-| Every event-log record (cell spec, `cell.create`, `cell.destroy`, audit batches) woke the log's writer thread | the writer, woken from idle by an append, waits up to 200 µs for the next ones; barriers and flushes wake it at once, so flush latency is unchanged | mixed |
-| Every idle wait of a vat registered a new timer for the same audit-flush deadline | one timer per vat, re-armed only when the deadline changes | ring |
+| A vat delivered each cross-vat send in the middle of its turn and then kept working (rest of the turn, batch bookkeeping); the woken vat was then often taken by another, parked worker thread, so a ring hop crossed cores | sends of committed non-durable turns to other vats are released at the end of the vat's batch, just before it yields; also before special turns, group commits and rollbacks, and after at most 64 queued sends or 64 same-vat turns | ring on AMD runners |
+| Every turn looked its cell up three times, and every batch three more times per cell it touched | one lookup for the rollback point and the handler, one per touched cell for the restart check, idle deadline and evict check | all workloads |
+| Every reply took the host-wide in-flight-call write lock, though only calls to other hosts are tracked there | skipped until the first remote call | ping-pong asks, mixed |
+| The promise registry was one lock, taken 3–4 times per call, and a resolved outcome was cloned twice | 16 independently locked shards; the outcome is moved into the settled cache | mixed |
+| A reply to a local caller went through the boxed async delivery path | settled directly, unless continuations are piped onto the promise (they still go through `deliver`, which fires them) | mixed, ping-pong asks |
+| Every client send took the fabric's proxy-table read lock and cloned the mailbox sender (two shared counters) | the non-blocking mailbox send is tried first | mixed, pressure |
+| Every `cell.spec`, `cell.create`, `cell.destroy` and `outbox.del` record built a `String` per attribute key and value and returned a record nobody used; the spec record also copied the cell's names before serializing | records are written from borrowed attributes (`EventLog::append_attrs`); the spec serializes from a borrowed copy of the same struct (byte-identical JSON) | mixed |
+| Smaller per-message costs | special kinds rejected on the first byte; audit entry written in one pass without `fmt`; `parse_port` splits `host/vat/cell` with a byte scan; `send` builds the envelope in place; the vat table uses foldhash; rights parsing and the process-cell check on destroy no longer allocate | all workloads |
 
-Durable turns keep their commit order, group commit and relay handover,
-appends stay fire-and-forget until a flush (as before), and the
-1-allocation-per-hop gate (`alloc_per_hop.rs`) still passes. Regression
-tests: `grants_is_not_a_scan_on_large_tables`, `index_matches_scan` and
-`wire_form_unchanged` (`crates/sieveplate-core/src/cap.rs`),
-`sharded_counters_sum_across_threads` (`metrics.rs`),
-`ids_are_unique_across_threads` (`ids.rs`), `barrier_is_not_delayed_by_append_coalescing`
-and `unflushed_appends_are_written_after_the_window`
-(`crates/sieveplate-store/src/eventlog/tests.rs`).
+The same log records are written in the same order and flushed at the
+same points as before; durable turns, their group commit and the relay are
+unchanged; no message is dropped that was not dropped before; and the
+1-allocation-per-hop gate still passes (1.00 same vat, 1.06 cross vat with
+audit). Regression tests: `local_reply_settles_now_unless_piped`
+(`crates/sieveplate-fabric/src/router.rs`),
+`stored_spec_ref_serializes_identically`
+(`crates/sieveplate-engine/src/recovery.rs`) and
+`turn_batch_full_entry_matches_generic_entry`
+(`crates/sieveplate-store/src/eventlog/tests.rs`). Profiles behind these
+changes came from the new `actor-profile` workflow (perf on a GitHub
+runner) and callgrind instruction counts: a cross-vat ring hop went from
+about 9,000 to about 7,700 instructions, a mixed session from about
+110,000 to about 100,000 (callgrind runs SHA-256 in software, about 1,400
+of a hop; runners use the CPU's SHA instructions).
 
 ## Where Sieveplate's time goes now
 
-- **Cross-vat hand-off** (ring, and the rest of fan-out). The same ring in
-  one vat is 4.4× faster than spread over four. Each vat is a task on the
-  tokio runtime; after a few hand-offs in a row tokio stops running the
-  woken vat on the same thread and wakes an idle worker instead (a futex
-  wake and a thread switch, ~30% of a local ring profile). Kameo and Ractor run
-  on the same scheduler but do far less per message, so they pay it less
-  often per second of work.
-- **The fan-out dispatcher is one vat.** Its 1,000 sends and 1,000 reply
-  turns per round run in order on one thread at about 0.7 µs per turn
-  (rollback point, capability check, outbox, audit record).
+- **Per-message work** (ring). A ring hop costs Sieveplate about 3× the
+  instructions of a Kameo hop: a rollback snapshot of the cell, a boxed
+  handler future, the capability check, the audit entry, metrics and the
+  vat's batch bookkeeping, and a 264-byte envelope that is copied about 20
+  times between the handler and the next vat. In one vat, without the
+  hand-off, Sieveplate's ring is 2.8× faster than spread over four.
+- **The vat that holds the shared stats cell** (mixed). With round-robin
+  placement (the rule in [README.md](README.md)) the `stats` cell lands on
+  vat 0 next to a quarter of the sessions, so vat 0 handles about 1.7× the
+  messages of each other vat and the run waits on it: on a profiled runner
+  Sieveplate kept about 2.7 of 4 cores busy in mixed, Kameo and Ractor
+  about 3.8. They run every session actor as its own task.
 - **Creating and destroying a cell is a logged, recoverable operation**
   (mixed): a spec record so the cell survives a restart, plus `cell.create`
-  and `cell.destroy`. The other frameworks' spawn and stop keep nothing.
+  and `cell.destroy`, each hashed into the log's chain by its writer
+  thread. The other frameworks' spawn and stop keep nothing.
 - The one allocation left per hop is the boxed future of `Cell::handle`
   (the cell interface is an `async_trait`).
 
 ## Fixed in earlier rounds (found by these benchmarks)
 
+- Every send scanned the sender's whole capability table, every turn
+  wrote to counters, locks and an id counter shared by all vats, and every
+  event-log record woke the log's writer: fan-out 7.1× faster (run
+  50986783191, #59 and #61).
 - The turn path allocated 19–47 times per hop; now once (run 50973282377,
   #57; `alloc_per_hop.rs` fails CI above 2.0).
 - Cross-host links had no `TCP_NODELAY` and wrote each frame as two small
@@ -143,18 +171,18 @@ and `unflushed_appends_are_written_after_the_window`
 - **`supervision` throughput** is driver-bound (one sender) and noisy across
   machines; read that table for the semantics columns.
 
-## Full tables (run 50986783191)
+## Full tables (run 51034078262)
 
 Machines (each ran every configuration, interleaved):
 
-- actor-compare-dist-machine-1 (machine 1): 2 threads, Intel(R) Xeon(R) 6973P-C
-- actor-compare-dist-machine-2 (machine 2): 2 threads, Intel(R) Xeon(R) 6975P-C
-- actor-compare-dist-machine-3 (machine 3): 2 threads, AMD EPYC 9V45 96-Core Processor
-- actor-compare-machine-1 (machine 1): 4 threads, INTEL(R) XEON(R) PLATINUM 8573C
-- actor-compare-machine-2 (machine 2): 4 threads, AMD EPYC 7763 64-Core Processor
+- actor-compare-dist-machine-1 (machine 1): 2 threads, AMD EPYC 7763 64-Core Processor
+- actor-compare-dist-machine-2 (machine 2): 2 threads, AMD EPYC 7763 64-Core Processor
+- actor-compare-dist-machine-3 (machine 3): 2 threads, Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+- actor-compare-machine-1 (machine 1): 4 threads, Intel(R) Xeon(R) 6975P-C
+- actor-compare-machine-2 (machine 2): 4 threads, Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
 - actor-compare-machine-3 (machine 3): 4 threads, AMD EPYC 7763 64-Core Processor
 
-Versions: sieveplate 0.1.1+72a1c742515c4b2bd7b5ac716a37b74a01a762f4, sieveplate-audit-none 0.1.1+72a1c742515c4b2bd7b5ac716a37b74a01a762f4, sieveplate-1vat 0.1.1+72a1c742515c4b2bd7b5ac716a37b74a01a762f4, sieveplate-base 0.1.1+df308f5fe69e304f4cf8754ef7ff0c97b7e9650e, kameo 0.22.2, ractor 0.16.6, actix 0.13.6, actix-local 0.13.6, orleans 9.1.2
+Versions: sieveplate 0.1.1+2a8153226b8197243ead911f5a17934e0ac7f213, sieveplate-audit-none 0.1.1+2a8153226b8197243ead911f5a17934e0ac7f213, sieveplate-1vat 0.1.1+2a8153226b8197243ead911f5a17934e0ac7f213, sieveplate-base 0.1.1+7653fb549361fee6433c30c43f5362889e61f094, kameo 0.22.2, ractor 0.16.6, actix 0.13.6, actix-local 0.13.6, orleans 9.1.2
 
 Each cell: median over every machine × pass (each itself the median of 5 timed iterations after 1 warmup); the bracket is the lowest–highest of those medians. `× sieveplate` is that row's throughput divided by the default Sieveplate row (above 1 = faster than Sieveplate), computed on the same machine and pass and then the median taken; the bracket after it is the lowest–highest of those ratios.
 
@@ -162,92 +190,92 @@ Each cell: median over every machine × pass (each itself the median of 5 timed 
 
 | config | msgs/s | range | × sieveplate | ask p50 µs | ask p99 µs |
 |---|---|---|---|---|---|
-| sieveplate | 1,747,862 | 1,712,127–1,981,417 | 1.00× (1.00–1.00) | 28.6 | 50.3 |
-| sieveplate-audit-none | 2,090,002 | 2,027,153–2,263,433 | 1.17× (1.13–1.22) | 27.8 | 46.0 |
-| sieveplate-1vat | 1,768,220 | 1,723,608–1,986,915 | 1.00× (0.98–1.03) | 28.5 | 49.9 |
-| sieveplate-base | 1,571,664 | 1,377,584–1,709,734 | 0.86× (0.80–0.91) | 26.9 | 47.1 |
-| kameo | 1,359,974 | 1,241,555–1,540,007 | 0.79× (0.63–0.89) | 25.1 | 40.5 |
-| ractor | 1,964,292 | 1,826,436–2,062,957 | 1.06× (1.00–1.19) | 25.4 | 40.5 |
-| actix | 10,983,566 | 6,165,314–11,325,131 | 6.34× (3.11–6.50) | 22.2 | 35.5 |
-| actix-local | 10,972,182 | 6,054,480–11,273,422 | 6.35× (3.06–6.48) | 20.0 | 35.5 |
-| orleans | 246,154 | 243,933–254,168 | 0.14× (0.12–0.14) | 4.15 | 6.55 |
+| sieveplate | 2,287,414 | 2,003,522–2,599,022 | 1.00× (1.00–1.00) | 28.1 | 47.4 |
+| sieveplate-audit-none | 2,635,815 | 2,280,666–2,858,204 | 1.14× (1.09–1.15) | 26.6 | 42.9 |
+| sieveplate-1vat | 2,296,049 | 1,984,493–2,634,977 | 1.00× (0.99–1.02) | 27.8 | 46.5 |
+| sieveplate-base | 1,994,380 | 1,794,095–2,324,958 | 0.89× (0.87–0.90) | 27.5 | 47.0 |
+| kameo | 1,397,736 | 1,370,085–1,756,676 | 0.68× (0.61–0.70) | 24.6 | 40.0 |
+| ractor | 2,078,800 | 1,937,886–2,771,805 | 0.99× (0.91–1.07) | 23.7 | 39.9 |
+| actix | 8,483,528 | 6,511,031–11,230,780 | 3.27× (2.84–5.61) | 18.4 | 30.9 |
+| actix-local | 8,387,186 | 6,462,013–11,334,657 | 3.23× (2.83–5.63) | 17.8 | 28.8 |
+| orleans | 253,632 | 235,755–283,520 | 0.11× (0.10–0.13) | 4.15 | 6.95 |
 
 ### ring (actors=1,000, hops=1,000,000)
 
 | config | hops/s | range | × sieveplate | spawn 1k ms |
 |---|---|---|---|---|
-| sieveplate | 350,426 | 336,086–355,755 | 1.00× (1.00–1.00) | 62.9 |
-| sieveplate-audit-none | 416,772 | 394,996–500,884 | 1.19× (1.13–1.44) | 62.4 |
-| sieveplate-1vat | 1,500,309 | 1,471,124–1,825,063 | 4.38× (4.17–5.25) | 62.9 |
-| sieveplate-base | 298,305 | 296,042–309,234 | 0.86× (0.85–0.89) | 69.8 |
-| kameo | 1,186,950 | 888,850–1,378,392 | 3.47× (2.53–3.90) | 1.85 |
-| ractor | 1,953,340 | 1,417,575–2,019,031 | 5.54× (4.08–5.97) | 2.11 |
-| actix | 95,604 | 73,398–98,090 | 0.27× (0.21–0.29) | 24.7 |
-| actix-local | 11,151,628 | 7,577,073–11,397,422 | 31.77× (21.39–33.35) | 18.7 |
-| orleans | 463,272 | 366,524–477,396 | 1.33× (1.03–1.38) | 8.66 |
+| sieveplate | 641,544 | 515,773–974,188 | 1.00× (1.00–1.00) | 59.6 |
+| sieveplate-audit-none | 751,690 | 648,329–1,080,160 | 1.17× (1.11–1.28) | 59.7 |
+| sieveplate-1vat | 2,080,710 | 1,761,301–2,463,616 | 2.76× (2.50–4.02) | 61.3 |
+| sieveplate-base | 395,449 | 352,675–905,886 | 0.76× (0.55–0.94) | 61.1 |
+| kameo | 1,277,858 | 1,048,185–1,316,194 | 1.99× (1.34–2.06) | 1.59 |
+| ractor | 1,993,369 | 1,449,638–2,038,500 | 2.82× (2.08–3.12) | 1.85 |
+| actix | 95,442 | 85,714–217,673 | 0.17× (0.15–0.22) | 23.8 |
+| actix-local | 10,600,961 | 8,227,455–11,227,423 | 15.92× (10.86–17.50) | 19.4 |
+| orleans | 412,645 | 366,692–487,571 | 0.71× (0.42–0.76) | 7.65 |
 
 ### fanout (rounds=100, work=100, workers=1,000)
 
 | config | msgs/s | range | × sieveplate | round p50 µs | round p99 µs |
 |---|---|---|---|---|---|
-| sieveplate | 1,517,166 | 1,507,353–1,523,948 | 1.00× (1.00–1.00) | 1,320 | 1,529 |
-| sieveplate-audit-none | 1,709,322 | 1,702,590–1,726,428 | 1.13× (1.12–1.15) | 1,160 | 1,293 |
-| sieveplate-1vat | 1,401,800 | 1,374,629–1,560,999 | 0.93× (0.91–1.04) | 1,410 | 1,572 |
-| sieveplate-base | 216,109 | 213,073–297,834 | 0.14× (0.14–0.20) | 9,206 | 9,847 |
-| kameo | 1,891,560 | 1,346,648–1,916,097 | 1.25× (0.89–1.26) | 1,039 | 1,265 |
-| ractor | 4,925,456 | 3,199,546–5,043,000 | 3.24× (2.11–3.32) | 394 | 490 |
-| actix | 891,366 | 754,543–922,929 | 0.59× (0.50–0.61) | 2,255 | 2,621 |
-| actix-local | 4,088,013 | 3,225,793–4,124,742 | 2.69× (2.14–2.72) | 484 | 524 |
-| orleans | 1,074,962 | 1,058,162–1,119,836 | 0.71× (0.70–0.73) | 1,739 | 2,388 |
+| sieveplate | 1,718,276 | 1,697,560–2,068,660 | 1.00× (1.00–1.00) | 1,158 | 1,330 |
+| sieveplate-audit-none | 1,914,158 | 1,858,001–2,254,486 | 1.09× (1.08–1.14) | 1,059 | 1,125 |
+| sieveplate-1vat | 1,677,162 | 1,569,359–2,043,799 | 0.97× (0.92–0.99) | 1,178 | 1,356 |
+| sieveplate-base | 1,505,176 | 1,471,458–1,911,474 | 0.88× (0.86–0.92) | 1,330 | 1,550 |
+| kameo | 1,592,914 | 1,441,197–1,898,197 | 0.85× (0.77–1.12) | 1,249 | 1,326 |
+| ractor | 3,832,258 | 3,509,352–5,060,351 | 2.08× (1.85–2.97) | 521 | 592 |
+| actix | 1,030,473 | 856,222–1,405,619 | 0.53× (0.50–0.83) | 1,948 | 2,334 |
+| actix-local | 4,124,198 | 3,299,543–4,353,264 | 2.10× (1.94–2.43) | 481 | 501 |
+| orleans | 1,122,703 | 1,070,221–1,348,030 | 0.64× (0.63–0.67) | 1,676 | 2,220 |
 
 ### pressure (capacity=1,024, msgs=1,000,000, producers=16, work=200)
 
 | config | msgs/s | range | × sieveplate | bounded | max backlog | peak RSS MiB |
 |---|---|---|---|---|---|---|
-| sieveplate | 917,955 | 835,123–924,859 | 1.00× (1.00–1.00) | 1.00 | 1,032 | 0.00 |
-| sieveplate-audit-none | 999,908 | 881,394–1,008,034 | 1.09× (1.06–1.09) | 1.00 | 1,025 | 0.00 |
-| sieveplate-1vat | 920,110 | 831,775–923,647 | 1.00× (1.00–1.01) | 1.00 | 1,026 | 0.03 |
-| sieveplate-base | 864,141 | 744,606–865,841 | 0.94× (0.89–0.95) | 1.00 | 1,026 | 0.01 |
-| kameo | 1,155,230 | 858,135–1,177,063 | 1.25× (1.02–1.27) | 1.00 | 1,024 | 0.00 |
-| ractor | 1,585,518 | 1,319,735–1,610,228 | 1.72× (1.58–1.75) | 0.00 | 993,346 | 38.4 |
-| actix | 1,438,266 | 1,057,624–1,454,142 | 1.56× (1.27–1.59) | 1.00 | 1,036 | 0.00 |
-| actix-local | 2,263,503 | 2,016,538–2,266,523 | 2.45× (2.40–2.47) | 1.00 | 1,039 | 0.00 |
-| orleans | 480,523 | 465,763–487,973 | 0.52× (0.51–0.58) | 1.00 | 0.00 | 36.2 |
+| sieveplate | 962,894 | 901,836–1,065,419 | 1.00× (1.00–1.00) | 1.00 | 1,027 | 0.00 |
+| sieveplate-audit-none | 1,031,239 | 940,860–1,123,890 | 1.06× (1.03–1.07) | 1.00 | 1,033 | 0.00 |
+| sieveplate-1vat | 962,678 | 907,453–1,067,993 | 1.00× (0.99–1.01) | 1.00 | 1,026 | 0.00 |
+| sieveplate-base | 918,412 | 863,506–1,014,953 | 0.95× (0.94–0.97) | 1.00 | 1,034 | 0.00 |
+| kameo | 927,358 | 900,189–1,167,488 | 0.99× (0.86–1.21) | 1.00 | 1,024 | 0.00 |
+| ractor | 1,526,594 | 1,428,208–1,572,287 | 1.58× (1.43–1.63) | 0.00 | 994,251 | 38.8 |
+| actix | 1,206,260 | 1,169,205–1,445,108 | 1.33× (1.10–1.50) | 1.00 | 1,036 | 0.00 |
+| actix-local | 2,262,634 | 2,026,404–2,582,622 | 2.35× (2.22–2.42) | 1.00 | 1,039 | 0.00 |
+| orleans | 484,709 | 431,180–598,316 | 0.50× (0.47–0.56) | 1.00 | 0.00 | 24.3 |
 
 ### supervision (msgs=200,000, poison_every=1,000)
 
 | config | msgs/s | range | × sieveplate | failures handled | restarts | msgs lost | resent |
 |---|---|---|---|---|---|---|---|
-| sieveplate | 1,420,762 | 963,647–1,507,605 | 1.00× (1.00–1.00) | 200 | 0.00 | 0.00 | 0.00 |
-| sieveplate-audit-none | 1,631,724 | 944,530–1,879,749 | 1.17× (0.98–1.30) | 200 | 0.00 | 0.00 | 0.00 |
-| sieveplate-1vat | 1,446,620 | 945,607–1,680,364 | 1.02× (0.95–1.14) | 200 | 0.00 | 0.00 | 0.00 |
-| sieveplate-base | 1,300,796 | 868,576–1,372,020 | 0.91× (0.86–1.03) | 200 | 0.00 | 0.00 | 0.00 |
-| kameo | 1,977,110 | 1,141,800–2,261,546 | 1.35× (1.18–1.53) | 200 | 200 | 0.00 | 0.00 |
-| ractor | 4,835,777 | 2,898,356–4,958,559 | 3.28× (3.01–3.64) | 146 | 146 | 118,878 | 146 |
-| actix | 1,969,522 | 1,687,823–2,226,068 | 1.38× (1.14–2.31) | 200 | 200 | 0.00 | 0.00 |
-| actix-local | 2,412,273 | 1,982,029–2,902,826 | 2.00× (1.55–2.31) | 200 | 200 | 0.00 | 0.00 |
-| orleans | 1,644,866 | 1,060,610–2,125,649 | 1.21× (1.02–1.41) | 200 | 0.00 | 0.00 | 0.00 |
+| sieveplate | 1,288,132 | 1,181,154–1,441,353 | 1.00× (1.00–1.00) | 200 | 0.00 | 0.00 | 0.00 |
+| sieveplate-audit-none | 1,478,171 | 1,186,636–1,787,295 | 1.15× (0.97–1.49) | 200 | 0.00 | 0.00 | 0.00 |
+| sieveplate-1vat | 1,326,209 | 1,182,662–1,484,347 | 1.01× (0.99–1.08) | 200 | 0.00 | 0.00 | 0.00 |
+| sieveplate-base | 1,165,717 | 1,076,912–1,594,956 | 0.92× (0.90–1.16) | 200 | 0.00 | 0.00 | 0.00 |
+| kameo | 1,439,990 | 1,362,837–2,301,127 | 1.21× (0.99–1.67) | 200 | 200 | 0.00 | 0.00 |
+| ractor | 3,732,392 | 2,697,448–4,932,714 | 3.13× (2.13–3.55) | 160 | 160 | 96,632 | 159 |
+| actix | 2,185,658 | 1,977,044–2,635,275 | 1.71× (1.44–2.23) | 200 | 200 | 0.00 | 0.00 |
+| actix-local | 2,230,366 | 1,428,865–2,665,683 | 1.73× (0.99–2.25) | 200 | 200 | 0.00 | 0.00 |
+| orleans | 1,281,058 | 1,118,703–1,784,677 | 1.02× (0.93–1.30) | 200 | 0.00 | 0.00 | 0.00 |
 
 ### mixed (clients=64, sessions_per_client=1,000, work=1,000)
 
 | config | sessions/s | range | × sieveplate | session p50 µs | session p99 µs | peak RSS MiB |
 |---|---|---|---|---|---|---|
-| sieveplate | 148,506 | 146,326–152,115 | 1.00× (1.00–1.00) | 319 | 1,234 | 0.95 |
-| sieveplate-audit-none | 172,621 | 140,466–175,684 | 1.16× (0.96–1.17) | 279 | 991 | 2.04 |
-| sieveplate-1vat | 90,572 | 80,768–92,504 | 0.60× (0.55–0.62) | 708 | 923 | 0.96 |
-| sieveplate-base | 127,258 | 124,151–130,165 | 0.85× (0.84–0.86) | 376 | 1,452 | 0.78 |
-| kameo | 425,284 | 314,640–426,489 | 2.82× (2.15–2.88) | 140 | 372 | 0.00 |
-| ractor | 684,686 | 549,325–691,998 | 4.55× (3.75–4.63) | 72.9 | 167 | 0.00 |
-| actix | 744,498 | 570,992–883,414 | 5.03× (3.75–5.98) | 62.5 | 121 | 0.36 |
-| actix-local | 325,694 | 274,440–327,303 | 2.16× (1.86–2.22) | 193 | 224 | 0.36 |
-| orleans | 36,354 | 32,437–42,956 | 0.24× (0.22–0.29) | 1,291 | 3,290 | 165 |
+| sieveplate | 202,224 | 185,479–229,103 | 1.00× (1.00–1.00) | 223 | 1,226 | 1.15 |
+| sieveplate-audit-none | 222,739 | 196,088–245,303 | 1.07× (1.06–1.10) | 206 | 1,049 | 2.10 |
+| sieveplate-1vat | 113,944 | 104,295–124,336 | 0.56× (0.54–0.57) | 561 | 760 | 0.84 |
+| sieveplate-base | 152,998 | 146,382–190,066 | 0.79× (0.75–0.83) | 311 | 1,122 | 1.24 |
+| kameo | 383,641 | 323,752–428,035 | 1.75× (1.66–2.11) | 157 | 408 | 0.02 |
+| ractor | 690,494 | 543,285–700,625 | 3.02× (2.90–3.46) | 77.0 | 157 | 0.00 |
+| actix | 779,342 | 655,823–878,519 | 3.55× (3.41–4.35) | 67.8 | 123 | 0.36 |
+| actix-local | 328,194 | 283,908–358,469 | 1.57× (1.51–1.63) | 192 | 218 | 0.36 |
+| orleans | 40,062 | 37,202–55,384 | 0.21× (0.18–0.24) | 1,060 | 2,598 | 173 |
 
 ### distributed (asks=20,000, flood=200,000)
 
 | config | asks/s | range | × sieveplate | remote ask p50 µs | remote ask p99 µs | one-way msgs/s |
 |---|---|---|---|---|---|---|
-| sieveplate | 14,578 | 13,869–16,323 | 1.00× (1.00–1.00) | 71.3 | 93.7 | 386,737 |
-| kameo | 6,126 | 5,193–6,825 | 0.44× (0.35–0.47) | 162 | 200 | 24,339 |
-| ractor | 15,375 | 11,114–16,479 | 0.99× (0.80–1.13) | 63.5 | 96.7 | 408,305 |
-| orleans | 30,240 | 28,072–34,142 | 1.99× (1.87–2.46) | 32.2 | 47.9 | 86,588 |
+| sieveplate | 9,046 | 8,965–13,879 | 1.00× (1.00–1.00) | 105 | 157 | 276,907 |
+| kameo | 2,896 | 2,792–4,641 | 0.32× (0.31–0.34) | 342 | 414 | 10,818 |
+| ractor | 7,350 | 7,197–11,527 | 0.82× (0.80–0.85) | 132 | 165 | 217,309 |
+| orleans | 14,744 | 14,411–23,837 | 1.64× (1.59–1.72) | 63.9 | 99.2 | 34,779 |
 

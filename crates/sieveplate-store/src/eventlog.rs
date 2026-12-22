@@ -335,7 +335,7 @@ impl Writer {
         }
         self.seg_bytes = 0;
         let prev_seg = self.seg_idx - 1;
-        let attrs = vec![
+        let attrs: Vec<(String, String)> = vec![
             ("segment".into(), self.seg_idx.to_string()),
             ("prev_segment".into(), prev_seg.to_string()),
         ];
@@ -1060,11 +1060,34 @@ impl EventLog {
         kind: &str,
         attrs: Vec<(String, String)>,
     ) -> Result<EventRecord, StoreError> {
+        self.enqueue(kind, &attrs)?;
+        Ok(EventRecord {
+            seq: 0,
+            ts_ms: now_ms(),
+            kind: kind.to_string(),
+            attrs,
+            prev: String::new(),
+            hash: String::new(),
+        })
+    }
+
+    /// [`EventLog::append`] for callers that keep nothing of the record:
+    /// borrowed attributes (no `String` per key and value) and no returned
+    /// [`EventRecord`]. Same record, same ordering, same errors.
+    pub fn append_attrs(&self, kind: &str, attrs: &[(&str, &str)]) -> Result<(), StoreError> {
+        self.enqueue(kind, attrs)
+    }
+
+    fn enqueue<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        kind: &str,
+        attrs: &[(K, V)],
+    ) -> Result<(), StoreError> {
         if let Some(e) = self.shard.sync.failure_error() {
             return Err(e);
         }
-        check_record(kind, &attrs)?;
-        let frag = record_fragment(kind, &attrs);
+        check_record(kind, attrs)?;
+        let frag = record_fragment(kind, attrs);
         let sh = &self.shard;
         let counter = &self.inner.counter;
         let len = record_len(frag.len());
@@ -1092,14 +1115,7 @@ impl EventLog {
             frag,
             rotate,
         })?;
-        Ok(EventRecord {
-            seq: 0,
-            ts_ms: now_ms(),
-            kind: kind.to_string(),
-            attrs,
-            prev: String::new(),
-            hash: String::new(),
-        })
+        Ok(())
     }
 
     /// Make durable (fdatasync) every record appended through this handle
@@ -1757,6 +1773,22 @@ pub fn push_turn_batch_entry<'a>(
         out.push('=');
         push_escaped_turn_batch_value(out, v);
     }
+}
+
+/// [`push_turn_batch_entry`] for the `audit: full` entry of one turn
+/// (`cell`, `msg`, `us`): the same text, written without the generic
+/// attribute loop (this runs once per audited turn).
+pub fn push_turn_batch_full(out: &mut String, first: bool, cell: &str, msg: &str, us: &str) {
+    out.reserve(cell.len() + msg.len() + us.len() + 16);
+    if !first {
+        out.push(';');
+    }
+    out.push_str("cell=");
+    push_escaped_turn_batch_value(out, cell);
+    out.push_str(",msg=");
+    push_escaped_turn_batch_value(out, msg);
+    out.push_str(",us=");
+    push_escaped_turn_batch_value(out, us);
 }
 
 fn push_escaped_turn_batch_value(out: &mut String, v: &str) {

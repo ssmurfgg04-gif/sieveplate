@@ -43,16 +43,21 @@ impl Rights {
     /// Rights named in config strings (`send`, `call`, ...).
     pub fn parse(names: &[String]) -> Result<Self, CellError> {
         let mut r = 0u8;
+        // Case-insensitive match without lowercasing into a new string.
+        const NAMES: [(&str, u8); 5] = [
+            ("send", Rights::SEND),
+            ("call", Rights::CALL),
+            ("persist", Rights::PERSIST),
+            ("spawn", Rights::SPAWN),
+            ("control", Rights::CONTROL),
+        ];
         for n in names {
-            match n.to_ascii_lowercase().as_str() {
-                "send" => r |= Rights::SEND,
-                "call" => r |= Rights::CALL,
-                "persist" => r |= Rights::PERSIST,
-                "spawn" => r |= Rights::SPAWN,
-                "control" => r |= Rights::CONTROL,
-                other => {
+            match NAMES.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)) {
+                Some((_, bit)) => r |= *bit,
+                None => {
                     return Err(CellError::Other(format!(
-                        "unknown right '{other}' (send|call|persist|spawn|control)"
+                        "unknown right '{}' (send|call|persist|spawn|control)",
+                        n.to_ascii_lowercase()
                     )))
                 }
             }
