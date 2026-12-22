@@ -20,21 +20,17 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 
+// Test-only counting allocator: forwards to `System` unchanged. Only
+// `alloc` and `dealloc` are overridden; the default `alloc_zeroed` and
+// `realloc` go through `alloc`, so every heap allocation is counted once.
+// SAFETY: pure delegation to the system allocator with the caller's layout.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc(l) }
+        System.alloc(l)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc_zeroed(l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.realloc(p, l, n) }
+        System.dealloc(p, l)
     }
 }
 
