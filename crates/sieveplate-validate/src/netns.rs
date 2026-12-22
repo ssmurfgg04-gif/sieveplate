@@ -14,6 +14,28 @@ pub fn node_ips(n: usize) -> Vec<String> {
     }
 }
 
+/// With `SIEVE_REQUIRE_NETNS=1`, refuse to run unless every node gets its
+/// own network (`SIEVE_NODE_WRAP` and `SIEVE_NODE_ADDRS` set): a CI run
+/// whose settings were dropped must fail, not quietly measure loopback.
+pub fn require_netns() -> anyhow::Result<()> {
+    if std::env::var("SIEVE_REQUIRE_NETNS").is_ok_and(|v| v == "1") {
+        for k in ["SIEVE_NODE_WRAP", "SIEVE_NODE_ADDRS"] {
+            if std::env::var(k)
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            {
+                return Err(anyhow!("SIEVE_REQUIRE_NETNS=1 but {k} is not set"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True when nodes run in their own network namespaces.
+pub fn wrapped() -> bool {
+    std::env::var("SIEVE_NODE_WRAP").is_ok_and(|v| !v.trim().is_empty())
+}
+
 /// `SIEVE_NODE_WRAP`: command prefix for node `{i}`, e.g.
 /// `ip netns exec sv{i}`.
 pub fn wrap_cmd(i: usize) -> Vec<String> {

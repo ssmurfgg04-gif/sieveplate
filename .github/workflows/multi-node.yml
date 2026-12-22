@@ -97,9 +97,13 @@ jobs:
           export SIEVE_NODE_WRAP='ip netns exec sv{i}'
           export SIEVE_PARTITION_CMD="$PWD/scripts/netns-cluster.sh {action} {i}"
           tag="\"net\":\"${{ matrix.net }}\","
+          # sudo drops the caller's environment: pass the cluster settings explicitly.
+          as_root() { sudo env "SIEVE_NODE_ADDRS=$SIEVE_NODE_ADDRS" "SIEVE_NODE_WRAP=$SIEVE_NODE_WRAP" \
+            "SIEVE_PARTITION_CMD=$SIEVE_PARTITION_CMD" "SIEVE_REQUIRE_NETNS=1" \
+            "SIEVE_S3_ACCESS_KEY=$SIEVE_S3_ACCESS_KEY" "SIEVE_S3_SECRET_KEY=$SIEVE_S3_SECRET_KEY" "$@"; }
           for mode in current legacy; do
             for pass in 1 2; do
-              sudo -E "$PWD/bin/validate" mesh-scale ${{ matrix.nodes }} 10 16 64 $mode 2> >(grep -E "LOSS|DUP|rror" >&2) \
+              as_root "$PWD/bin/validate" mesh-scale ${{ matrix.nodes }} 10 16 64 $mode 2> >(grep -E "LOSS|DUP|rror" >&2) \
                 | sed "s/^RESULT {/RESULT {$tag\"pass\":$pass,/" | tee -a results.txt
             done
           done
@@ -128,12 +132,26 @@ jobs:
       - name: start MinIO (1 + 3 for quorum)
         run: |
           export MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin
-          curl -sfL -o /tmp/minio https://dl.min.io/server/minio/release/linux-amd64/minio
-          chmod +x /tmp/minio
-          for p in 9000 9101 9102 9103; do
-            mkdir -p /tmp/m$p
-            nohup /tmp/minio server /tmp/m$p --address :$p > /tmp/m$p.log 2>&1 &
-          done
+          # The release binary first; the official images were withdrawn from
+          # Docker Hub and quay.io, so fall back to known mirrors.
+          if curl -sfL -o /tmp/minio https://dl.min.io/server/minio/release/linux-amd64/minio; then
+            chmod +x /tmp/minio
+            for p in 9000 9101 9102 9103; do
+              mkdir -p /tmp/m$p
+              nohup /tmp/minio server /tmp/m$p --address :$p > /tmp/m$p.log 2>&1 &
+            done
+            echo "MinIO: binary"
+          else
+            img=""
+            for cand in cgr.dev/chainguard/minio:latest pgsty/minio:latest; do
+              if docker pull -q "$cand"; then img=$cand; break; fi
+            done
+            test -n "$img"
+            for p in 9000 9101 9102 9103; do
+              docker run -d --name m$p -p $p:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" server /data
+            done
+            echo "MinIO: docker $img"
+          fi
           for p in 9000 9101 9102 9103; do
             for i in $(seq 1 60); do curl -sf http://127.0.0.1:$p/minio/health/live && break; sleep 1; done
             curl -sf http://127.0.0.1:$p/minio/health/live
@@ -149,12 +167,15 @@ jobs:
           export SIEVE_NODE_ADDRS=${ips%,}
           export SIEVE_NODE_WRAP='ip netns exec sv{i}'
           export SIEVE_PARTITION_CMD="$PWD/scripts/netns-cluster.sh {action} {i}"
+          as_root() { sudo env "SIEVE_NODE_ADDRS=$SIEVE_NODE_ADDRS" "SIEVE_NODE_WRAP=$SIEVE_NODE_WRAP" \
+            "SIEVE_PARTITION_CMD=$SIEVE_PARTITION_CMD" "SIEVE_REQUIRE_NETNS=1" \
+            "SIEVE_S3_ACCESS_KEY=$SIEVE_S3_ACCESS_KEY" "SIEVE_S3_SECRET_KEY=$SIEVE_S3_SECRET_KEY" "$@"; }
           Q=quorum-fast:s3@10.77.0.1:9101/sieve,s3@10.77.0.1:9102/sieve,s3@10.77.0.1:9103/sieve
           S=s3@10.77.0.1:9000/sieve
           port=7400
           run() { # label bin bucket ttl hold mode
             echo "== $1 $3 ttl=$4 hold=$5 mode=$6"
-            sudo -E "$PWD/bin/$2" failover "$3" 3 "$4" "$5" 16 $((16 * N)) 10 "$N" $port "$6" \
+            as_root "$PWD/bin/$2" failover "$3" 3 "$4" "$5" 16 $((16 * N)) 10 "$N" $port "$6" \
               2> >(grep -E "LOSS|DUP|STALE|rror" >&2) \
               | sed "s/^RESULT {/RESULT {\"build\":\"$1\",/" | tee -a results.txt
             port=$((port + 50))
