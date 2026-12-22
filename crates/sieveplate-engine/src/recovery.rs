@@ -52,6 +52,24 @@ pub struct StoredSpec {
     pub max_restarts: u32,
 }
 
+/// Borrowed twin of [`StoredSpec`] for writing a thread cell's spec record
+/// without copying its names into new strings first. Same fields in the
+/// same order, so it serializes to exactly the same JSON
+/// (`stored_spec_ref_serializes_identically`).
+#[derive(Serialize)]
+pub(crate) struct StoredSpecRef<'a> {
+    pub vat: &'a str,
+    pub name: &'a str,
+    pub template: &'a str,
+    pub persist_on_turn: bool,
+    pub sleep_after_ms: Option<u64>,
+    pub caps: &'a str,
+    pub isolation: Option<&'a str>,
+    pub cellspec: Option<&'a str>,
+    pub audit: sieveplate_core::AuditLevel,
+    pub max_restarts: u32,
+}
+
 impl StoredSpec {
     pub fn encode_caps(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -410,5 +428,37 @@ mod tests {
         )]);
         assert_eq!(t.cells.len(), 1);
         assert!(t.cells.contains_key("core/b"));
+    }
+
+    #[test]
+    fn stored_spec_ref_serializes_identically() {
+        let owned = StoredSpec {
+            vat: "v1".into(),
+            name: "c\"x".into(),
+            template: "t:a".into(),
+            persist_on_turn: true,
+            sleep_after_ms: Some(30),
+            caps: StoredSpec::encode_caps(&[1, 2, 3]),
+            isolation: None,
+            cellspec: None,
+            audit: sieveplate_core::AuditLevel::Sampled(8),
+            max_restarts: 0,
+        };
+        let borrowed = StoredSpecRef {
+            vat: &owned.vat,
+            name: &owned.name,
+            template: &owned.template,
+            persist_on_turn: owned.persist_on_turn,
+            sleep_after_ms: owned.sleep_after_ms,
+            caps: &owned.caps,
+            isolation: None,
+            cellspec: None,
+            audit: owned.audit,
+            max_restarts: owned.max_restarts,
+        };
+        assert_eq!(
+            serde_json::to_string(&owned).unwrap(),
+            serde_json::to_string(&borrowed).unwrap()
+        );
     }
 }

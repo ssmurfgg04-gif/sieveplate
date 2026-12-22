@@ -810,13 +810,14 @@ impl Host {
     ) -> Result<(), CellError> {
         let caps = bincode::serialize(caps)
             .map_err(|e| CellError::Store(format!("caps encode failed: {e}")))?;
-        let spec = crate::recovery::StoredSpec {
-            vat: vat.into(),
-            name: name.into(),
-            template: template.into(),
+        let caps = crate::recovery::StoredSpec::encode_caps(&caps);
+        let spec = crate::recovery::StoredSpecRef {
+            vat,
+            name,
+            template,
             persist_on_turn,
             sleep_after_ms,
-            caps: crate::recovery::StoredSpec::encode_caps(&caps),
+            caps: &caps,
             isolation: None,
             cellspec: None,
             audit,

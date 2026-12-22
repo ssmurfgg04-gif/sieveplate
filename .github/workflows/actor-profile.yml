@@ -67,6 +67,10 @@ jobs:
                 --stdio -g none 2>/dev/null | grep -E '^ +[0-9]' \
                 | grep -vE 'inlined|catch_unwind|call_once|do_call|poll_future|poll_inner|with_mut|thread_start|clone3|start_thread|backtrace|spawn_unchecked|0xffffff|budget' \
                 | cut -c1-220 | head -70
+              echo "== callers of the hot leaf symbols"
+              perf script -i "$i-$w.data" 2>/dev/null \
+                | python3 ../../tools/perf_callers.py lll_lock_wait lll_lock_wake futex_wake \
+                    _raw_spin_unlock_irqrestore __memmove __memcpy malloc _int_free cfree | head -120
               echo "::endgroup::"
             done
           done
