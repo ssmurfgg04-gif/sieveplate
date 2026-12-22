@@ -811,6 +811,13 @@ impl Vat {
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<VatInput>) {
+        // One timer for the whole loop, re-armed only when the deadline
+        // changes: a fresh `sleep_until` per idle wait registered and
+        // dropped a timer-wheel entry on every message of a cross-vat
+        // chain (the audit flush deadline stays the same for 5 ms).
+        let timer = tokio::time::sleep_until(tokio::time::Instant::now());
+        tokio::pin!(timer);
+        let mut armed: Option<Instant> = None;
         loop {
             if !self.local.is_empty() {
                 // Same-vat sends are pending: keep turning without blocking,
@@ -869,10 +876,17 @@ impl Vat {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            if next != armed {
+                if let Some(t) = next {
+                    timer.as_mut().reset(tokio::time::Instant::from_std(t));
+                }
+                armed = next;
+            }
             let input = tokio::select! {
                 biased;
                 input = rx.recv() => input,
-                _ = sleep_until_opt(next) => {
+                _ = &mut timer, if armed.is_some() => {
+                    armed = None;
                     let now = Instant::now();
                     if self.audit_flush_at.is_some_and(|t| t <= now) {
                         // timed audit flush: handed to the log's fsync
@@ -957,14 +971,6 @@ fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
         s.clone()
     } else {
         "unknown panic".to_string()
-    }
-}
-
-/// Sleep until `t`, or forever when there is no deadline.
-async fn sleep_until_opt(t: Option<Instant>) {
-    match t {
-        Some(t) => tokio::time::sleep_until(tokio::time::Instant::from_std(t)).await,
-        None => std::future::pending::<()>().await,
     }
 }
 
