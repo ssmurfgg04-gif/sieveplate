@@ -3,6 +3,11 @@ name = "sieveplate-validate"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
 description = "Validation harness: durability matrix, SIGKILL recovery, GC race, fsync-ordering audit, million-cell and wake-storm probes"
 publish = false
 
@@ -16,7 +21,7 @@ sieveplate-store.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 sieveplate-core = { workspace = true, optional = true }
-sieveplate-engine = { workspace = true, optional = true }
+sieveplate-engine = { workspace = true, optional = true, features = ["wasm"] }
 tokio = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 bincode = { workspace = true, optional = true }

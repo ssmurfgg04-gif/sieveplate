@@ -11,6 +11,11 @@ default-members = ["crates/sieveplate-store", "crates/sieveplate-core", "crates/
 version = "0.1.1"
 edition = "2021"
 license = "Apache-2.0"
+repository = "https://github.com/ssmurfgg04-gif/sieveplate"
+homepage = "https://github.com/ssmurfgg04-gif/sieveplate"
+readme = "README.md"
+keywords = ["actor", "runtime", "durable", "capabilities", "transactional"]
+categories = ["concurrency", "asynchronous"]
 
 [workspace.dependencies]
 # internal
@@ -18,7 +23,7 @@ sieveplate-store   = { version = "0.1.1", path = "crates/sieveplate-store" }
 sieveplate-core    = { version = "0.1.1", path = "crates/sieveplate-core" }
 sieveplate-cells   = { version = "0.1.1", path = "crates/sieveplate-cells" }
 sieveplate-fabric  = { version = "0.1.1", path = "crates/sieveplate-fabric" }
-sieveplate-engine  = { version = "0.1.1", path = "crates/sieveplate-engine" }
+sieveplate-engine  = { version = "0.1.1", path = "crates/sieveplate-engine", default-features = false }
 sieveplate-senses  = { version = "0.1.1", path = "crates/sieveplate-senses" }
 sieveplate-sysdef  = { version = "0.1.1", path = "crates/sieveplate-sysdef" }
 sieveplate-hearth  = { version = "0.1.1", path = "crates/sieveplate-hearth" }
@@ -65,6 +70,14 @@ libc               = "0.2"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# `cargo run --profile quick ...`: release-speed code without the slow
+# whole-program optimisation, for a first try or a quick local build.
+# Benchmarks and published numbers use `--release`.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
 
 # Dev builds carry no debug info: the wasmtime dependency makes debug
 # objects enormous (and slow to link) for no benefit in CI/test runs.

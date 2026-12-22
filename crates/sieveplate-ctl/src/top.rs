@@ -137,6 +137,7 @@ impl TopState {
                 isolation: "process",
             });
         }
+        #[cfg(feature = "wasm")]
         for (vat, name, _) in host.wasms.list() {
             cells.push(CellRow {
                 name,

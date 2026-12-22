@@ -3,6 +3,11 @@ name = "sieveplate-hearth"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
 description = "The Hearth layer: content-addressed versioning — snapshots, branches, logical diff (branch-level) and byte-level ddiff (snapshot-level)"
 
 [dependencies]

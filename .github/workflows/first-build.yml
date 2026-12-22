@@ -1,0 +1,44 @@
+name: first-build
+
+# How long a newcomer waits for the README's first command, from a cold
+# start (no cargo cache, no target dir) on a stock GitHub runner. The
+# README quotes these numbers.
+
+on:
+  push:
+    branches: ["ship/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  time:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        variant:
+          - name: quick (no wasm, quick profile)
+            cmd: cargo run -p sieveplate-ctl --profile quick --no-default-features -- demo --quiet
+          - name: full (release, with wasm)
+            cmd: cargo run -p sieveplate-ctl --release -- demo --quiet
+    name: ${{ matrix.os }} / ${{ matrix.variant.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Deliberately no cache: this measures a first build.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12
+        with:
+          toolchain: stable
+
+      - name: Time the first build + demo
+        shell: bash
+        run: |
+          echo "cores: $(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"
+          start=$(date +%s)
+          ${{ matrix.variant.cmd }}
+          end=$(date +%s)
+          echo "FIRST_BUILD_SECONDS=$((end-start))" | tee -a "$GITHUB_STEP_SUMMARY"
