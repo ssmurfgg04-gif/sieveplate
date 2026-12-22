@@ -1,0 +1,90 @@
+name: crates-publish
+
+# Publishes every publishable crate to crates.io, in dependency order
+# (`cargo publish --workspace` orders them and waits for each to appear
+# in the index before the next). A crates.io version can never be
+# replaced or deleted, only yanked, so it runs only on purpose: by hand,
+# when `confirm` repeats the exact version (with `dry_run`, the default,
+# it uploads nothing), or by pushing a branch named release/crates-<version>
+# whose version matches the workspace version.
+#
+# Needs the CARGO_REGISTRY_TOKEN repository secret.
+
+on:
+  push:
+    branches: ["release/crates-*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Package and verify only, upload nothing
+        type: boolean
+        default: true
+      confirm:
+        description: 'To really publish, type: publish <version>  (e.g. publish 0.1.1)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-publish
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: ./.github/actions/rust-setup
+
+      - name: Version and crates
+        id: v
+        run: |
+          set -euo pipefail
+          v=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '[.packages[] | select(.name == "sieveplate-core")][0].version')
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Version: $v" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Crates:" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.publish == null) | "- " + .name + " " + .version' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Exactly the expected crates
+        run: |
+          set -euo pipefail
+          got=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.publish == null) | .name' | sort | tr '\n' ' ')
+          want="sieveplate-cells sieveplate-core sieveplate-ctl sieveplate-engine sieveplate-fabric sieveplate-hearth sieveplate-jail sieveplate-microvm sieveplate-senses sieveplate-store sieveplate-sysdef "
+          if [ "$got" != "$want" ]; then
+            echo "::error::publishable crates changed: $got"; exit 1
+          fi
+
+      # Every crate packages and builds from its .crate before anything
+      # is uploaded, so a broken crate cannot leave a half-published set.
+      - name: Dry run
+        run: cargo publish --workspace --dry-run --locked
+
+      - name: Publish
+        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CONFIRM: ${{ github.event_name == 'push' && format('publish {0}', github.ref_name) || inputs.confirm }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          CONFIRM=${CONFIRM/release\/crates-/}
+          if [ "$CONFIRM" != "publish $VERSION" ]; then
+            echo "::error::confirm must be exactly 'publish $VERSION' (got '$CONFIRM'); nothing was published"
+            exit 1
+          fi
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN secret is not set"; exit 1
+          fi
+          cargo publish --workspace --locked
