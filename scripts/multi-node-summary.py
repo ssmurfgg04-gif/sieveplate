@@ -55,13 +55,25 @@ for net, n, legacy in keys:
           f"{'never' if any(r['relink_after_restart_ms'] is None for r in g) else fmt(med([r['relink_after_restart_ms'] for r in g])) + ' ms'} | "
           f"{sum(r['lost'] for r in g)} | {sum(r['duplicates'] for r in g)} |")
 
-print("\n### failover (3 trials each)\n")
-print("| nodes | backend | build | mode | ttl/hold | durable writes/s | takeover p50 | p95 | idle bucket ops/s per node | bucket ops per write | stale serves | rejoined node adopted (min) | acked | lost | dup |")
-print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
-fo = [r for r in rows if r.get("bench") == "failover"]
-fo.sort(key=lambda r: (r["nodes"], r["backend"], r["mode"], r["ttl_ms"], r.get("build", "")))
-for r in fo:
-    print(f"| {r['nodes']} | {r['backend']} | {r.get('build','')} | {r['mode']} | {r['ttl_ms']}/{r['hold_ms']} | "
-          f"{fmt(r['durable_writes_s_median'])} | {fmt(r['takeover_p50_ms'])} ms | {fmt(r['takeover_p95_ms'])} ms | "
-          f"{fmt(r.get('idle_bucket_ops_s_per_node'))} | {fmt(r.get('bucket_ops_per_write_median'),1)} | "
-          f"{r.get('stale_serves', 0)} | {fmt(r.get('rejoin_adopted_min'))} | {r['acked']} | {r['acked_lost']} | {r['duplicates']} |")
+print("\n### failover (3 trials each, medians across trials)\n")
+print("| nodes | backend | build | mode | ttl/hold ms | durable writes/s | takeover p50 | takeover p95 | idle bucket ops/s per node | bucket ops per write | cells not back in 60 s | stale serves | healed node adopted (per trial) | acked | lost | dup |")
+print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+# Built from the per-trial rows, so a case that stopped early (cells not
+# back in the window) still shows up.
+groups = {}
+for r in rows:
+    if r.get("bench") != "failover-trial":
+        continue
+    k = (r["nodes"], r["backend"], r["mode"], r["ttl_ms"], r["hold_ms"], r.get("build", ""))
+    groups.setdefault(k, []).append(r)
+for k in sorted(groups):
+    g = groups[k]
+    nodes, backend, mode, ttl, hold, build = k
+    idle = [r["idle_bucket_ops_s_per_node"] for r in g if r.get("idle_bucket_ops_s_per_node") is not None]
+    rej = [r["rejoin_adopted"] for r in g if r.get("rejoin_adopted") is not None]
+    print(f"| {nodes} | {backend} | {build} | {mode} | {ttl}/{hold} | "
+          f"{fmt(med([r['durable_writes_s'] for r in g]))} | {fmt(med([r['takeover_p50_ms'] for r in g]))} ms | "
+          f"{fmt(med([r['takeover_p95_ms'] for r in g]))} ms | {fmt(med(idle)) if idle else '-'} | "
+          f"{fmt(med([r['bucket_ops_per_write'] for r in g]), 1)} | {sum(r.get('not_recovered', 0) for r in g)} | "
+          f"{sum(r.get('stale_serves') or 0 for r in g)} | {'/'.join(str(x) for x in rej) if rej else '-'} | "
+          f"{sum(r['acked'] for r in g)} | {sum(r['acked_lost'] for r in g)} | {sum(r['duplicates'] for r in g)} |")
