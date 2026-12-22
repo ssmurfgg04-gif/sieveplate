@@ -68,14 +68,43 @@ pub fn parse_port(
     default_host: &str,
     default_vat: &str,
 ) -> Result<Port, crate::error::CellError> {
-    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
-    match parts.as_slice() {
-        [h, v, c] => Ok(Port::new(*h, *v, *c)),
-        [v, c] => Ok(Port::new(default_host, *v, *c)),
-        [c] => Ok(Port::new(default_host, default_vat, *c)),
+    // Hot path (every capability-checked send): no intermediate Vec.
+    let mut it = s.split('/').filter(|p| !p.is_empty());
+    let parts = (it.next(), it.next(), it.next(), it.next());
+    match parts {
+        (Some(h), Some(v), Some(c), None) => Ok(Port::new(h, v, c)),
+        (Some(v), Some(c), None, _) => Ok(Port::new(default_host, v, c)),
+        (Some(c), None, _, _) => Ok(Port::new(default_host, default_vat, c)),
         _ => Err(crate::error::CellError::Other(format!(
             "cannot parse port '{s}' (expected host/vat/cell, vat/cell or cell)"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::{parse_port, Port};
+
+    #[test]
+    fn parse_port_forms() {
+        assert_eq!(
+            parse_port("h/v/c", "dh", "dv").unwrap(),
+            Port::new("h", "v", "c")
+        );
+        assert_eq!(
+            parse_port("v/c", "dh", "dv").unwrap(),
+            Port::new("dh", "v", "c")
+        );
+        assert_eq!(
+            parse_port("c", "dh", "dv").unwrap(),
+            Port::new("dh", "dv", "c")
+        );
+        assert_eq!(
+            parse_port("/h//v/c/", "dh", "dv").unwrap(),
+            Port::new("h", "v", "c")
+        );
+        assert!(parse_port("", "dh", "dv").is_err());
+        assert!(parse_port("a/b/c/d", "dh", "dv").is_err());
     }
 }
 

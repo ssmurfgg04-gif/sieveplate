@@ -167,6 +167,12 @@ pub(crate) async fn read_sealed<R: AsyncRead + Unpin>(
     }
 }
 
+/// Read buffer for TCP links.
+const READ_BUF: usize = 64 * 1024;
+
+/// The writer coalesces queued frames into one write up to this many bytes.
+const WRITE_BATCH: usize = 256 * 1024;
+
 /// Upper bound on the pre-authentication SIEVE1 handshake for TCP links.
 /// Without it an unauthenticated client can open sockets and never speak,
 /// pinning a task + fd each forever (security audit SA-03).
@@ -500,7 +506,11 @@ async fn inbound(
     link: LinkConfig,
     peer_addr: String,
 ) -> Result<(), FabricError> {
+    // Frames are small and request/reply shaped: without TCP_NODELAY,
+    // Nagle + delayed ACK stall every exchange by ~40 ms.
+    stream.set_nodelay(true)?;
     let (rd, wr) = stream.into_split();
+    let rd = tokio::io::BufReader::with_capacity(READ_BUF, rd);
     establish_inbound(fabric, rd, wr, link, peer_addr, Some(HANDSHAKE_TIMEOUT)).await
 }
 
@@ -561,7 +571,10 @@ pub async fn connect_peer(
 ) -> Result<(), FabricError> {
     let alias = alias.to_string(); // owned: the reader task outlives this call
     let stream = TcpStream::connect(addr).await?;
+    stream.set_nodelay(true)?;
     let (rd, wr) = stream.into_split();
+    // Buffered reads: one syscall can carry many small sealed frames.
+    let rd = tokio::io::BufReader::with_capacity(READ_BUF, rd);
     establish_outbound(fabric, rd, wr, &alias, link).await
 }
 
@@ -624,34 +637,43 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        while let Some(plain) = rx.recv().await {
-            // SA-12: the peer would discard it as a violation; refuse here.
-            if plain.len().saturating_add(secure::TAG) > max_frame as usize {
-                tracing::error!(
-                    len = plain.len(),
-                    max_frame,
-                    "outbound frame over limit; dropped"
-                );
-                continue;
-            }
-            let sealed = match sec.seal(&plain) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(error = %e, "seal failed; writer stopping");
-                    break;
+        let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        while let Some(first) = rx.recv().await {
+            // Coalesce whatever is already queued into ONE write (frames stay
+            // individually sealed and length-prefixed): a burst of small
+            // envelopes costs one syscall + flush instead of two each.
+            buf.clear();
+            let mut next = Some(first);
+            let mut stop = false;
+            while let Some(plain) = next.take() {
+                // SA-12: the peer would discard it as a violation; refuse here.
+                if plain.len().saturating_add(secure::TAG) > max_frame as usize {
+                    tracing::error!(
+                        len = plain.len(),
+                        max_frame,
+                        "outbound frame over limit; dropped"
+                    );
+                } else {
+                    match sec.seal(&plain) {
+                        Ok(sealed) => {
+                            buf.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+                            buf.extend_from_slice(&sealed);
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "seal failed; writer stopping");
+                            stop = true;
+                            break;
+                        }
+                    }
                 }
-            };
-            if wr
-                .write_all(&(sealed.len() as u32).to_be_bytes())
-                .await
-                .is_err()
-            {
+                if buf.len() < WRITE_BATCH {
+                    next = rx.try_recv().ok();
+                }
+            }
+            if !buf.is_empty() && (wr.write_all(&buf).await.is_err() || wr.flush().await.is_err()) {
                 break;
             }
-            if wr.write_all(&sealed).await.is_err() {
-                break;
-            }
-            if wr.flush().await.is_err() {
+            if stop {
                 break;
             }
         }

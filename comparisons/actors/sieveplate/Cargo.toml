@@ -1,0 +1,16 @@
+[package]
+name = "bench-sieveplate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+actor-bench-common.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+async-trait = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sieveplate-core = { path = "../../../crates/sieveplate-core" }
+sieveplate-fabric = { path = "../../../crates/sieveplate-fabric" }
+sieveplate-engine = { path = "../../../crates/sieveplate-engine", default-features = false }

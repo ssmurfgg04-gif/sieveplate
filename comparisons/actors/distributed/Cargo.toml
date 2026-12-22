@@ -1,0 +1,21 @@
+# Separate workspace: ractor's `cluster` feature removes ractor's blanket
+# Message impl, which would break the single-node ports if Cargo unified
+# features across one workspace.
+[workspace]
+resolver = "2"
+members = ["ractor", "kameo"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+actor-bench-common = { path = "../common" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = false
