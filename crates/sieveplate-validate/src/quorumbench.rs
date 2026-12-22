@@ -16,129 +16,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
-use sieveplate_store::{
-    CheckpointStore, FsBucket, LeaseConfig, ObjError, ObjectStore, PutCond, QuorumLog, QuorumStore,
-    S3Bucket, S3Config,
-};
+use sieveplate_store::{CheckpointStore, LeaseConfig, ObjectStore, QuorumLog};
 
 use crate::pct;
-
-/// S3 member opened on first successful use.
-struct LazyS3 {
-    cfg: S3Config,
-    prefix: String,
-    inner: Mutex<(Option<Arc<S3Bucket>>, Option<Instant>)>,
-}
-
-impl LazyS3 {
-    fn get(&self) -> Result<Arc<S3Bucket>, ObjError> {
-        let mut g = self.inner.lock().unwrap();
-        if let Some(b) = &g.0 {
-            return Ok(b.clone());
-        }
-        if let Some(t) = g.1 {
-            if t.elapsed() < Duration::from_millis(500) {
-                return Err(ObjError::Io(format!(
-                    "{}: down (lazy open)",
-                    self.cfg.endpoint
-                )));
-            }
-        }
-        match S3Bucket::open(self.cfg.clone(), &self.prefix) {
-            Ok(b) => {
-                let b = Arc::new(b);
-                g.0 = Some(b.clone());
-                Ok(b)
-            }
-            Err(e) => {
-                g.1 = Some(Instant::now());
-                Err(e)
-            }
-        }
-    }
-}
-
-impl ObjectStore for LazyS3 {
-    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
-        self.get()?.put(key, bytes, cond)
-    }
-    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
-        LazyS3::get(self)?.get(key)
-    }
-    fn delete(&self, key: &str) -> Result<(), ObjError> {
-        self.get()?.delete(key)
-    }
-    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
-        self.get()?.list(prefix)
-    }
-    fn kind(&self) -> &'static str {
-        "s3"
-    }
-    fn durability_boundary(&self) -> &'static str {
-        "see S3Bucket"
-    }
-}
-
-fn s3_cfg() -> anyhow::Result<S3Config> {
-    S3Config::from_env().ok_or_else(|| anyhow!("SIEVE_S3_* not set"))
-}
-
-fn member(spec: &str, lazy: bool) -> anyhow::Result<Arc<dyn ObjectStore>> {
-    if let Some(d) = spec.strip_prefix("fs:") {
-        return Ok(Arc::new(FsBucket::open(d)?));
-    }
-    let (cfg, prefix) = if let Some(p) = spec.strip_prefix("s3:") {
-        (s3_cfg()?, p.to_string())
-    } else if let Some(r) = spec.strip_prefix("s3@") {
-        let (hp, p) = r
-            .split_once('/')
-            .ok_or_else(|| anyhow!("s3@<host:port>/<prefix>"))?;
-        let mut c = s3_cfg()?;
-        c.endpoint = format!("http://{hp}");
-        (c, p.to_string())
-    } else {
-        bail!("bucket spec must be fs:<dir>, s3:<prefix>, s3@<host:port>/<prefix> or quorum:<m>,<m>,<m>");
-    };
-    if lazy {
-        let l = LazyS3 {
-            cfg,
-            prefix,
-            inner: Mutex::new((None, None)),
-        };
-        if let Err(e) = l.get() {
-            eprintln!("quorum member {spec} down at open ({e}); will retry on use");
-        }
-        Ok(Arc::new(l))
-    } else {
-        Ok(Arc::new(S3Bucket::open(cfg, &prefix)?))
-    }
-}
 
 /// `quorum:<m>,<m>,<m>` reads through a consensus round;
 /// `quorum-fast:<m>,...` answers reads from one parallel GET when a majority
 /// agree (`QuorumConfig::fast_reads`; valid on MinIO and S3, whose GETs are
 /// linearizable).
 pub fn open_spec(spec: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
-    let (ms, fast) = match (
-        spec.strip_prefix("quorum:"),
-        spec.strip_prefix("quorum-fast:"),
-    ) {
-        (Some(ms), _) => (Some(ms), false),
-        (None, Some(ms)) => (Some(ms), true),
-        _ => (None, false),
-    };
-    if let Some(ms) = ms {
-        let members = ms
-            .split(',')
-            .map(|m| member(m.trim(), true))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let cfg = sieveplate_store::quorum::QuorumConfig {
-            fast_reads: fast,
-            ..Default::default()
-        };
-        return Ok(Arc::new(QuorumStore::with_config(members, cfg)?));
-    }
-    member(spec, false)
+    Ok(sieveplate_store::open_bucket_spec(spec)?)
 }
 
 /// (writer, log index, seq, completion time s, latency us).
