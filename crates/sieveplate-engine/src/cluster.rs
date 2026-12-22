@@ -127,6 +127,11 @@ impl ClusterNode {
         }
     }
 
+    /// Cells this node owns right now.
+    pub fn owned_count(&self) -> usize {
+        self.owned.lock().unwrap().len()
+    }
+
     pub fn leases(&self) -> &LeaseManager {
         &self.leases
     }

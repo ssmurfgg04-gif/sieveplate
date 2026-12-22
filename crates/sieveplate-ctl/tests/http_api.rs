@@ -186,6 +186,13 @@ fn call_send_auth_allowlist_limits() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    // Prometheus metrics (token required when one is set).
+    assert_eq!(http(port, "GET", "/metrics", None, b"").0, 401);
+    let (st, m) = http(port, "GET", "/metrics", t, b"");
+    assert_eq!(st, 200);
+    let m = String::from_utf8_lossy(&m);
+    assert!(m.contains("sieveplate_up 1"), "{m}");
+
     // Allow-list: other kinds and other cells are refused.
     assert_eq!(
         http(port, "POST", "/v1/call/core/counter/poison", t, b"").0,

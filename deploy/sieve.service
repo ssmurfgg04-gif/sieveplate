@@ -1,0 +1,26 @@
+# systemd unit for one sieve node: /etc/systemd/system/sieve.service
+# Put secrets in /etc/sieve/env (SIEVE_API_TOKEN=..., SIEVE_NODE=..., S3 keys), mode 0600.
+[Unit]
+Description=sieveplate node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sieve
+EnvironmentFile=/etc/sieve/env
+ExecStart=/usr/local/bin/sieve run -f /etc/sieve/system.toml --root /var/lib/sieve
+# SIGTERM: last checkpoints, leases released, clean exit.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=2
+StateDirectory=sieve
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sieve
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
