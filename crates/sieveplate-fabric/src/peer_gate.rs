@@ -54,7 +54,7 @@ pub fn base_admit(fabric: &Fabric, peer: &str, env: &Envelope) -> Result<(), Str
         }
     }
     if (env.kind == Envelope::KIND_REPLY || env.kind == Envelope::KIND_FAULT)
-        && !fabric.is_inflight(env.id)
+        && !fabric.is_inflight_for(&env.to.host, env.id)
     {
         return Err(format!(
             "{} for unknown or already-resolved promise {} from peer '{peer}'",
