@@ -546,18 +546,37 @@ async fn mixed(cfg: &Cfg, p: &Params) -> Result<Iter, String> {
             cp.extend_from_slice(stats.as_bytes());
             for si in 0..n {
                 let t = Instant::now();
-                let port = rig.port(ci as usize, &format!("s{ci}-{si}"));
+                let name = format!("s{ci}-{si}");
+                let mode = std::env::var("SP_PLACE").unwrap_or_default();
+                let port = if mode == "rr" {
+                    rig.port(ci as usize, &name)
+                } else if mode == "skip0" {
+                    rig.port(1 + (ci as usize) % (rig.vats.len() - 1), &name)
+                } else if mode == "w8" {
+                    // vat 0 gets 1/8 of sessions
+                    let x = (ci * 1000 + si) % 8;
+                    let v = if x == 0 { 0 } else { 1 + (ci as usize + si as usize) % (rig.vats.len() - 1) };
+                    rig.port(v, &name)
+                } else {
+                    Port::new("ac", rig.host.least_loaded_vat(), &name)
+                };
+                let t1 = Instant::now();
                 rig.create(&port, "bench:session", std::slice::from_ref(&stats))
                     .await?;
+                let t2 = Instant::now();
                 for k in 1..=3 {
                     rig.tell(&port, "add", b(ci * 1_000_003 + si * 7 + k))
                         .await?;
                 }
+                let t3 = Instant::now();
                 std::hint::black_box(rig.ask(&port, "compute", cp.clone()).await?);
+                let t4 = Instant::now();
                 rig.host
                     .destroy_cell(&port.vat, &port.cell)
                     .await
                     .map_err(e)?;
+                let t5 = Instant::now();
+                PH.lock().unwrap().iter_mut().zip([t2-t1,t3-t2,t4-t3,t5-t4]).for_each(|(a,d)| *a += d.as_secs_f64());
                 lat.push(t.elapsed().as_secs_f64() * 1e6);
             }
             Ok::<_, String>(lat)
@@ -568,6 +587,7 @@ async fn mixed(cfg: &Cfg, p: &Params) -> Result<Iter, String> {
         lat.0.extend(h.await.map_err(e)??);
     }
     let ms = ms_since(t0);
+    { let tot = (p.mix_clients * p.mix_sessions) as f64; let ph = PH.lock().unwrap(); eprintln!("PHASES us/session create={:.0} tells={:.0} ask={:.0} destroy={:.0}", ph[0]*1e6/tot, ph[1]*1e6/tot, ph[2]*1e6/tot, ph[3]*1e6/tot); }
     let mib = rss.stop_mib();
     let n = u64p(&rig.ask(&stats, "get", vec![]).await?);
     let total = p.mix_clients * p.mix_sessions;
@@ -812,3 +832,5 @@ fn main() {
         },
     );
 }
+
+static PH: std::sync::Mutex<[f64; 4]> = std::sync::Mutex::new([0.0; 4]);

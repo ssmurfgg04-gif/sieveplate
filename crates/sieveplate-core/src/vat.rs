@@ -570,6 +570,13 @@ impl VatHandle {
             .map_err(|_| CellError::VatClosed(self.name.clone()))
     }
 
+    /// Envelopes and control commands waiting in the mailbox (not counting
+    /// same-vat sends the vat already holds). A cheap load signal for
+    /// placement; it is a snapshot, stale as soon as it is read.
+    pub fn queued(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
     /// Clone the mailbox sender (the fabric stores this to route locally).
     pub fn sender(&self) -> mpsc::Sender<VatInput> {
         self.tx.clone()
@@ -893,7 +900,7 @@ impl Vat {
                 {
                     self.sweep().await;
                 }
-                self.process_batch(&mut batch).await;
+                let __t=Instant::now(); let __n=batch.len(); self.process_batch(&mut batch).await; __busy(&self.name, __t, __n);
                 self.batch_buf = batch;
                 if let Some(c) = ctrl {
                     if self.handle_ctrl(c).await {
@@ -959,7 +966,7 @@ impl Vat {
                             Err(_) => break,
                         }
                     }
-                    self.process_batch(&mut batch).await;
+                    let __t=Instant::now(); let __n=batch.len(); self.process_batch(&mut batch).await; __busy(&self.name, __t, __n);
                     self.batch_buf = batch;
                     if let Some(c) = ctrl {
                         if self.handle_ctrl(c).await {
@@ -969,6 +976,7 @@ impl Vat {
                 }
             }
         }
+        if std::env::var("SP_BUSY").is_ok() { let m = BUSY.lock().unwrap(); if let Some(v)=m.get(&self.name) { eprintln!("BUSY {} ms={} batches={} envs={}", self.name, v.0/1_000_000, v.1, v.2); } }
         tracing::debug!(vat = %self.name, "vat loop exited");
         if self.audit_flush_at.is_some() || !self.audit.is_empty() {
             self.flush_audit();
@@ -1060,3 +1068,6 @@ mod control;
 mod sleep;
 mod turn;
 mod txn;
+
+static BUSY: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String,(u128,u64,u64)>>> = std::sync::LazyLock::new(Default::default);
+fn __busy(n: &str, t: Instant, k: usize) { let d=t.elapsed().as_nanos(); let mut m=BUSY.lock().unwrap(); let e=m.entry(n.to_string()).or_default(); e.0+=d; e.1+=1; e.2+=k as u64; }

@@ -261,6 +261,8 @@ pub struct Host {
     pub versions: crate::versioning::LiveTemplates,
     drain_on_shutdown: bool,
     vats: Vec<(String, VatHandle)>,
+    /// Round-robin start for [`Host::least_loaded_vat`] ties.
+    place_rr: std::sync::atomic::AtomicUsize,
     scrubber: Mutex<Option<ScrubberHandle>>,
     compactor: Mutex<Option<ScrubberHandle>>,
     gc_worker: Mutex<Option<ScrubberHandle>>,
@@ -452,11 +454,34 @@ impl Host {
             versions: Default::default(),
             drain_on_shutdown: cfg.drain_on_shutdown,
             vats,
+            place_rr: std::sync::atomic::AtomicUsize::new(0),
             scrubber: Mutex::new(None),
             compactor: Mutex::new(None),
             gc_worker: Mutex::new(None),
             gc_candidates: Arc::new(Mutex::new(std::collections::HashSet::new())),
         })
+    }
+
+    /// The vat with the shortest mailbox right now, for placing a new cell
+    /// (join-shortest-queue). Ties go round robin, so an idle host spreads
+    /// cells like plain round-robin placement does. A vat busy with a hot
+    /// cell (a shared counter every other cell reports to) gets fewer new
+    /// cells instead of a fixed share. Only a hint: the cell stays on the
+    /// vat it is created on, like any other cell.
+    pub fn least_loaded_vat(&self) -> &str {
+        let n = self.vats.len();
+        let start = self.place_rr.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;
+        let mut best = start;
+        let mut best_q = self.vats[start].1.queued();
+        for k in 1..n {
+            let i = (start + k) % n;
+            let q = self.vats[i].1.queued();
+            if q < best_q {
+                best = i;
+                best_q = q;
+            }
+        }
+        &self.vats[best].0
     }
 
     pub(crate) fn vat_handle(&self, vat: &str) -> Result<&VatHandle, CellError> {

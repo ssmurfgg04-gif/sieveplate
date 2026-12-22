@@ -1,0 +1,39 @@
+# TEMPORARY probe (not for merge): mixed workload placement variants with
+# per-vat busy time and per-phase session latency.
+name: mixed-probe
+on:
+  push:
+    branches: ["prof/mixed-*"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        m: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/rust-setup
+      - working-directory: comparisons/actors
+        run: cargo build --release -p bench-sieveplate -p bench-kameo -p bench-ractor
+      - working-directory: comparisons/actors
+        run: |
+          nproc; grep -m1 'model name' /proc/cpuinfo
+          for round in 1 2 3; do
+            for mode in rr jsq skip0 w8; do
+              echo "== round $round mode $mode"
+              SP_BUSY=1 SP_PLACE=$mode target/release/bench-sieveplate mixed --iters 1 --warmup 0 --scale 4 2>&1 | grep -E "PHASES|BUSY|RESULT" | sed -E 's/RESULT.*"median_ms":([0-9.]*).*"ops_per_s":([0-9.]*).*/median_ms=\1 ops_per_s=\2/'
+            done
+            for i in kameo ractor; do
+              echo -n "== round $round $i "; target/release/bench-$i mixed --iters 1 --warmup 0 --scale 4 2>/dev/null | grep RESULT | grep -o '"ops_per_s":[0-9.]*'
+            done
+          done
+          echo "== cpu use, rr"
+          SP_PLACE=rr /usr/bin/time -f "cpu%=%P wall=%e" target/release/bench-sieveplate mixed --iters 3 --warmup 1 --scale 2 2>&1 | grep -E "cpu%"
+          echo "== cpu use, jsq"
+          SP_PLACE=jsq /usr/bin/time -f "cpu%=%P wall=%e" target/release/bench-sieveplate mixed --iters 3 --warmup 1 --scale 2 2>&1 | grep -E "cpu%"
+          echo "== cpu use, kameo"
+          /usr/bin/time -f "cpu%=%P wall=%e" target/release/bench-kameo mixed --iters 3 --warmup 1 --scale 2 2>&1 | grep -E "cpu%"
