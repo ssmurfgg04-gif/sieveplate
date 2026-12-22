@@ -1,0 +1,72 @@
+# CPU profiles of the actor-comparison workloads on a GitHub-hosted runner
+# (same hardware class as actor-comparison.yml). Prints `perf report`
+# tables to the job log, so no artifact download is needed to read them.
+# Trigger: push to a `prof/**` branch, or dispatch.
+
+name: actor-profile
+
+on:
+  push:
+    branches: ["prof/**"]
+  workflow_dispatch:
+    inputs:
+      workloads:
+        description: space-separated workloads to profile
+        default: "ring mixed"
+      impls:
+        description: space-separated implementations to profile
+        default: "sieveplate kameo ractor"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  WORKLOADS: ${{ github.event.inputs.workloads || 'ring mixed' }}
+  IMPLS: ${{ github.event.inputs.impls || 'sieveplate kameo ractor' }}
+
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: comparisons/actors
+          key: profile
+      - name: build (release + line tables)
+        working-directory: comparisons/actors
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: cargo build --release -p bench-sieveplate -p bench-kameo -p bench-ractor
+      - name: perf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" linux-tools-common >/dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          nproc; grep -m1 'model name' /proc/cpuinfo
+      - name: profile
+        working-directory: comparisons/actors
+        run: |
+          for w in $WORKLOADS; do
+            for i in $IMPLS; do
+              echo "::group::$i $w"
+              perf stat -e task-clock,context-switches,cpu-migrations,cycles,instructions \
+                target/release/bench-$i "$w" --iters 2 --warmup 1 2>&1 | grep -v '^RESULT'
+              perf record -q -g --call-graph dwarf,16384 -F 4000 -o "$i-$w.data" \
+                target/release/bench-$i "$w" --iters 1 --warmup 0 >/dev/null 2>&1
+              echo "== self"
+              perf report -i "$i-$w.data" --no-children --sort dso,symbol --percent-limit 0.4 \
+                --stdio -g none 2>/dev/null | grep -E '^ +[0-9]' | cut -c1-220 | head -70
+              echo "== children"
+              perf report -i "$i-$w.data" --children --sort symbol --percent-limit 1.5 \
+                --stdio -g none 2>/dev/null | grep -E '^ +[0-9]' \
+                | grep -vE 'inlined|catch_unwind|call_once|do_call|poll_future|poll_inner|with_mut|thread_start|clone3|start_thread|backtrace|spawn_unchecked|0xffffff|budget' \
+                | cut -c1-220 | head -70
+              echo "::endgroup::"
+            done
+          done
