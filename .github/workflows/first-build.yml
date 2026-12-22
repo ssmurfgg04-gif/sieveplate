@@ -5,8 +5,8 @@ name: first-build
 # README quotes these numbers.
 
 on:
-  push:
-    branches: ["ship/**"]
+  # Run by hand when dependencies or build profiles change, then update
+  # the README's "Try it" times.
   workflow_dispatch:
 
 permissions:

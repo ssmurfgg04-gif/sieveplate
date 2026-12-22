@@ -34,11 +34,11 @@ cargo run -p sieveplate-ctl --profile quick --no-default-features -- demo
 
 The demo creates a cell, sends it messages, shows a failing message roll
 back, puts the cell to sleep, wakes it, destroys and restores its vat, and
-queries the audit log. The first build takes about
-**QUICK_LINUX on a 4-core Linux machine** (QUICK_MAC on GitHub's macOS
-runner); later runs start in seconds. That command leaves out WebAssembly
-cells and whole-program optimisation. The full build, which the benchmarks
-use, takes about FULL_LINUX the first time:
+queries the audit log. The first build takes about **2 minutes** on a
+4-core Linux machine and about 2½ minutes on GitHub's 3-core macOS runner;
+later runs start in seconds. That command leaves out WebAssembly cells and
+whole-program optimisation. The full build, which the benchmarks use,
+takes about 4½ minutes the first time:
 
 ```bash
 cargo run -p sieveplate-ctl --release -- demo

@@ -7,8 +7,6 @@ name: crates-io
 on:
   pull_request:
     paths: ["**/Cargo.toml", "Cargo.lock", ".github/workflows/crates-io.yml"]
-  push:
-    branches: ["ship/**"]
   workflow_dispatch:
 
 permissions:
