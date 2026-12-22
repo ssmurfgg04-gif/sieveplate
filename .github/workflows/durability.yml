@@ -4,14 +4,17 @@
 #  - crash-harness-fs-matrix: SIGKILL-based recovery of acknowledged operations
 #    on ext4 / xfs / btrfs loop-mounted volumes. SIGKILL approximates but does
 #    NOT equal power loss - page cache still survives.
-#  - power-loss-ext4 / power-loss-btrfs: dm-flakey `drop_writes` windows
-#    simulate a power cut at the device layer (writes dropped while fsync
-#    reports success). The invariants asserted: the store must open and
-#    verify (never silently corrupt), and acknowledged writes may only
-#    vanish inside the drop window (reported, never asserted away). This is
-#    the closest a VM CI can get to true power-loss without hardware. The
-#    btrfs job mirrors the ext4 setup on a btrfs loop image; recovery differs
-#    (btrfs check --repair before mount, where ext4 uses fsck.ext4 -y -f).
+#  - power-loss-ext4 / power-loss-btrfs: a power cut at the device layer:
+#    the volume is a plain mapping until a random point, then dm-flakey
+#    `drop_writes` drops every write for good while fsync reports success.
+#    The invariants asserted: the store must open and verify (never
+#    silently corrupt), and acknowledged writes may only vanish after the
+#    cut (reported, never asserted away). This is the closest a VM CI can
+#    get to true power-loss without hardware. (Both jobs used repeating
+#    10 s up / 3 s drop windows before; a device that drops writes and then
+#    accepts them again is not a power cut, and both filesystems were
+#    intermittently destroyed by it, failing the jobs before the store was
+#    reached: see the btrfs job.)
 #  - store-tests: fast release-mode store unit tests incl. GC concurrency,
 #    repair-on-put, rotation/compaction durability.
 #  - disk-full: the event log on a 64 KiB tmpfs: every record whose flush
@@ -77,26 +80,35 @@ jobs:
       - uses: ./.github/actions/rust-setup
       - name: Build power-loss probe
         run: cargo build --release -p sieveplate-store --example powerloss_ci
-      - name: Create flakey volume (10 s writes pass, 3 s writes dropped)
+      - name: Create volume (plain mapping until the cut)
         run: |
           sudo modprobe dm_flakey || true
           sudo truncate -s 2G /tmp/pl.img
           sudo losetup /dev/loop8 /tmp/pl.img
           SECTORS=$(sudo blockdev --getsize /dev/loop8)
-          # flakey: up 10 s (normal), down 3 s with drop_writes (power cut)
-          sudo dmsetup create pl0 --table "0 ${SECTORS} flakey /dev/loop8 0 10 3 1 drop_writes"
+          echo "SECTORS=${SECTORS}" >> "$GITHUB_ENV"
+          sudo dmsetup create pl0 --table "0 ${SECTORS} linear /dev/loop8 0"
           sudo mkfs.ext4 -F /dev/mapper/pl0
           sudo mkdir -p /mnt/pl
           sudo mount /dev/mapper/pl0 /mnt/pl
           sudo chown "$(id -u):$(id -g)" /mnt/pl
-      - name: Write acknowledged data across two drop windows
+      - name: Write acknowledged data; cut power at a random point
         run: |
-          ./target/release/examples/powerloss_ci write /mnt/pl/store /mnt/pl/journal.log 28 1610612736
-          sync || true   # best effort only: sync does NOT defeat drop_writes
-      - name: Cut power (kill writer, detach device)
+          ./target/release/examples/powerloss_ci write /mnt/pl/store /mnt/pl/journal.log 28 1610612736 &
+          WRITER=$!
+          CUT=$(( 8 + RANDOM % 12 ))
+          echo "power cut after ${CUT} s"
+          sleep "${CUT}"
+          # From the resume on every write is dropped while reporting
+          # success (up 0 s, down forever): nothing more reaches the disk.
+          sudo dmsetup suspend pl0
+          sudo dmsetup load pl0 --table "0 ${SECTORS} flakey /dev/loop8 0 0 1 1 drop_writes"
+          sudo dmsetup resume pl0
+          sleep 2
+          sudo kill -9 "${WRITER}" || true
+          wait "${WRITER}" || true
+      - name: Detach the dead device
         run: |
-          sudo pkill -9 -f powerloss_ci || true
-          sleep 1
           sudo umount -f /mnt/pl || sudo umount -l /mnt/pl
           sudo dmsetup remove pl0
       - name: Power restored - forced fsck and remount fresh volume
@@ -127,9 +139,19 @@ jobs:
           path: powerloss.log
 
   power-loss-btrfs:
-    name: dm-flakey power-loss simulation (btrfs, experimental)
+    # A single, permanent power cut, not ext4's repeating drop windows. Under
+    # `0 10 3 drop_writes` the device drops 3 s of writes and then accepts
+    # writes again, including btrfs superblocks that point at tree blocks
+    # the device silently dropped ("parent transid verify failed"). No real
+    # disk does that after losing power, and btrfs (copy-on-write, trusting
+    # flush ordering) cannot be mounted after it even with rescue=all, so
+    # the old job failed in the filesystem before Sieveplate was reached.
+    # Here the device is a plain mapping until a random cut point, then
+    # drops every write for good: the image is exactly what was on disk at
+    # the instant power went, which btrfs must mount from its last
+    # committed transaction and Sieveplate must open and verify.
+    name: dm-flakey power-loss simulation (btrfs, single cut)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-setup
@@ -137,61 +159,51 @@ jobs:
         run: sudo apt-get update || true && sudo apt-get install -y btrfs-progs
       - name: Build power-loss probe
         run: cargo build --release -p sieveplate-store --example powerloss_ci
-      - name: Create flakey volume (10 s writes pass, 3 s writes dropped)
+      - name: Create volume (plain mapping until the cut)
         run: |
           sudo modprobe dm_flakey || true
           sudo truncate -s 2G /tmp/pl.img
           sudo losetup /dev/loop8 /tmp/pl.img
           SECTORS=$(sudo blockdev --getsize /dev/loop8)
-          # flakey: up 10 s (normal), down 3 s with drop_writes (power cut)
-          sudo dmsetup create pl0 --table "0 ${SECTORS} flakey /dev/loop8 0 10 3 1 drop_writes"
+          echo "SECTORS=${SECTORS}" >> "$GITHUB_ENV"
+          sudo dmsetup create pl0 --table "0 ${SECTORS} linear /dev/loop8 0"
           sudo mkfs.btrfs -f /dev/mapper/pl0
           sudo mkdir -p /mnt/pl
           sudo mount /dev/mapper/pl0 /mnt/pl
           sudo chown "$(id -u):$(id -g)" /mnt/pl
-      - name: Write acknowledged data across two drop windows
+      - name: Write acknowledged data; cut power at a random point
         run: |
-          ./target/release/examples/powerloss_ci write /mnt/pl/store /mnt/pl/journal.log 28 1610612736
-          sync || true   # best effort only: sync does NOT defeat drop_writes
-      - name: Cut power (kill writer, detach device)
+          ./target/release/examples/powerloss_ci write /mnt/pl/store /mnt/pl/journal.log 28 1610612736 &
+          WRITER=$!
+          CUT=$(( 8 + RANDOM % 12 ))
+          echo "power cut after ${CUT} s"
+          sleep "${CUT}"
+          # Suspend completes the I/O already issued; from the resume on,
+          # every write is dropped while reporting success (up 0 s, down
+          # forever), as after a real power loss nothing more reaches disk.
+          sudo dmsetup suspend pl0
+          sudo dmsetup load pl0 --table "0 ${SECTORS} flakey /dev/loop8 0 0 1 1 drop_writes"
+          sudo dmsetup resume pl0
+          sleep 2
+          sudo kill -9 "${WRITER}" || true
+          wait "${WRITER}" || true
+      - name: Detach the dead device
         run: |
-          sudo pkill -9 -f powerloss_ci || true
-          sleep 1
           sudo umount -f /mnt/pl || sudo umount -l /mnt/pl
           sudo dmsetup remove pl0
-      - name: Power restored - btrfs check and remount fresh volume
+      - name: Power restored - btrfs check and mount
         run: |
-          # btrfs recovery after drop_writes can be fragile. Try safe mount
-          # paths first (no repair), then repair as fallback. Keep diagnostics.
-          sudo btrfs check /dev/loop8 2>&1 | tail -20 || true
-          if ! sudo mount -o ro,rescue=usebackuproot /dev/loop8 /mnt/pl \
-            && ! sudo mount -o ro,rescue=all /dev/loop8 /mnt/pl \
-            && ! sudo mount -o recovery,ro /dev/loop8 /mnt/pl \
-            && ! sudo mount /dev/loop8 /mnt/pl; then
-            echo 'plain/rescue mounts failed; trying repair then mount'
-            sudo btrfs check --repair /dev/loop8 2>&1 | tail -30 || true
-            sudo mount -o ro,usebackuproot /dev/loop8 /mnt/pl || sudo mount /dev/loop8 /mnt/pl || {
-              echo "::warning::btrfs experimental: volume unrecoverable after drop_writes power-loss simulation"
-              echo "BTRFS_UNRECOVERABLE=1" >> "$GITHUB_ENV"
-              exit 0
-            }
-          fi
-          # remount rw for verify/probe if possible (probe may read only, but keep compat)
-          sudo mount -o remount,rw /mnt/pl || true
-          sudo chown "$(id -u):$(id -g)" /mnt/pl || true
+          sudo btrfs check --readonly /dev/loop8 2>&1 | tail -20
+          sudo mount /dev/loop8 /mnt/pl
+          sudo chown "$(id -u):$(id -g)" /mnt/pl
       - name: Kernel + fs diagnostics (for the record)
         if: always()
         run: |
           sudo dmesg | grep -iE "btrfs|dm-|loop" | tail -25 || true
           mount | grep /mnt/pl || true
-          sudo btrfs filesystem usage /mnt/pl 2>&1 | head -25 || true
           find /mnt/pl/store -maxdepth 1 -printf '%M %10s %p\n' 2>&1 | head -25 || true
       - name: Verify durability invariants after power loss
         run: |
-          if [ "${BTRFS_UNRECOVERABLE:-0}" = "1" ]; then
-            echo "::warning::btrfs experimental: skipped verify because volume was unrecoverable after simulated power loss"
-            exit 0
-          fi
           ./target/release/examples/powerloss_ci verify /mnt/pl/store /mnt/pl/journal.log | tee powerloss-btrfs.log
           grep -q "POWERLOSS_OK" powerloss-btrfs.log || { echo "power-loss invariants violated"; exit 1; }
       - name: Upload power-loss log
