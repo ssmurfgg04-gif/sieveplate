@@ -175,17 +175,18 @@ balance=100 withdrawals=0
 
 ## Use it in your project
 
-The crates are not on crates.io yet. Depend on the repository instead:
+The crates are on [crates.io](https://crates.io/crates/sieveplate-engine):
 
 ```toml
 [dependencies]
-sieveplate-core = { git = "https://github.com/ssmurfgg04-gif/sieveplate" }
-sieveplate-engine = { git = "https://github.com/ssmurfgg04-gif/sieveplate", default-features = false }
+sieveplate-core = "0.1"
+sieveplate-engine = { version = "0.1", default-features = false }
 async-trait = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Add `features = ["wasm"]` to `sieveplate-engine` for WebAssembly cells.
+The `sieve` command line tool installs with `cargo install sieveplate-ctl`.
 
 ## Platforms
 

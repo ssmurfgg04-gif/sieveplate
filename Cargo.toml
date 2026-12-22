@@ -12,7 +12,6 @@ version = "0.1.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/ssmurfgg04-gif/sieveplate"
-homepage = "https://github.com/ssmurfgg04-gif/sieveplate"
 readme = "README.md"
 keywords = ["actor", "runtime", "durable", "capabilities", "transactional"]
 categories = ["concurrency", "asynchronous"]
