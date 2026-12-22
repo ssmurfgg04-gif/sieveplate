@@ -556,6 +556,7 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
     if n < 2 {
         return Err(anyhow!("need at least 2 nodes"));
     }
+    crate::netns::require_netns()?;
     for i in 0..n {
         let _ = std::fs::remove_dir_all(
             std::env::temp_dir().join(format!("sieve-mesh-{base}-{}", node_name(i))),
@@ -604,7 +605,7 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
     println!(
         "RESULT {}",
         serde_json::json!({
-            "bench": "mesh-steady", "nodes": n, "legacy": legacy, "conc_per_node": conc,
+            "bench": "mesh-steady", "nodes": n, "legacy": legacy, "netns": crate::netns::wrapped(), "conc_per_node": conc,
             "cells_per_node": ncells, "converge_ms": converge_ms,
             "asks_s": asks as f64 / wall, "asks_s_per_node": asks as f64 / wall / n as f64,
             "errors": errs,
@@ -703,7 +704,7 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
     println!(
         "RESULT {}",
         serde_json::json!({
-            "bench": "mesh-partition", "nodes": n, "legacy": legacy, "conc_per_node": conc,
+            "bench": "mesh-partition", "nodes": n, "legacy": legacy, "netns": crate::netns::wrapped(), "conc_per_node": conc,
             "detect_ms": detect_ms, "relink_after_heal_ms": relink_ms,
             "survivor_asks_s_before": before_s, "survivor_asks_s_during": during_s,
             "survivor_asks_s_after": after_s,

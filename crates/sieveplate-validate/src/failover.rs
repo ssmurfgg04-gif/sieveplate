@@ -487,6 +487,7 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
     if mode.contains("partition") && std::env::var("SIEVE_PARTITION_CMD").is_err() {
         return Err(anyhow!("mode {mode} needs SIEVE_PARTITION_CMD"));
     }
+    crate::netns::require_netns()?;
     let exe = std::env::current_exe()?;
     let mut bucket_kind = crate::fencing::open_bucket(&spec)?.kind().to_string();
     if spec.starts_with("quorum-fast:") {
@@ -596,6 +597,7 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
         "RESULT {}",
         serde_json::json!({
             "bench": "failover", "backend": bucket_kind, "trials": trials, "nodes": nodes,
+            "netns": crate::netns::wrapped(),
             "mode": mode, "stale_serves": tot_stale,
             "rejoin_adopted_min": if rejoin.is_empty() { None } else { Some(rejoin.iter().cloned().fold(f64::MAX, f64::min)) },
             "idle_bucket_ops_s_per_node": idle_ops,
