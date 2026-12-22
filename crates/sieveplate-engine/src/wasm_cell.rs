@@ -620,7 +620,7 @@ impl WasmCellManager {
             .get(vat, name)
             .ok_or_else(|| CellError::NotFound(format!("{vat}/{name}")))?;
         let start = std::time::Instant::now();
-        let port = Port::new(fabric.host().to_string(), vat.to_string(), name.to_string());
+        let port = Port::new(fabric.host(), vat, name);
         let rep = fabric
             .call(
                 port,
@@ -793,11 +793,7 @@ fn apply_messages(
     cell: &Arc<WasmCell>,
     messages: Vec<GuestMessage>,
 ) {
-    let self_port = Port::new(
-        fabric.host().to_string(),
-        cell.vat.clone(),
-        cell.name.clone(),
-    );
+    let self_port = Port::new(fabric.host(), cell.vat.clone(), cell.name.clone());
     for msg in messages {
         match msg {
             GuestMessage::Error(reason) => {

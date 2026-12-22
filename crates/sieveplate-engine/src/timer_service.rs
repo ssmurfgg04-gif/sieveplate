@@ -287,12 +287,8 @@ impl TimerService {
                 self.metrics.count("timer_retry");
                 continue;
             }
-            let env = Envelope::new(
-                port,
-                timer.effective_kind().to_string(),
-                timer.payload.clone(),
-            )
-            .with_from(Port::new(&self.host, "", "timer"));
+            let env = Envelope::new(port, timer.effective_kind(), timer.payload.clone())
+                .with_from(Port::new(&self.host, "", "timer"));
             match self.fabric.deliver(env).await {
                 Ok(()) => {
                     self.state

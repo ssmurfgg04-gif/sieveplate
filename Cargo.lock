@@ -391,6 +391,7 @@ dependencies = [
  "itoa",
  "rustversion",
  "ryu",
+ "serde",
  "static_assertions",
 ]
 
@@ -2758,6 +2759,7 @@ version = "0.1.1"
 dependencies = [
  "async-trait",
  "bincode",
+ "compact_str",
  "foldhash",
  "futures",
  "parking_lot",

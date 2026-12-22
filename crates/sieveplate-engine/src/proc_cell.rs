@@ -499,11 +499,7 @@ impl ProcCellManager {
         // Weak: the pump can outlive the host briefly, and must not keep the
         // event log (and its flock) alive past shutdown.
         let log = self.log.get().cloned();
-        let self_port = Port::new(
-            fabric.host().to_string(),
-            cell.vat.clone(),
-            cell.name.clone(),
-        );
+        let self_port = Port::new(fabric.host(), cell.vat.clone(), cell.name.clone());
         tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
                 match msg {
@@ -711,7 +707,7 @@ impl ProcCellManager {
             .get(vat, name)
             .ok_or_else(|| CellError::NotFound(format!("{vat}/{name}")))?;
         let start = std::time::Instant::now();
-        let port = Port::new(fabric.host().to_string(), vat.to_string(), name.to_string());
+        let port = Port::new(fabric.host(), vat, name);
         let rep = fabric
             .call(
                 port,

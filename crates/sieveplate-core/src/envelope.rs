@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::port::Port;
+use crate::port::{Name, Port};
 
 /// Reference to a pending reply. Promise ids are minted by the
 /// [`crate::promise::Promises`] registry; carrying one in an envelope means
@@ -24,7 +24,7 @@ pub struct Envelope {
     pub reply_to: Option<PromiseId>,
     /// Informational: promise this message logically depends on.
     pub depends_on: Option<PromiseId>,
-    pub kind: String,
+    pub kind: Name,
     pub payload: Vec<u8>,
     /// Mesh forwarding budget (ADR-0006): decremented at every host that
     /// forwards this envelope toward its destination. Zero means the
@@ -48,14 +48,14 @@ pub struct Envelope {
 pub const MAX_HOPS: u8 = 16;
 
 impl Envelope {
-    pub fn new(to: Port, kind: impl Into<String>, payload: Vec<u8>) -> Self {
+    pub fn new(to: Port, kind: impl AsRef<str>, payload: Vec<u8>) -> Self {
         Envelope {
             id: crate::ids::next_id(),
             from: None,
             to,
             reply_to: None,
             depends_on: None,
-            kind: kind.into(),
+            kind: Name::new(kind),
             payload,
             ttl: MAX_HOPS,
             dedup: None,

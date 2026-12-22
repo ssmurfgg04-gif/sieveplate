@@ -312,8 +312,8 @@ impl Rig {
     ) -> Result<(), String> {
         self.host
             .create_cell(&CellSpec {
-                name: port.cell.clone(),
-                vat: port.vat.clone(),
+                name: port.cell.to_string(),
+                vat: port.vat.to_string(),
                 template: template.into(),
                 caps: peers
                     .iter()

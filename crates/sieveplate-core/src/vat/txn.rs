@@ -11,7 +11,7 @@ impl Vat {
     /// committed turns before prepare; prepare/commit are bookkeeping, while
     /// abort is a restore whose result is itself persisted durably.
     pub(super) async fn handle_tx(&mut self, env: Envelope) {
-        let cname = env.to.cell.clone();
+        let cname = env.to.cell.to_string();
         let payload = String::from_utf8_lossy(&env.payload);
         let mut parts = payload.splitn(2, '\n');
         let tx_id = parts.next().unwrap_or("").trim().to_string();
@@ -99,7 +99,7 @@ impl Vat {
                                 "coord".into(),
                                 env.from
                                     .as_ref()
-                                    .map(|p| p.host.clone())
+                                    .map(|p| p.host.to_string())
                                     .unwrap_or_default(),
                             ),
                         ],
@@ -359,7 +359,7 @@ impl Vat {
                 .into_iter()
                 .map(|(_, c)| c.target)
                 .filter(|t| (t.host.is_empty() || t.host == self.host) && t.vat == self.name)
-                .map(|t| t.cell)
+                .map(|t| t.cell.to_string())
                 .filter(|c| self.entries.contains_key(c))
                 .collect();
             next.sort();

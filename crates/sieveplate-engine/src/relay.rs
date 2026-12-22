@@ -199,7 +199,7 @@ impl RelayService {
         };
         // Targets that shed with `Overloaded` this tick: their remaining
         // items wait for the next tick (back off, never drop).
-        let mut backoff: HashSet<(String, String)> = HashSet::new();
+        let mut backoff: HashSet<(sieveplate_core::Name, sieveplate_core::Name)> = HashSet::new();
         for item in snapshot {
             let target = (item.envelope.to.host.clone(), item.envelope.to.vat.clone());
             if backoff.contains(&target) {

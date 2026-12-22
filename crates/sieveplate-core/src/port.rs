@@ -7,20 +7,26 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A host, vat or cell name, or a message kind. Names of up to 24 bytes
+/// are stored inline, so building, parsing and cloning a [`Port`] or an
+/// envelope kind costs no heap allocation on the message path. Serializes
+/// exactly like `String` (same bincode and JSON bytes).
+pub type Name = compact_str::CompactString;
+
 /// Address of a cell: `host/vat/cell`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Port {
-    pub host: String,
-    pub vat: String,
-    pub cell: String,
+    pub host: Name,
+    pub vat: Name,
+    pub cell: Name,
 }
 
 impl Port {
-    pub fn new(host: impl Into<String>, vat: impl Into<String>, cell: impl Into<String>) -> Self {
+    pub fn new(host: impl AsRef<str>, vat: impl AsRef<str>, cell: impl AsRef<str>) -> Self {
         Port {
-            host: host.into(),
-            vat: vat.into(),
-            cell: cell.into(),
+            host: Name::new(host),
+            vat: Name::new(vat),
+            cell: Name::new(cell),
         }
     }
 
