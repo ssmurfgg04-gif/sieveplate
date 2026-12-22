@@ -137,12 +137,15 @@ pub enum SandboxError {
     Rlimit(String),
     #[error("prctl: {0}")]
     Prctl(String),
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 /// Syscalls the worker is allowed to call. Deliberately minimal: no
 /// `open`/`openat` (file access denied outright), no socket family, no
 /// process family (`clone`/`fork`/`execve`), no `prctl` (further filter
 /// manipulation impossible once running).
+#[cfg(target_os = "linux")]
 const WORKER_ALLOWLIST: &[i64] = &[
     // I/O on inherited fds (stdin/stdout pipes)
     libc::SYS_read,
@@ -202,6 +205,7 @@ pub const ARG_FILTERED: &[&str] = &[
     "fcntl: only F_GETFD/F_SETFD/F_GETFL/F_SETFL",
 ];
 
+#[cfg(target_os = "linux")]
 /// Argument-filtered rules for [`ARG_FILTERED`].
 fn arg_rules() -> Result<Vec<(i64, Vec<seccompiler::SeccompRule>)>, SandboxError> {
     use seccompiler::{SeccompCmpArgLen as Len, SeccompCmpOp as Op, SeccompCondition as Cond};
@@ -229,9 +233,21 @@ fn arg_rules() -> Result<Vec<(i64, Vec<seccompiler::SeccompRule>)>, SandboxError
     ])
 }
 
+/// Process cells need Linux (seccomp, Landlock, namespaces). Elsewhere
+/// the sandbox cannot be applied, so a jailed worker refuses to start
+/// rather than run unconfined.
+#[cfg(not(target_os = "linux"))]
+pub fn apply_self(_policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError> {
+    Err(SandboxError::Unsupported(format!(
+        "process cells need Linux (seccomp + Landlock); this is {}",
+        std::env::consts::OS
+    )))
+}
+
 /// Apply the sandbox to the CURRENT process. Order matters:
 /// rlimits → Landlock (may set NO_NEW_PRIVS itself) → explicit
 /// `PR_SET_NO_NEW_PRIVS` → seccomp (last: cannot be undone).
+#[cfg(target_os = "linux")]
 pub fn apply_self(policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError> {
     // 1. Address-space cap.
     if policy.max_mem_mib > 0 {
@@ -316,6 +332,7 @@ pub fn apply_self(policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError>
     Ok(report)
 }
 
+#[cfg(target_os = "linux")]
 fn apply_landlock(readonly_paths: &[PathBuf]) -> Result<bool, SandboxError> {
     use landlock::{
         Access, AccessFs, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
@@ -346,6 +363,7 @@ fn apply_landlock(readonly_paths: &[PathBuf]) -> Result<bool, SandboxError> {
     ))
 }
 
+#[cfg(target_os = "linux")]
 fn apply_seccomp() -> Result<(), SandboxError> {
     use seccompiler::{apply_filter, BpfProgram, SeccompAction, SeccompFilter, TargetArch};
     let arch = match std::env::consts::ARCH {
@@ -378,6 +396,7 @@ fn apply_seccomp() -> Result<(), SandboxError> {
 
 /// Is the seccomp filter really live? A process can check itself: attempt a
 /// forbidden syscall and expect EPERM.
+#[cfg(target_os = "linux")]
 pub fn self_check_seccomp() -> bool {
     // socket() is forbidden for workers: must fail with EPERM when the
     // filter is live.
@@ -388,6 +407,12 @@ pub fn self_check_seccomp() -> bool {
     }
     // SAFETY: `rc` is the fd we just created and own.
     unsafe { libc::close(rc) };
+    false
+}
+
+/// No seccomp outside Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn self_check_seccomp() -> bool {
     false
 }
 
@@ -408,6 +433,7 @@ mod tests {
         assert!(old.namespaces && old.ns_plan.fallback.is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn arg_filtered_syscalls_not_blanket_allowed() {
         for nr in [libc::SYS_mmap, libc::SYS_mprotect, libc::SYS_fcntl] {

@@ -3,6 +3,11 @@ name = "sieveplate-jail"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
 description = "Process-isolated cells: seccomp (default-deny syscall allowlist) + Landlock filesystem confinement + a mediated stdio envelope protocol"
 
 [dependencies]
@@ -12,8 +17,6 @@ serde.workspace = true
 serde_json.workspace = true
 bincode.workspace = true
 libc.workspace = true
-seccompiler.workspace = true
-landlock.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
@@ -28,3 +31,8 @@ sieveplate-cells.workspace = true
 [[test]]
 name = "sandbox_enforced"
 harness = false
+
+# Linux kernel sandboxing (seccomp, Landlock): not built elsewhere.
+[target.'cfg(target_os = "linux")'.dependencies]
+seccompiler.workspace = true
+landlock.workspace = true

@@ -142,6 +142,7 @@ async fn fairness_neighbour_completes_under_flood() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(target_os = "linux")] // process cells and their sandbox need Linux
 async fn process_storm(n: usize) {
     let root = std::env::temp_dir().join(format!("sp-storm-proc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -195,6 +196,7 @@ async fn process_storm(n: usize) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(target_os = "linux")] // process cells and their sandbox need Linux
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spawn_storm_process_cells() {
     process_storm(env_n("SP_PROCESS_STORM_N", 4)).await;
@@ -203,6 +205,7 @@ async fn spawn_storm_process_cells() {
 /// Opt-in scale version: `SP_PROCESS_STORM_N=200 cargo test -p
 /// sieveplate-ctl --test load_probes spawn_storm_process_large --
 /// --ignored --nocapture`.
+#[cfg(target_os = "linux")] // process cells and their sandbox need Linux
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "large spawn storm probe (see load_probes.rs header for exact command)"]
 async fn spawn_storm_process_large() {

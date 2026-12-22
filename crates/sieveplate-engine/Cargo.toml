@@ -3,11 +3,16 @@ name = "sieveplate-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
 description = "L4: cell instantiation engine — create/destroy/snapshot/restore/scale-to-zero with latency targets"
 
 [features]
 default = ["wasm"]
-wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
+wasm = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:wat"]
 
 [[example]]
 name = "replay_bench"
@@ -28,5 +33,5 @@ async-trait.workspace = true
 bincode.workspace = true
 wasmtime = { version = "51.0.2", optional = true }
 wasmtime-wasi = { version = "51.0.2", optional = true }
-wat = "1.261.0"
+wat = { version = "1.261.0", optional = true }
 base64 = "0.23.1"

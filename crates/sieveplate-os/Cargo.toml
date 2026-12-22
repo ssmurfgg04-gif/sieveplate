@@ -3,6 +3,14 @@ name = "sieveplate-os"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+# A bootable image (PID 1 + image builder), built by os.yml; not a crate
+# anyone installs from crates.io.
+publish = false
 description = "The sieveplate OS: PID-1 init, spore package manager (Arch .pkg.tar.zst), bootable-image builder"
 
 [[bin]]
@@ -14,7 +22,7 @@ sieveplate-core.workspace = true
 sieveplate-store.workspace = true
 sieveplate-cells.workspace = true
 sieveplate-fabric.workspace = true
-sieveplate-engine.workspace = true
+sieveplate-engine = { workspace = true, features = ["wasm"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

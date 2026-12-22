@@ -3,11 +3,30 @@ name = "sieveplate-ctl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
 description = "The `sieve` CLI: apply/run/rollback declarative systems, run the vertical-slice demo, benchmark the cell grid"
 
 [[bin]]
 name = "sieve"
 path = "src/main.rs"
+
+[features]
+# WebAssembly cells (wasmtime) are on by default. Build with
+# `--no-default-features` for a much faster first build without them.
+default = ["wasm"]
+wasm = ["sieveplate-engine/wasm", "sieveplate-sysdef/wasm"]
+
+[[test]]
+name = "wasm"
+required-features = ["wasm"]
+
+[[test]]
+name = "load_probes"
+required-features = ["wasm"]
 
 [dependencies]
 sieveplate-core.workspace = true
@@ -33,10 +52,13 @@ ed25519-dalek.workspace = true
 ml-dsa.workspace = true
 ratatui = "0.30.2"
 crossterm = "0.29.0"
-landlock.workspace = true
-seccompiler.workspace = true
 libc.workspace = true
 mimalloc = "0.1"
 
 [dev-dependencies]
 futures.workspace = true
+
+# Linux kernel sandboxing (seccomp, Landlock): not built elsewhere.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+seccompiler.workspace = true

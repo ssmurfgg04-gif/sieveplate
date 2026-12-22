@@ -2,6 +2,10 @@
 //! `sieve` binary. On a kernel without Landlock, `sieve exec` refuses to
 //! run (that is part of the fix), so those tests skip.
 
+// `sieve exec` refuses outside Linux (see macos.yml); its sandbox needs
+// Landlock and seccomp.
+#![cfg(target_os = "linux")]
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;

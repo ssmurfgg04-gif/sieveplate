@@ -3,7 +3,16 @@ name = "sieveplate-sysdef"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
 description = "L7: declarative system definition — spec → plan → closure hash → diff/rollback (the DNA)"
+
+[features]
+# WebAssembly cells (wasmtime). The `sieve` CLI turns this on by default.
+wasm = ["sieveplate-engine/wasm"]
 
 [dependencies]
 sieveplate-engine.workspace = true
