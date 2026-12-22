@@ -1362,3 +1362,66 @@ fn push_turn_batch_entry_matches_packed_format() {
         "a%2Cb%3Bc%3Dd%25e"
     );
 }
+
+/// The append coalescing window never delays a barrier (the step every
+/// flush and sync waits on): the barrier unparks the writer. 200 rounds of
+/// append + barrier would take at least 200 x APPEND_COALESCE (40 ms) if
+/// each barrier waited out the window.
+#[test]
+fn barrier_is_not_delayed_by_append_coalescing() {
+    let dir = std::env::temp_dir().join(format!("sp-coalesce-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let log = EventLog::open(dir.join("events.jsonl")).unwrap();
+    // warm up the writer thread
+    log.append("w", vec![]).unwrap();
+    log.shard.barrier().unwrap();
+    let rounds = 200u32;
+    let t0 = std::time::Instant::now();
+    for i in 0..rounds {
+        log.append("x", vec![("i".into(), i.to_string())]).unwrap();
+        log.shard.barrier().unwrap();
+    }
+    let took = t0.elapsed();
+    assert!(
+        took < APPEND_COALESCE * rounds / 2,
+        "{rounds} append+barrier rounds took {took:?}"
+    );
+    // and every append is written by then
+    assert_eq!(log.records().unwrap().len(), rounds as usize + 1);
+    drop(log);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Appends with no flush still reach the file within the window (they are
+/// fire-and-forget, but not held indefinitely).
+#[test]
+fn unflushed_appends_are_written_after_the_window() {
+    let dir = std::env::temp_dir().join(format!("sp-coalesce2-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("events.jsonl");
+    let log = EventLog::open(&path).unwrap();
+    let count = || {
+        fs::read(&path)
+            .map(|b| b.iter().filter(|c| **c == b'\n').count())
+            .unwrap_or(0)
+    };
+    log.shard.barrier().unwrap();
+    let base = count();
+    for i in 0..50 {
+        log.append("y", vec![("i".into(), i.to_string())]).unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let lines = count() - base;
+        if lines >= 50 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {lines} of 50 written"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    drop(log);
+    let _ = fs::remove_dir_all(&dir);
+}
