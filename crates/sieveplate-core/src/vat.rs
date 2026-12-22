@@ -225,6 +225,10 @@ const MAX_TURN_BATCH: usize = 64;
 /// Same-vat fast-path turns run per batch before the vat looks at its
 /// mailbox (and control commands) again.
 const MAX_LOCAL_TURNS: usize = 1024;
+/// Deferred cross-vat sends (see `Vat::remote_out`) are released at the
+/// latest after this many are queued or this many same-vat turns ran, so
+/// deferral never holds a send longer than about one mailbox batch.
+const REMOTE_FLUSH_AT: usize = 64;
 
 fn is_special(env: &Envelope) -> bool {
     env.kind == Envelope::KIND_REPLY
@@ -649,6 +653,13 @@ struct Vat {
     /// every same-vat send of a sender takes this queue). They never leave
     /// the vat, so they skip the fabric lookup and the mailbox round trip.
     local: VecDeque<Envelope>,
+    /// Cross-vat sends of committed non-durable turns, released in order
+    /// at the end of the batch (or earlier, see [`REMOTE_FLUSH_AT`])
+    /// instead of mid-turn. Waking the receiving vat as the LAST thing this
+    /// vat does before it yields lets the scheduler run the receiver on
+    /// this same worker thread; a wake-up followed by more work on this
+    /// vat hands the receiver to another (often parked) thread instead.
+    remote_out: Vec<Envelope>,
     #[allow(dead_code)]
     mvcc: crate::mvcc::MvccStore<String, Vec<u8>>,
 }
@@ -689,6 +700,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         batch_buf: Vec::new(),
         idle_hook: deps.idle_hook,
         local: VecDeque::new(),
+        remote_out: Vec::new(),
         mvcc: crate::mvcc::MvccStore::new(),
     };
     let task = std::sync::Arc::new(tokio::spawn(vat.run(rx)));

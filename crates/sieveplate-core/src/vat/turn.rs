@@ -105,6 +105,9 @@ impl Vat {
                 continue;
             };
             local_turns += 1;
+            if local_turns % REMOTE_FLUSH_AT == 0 {
+                self.flush_remote().await;
+            }
             self.run_turn(env, &mut tb).await;
         }
         self.commit_group(&mut tb).await;
@@ -138,9 +141,44 @@ impl Vat {
         tb.dedup.clear();
         tb.audit_dirty = false;
         self.tb_spare = tb;
+        // Last: wake the receivers of this batch's cross-vat sends right
+        // before the vat yields (see `remote_out`).
+        self.flush_remote().await;
+    }
+
+    /// Release the deferred cross-vat sends, in the order their turns
+    /// committed them. Same outcome per item as the immediate path in
+    /// `publish_and_deliver` (these are non-durable sends: a rejected one
+    /// is dropped, at-most-once).
+    pub(super) async fn flush_remote(&mut self) {
+        if self.remote_out.is_empty() {
+            return;
+        }
+        let mut out = std::mem::take(&mut self.remote_out);
+        for item in out.drain(..) {
+            let res = match self.fabric.deliver_now(item) {
+                None => Ok(()),
+                Some(item) => self.fabric.deliver(item).await,
+            };
+            match res {
+                Ok(()) => self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1),
+                Err(e) => {
+                    tracing::warn!(error = %e, "outbox delivery failed");
+                    self.metrics.count("outbox_dropped");
+                }
+            }
+        }
+        // Keep the capacity for the next batch, unless something queued
+        // more while we awaited (cannot happen today: only turns push).
+        if self.remote_out.is_empty() {
+            self.remote_out = out;
+        }
     }
 
     pub(super) async fn special_turn(&mut self, env: Envelope) {
+        // Anything a special turn delivers goes out after the sends of the
+        // turns before it, as when those were delivered mid-turn.
+        self.flush_remote().await;
         // Fabric-level control envelopes never reach cells — they are
         // resolved by the router on receipt. Dropping them here breaks any
         // fault-feedback loop by construction.
@@ -604,6 +642,9 @@ impl Vat {
         if tb.pending.is_empty() {
             return;
         }
+        // Durable deliveries of this group go out after the non-durable
+        // sends of the turns that ran before them.
+        self.flush_remote().await;
         let pending = std::mem::take(&mut tb.pending);
         tb.dedup.clear();
         let res = match self.commit_test_hooks(pending.len()) {
@@ -705,6 +746,15 @@ impl Vat {
                 }
                 continue;
             }
+            if committed_oseq.is_none() {
+                // Non-durable send: released at the end of the batch (see
+                // `remote_out`), in order, with the same failure policy.
+                self.remote_out.push(item);
+                if self.remote_out.len() >= REMOTE_FLUSH_AT {
+                    self.flush_remote().await;
+                }
+                continue;
+            }
             // Only a committed send can be handed to the relay after a
             // failed delivery, so only it needs a copy kept back; a
             // non-durable send goes as is (dropped on failure, by policy).
@@ -779,6 +829,8 @@ impl Vat {
         reason: String,
         elapsed_us: u64,
     ) {
+        // A fault envelope sent below follows the sends of earlier turns.
+        self.flush_remote().await;
         let mut respawn = false;
         if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {
             let undo = match rollback_point {

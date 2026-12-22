@@ -8,6 +8,10 @@ use tokio::sync::mpsc;
 
 use crate::mesh::{RouteAnnounce, RouteAnnounceEntry, RouteTable, POISON};
 use crate::read_mostly::ReadMostly;
+
+/// Local vat mailboxes by vat name. Looked up on every local delivery, so
+/// it uses foldhash rather than the default SipHash.
+type LocalVats = HashMap<String, mpsc::Sender<VatInput>, foldhash::fast::RandomState>;
 use sieveplate_core::{
     CellError, Continuation, Envelope, Port, PromiseId, Promises, Route, VatInput,
 };
@@ -62,7 +66,7 @@ struct Inner {
     listener: RwLock<Option<tokio::task::JoinHandle<()>>>,
     /// Local vat mailboxes, read on every delivery (one copy per shard:
     /// see [`ReadMostly`]).
-    locals: ReadMostly<HashMap<String, mpsc::Sender<VatInput>>>,
+    locals: ReadMostly<LocalVats>,
     /// Per-cell proxies (process cells): raw envelope senders keyed
     /// "vat/cell". Take precedence over whole-vat mailboxes.
     proxies: RwLock<HashMap<String, mpsc::Sender<Envelope>>>,
@@ -137,7 +141,7 @@ impl Fabric {
                 inflight: RwLock::new(HashMap::new()),
                 links: RwLock::new(Vec::new()),
                 listener: RwLock::new(None),
-                locals: ReadMostly::new(HashMap::new()),
+                locals: ReadMostly::new(LocalVats::default()),
                 proxies: RwLock::new(HashMap::new()),
                 proxy_count: std::sync::atomic::AtomicUsize::new(0),
                 peers: RwLock::new(HashMap::new()),
