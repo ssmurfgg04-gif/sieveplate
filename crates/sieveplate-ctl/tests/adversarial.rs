@@ -235,6 +235,7 @@ fn forged_event_is_rejected_on_open() {
 
 /// 4. Process cell without a SEND cap: the parent-side capability check
 /// refuses to deliver on the cell's behalf.
+#[cfg(target_os = "linux")] // process cells and their sandbox need Linux
 #[tokio::test(flavor = "multi_thread")]
 async fn process_cell_without_caps_is_denied_at_parent() {
     // The sandbox-probe cell never sends envelopes by itself; instead we

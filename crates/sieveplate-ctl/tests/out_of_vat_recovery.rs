@@ -1,6 +1,8 @@
 //! Process and wasm cells come back after a host restart with their last
 //! durable state (spec + state pointer are in the event log).
 
+#![cfg_attr(not(target_os = "linux"), allow(unused_imports))]
+
 use std::time::Duration;
 
 use sieveplate_core::{Envelope, Port, Route as _};
@@ -43,6 +45,7 @@ async fn get_count(host: &Host, cell: &str) -> u64 {
     u64::from_le_bytes(v[..8].try_into().unwrap())
 }
 
+#[cfg(target_os = "linux")] // process cells and their sandbox need Linux
 #[tokio::test(flavor = "multi_thread")]
 async fn process_cell_survives_host_restart() {
     let r = root("proc");

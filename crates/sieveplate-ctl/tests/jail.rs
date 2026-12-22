@@ -7,6 +7,8 @@
 //! These run unprivileged: seccomp needs only NO_NEW_PRIVS. Landlock is
 //! kernel-gated (≥ 5.13) — the worker reports, we don't assert it here.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::time::Duration;
 
 use sieveplate_engine::{CellSpec, Host, HostConfig, Isolation};
@@ -48,6 +50,7 @@ fn proc_spec(name: &str, template: &str, sandbox: SandboxPolicy) -> CellSpec {
     }
 }
 
+#[cfg(target_os = "linux")] // process cells and their sandbox need Linux
 #[tokio::test(flavor = "multi_thread")]
 async fn process_cell_computes_and_survives_eviction() {
     let host = test_host("compute", "node-a");
@@ -102,6 +105,7 @@ async fn process_cell_computes_and_survives_eviction() {
     );
 }
 
+#[cfg(target_os = "linux")] // process cells and their sandbox need Linux
 #[tokio::test(flavor = "multi_thread")]
 async fn seccomp_denies_socket_and_file_syscalls() {
     let host = test_host("deny", "node-a");
@@ -153,6 +157,7 @@ async fn seccomp_denies_socket_and_file_syscalls() {
     );
 }
 
+#[cfg(target_os = "linux")] // process cells and their sandbox need Linux
 #[tokio::test(flavor = "multi_thread")]
 async fn sandboxless_worker_still_runs_but_is_reported() {
     // A policy with everything disabled must NOT be silently treated as
@@ -192,4 +197,25 @@ async fn sandboxless_worker_still_runs_but_is_reported() {
     let _ = std::fs::remove_dir_all(
         std::env::temp_dir().join(format!("sp-jail-nosbx-{}", std::process::id())),
     );
+}
+
+/// Outside Linux a process cell refuses to start instead of running its
+/// worker unconfined.
+#[cfg(not(target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn process_cells_refuse_outside_linux() {
+    let host = test_host("refuse", "node-a");
+    let err = host
+        .create_cell(&proc_spec(
+            "pcounter",
+            "builtin:counter",
+            SandboxPolicy::default(),
+        ))
+        .await
+        .expect_err("a process cell must not start without its sandbox");
+    assert!(
+        err.to_string().contains("process cells need Linux"),
+        "unexpected error: {err}"
+    );
+    host.shutdown().await;
 }
