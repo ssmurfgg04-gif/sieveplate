@@ -188,3 +188,52 @@ async fn survivors_adopt_a_crashed_nodes_cells() {
     bn.host.shutdown().await;
     c.host.shutdown().await;
 }
+
+/// Orphan scans skip leases whose holder's `alive/` record is fresh, so a
+/// lease that lapses while its holder stays alive (here: released with no
+/// claimant) must still be adopted by the periodic full scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lapsed_lease_of_a_live_node_is_still_adopted() {
+    let b: Arc<dyn ObjectStore> = Arc::new(FsBucket::open(tmp("live-bucket")).unwrap());
+    let cfg = LeaseConfig {
+        ttl: Duration::from_millis(200),
+        loss_hold: Duration::from_millis(100),
+        safety_margin: Duration::from_millis(20),
+    };
+    let a = node("la", &b, cfg);
+    let c = node("lc", &b, cfg);
+    let _ra = a.start_renewal();
+    let _rc = c.start_renewal();
+    a.create(&kv("lx")).await.unwrap();
+    put(&a, "lx", "k", "v1").await.unwrap();
+    // c learns that "lx" is held by a, and that a is alive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(c.adopt_orphans("core/l", 4).await.is_empty());
+    // a gives the lease up but keeps running (and renewing its alive record).
+    let mgr = LeaseManager::new(b.clone(), "la", cfg);
+    let held = mgr.read("core/lx").unwrap().unwrap();
+    let h = sieveplate_store::Held {
+        id: "core/lx".into(),
+        incarnation: held.0.incarnation,
+        etag: held.1,
+        valid_until: tokio::time::Instant::now().into_std() + Duration::from_millis(100),
+    };
+    mgr.release(&h).unwrap();
+    let t = Instant::now();
+    let mut adopted = false;
+    while t.elapsed() < Duration::from_secs(8) {
+        if !c.adopt_orphans("core/l", 4).await.is_empty() {
+            adopted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(adopted, "a released lease of a live node was never adopted");
+    // Full scans come every 10 TTLs (2 s here).
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        t.elapsed()
+    );
+    assert_eq!(get(&c, "lx", "k").await.unwrap(), "v1");
+}

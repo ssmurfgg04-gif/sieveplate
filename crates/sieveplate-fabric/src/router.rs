@@ -431,14 +431,23 @@ impl Fabric {
     /// change (ADR-0006). Triggered updates converge in O(diameter); the
     /// periodic refresh is the safety net that bounds recovery if ANY
     /// triggered edge is ever missed (lost frame, unlucky crash timing).
-    /// Default: 2 s on TCP links. Slow store-and-forward transports (the
-    /// GitHub issue bus) override this via [`Fabric::set_mesh_refresh`].
-    pub const MESH_REFRESH_SECS: u64 = 2;
+    /// Default: 1 s on TCP links (it doubles as the link heartbeat: a link
+    /// silent for [`crate::DEFAULT_LINK_IDLE_TIMEOUT`] is closed as dead).
+    /// Slow store-and-forward transports (the GitHub issue bus) override
+    /// this via [`Fabric::set_mesh_refresh`].
+    pub const MESH_REFRESH_SECS: u64 = 1;
 
     /// Register (or replace) a remote peer's frame sender. The peer joins
     /// the mesh at cost 1 and the full table is re-announced so both sides
     /// (and everyone else) converge. The first attach also starts the
     /// periodic refresh loop for this fabric.
+    /// The periodic mesh-refresh interval in seconds.
+    pub fn mesh_refresh_secs(&self) -> u64 {
+        self.inner
+            .mesh_refresh_secs
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Override the periodic mesh-refresh interval BEFORE the first peer
     /// attaches (the loop starts once, lazily, on first attach).
     pub fn set_mesh_refresh(&self, secs: u64) {
@@ -635,11 +644,13 @@ impl Fabric {
 
     /// Register a link task for crash teardown.
     pub fn track_link(&self, task: tokio::task::JoinHandle<()>) {
-        self.inner
-            .links
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(task);
+        let mut links = self.inner.links.write().unwrap_or_else(|p| p.into_inner());
+        // Links come and go (redials): forget finished tasks so the list
+        // does not grow for the life of the host.
+        if links.len() >= 64 {
+            links.retain(|t| !t.is_finished());
+        }
+        links.push(task);
     }
 
     /// Set the listener task (so crash_links can stop accepting too).

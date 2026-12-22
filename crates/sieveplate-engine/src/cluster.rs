@@ -67,7 +67,30 @@ pub struct ClusterNode {
     seen_valid: Mutex<HashMap<String, u64>>,
     /// Renewal cadence for [`ClusterNode::start_renewal`] (ttl / 3).
     renew_every: Duration,
+    /// Lease TTL (also the lifetime of this node's `alive/` record).
+    ttl: Duration,
+    /// Orphan scan cache: lease id -> holder last seen in its record.
+    holders: Mutex<HashMap<String, String>>,
+    /// Orphan scan cache: node -> wall ms until which its `alive/` record
+    /// was seen valid.
+    alive_until: Mutex<HashMap<String, u64>>,
+    /// Wall ms of the last orphan scan that read every foreign lease.
+    last_full_scan: std::sync::atomic::AtomicU64,
 }
+
+/// Node liveness record (`alive/<node>`), refreshed with every renewal
+/// pass. Orphan scans skip the leases of nodes whose record is fresh, so a
+/// scan costs O(nodes) bucket reads instead of O(cells in the cluster).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AliveRecord {
+    pub node: String,
+    pub expires_wall_ms: u64,
+}
+
+/// A scan reads EVERY foreign lease at least this many TTLs apart, so a
+/// lease that lapsed while its holder stayed alive (a renewal that failed
+/// for one cell, a release without a claimant) is still adopted.
+pub const FULL_SCAN_EVERY_TTLS: u32 = 10;
 
 /// Upper bound on concurrent lease renewals in [`ClusterNode::renew_all`].
 pub const RENEW_PARALLEL: usize = 16;
@@ -86,6 +109,10 @@ impl ClusterNode {
         let renew_every = (cfg.ttl / 3).max(Duration::from_millis(5));
         Self {
             renew_every,
+            ttl: cfg.ttl,
+            holders: Mutex::new(HashMap::new()),
+            alive_until: Mutex::new(HashMap::new()),
+            last_full_scan: std::sync::atomic::AtomicU64::new(0),
             leases: LeaseManager::new(bucket.clone(), &id, cfg),
             ckpts: Arc::new(CheckpointStore::with_background_deletes(bucket.clone())),
             id,
@@ -353,6 +380,10 @@ impl ClusterNode {
     /// hundreds of cells a sequential pass of bucket round trips can take
     /// longer than the lease TTL, and every lease would lapse.
     pub fn renew_all(&self) -> Vec<String> {
+        // Liveness record first: peers skip this node's leases while it is
+        // fresh. It never grants anything (every claim is still a
+        // conditional write on the lease itself); it only saves reads.
+        self.publish_alive();
         let held: Vec<Held> = self.owned.lock().unwrap().values().cloned().collect();
         if held.is_empty() {
             return Vec::new();
@@ -403,16 +434,71 @@ impl ClusterNode {
         lost
     }
 
+    /// Write this node's `alive/` record (expires one TTL from now).
+    fn publish_alive(&self) {
+        if self.is_dead() {
+            return;
+        }
+        let r = AliveRecord {
+            node: self.id.clone(),
+            expires_wall_ms: sieveplate_store::fencing::wall_ms() + self.ttl.as_millis() as u64,
+        };
+        if let Ok(b) = serde_json::to_vec(&r) {
+            let _ = self
+                .bucket
+                .put(&format!("alive/{}", self.id), &b, PutCond::None);
+        }
+    }
+
+    /// Wall ms until which `node`'s liveness record is valid (0: unknown
+    /// or lapsed). Records are cached until their expiry.
+    fn alive_until(&self, node: &str, now: u64) -> u64 {
+        if let Some(u) = self.alive_until.lock().unwrap().get(node) {
+            if *u > now {
+                return *u;
+            }
+        }
+        let until = match self.bucket.get(&format!("alive/{node}")) {
+            Ok(Some((b, _))) => serde_json::from_slice::<AliveRecord>(&b)
+                .map(|r| r.expires_wall_ms)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        self.alive_until
+            .lock()
+            .unwrap()
+            .insert(node.to_string(), until);
+        until
+    }
+
     /// Lease ids under `lease/<scope>` that look free or lapsed and that
     /// this node does not own. Records seen valid are cached until their
-    /// expiry, so a scan costs one LIST plus one GET per lease that could
-    /// have lapsed since the last scan.
+    /// expiry, and leases whose last-seen holder has a fresh `alive/`
+    /// record are skipped, so a scan costs one LIST, one GET per node whose
+    /// liveness record expired, and one GET per lease of a node that may be
+    /// dead. Every [`FULL_SCAN_EVERY_TTLS`] TTLs a scan reads every foreign
+    /// lease anyway.
     fn orphan_candidates(&self, scope: &str) -> Result<Vec<String>, CellError> {
         let keys = self
             .bucket
             .list(&format!("lease/{scope}"))
             .map_err(|e| CellError::Store(e.to_string()))?;
         let now = sieveplate_store::fencing::wall_ms();
+        let full_every = self.ttl.as_millis() as u64 * FULL_SCAN_EVERY_TTLS as u64;
+        let last_full = self
+            .last_full_scan
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let full = now.saturating_sub(last_full) >= full_every;
+        if full {
+            self.last_full_scan
+                .store(now, std::sync::atomic::Ordering::Relaxed);
+        }
+        let holders: HashMap<String, String> = if full {
+            HashMap::new()
+        } else {
+            self.holders.lock().unwrap().clone()
+        };
+        let mut live_nodes: HashMap<String, bool> = HashMap::new();
         let owned: HashSet<String> = self.owned.lock().unwrap().keys().cloned().collect();
         let mut todo = Vec::new();
         for k in keys {
@@ -430,6 +516,14 @@ impl ClusterNode {
                 .is_some_and(|until| *until > now)
             {
                 continue;
+            }
+            if let Some(h) = holders.get(id) {
+                let live = *live_nodes
+                    .entry(h.clone())
+                    .or_insert_with(|| h != &self.id && self.alive_until(h, now) > now);
+                if live {
+                    continue;
+                }
             }
             todo.push(id.to_string());
         }
@@ -449,12 +543,19 @@ impl ClusterNode {
             for id in ids {
                 match self.leases.read(&id) {
                     Ok(Some((r, _))) if !r.released && r.expires_wall_ms > now => {
+                        self.holders
+                            .lock()
+                            .unwrap()
+                            .insert(id.clone(), r.holder.clone());
                         self.seen_valid
                             .lock()
                             .unwrap()
                             .insert(id, r.expires_wall_ms);
                     }
-                    Ok(Some(_)) => expired.push(id),
+                    Ok(Some(_)) => {
+                        self.holders.lock().unwrap().remove(&id);
+                        expired.push(id)
+                    }
                     Ok(None) | Err(_) => {}
                 }
             }
