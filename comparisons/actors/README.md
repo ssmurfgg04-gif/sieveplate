@@ -26,6 +26,9 @@ Sieveplate rows:
   audit, one vat per core. This is the row the `× sieveplate` ratios use.
 - `sieveplate-audit-none`: per-turn audit records off.
 - `sieveplate-1vat`: everything in one vat (one core).
+- `sieveplate-base` (only when the workflow's `baseline_ref` input is set):
+  that ref's Sieveplate, default settings, run interleaved on the same
+  machines as a same-hardware before/after.
 
 Actix rows: `actix` spreads actors round-robin over one arbiter per core
 (so most messages cross threads, as with Sieveplate's vats); `actix-local`
