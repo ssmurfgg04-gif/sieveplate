@@ -156,7 +156,18 @@ fn cell_name(prefix: &str, node: usize, j: usize) -> String {
 pub fn node(a: &[String]) -> anyhow::Result<()> {
     let ops = Arc::new(OpCounts::default());
     let bucket: Arc<dyn sieveplate_store::ObjectStore> = Arc::new(Counted {
-        inner: crate::fencing::open_bucket(&a[0])?,
+        inner: {
+            // One reset from a loaded store must not kill the node at start.
+            let mut b = crate::fencing::open_bucket(&a[0]);
+            for _ in 0..4 {
+                if b.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                b = crate::fencing::open_bucket(&a[0]);
+            }
+            b?
+        },
         ops: ops.clone(),
     });
     let id = a[1].clone();
