@@ -54,6 +54,9 @@ ratatui = "0.30.2"
 crossterm = "0.29.0"
 libc.workspace = true
 mimalloc = "0.1"
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
 
 [dev-dependencies]
 futures.workspace = true

@@ -65,6 +65,89 @@ pub struct SystemSpec {
     /// closure hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<WebSearchCfg>,
+    /// Optional request/reply HTTP API for applications (off when absent).
+    /// Skipped when absent so existing specs keep their closure hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ApiCfg>,
+}
+
+/// `[api]`: HTTP/1.1 request/reply API for applications (see
+/// `docs/http-api.md`). Nothing is reachable unless an `[[api.allow]]`
+/// entry names the cell and the message kind.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiCfg {
+    /// Address to listen on, e.g. `127.0.0.1:7790`.
+    pub listen: String,
+    /// NAME of the environment variable that holds the bearer token. The
+    /// token itself never goes in the spec. Required unless `listen` is a
+    /// loopback address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    /// Per-request reply timeout.
+    #[serde(default = "default_api_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Largest request body accepted.
+    #[serde(default = "default_api_max_body")]
+    pub max_body_bytes: usize,
+    /// Cells and message kinds callers may reach.
+    #[serde(default, rename = "allow")]
+    pub allow: Vec<ApiAllow>,
+}
+
+/// One `[[api.allow]]` entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiAllow {
+    /// `vat/cell`, e.g. `core/counter`.
+    pub cell: String,
+    /// Message kinds callers may send; `["*"]` allows every kind.
+    pub kinds: Vec<String>,
+}
+
+fn default_api_timeout_ms() -> u64 {
+    5000
+}
+fn default_api_max_body() -> usize {
+    1 << 20
+}
+
+impl ApiCfg {
+    /// Is a call of `kind` to `vat/cell` allowed?
+    pub fn allows(&self, vat: &str, cell: &str, kind: &str) -> bool {
+        self.allow.iter().any(|a| {
+            a.cell.split_once('/') == Some((vat, cell))
+                && a.kinds.iter().any(|k| k == "*" || k == kind)
+        })
+    }
+
+    fn validate(&self) -> Result<(), SpecError> {
+        let err = |m: String| Err(SpecError::Validation(m));
+        let addr: std::net::SocketAddr = match self.listen.parse() {
+            Ok(a) => a,
+            Err(_) => return err(format!("[api] listen '{}' is not ip:port", self.listen)),
+        };
+        if !addr.ip().is_loopback() && self.token_env.is_none() {
+            return err(format!(
+                "[api] listen {} is reachable from other machines: set token_env to the \
+                 name of an environment variable holding a bearer token",
+                self.listen
+            ));
+        }
+        for a in &self.allow {
+            if a.cell
+                .split_once('/')
+                .is_none_or(|(v, c)| v.is_empty() || c.is_empty())
+            {
+                return err(format!("[[api.allow]] cell '{}' must be vat/cell", a.cell));
+            }
+            if a.kinds.is_empty() {
+                return err(format!("[[api.allow]] for '{}' lists no kinds", a.cell));
+            }
+        }
+        if self.timeout_ms == 0 {
+            return err("[api] timeout_ms must be above 0".into());
+        }
+        Ok(())
+    }
 }
 
 /// `[web_search]`: the opt-in web search add-on (see
@@ -387,6 +470,9 @@ impl SystemSpec {
             }
         }
         self.validate_web_search()?;
+        if let Some(a) = &self.api {
+            a.validate()?;
+        }
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.senses {
             if !seen.insert(format!("sense:{}", s.name)) {

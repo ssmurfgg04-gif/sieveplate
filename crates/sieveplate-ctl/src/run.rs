@@ -104,10 +104,14 @@ pub struct Booted {
     pub sense_handles: Vec<tokio::task::JoinHandle<()>>,
     pub pump_handle: tokio::task::JoinHandle<()>,
     pub network: Option<sieveplate_fabric::Network>,
+    pub api: Option<crate::api::ApiServer>,
 }
 
 /// Tear a booted system down cleanly.
 pub async fn teardown(b: Booted) {
+    if let Some(a) = &b.api {
+        a.stop();
+    }
     for h in b.sense_handles {
         h.abort();
     }
@@ -323,11 +327,25 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
     );
     let pump_handle = tokio::spawn(pump.run());
 
+    // Request/reply API last: it reports ready only once everything above
+    // (recovery, cells, links, senses) is up.
+    let api = match &spec.api {
+        Some(cfg) => {
+            let token = crate::api::token_from_env(cfg)?;
+            Some(
+                crate::api::serve(cfg.clone(), host.host.clone(), host.fabric.clone(), token)
+                    .await?,
+            )
+        }
+        None => None,
+    };
+
     Ok(Booted {
         host,
         sense_handles: handles,
         pump_handle,
         network,
+        api,
     })
 }
 
@@ -350,6 +368,9 @@ pub async fn run_file(file: &str, root: &str) -> Result<()> {
     }
     if let Some(n) = &booted.network {
         println!("\u{2713} listening on {} (secure link)", n.local_addr);
+    }
+    if let Some(a) = &booted.api {
+        println!("\u{2713} API on http://{}", a.local_addr);
     }
     for s in &spec.senses {
         println!("\u{2713} sense {} (kind={})", s.name, s.kind);
