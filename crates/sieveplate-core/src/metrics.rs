@@ -66,19 +66,50 @@ fixed! { Ser, SER_NAMES, ser_index;
 }
 
 pub struct Metrics {
-    fixed: Vec<AtomicU64>,
-    fixed_series: Vec<Mutex<Series>>,
+    /// Fixed counters and series, striped so that vats running on
+    /// different threads never write the same cache line: each thread
+    /// writes the shard it was assigned (round-robin, first use) and
+    /// readers sum the shards. Before, every turn on every vat did several
+    /// atomic adds on one shared line and took one shared mutex.
+    shards: Box<[Shard]>,
     counters: Mutex<BTreeMap<String, u64>>,
     samples: Mutex<BTreeMap<String, Series>>,
+}
+
+/// Number of shards. Threads beyond this share shards (still correct,
+/// just contended again).
+const SHARDS: usize = 8;
+
+/// One stripe of the fixed metrics, on its own cache lines.
+#[repr(align(128))]
+struct Shard {
+    fixed: [AtomicU64; CTR_NAMES.len()],
+    series: [Mutex<Series>; SER_NAMES.len()],
+}
+
+impl Default for Shard {
+    fn default() -> Self {
+        Shard {
+            fixed: std::array::from_fn(|_| AtomicU64::new(0)),
+            series: std::array::from_fn(|_| Mutex::new(Series::default())),
+        }
+    }
+}
+
+/// This thread's shard index.
+fn shard_index() -> usize {
+    use std::sync::atomic::AtomicUsize;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static IDX: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+    }
+    IDX.try_with(|i| *i).unwrap_or(0)
 }
 
 impl Default for Metrics {
     fn default() -> Self {
         Metrics {
-            fixed: (0..CTR_NAMES.len()).map(|_| AtomicU64::new(0)).collect(),
-            fixed_series: (0..SER_NAMES.len())
-                .map(|_| Mutex::new(Series::default()))
-                .collect(),
+            shards: (0..SHARDS).map(|_| Shard::default()).collect(),
             counters: Mutex::new(BTreeMap::new()),
             samples: Mutex::new(BTreeMap::new()),
         }
@@ -226,18 +257,38 @@ impl Metrics {
 
     /// Record one sample into a fixed series.
     pub fn sample(&self, s: Ser, us: u64) {
-        self.fixed_series[s as usize].lock().push(us);
+        self.shards[shard_index()].series[s as usize]
+            .lock()
+            .push(us);
     }
 
     /// Add to a fixed counter.
     pub fn inc(&self, c: Ctr, by: u64) {
-        self.fixed[c as usize].fetch_add(by, Ordering::Relaxed);
+        self.shards[shard_index()].fixed[c as usize].fetch_add(by, Ordering::Relaxed);
+    }
+
+    /// Sum of a fixed counter over the shards.
+    fn fixed_total(&self, i: usize) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.fixed[i].load(Ordering::Relaxed))
+            .fold(0u64, u64::wrapping_add)
+    }
+
+    /// Samples of a fixed series, all shards (each keeps its own most
+    /// recent `MAX_SAMPLES`).
+    fn fixed_samples(&self, i: usize) -> Vec<u64> {
+        let mut v = Vec::new();
+        for s in self.shards.iter() {
+            v.extend_from_slice(&s.series[i].lock().buf);
+        }
+        v
     }
 
     /// Record one latency sample in microseconds.
     pub fn record_us(&self, series: &str, us: u64) {
         if let Some(i) = ser_index(series) {
-            self.fixed_series[i].lock().push(us);
+            self.shards[shard_index()].series[i].lock().push(us);
             return;
         }
         let mut map = self.samples.lock();
@@ -257,7 +308,7 @@ impl Metrics {
     /// Increment a counter by `by`.
     pub fn bump(&self, name: &str, by: u64) {
         if let Some(i) = ctr_index(name) {
-            self.fixed[i].fetch_add(by, Ordering::Relaxed);
+            self.shards[shard_index()].fixed[i].fetch_add(by, Ordering::Relaxed);
             return;
         }
         let mut c = self.counters.lock();
@@ -272,7 +323,7 @@ impl Metrics {
     /// Current value of a counter.
     pub fn counter(&self, name: &str) -> u64 {
         if let Some(i) = ctr_index(name) {
-            return self.fixed[i].load(Ordering::Relaxed);
+            return self.fixed_total(i);
         }
         self.counters.lock().get(name).copied().unwrap_or(0)
     }
@@ -280,7 +331,7 @@ impl Metrics {
     /// Summarize a latency series.
     pub fn summarize(&self, series: &str) -> Option<Summary> {
         let mut v = match ser_index(series) {
-            Some(i) => self.fixed_series[i].lock().buf.clone(),
+            Some(i) => self.fixed_samples(i),
             None => self.samples.lock().get(series).map(|s| s.buf.clone())?,
         };
         if v.is_empty() {
@@ -308,7 +359,11 @@ impl Metrics {
     /// Number of samples currently kept for a series.
     pub fn sample_len(&self, series: &str) -> usize {
         if let Some(i) = ser_index(series) {
-            return self.fixed_series[i].lock().buf.len();
+            return self
+                .shards
+                .iter()
+                .map(|s| s.series[i].lock().buf.len())
+                .sum();
         }
         self.samples.lock().get(series).map_or(0, |s| s.buf.len())
     }
@@ -317,7 +372,7 @@ impl Metrics {
     pub fn snapshot(&self) -> MetricsSnapshot {
         let mut counters = self.counters.lock().clone();
         for (i, n) in CTR_NAMES.iter().enumerate() {
-            let v = self.fixed[i].load(Ordering::Relaxed);
+            let v = self.fixed_total(i);
             if v > 0 {
                 counters.insert((*n).to_string(), v);
             }
@@ -429,5 +484,31 @@ mod tests {
             snap.to_prometheus_text(),
             "# sieveplate: no metrics recorded yet\n"
         );
+    }
+    /// Counters and fixed series written from many threads (one shard
+    /// each, more threads than shards) add up exactly.
+    #[test]
+    fn sharded_counters_sum_across_threads() {
+        let m = std::sync::Arc::new(Metrics::new());
+        let threads: Vec<_> = (0..(SHARDS + 3))
+            .map(|t| {
+                let m = m.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..1000 {
+                        m.inc(Ctr::TurnsOk, 1);
+                        m.bump("turns_ok", 2);
+                        m.sample(Ser::TurnUs, t as u64);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let n = (SHARDS + 3) as u64 * 1000;
+        assert_eq!(m.counter("turns_ok"), 3 * n);
+        assert_eq!(m.sample_len("turn_us"), n as usize);
+        assert_eq!(m.summarize("turn_us").unwrap().n, n);
+        assert_eq!(m.snapshot().counters.get("turns_ok"), Some(&(3 * n)));
     }
 }

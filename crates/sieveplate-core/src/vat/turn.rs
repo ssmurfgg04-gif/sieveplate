@@ -210,12 +210,14 @@ impl Vat {
         // Rollback point: a full pre-turn snapshot, or — for durable cells
         // with incremental state — change tracking from the current state
         // (no whole-state serialization on the durable path).
-        let rollback_point = {
+        // The policy is read once here: the handler cannot change it.
+        let (rollback_point, persist_on_turn, audit) = {
             let entry = match self.entries.get_mut(cname.as_str()) {
                 Some(VatEntry::Live(e)) => e,
                 _ => unreachable!("live entry invariant"),
             };
-            if entry.policy.persist_on_turn && entry.cell.delta_begin() {
+            let (persist_on_turn, audit) = (entry.policy.persist_on_turn, entry.policy.audit);
+            let rp = if persist_on_turn && entry.cell.delta_begin() {
                 RollbackPoint::Tracked
             } else {
                 let snap = entry.cell.snapshot();
@@ -224,7 +226,8 @@ impl Vat {
                         .inc(crate::metrics::Ctr::StateBytesSerialized, b.len() as u64);
                 }
                 RollbackPoint::Full(snap)
-            }
+            };
+            (rp, persist_on_turn, audit)
         };
 
         // Reused across turns (cleared before it goes back): sends collect
@@ -247,20 +250,19 @@ impl Vat {
                 outbox: &mut outbox,
                 reply: &mut reply,
                 caps,
-                fabric: Arc::clone(&self.fabric),
-                promises: Arc::clone(&self.promises),
-                self_port: self_port.clone(),
+                fabric: &self.fabric,
+                promises: &self.promises,
+                self_port: &self_port,
             };
             // Run the handler; panics are caught and become rollbacks.
             let fut = cell.handle(&env, &mut ctx);
             AssertUnwindSafe(fut).catch_unwind().await
         };
 
-        let persist_on_turn = match self.entries.get(cname.as_str()) {
-            Some(VatEntry::Live(e)) => e.policy.persist_on_turn,
-            _ => unreachable!("live entry invariant"),
-        };
-        let elapsed_us = started.elapsed().as_micros() as u64;
+        // One clock read for the turn's duration and the cell's activity
+        // stamp (clock reads were ~8% of a turn).
+        let ended = Instant::now();
+        let elapsed_us = ended.duration_since(started).as_micros() as u64;
 
         match outcome {
             Ok(Ok(())) => {
@@ -384,17 +386,13 @@ impl Vat {
                     // the audit record afterwards is fire-and-forget (its
                     // flush is batched). A failed delivery is dropped
                     // (at-most-once boundary).
-                    self.publish_and_deliver(&cname, &mut durable, None, None, elapsed_us)
+                    self.publish_and_deliver(&cname, &mut durable, None, None, elapsed_us, ended)
                         .await;
                     durable.clear();
                     self.turn_outbox = durable;
                     // Deliveries have already escaped, so a failed audit
                     // write can neither be rolled back nor retried here —
                     // but it must not be silently ignored either.
-                    let audit = match self.entries.get(cname.as_str()) {
-                        Some(VatEntry::Live(e)) => e.policy.audit,
-                        _ => AuditLevel::Full,
-                    };
                     // Buffer instead of appending one log record per turn:
                     // packed in place now, drained as `turn_batch` records
                     // on the lazy audit flush (see AUDIT_FLUSH_DELAY). The
@@ -647,6 +645,7 @@ impl Vat {
                         Some(p.oseq),
                         Some(p.snap),
                         p.elapsed_us,
+                        Instant::now(),
                     )
                     .await;
                 }
@@ -674,12 +673,13 @@ impl Vat {
         committed_oseq: Option<u64>,
         snapshot_hash: Option<Hash>,
         elapsed_us: u64,
+        now: Instant,
     ) {
         let entry = match self.entries.get_mut(cname) {
             Some(VatEntry::Live(e)) => e,
             _ => unreachable!("live entry invariant"),
         };
-        entry.last_activity = Instant::now();
+        entry.last_activity = now;
         entry.fail_count = 0;
         if let Some(h) = &snapshot_hash {
             entry.last_snapshot = hex_to_bytes32(h);

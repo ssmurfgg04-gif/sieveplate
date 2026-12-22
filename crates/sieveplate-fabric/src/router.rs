@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::mesh::{RouteAnnounce, RouteAnnounceEntry, RouteTable, POISON};
+use crate::read_mostly::ReadMostly;
 use sieveplate_core::{
     CellError, Continuation, Envelope, Port, PromiseId, Promises, Route, VatInput,
 };
@@ -59,10 +60,15 @@ struct Inner {
     links: RwLock<Vec<tokio::task::JoinHandle<()>>>,
     /// Listener handle (Network::shutdown aborts this).
     listener: RwLock<Option<tokio::task::JoinHandle<()>>>,
-    locals: RwLock<HashMap<String, mpsc::Sender<VatInput>>>,
+    /// Local vat mailboxes, read on every delivery (one copy per shard:
+    /// see [`ReadMostly`]).
+    locals: ReadMostly<HashMap<String, mpsc::Sender<VatInput>>>,
     /// Per-cell proxies (process cells): raw envelope senders keyed
     /// "vat/cell". Take precedence over whole-vat mailboxes.
     proxies: RwLock<HashMap<String, mpsc::Sender<Envelope>>>,
+    /// `proxies.len()`, kept under its write lock: the delivery fast path
+    /// checks "no proxies" with a plain load instead of taking the lock.
+    proxy_count: std::sync::atomic::AtomicUsize,
     /// Direct peer links: name → (frame sender, connection id). The id
     /// makes disconnect handling generation-aware: a LATE EOF from a dead
     /// socket must never erase the state of a NEWER link to the same peer
@@ -131,8 +137,9 @@ impl Fabric {
                 inflight: RwLock::new(HashMap::new()),
                 links: RwLock::new(Vec::new()),
                 listener: RwLock::new(None),
-                locals: RwLock::new(HashMap::new()),
+                locals: ReadMostly::new(HashMap::new()),
                 proxies: RwLock::new(HashMap::new()),
+                proxy_count: std::sync::atomic::AtomicUsize::new(0),
                 peers: RwLock::new(HashMap::new()),
                 conn_seq: std::sync::atomic::AtomicU64::new(1),
                 refresh_started: std::sync::atomic::AtomicBool::new(false),
@@ -349,29 +356,35 @@ impl Fabric {
 
     /// Register a local vat's mailbox.
     pub fn attach_local_vat(&self, vat: &str, tx: mpsc::Sender<VatInput>) {
-        self.inner
-            .locals
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(vat.to_string(), tx);
+        self.inner.locals.update(|m| {
+            m.insert(vat.to_string(), tx.clone());
+        });
     }
 
     /// Register a per-cell proxy target (process cells): envelopes whose
     /// `to` resolves to this vat/cell pair go to the proxy verbatim.
     pub fn attach_proxy(&self, vat: &str, cell: &str, tx: mpsc::Sender<Envelope>) {
-        self.inner
+        let mut p = self
+            .inner
             .proxies
             .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(format!("{vat}/{cell}"), tx);
+            .unwrap_or_else(|p| p.into_inner());
+        p.insert(format!("{vat}/{cell}"), tx);
+        self.inner
+            .proxy_count
+            .store(p.len(), std::sync::atomic::Ordering::Release);
     }
 
     pub fn drop_proxy(&self, vat: &str, cell: &str) {
-        self.inner
+        let mut p = self
+            .inner
             .proxies
             .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&format!("{vat}/{cell}"));
+            .unwrap_or_else(|p| p.into_inner());
+        p.remove(&format!("{vat}/{cell}"));
+        self.inner
+            .proxy_count
+            .store(p.len(), std::sync::atomic::Ordering::Release);
     }
 
     /// How often the full table is re-announced even with no topology
@@ -714,13 +727,7 @@ impl Fabric {
                 .admit_send(&tx, env, &vat_name, move || CellError::VatClosed(ck), admit)
                 .await;
         }
-        let tx = self
-            .inner
-            .locals
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(env.to.vat.as_str())
-            .cloned();
+        let tx = self.inner.locals.read().get(env.to.vat.as_str()).cloned();
         match tx {
             Some(tx) => {
                 let vn = vat_name.clone();
@@ -877,18 +884,17 @@ impl Route for Fabric {
         {
             return Some(env);
         }
-        if !self
+        if self
             .inner
-            .proxies
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_empty()
+            .proxy_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
         {
             return Some(env);
         }
         // `try_send` never blocks, so it runs under the read guard (no
         // sender clone).
-        let locals = self.inner.locals.read().unwrap_or_else(|p| p.into_inner());
+        let locals = self.inner.locals.read();
         let Some(tx) = locals.get(env.to.vat.as_str()) else {
             return Some(env);
         };

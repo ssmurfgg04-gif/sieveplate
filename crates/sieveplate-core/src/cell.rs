@@ -54,9 +54,9 @@ impl TurnRunner {
             outbox: &mut self.outbox,
             reply: &mut self.reply,
             caps: &self.caps,
-            fabric: Arc::clone(&self.fabric),
-            promises: Arc::clone(&self.promises),
-            self_port: self.self_port.clone(),
+            fabric: &self.fabric,
+            promises: &self.promises,
+            self_port: &self.self_port,
         }
     }
 
@@ -95,9 +95,11 @@ pub struct TurnCtx<'a> {
     pub(crate) outbox: &'a mut Vec<Envelope>,
     pub(crate) reply: &'a mut Option<Vec<u8>>,
     pub(crate) caps: &'a crate::cap::CapTable,
-    pub(crate) fabric: Arc<dyn Route>,
-    pub(crate) promises: Arc<Promises>,
-    pub(crate) self_port: Port,
+    // Borrowed, not cloned: a clone per turn was two atomic increments
+    // (and two decrements) on Arcs shared by every vat of the host.
+    pub(crate) fabric: &'a Arc<dyn Route>,
+    pub(crate) promises: &'a Arc<Promises>,
+    pub(crate) self_port: &'a Port,
 }
 
 /// Cells may not emit runtime-reserved (`__`) kinds (SA-02).
@@ -116,7 +118,7 @@ impl<'a> TurnCtx<'a> {
         reject_reserved(kind)?;
         let target = crate::port::parse_port(to, &self.self_port.host, &self.self_port.vat)?;
         // Implicit self-authority; otherwise a SEND capability is required.
-        if target != self.self_port && !self.caps.grants(&target, crate::cap::Rights::SEND) {
+        if target != *self.self_port && !self.caps.grants(&target, crate::cap::Rights::SEND) {
             return Err(CellError::NoCap {
                 needed: "send".into(),
                 target: target.to_path(),
@@ -139,7 +141,7 @@ impl<'a> TurnCtx<'a> {
     ) -> Result<crate::envelope::PromiseId, CellError> {
         reject_reserved(kind)?;
         let target = crate::port::parse_port(to, &self.self_port.host, &self.self_port.vat)?;
-        if target != self.self_port && !self.caps.grants(&target, crate::cap::Rights::CALL) {
+        if target != *self.self_port && !self.caps.grants(&target, crate::cap::Rights::CALL) {
             return Err(CellError::NoCap {
                 needed: "call".into(),
                 target: target.to_path(),
@@ -167,7 +169,7 @@ impl<'a> TurnCtx<'a> {
         let target = crate::port::parse_port(to, &self.self_port.host, &self.self_port.vat)?;
         // A fired continuation is a CALL to `target` (its reply resolves
         // `next`): it needs the same authority as `call` (SA-01).
-        if target != self.self_port && !self.caps.grants(&target, crate::cap::Rights::CALL) {
+        if target != *self.self_port && !self.caps.grants(&target, crate::cap::Rights::CALL) {
             return Err(CellError::NoCap {
                 needed: "call".into(),
                 target: target.to_path(),
@@ -203,7 +205,7 @@ impl<'a> TurnCtx<'a> {
 
     /// The port of the cell currently running this turn.
     pub fn self_port(&self) -> &Port {
-        &self.self_port
+        self.self_port
     }
 
     /// Live capabilities (for audit/debug inside handlers).
