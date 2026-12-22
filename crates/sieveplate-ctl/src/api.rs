@@ -11,7 +11,13 @@
 //! ```
 //!
 //! Nothing is reachable unless an `[[api.allow]]` entry names the cell and
-//! the kind (capabilities: no ambient authority). With `token_env` set,
+//! the kind (capabilities: no ambient authority).
+//!
+//! In cluster mode a call is served only by the node that owns the cell:
+//! writes are acknowledged after the shared store confirmed the cell's new
+//! state (kinds in `read_kinds` skip that), another node answers
+//! `307 Temporary Redirect` to the owner's advertised URL, and a cell that
+//! is being taken over answers `503` with `Retry-After: 1`. With `token_env` set,
 //! every request needs `Authorization: Bearer <token>`; a listener that is
 //! not on loopback must have one (the spec refuses to load otherwise).
 
@@ -25,8 +31,22 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
 use sieveplate_core::{CellError, Envelope, Port};
+use sieveplate_engine::{ClusterNode, Route};
 use sieveplate_fabric::Fabric;
+use sieveplate_store::ObjectStore;
 use sieveplate_sysdef::ApiCfg;
+
+/// Cluster mode: the node and the shared store (for owners' API URLs).
+#[derive(Clone)]
+pub struct ClusterCtx {
+    pub node: Arc<ClusterNode>,
+    pub bucket: Arc<dyn ObjectStore>,
+}
+
+/// Bucket key under which a node advertises its API URL.
+pub fn api_url_key(node: &str) -> String {
+    format!("api/{node}")
+}
 
 /// Shortest token accepted (bytes).
 pub const MIN_TOKEN_LEN: usize = 16;
@@ -37,6 +57,7 @@ struct Api {
     fabric: Fabric,
     token: Option<Vec<u8>>,
     ready: Arc<AtomicBool>,
+    cluster: Option<ClusterCtx>,
 }
 
 /// A running API listener.
@@ -73,6 +94,7 @@ pub async fn serve(
     host: String,
     fabric: Fabric,
     token: Option<Vec<u8>>,
+    cluster: Option<ClusterCtx>,
 ) -> Result<ApiServer> {
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     let local_addr = listener.local_addr()?;
@@ -86,6 +108,7 @@ pub async fn serve(
         fabric,
         token,
         ready: ready.clone(),
+        cluster,
     });
     let task = tokio::spawn(async move {
         loop {
@@ -211,6 +234,11 @@ impl Api {
                 )
             }
         };
+        if let Some(cl) = &self.cluster {
+            return self
+                .handle_cluster(cl, mode, &vat, &cell, &kind, body, &path)
+                .await;
+        }
         let port = Port::new(&self.host, vat.as_str(), cell.as_str());
         if mode == "send" {
             return match self
@@ -236,4 +264,74 @@ impl Api {
             Err(e) => error(status_of(&e), e),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_cluster(
+        &self,
+        cl: &ClusterCtx,
+        mode: &str,
+        vat: &str,
+        cell: &str,
+        kind: &str,
+        body: Vec<u8>,
+        path: &str,
+    ) -> Response<Full<Bytes>> {
+        // Routing may read the lease from the store: off the async workers.
+        let route = {
+            let (node, v, c) = (cl.node.clone(), vat.to_string(), cell.to_string());
+            tokio::task::spawn_blocking(move || node.route(&v, &c))
+                .await
+                .unwrap_or(Route::Unowned)
+        };
+        let res = match route {
+            Route::Local if self.cfg.is_read(vat, cell, kind) => {
+                cl.node.call(vat, cell, kind, body).await
+            }
+            Route::Local => cl.node.call_durable(vat, cell, kind, body).await,
+            Route::Redirect(owner) => return self.redirect(cl, &owner, path).await,
+            Route::Unowned => return unavailable(),
+        };
+        match res {
+            Ok(_) if mode == "send" => reply(StatusCode::ACCEPTED, "", "text/plain"),
+            Ok(v) => reply(StatusCode::OK, v, "application/octet-stream"),
+            Err(CellError::Other(m)) if m.starts_with("redirect:") => {
+                self.redirect(cl, &m["redirect:".len()..], path).await
+            }
+            Err(CellError::Other(m)) if m == "unowned" => unavailable(),
+            Err(e) => error(status_of(&e), e),
+        }
+    }
+
+    async fn redirect(&self, cl: &ClusterCtx, owner: &str, path: &str) -> Response<Full<Bytes>> {
+        let (bucket, key) = (cl.bucket.clone(), api_url_key(owner));
+        let url = tokio::task::spawn_blocking(move || bucket.get(&key))
+            .await
+            .ok()
+            .and_then(|r| r.ok().flatten())
+            .and_then(|(b, _)| String::from_utf8(b).ok());
+        match url {
+            Some(u) => {
+                let loc = format!("{}{path}", u.trim_end_matches('/'));
+                let body = serde_json::json!({ "error": format!("owned by node {owner}"), "owner": owner, "location": loc }).to_string();
+                let mut r = reply(StatusCode::TEMPORARY_REDIRECT, body, "application/json");
+                if let Ok(v) = loc.parse() {
+                    r.headers_mut().insert("location", v);
+                }
+                r
+            }
+            None => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("owned by node {owner}, which advertises no API URL"),
+            ),
+        }
+    }
+}
+
+fn unavailable() -> Response<Full<Bytes>> {
+    let mut r = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no node owns this cell right now (taking over); retry",
+    );
+    r.headers_mut().insert("retry-after", "1".parse().unwrap());
+    r
 }

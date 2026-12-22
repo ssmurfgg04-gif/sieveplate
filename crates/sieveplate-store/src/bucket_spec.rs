@@ -30,7 +30,10 @@ impl LazyS3 {
         }
         if let Some(t) = g.1 {
             if t.elapsed() < Duration::from_millis(500) {
-                return Err(ObjError::Io(format!("{}: down (lazy open)", self.cfg.endpoint)));
+                return Err(ObjError::Io(format!(
+                    "{}: down (lazy open)",
+                    self.cfg.endpoint
+                )));
             }
         }
         match S3Bucket::open(self.cfg.clone(), &self.prefix) {
@@ -114,7 +117,10 @@ fn member(spec: &str, lazy: bool) -> Result<Arc<dyn ObjectStore>, ObjError> {
 
 /// Open the object store a spec names (see the module docs).
 pub fn open_bucket_spec(spec: &str) -> Result<Arc<dyn ObjectStore>, ObjError> {
-    let (ms, fast) = match (spec.strip_prefix("quorum:"), spec.strip_prefix("quorum-fast:")) {
+    let (ms, fast) = match (
+        spec.strip_prefix("quorum:"),
+        spec.strip_prefix("quorum-fast:"),
+    ) {
         (Some(ms), _) => (Some(ms), false),
         (None, Some(ms)) => (Some(ms), true),
         _ => (None, false),

@@ -1,0 +1,28 @@
+# Three-node cluster on one machine, sharing a directory as the store.
+#   for n in 0 1 2; do
+#     SIEVE_NODE=n$n SIEVE_API_LISTEN=127.0.0.1:779$n SIEVE_API_URL=http://127.0.0.1:779$n \
+#       sieve run -f examples/cluster.toml --root ./rt-n$n &
+#   done
+#   curl -sL -X POST http://127.0.0.1:7790/v1/call/core/counter/get | od -An -tu8
+# See docs/cluster-mode.md.
+
+[system]
+name = "cluster-demo"
+
+[cluster]
+bucket = "fs:./cluster-bucket"
+lease_ttl_ms = 2000
+loss_hold_ms = 2000
+
+[api]
+listen = "127.0.0.1:7790"
+
+[[cell]]
+name = "counter"
+vat = "core"
+template = "builtin:counter"
+
+[[api.allow]]
+cell = "core/counter"
+kinds = ["add", "get"]
+read_kinds = ["get"]
