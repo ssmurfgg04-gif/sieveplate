@@ -15,6 +15,20 @@
 //!   `ADD <cell>` -> `OK` | `REDIRECT <node>` | `UNOWNED` | `ERR <msg>`,
 //!   `GET <cell>` -> `VAL <n>` | `REDIRECT <node>` | `UNOWNED` | `ERR <msg>`.
 //!
+//! Modes (argument 10): `kill` (SIGKILL), `pause` (SIGSTOP until the
+//! takeover, then SIGCONT: a zombie), and, with `SIEVE_PARTITION_CMD` set
+//! (see `scripts/netns-cluster.sh`), `partition` (the victim loses all
+//! network traffic, silently, and is healed after the takeover) and
+//! `bucket-partition` (the victim loses only the object store; clients
+//! still reach it, so it is asked for its old cells: it must not serve
+//! them once another node took them over — a "stale serve"). After a
+//! partition heals, a second node is killed and the healed node must
+//! take part in adopting its cells (it rejoined as a working member).
+//! Nodes can run in their own network namespaces: `SIEVE_NODE_ADDRS`
+//! (one IP per node) and `SIEVE_NODE_WRAP` (`ip netns exec sv{i}`).
+//! Every node counts its object-store operations (`STATS`), reported
+//! idle (lease renewal + orphan scans) and per acknowledged write.
+//!
 //! Correctness check per cell, with `acked` = writes that got `OK` and
 //! `uncertain` = writes whose outcome the client could not know (the node
 //! died or failed after the request was sent): the final counter `v` must
@@ -38,6 +52,63 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TBufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::pct;
+
+/// Object-store operations seen by one node.
+#[derive(Default)]
+pub struct OpCounts {
+    pub get: AtomicU64,
+    pub put: AtomicU64,
+    pub list: AtomicU64,
+    pub del: AtomicU64,
+}
+
+/// Counting decorator over any bucket.
+pub struct Counted {
+    pub inner: Arc<dyn sieveplate_store::ObjectStore>,
+    pub ops: Arc<OpCounts>,
+}
+
+impl sieveplate_store::ObjectStore for Counted {
+    fn put(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        cond: sieveplate_store::PutCond,
+    ) -> Result<String, sieveplate_store::ObjError> {
+        self.ops.put.fetch_add(1, Ordering::Relaxed);
+        self.inner.put(key, bytes, cond)
+    }
+    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, sieveplate_store::ObjError> {
+        self.ops.get.fetch_add(1, Ordering::Relaxed);
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &str) -> Result<(), sieveplate_store::ObjError> {
+        self.ops.del.fetch_add(1, Ordering::Relaxed);
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, sieveplate_store::ObjError> {
+        self.ops.list.fetch_add(1, Ordering::Relaxed);
+        self.inner.list(prefix)
+    }
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+    fn durability_boundary(&self) -> &'static str {
+        self.inner.durability_boundary()
+    }
+    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), sieveplate_store::ObjError> {
+        self.ops.put.fetch_add(1, Ordering::Relaxed);
+        self.inner.put_blob(key, bytes)
+    }
+    fn get_blob(&self, key: &str) -> Result<Option<Vec<u8>>, sieveplate_store::ObjError> {
+        self.ops.get.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_blob(key)
+    }
+    fn delete_blob(&self, key: &str) -> Result<(), sieveplate_store::ObjError> {
+        self.ops.del.fetch_add(1, Ordering::Relaxed);
+        self.inner.delete_blob(key)
+    }
+}
 
 const VAT: &str = "core";
 /// Client back-off on a cell after a refused or failed request.
@@ -83,7 +154,22 @@ fn cell_name(prefix: &str, node: usize, j: usize) -> String {
 // ---------------------------------------------------------------------
 
 pub fn node(a: &[String]) -> anyhow::Result<()> {
-    let bucket = crate::fencing::open_bucket(&a[0])?;
+    let ops = Arc::new(OpCounts::default());
+    let bucket: Arc<dyn sieveplate_store::ObjectStore> = Arc::new(Counted {
+        inner: {
+            // One reset from a loaded store must not kill the node at start.
+            let mut b = crate::fencing::open_bucket(&a[0]);
+            for _ in 0..4 {
+                if b.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                b = crate::fencing::open_bucket(&a[0]);
+            }
+            b?
+        },
+        ops: ops.clone(),
+    });
     let id = a[1].clone();
     let port: u16 = a[2].parse()?;
     let ttl: u64 = a[3].parse()?;
@@ -91,6 +177,10 @@ pub fn node(a: &[String]) -> anyhow::Result<()> {
     let ncells: usize = a[5].parse()?;
     let prefix = a[6].clone();
     let idx: usize = id.trim_start_matches('n').parse()?;
+    let bind_ip = crate::netns::node_ips(idx + 1)
+        .get(idx)
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".into());
     let root = std::env::temp_dir().join(format!("sieve-failover-{prefix}-{id}"));
     let _ = std::fs::remove_dir_all(&root);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -120,7 +210,19 @@ pub fn node(a: &[String]) -> anyhow::Result<()> {
             let name = cell_name(&prefix, idx, j);
             js.spawn(async move {
                 let _p = sem.acquire().await;
-                node.create(&counter(&name)).await
+                // A slow store (quorum over 3 containers on one runner) can
+                // outlast a short lease between claim and first checkpoint:
+                // claim again rather than fail the trial at setup.
+                let mut last = Ok(());
+                for _ in 0..5 {
+                    last = node.create(&counter(&name)).await;
+                    if last.is_ok() {
+                        break;
+                    }
+                    let _ = node.host.destroy_cell(VAT, &name).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                last
             });
         }
         while let Some(r) = js.join_next().await {
@@ -128,15 +230,16 @@ pub fn node(a: &[String]) -> anyhow::Result<()> {
         }
         let scope = format!("{VAT}/{prefix}-");
         let _fo = node.start_failover(&scope, scan_every(ttl, hold), 32);
-        let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+        let listener = TcpListener::bind((bind_ip.as_str(), port)).await?;
         println!("READY {ncells}");
         use std::io::Write;
         std::io::stdout().flush()?;
         loop {
             let (sock, _) = listener.accept().await?;
             let node = node.clone();
+            let ops = ops.clone();
             tokio::spawn(async move {
-                let _ = serve(node, sock).await;
+                let _ = serve(node, sock, ops).await;
             });
         }
     })
@@ -152,7 +255,7 @@ fn refusal(e: &CellError) -> Option<String> {
     }
 }
 
-async fn serve(node: Arc<ClusterNode>, sock: TcpStream) -> anyhow::Result<()> {
+async fn serve(node: Arc<ClusterNode>, sock: TcpStream, ops: Arc<OpCounts>) -> anyhow::Result<()> {
     sock.set_nodelay(true)?;
     let (r, mut w) = sock.into_split();
     let mut lines = TBufReader::new(r).lines();
@@ -173,6 +276,13 @@ async fn serve(node: Arc<ClusterNode>, sock: TcpStream) -> anyhow::Result<()> {
                 Ok(_) => "ERR short reply".into(),
                 Err(e) => refusal(&e).unwrap_or_else(|| format!("ERR {e}")),
             },
+            "STATS" => format!(
+                "STATS {} {} {} {}",
+                ops.get.load(Ordering::Relaxed),
+                ops.put.load(Ordering::Relaxed),
+                ops.list.load(Ordering::Relaxed),
+                ops.del.load(Ordering::Relaxed)
+            ),
             _ => "ERR unknown command".into(),
         };
         w.write_all(out.replace('\n', " ").as_bytes()).await?;
@@ -218,6 +328,7 @@ enum Reply {
 struct Conn {
     nodes: usize,
     base_port: u16,
+    ips: Vec<String>,
     conns: HashMap<
         usize,
         (
@@ -230,7 +341,7 @@ struct Conn {
 impl Conn {
     async fn req(&mut self, node: usize, line: &str) -> Reply {
         if !self.conns.contains_key(&node) {
-            let addr = ("127.0.0.1", self.base_port + node as u16);
+            let addr = (self.ips[node].as_str(), self.base_port + node as u16);
             match tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr)).await {
                 Ok(Ok(s)) => {
                     let _ = s.set_nodelay(true);
@@ -266,6 +377,7 @@ async fn writer(sh: Arc<Shared>, cells: Vec<String>, nodes: usize, base_port: u1
     let mut c = Conn {
         nodes,
         base_port,
+        ips: crate::netns::node_ips(nodes),
         conns: HashMap::new(),
     };
     // Per-cell back-off after a refusal (a real client would not spin on
@@ -389,8 +501,16 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
     let nodes: usize = a.get(7).and_then(|s| s.parse().ok()).unwrap_or(3);
     let base: u16 = a.get(8).and_then(|s| s.parse().ok()).unwrap_or(7400);
     // kill = SIGKILL the victim; pause = SIGSTOP it until its cells were
-    // taken over, then SIGCONT (a zombie that must be fenced out).
-    let pause = a.get(9).is_some_and(|m| m == "pause");
+    // taken over, then SIGCONT (a zombie that must be fenced out);
+    // partition / bucket-partition: see the module docs.
+    let mode = a.get(9).cloned().unwrap_or_else(|| "kill".into());
+    if !["kill", "pause", "partition", "bucket-partition"].contains(&mode.as_str()) {
+        return Err(anyhow!("unknown mode {mode}"));
+    }
+    if mode.contains("partition") && std::env::var("SIEVE_PARTITION_CMD").is_err() {
+        return Err(anyhow!("mode {mode} needs SIEVE_PARTITION_CMD"));
+    }
+    crate::netns::require_netns()?;
     let exe = std::env::current_exe()?;
     let mut bucket_kind = crate::fencing::open_bucket(&spec)?.kind().to_string();
     if spec.starts_with("quorum-fast:") {
@@ -403,12 +523,19 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
     let mut all_recovered: Vec<f64> = Vec::new();
     let mut rates: Vec<f64> = Vec::new();
     let (mut tot_loss, mut tot_dup, mut tot_acked, mut tot_unc) = (0u64, 0u64, 0u64, 0u64);
+    let mut tot_stale = 0u64;
+    let mut rejoin: Vec<f64> = Vec::new();
+    let mut idle_ops: Option<f64> = None;
+    let mut ops_per_write: Vec<f64> = Vec::new();
     for trial in 0..trials {
         let prefix = format!("f{}t{trial}", sieveplate_store::fencing::wall_ms());
         let port0 = base + (trial as u16 % 50) * 10;
         let mut kids = Nodes(Vec::new());
         for i in 0..nodes {
-            let child = Command::new(&exe)
+            let mut argv = crate::netns::wrap_cmd(i);
+            argv.push(exe.to_string_lossy().into_owned());
+            let child = Command::new(&argv[0])
+                .args(&argv[1..])
                 .args([
                     "failover-node",
                     &spec,
@@ -433,7 +560,18 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
         }
         let victim = trial % nodes;
         let res = rt.block_on(run_trial(
-            &mut kids, &prefix, nodes, per_node, nwriters, load_s, victim, port0, ttl, hold, pause,
+            &mut kids,
+            &prefix,
+            nodes,
+            per_node,
+            nwriters,
+            load_s,
+            victim,
+            port0,
+            ttl,
+            hold,
+            &mode,
+            trial == 0,
         ))?;
         drop(kids);
         let mut rec: Vec<f64> = res.recovered.clone();
@@ -445,11 +583,21 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
         tot_dup += res.dup;
         tot_acked += res.acked;
         tot_unc += res.uncertain;
+        tot_stale += res.stale_serves;
+        if let Some(x) = res.rejoin_adopted {
+            rejoin.push(x as f64);
+        }
+        if let Some(x) = res.idle_ops_s {
+            idle_ops = Some(x);
+        }
+        ops_per_write.push(res.ops_per_write);
         println!(
             "RESULT {}",
             serde_json::json!({
                 "bench": "failover-trial", "backend": bucket_kind, "trial": trial,
-                "mode": if pause { "pause" } else { "kill" },
+                "mode": mode, "stale_serves": res.stale_serves,
+                "rejoin_adopted": res.rejoin_adopted, "idle_bucket_ops_s_per_node": res.idle_ops_s,
+                "bucket_ops_per_write": res.ops_per_write,
                 "nodes": nodes, "cells": nodes * per_node, "victim_cells": per_node,
                 "writers": nwriters, "ttl_ms": ttl, "hold_ms": hold,
                 "durable_writes_s": res.rate, "ack_p50_us": res.p50, "ack_p99_us": res.p99,
@@ -472,7 +620,11 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
         "RESULT {}",
         serde_json::json!({
             "bench": "failover", "backend": bucket_kind, "trials": trials, "nodes": nodes,
-            "mode": if pause { "pause" } else { "kill" },
+            "netns": crate::netns::wrapped(),
+            "mode": mode, "stale_serves": tot_stale,
+            "rejoin_adopted_min": if rejoin.is_empty() { None } else { Some(rejoin.iter().cloned().fold(f64::MAX, f64::min)) },
+            "idle_bucket_ops_s_per_node": idle_ops,
+            "bucket_ops_per_write_median": pct(&mut ops_per_write.clone(), 0.5),
             "cells": nodes * per_node, "writers": nwriters, "ttl_ms": ttl, "hold_ms": hold,
             "durable_writes_s_median": pct(&mut rates.clone(), 0.5),
             "takeover_p50_ms": pct(&mut pooled.clone(), 0.50),
@@ -510,6 +662,38 @@ struct TrialOut {
     loss: u64,
     dup: u64,
     survivor_gap: f64,
+    stale_serves: u64,
+    rejoin_adopted: Option<usize>,
+    idle_ops_s: Option<f64>,
+    ops_per_write: f64,
+}
+
+async fn stats_all(c: &mut Conn, alive: &[usize]) -> u64 {
+    let mut tot = 0;
+    for &i in alive {
+        if let Reply::Line(l) = c.req(i, "STATS").await {
+            tot += l
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|x| x.parse::<u64>().ok())
+                .sum::<u64>();
+        }
+    }
+    tot
+}
+
+/// Ask `node` for cells another node owns now: any value is a stale serve.
+async fn stale_probe(c: &mut Conn, node: usize, cells: &[String]) -> u64 {
+    let mut stale = 0;
+    for cell in cells {
+        if let Reply::Line(l) = c.req(node, &format!("GET {cell}")).await {
+            if l.starts_with("VAL ") {
+                eprintln!("STALE node {node} served {cell}: {l}");
+                stale += 1;
+            }
+        }
+    }
+    stale
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -524,8 +708,29 @@ async fn run_trial(
     port0: u16,
     ttl: u64,
     hold: u64,
-    pause: bool,
+    mode: &str,
+    measure_idle: bool,
 ) -> anyhow::Result<TrialOut> {
+    let pause = mode == "pause";
+    let ips = crate::netns::node_ips(nodes);
+    let mut probe = Conn {
+        nodes,
+        base_port: port0,
+        ips: ips.clone(),
+        conns: HashMap::new(),
+    };
+    let everyone: Vec<usize> = (0..nodes).collect();
+    // Background bucket traffic with no writes (lease renewal + orphan
+    // scans), per node.
+    let idle_ops_s = if measure_idle {
+        let o0 = stats_all(&mut probe, &everyone).await;
+        let t = Instant::now();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let o1 = stats_all(&mut probe, &everyone).await;
+        Some((o1 - o0) as f64 / t.elapsed().as_secs_f64() / nodes as f64)
+    } else {
+        None
+    };
     let mut owner = HashMap::new();
     let mut stats = HashMap::new();
     let mut all_cells = Vec::new();
@@ -560,9 +765,13 @@ async fn run_trial(
     let warm = (load_s * 0.2).max(1.0);
     tokio::time::sleep(Duration::from_secs_f64(warm)).await;
     let a0 = sh.acks.load(Ordering::Relaxed);
+    let s0 = stats_all(&mut probe, &everyone).await;
     let tm = Instant::now();
     tokio::time::sleep(Duration::from_secs_f64(load_s - warm)).await;
-    let rate = (sh.acks.load(Ordering::Relaxed) - a0) as f64 / tm.elapsed().as_secs_f64();
+    let s1 = stats_all(&mut probe, &everyone).await;
+    let a1m = sh.acks.load(Ordering::Relaxed);
+    let rate = (a1m - a0) as f64 / tm.elapsed().as_secs_f64();
+    let ops_per_write = (s1 - s0) as f64 / (a1m - a0).max(1) as f64;
     let pre_lat: Vec<f64> = {
         let lo = warm;
         let hi = sh.t0.elapsed().as_secs_f64();
@@ -579,7 +788,15 @@ async fn run_trial(
         .map(|j| cell_name(prefix, victim, j))
         .collect();
     let mut paused: Option<u32> = None;
-    if pause {
+    if mode.contains("partition") {
+        let action = if mode == "partition" {
+            "cut"
+        } else {
+            "cutbucket"
+        };
+        crate::netns::partition(action, victim)?;
+        *sh.kill_at.lock().unwrap() = Some(Instant::now());
+    } else if pause {
         let pid = kids.0[victim].as_ref().map(|c| c.id()).unwrap_or(0);
         signal(pid, "-STOP")?;
         *sh.kill_at.lock().unwrap() = Some(Instant::now());
@@ -607,6 +824,59 @@ async fn run_trial(
         signal(pid, "-CONT")?;
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
+    let mut stale_serves = 0;
+    let mut rejoin_adopted = None;
+    if mode.contains("partition") {
+        if mode == "bucket-partition" {
+            // Clients still reach the victim; its old cells live elsewhere.
+            stale_serves += stale_probe(&mut probe, victim, &victim_cells).await;
+        }
+        crate::netns::partition("heal", victim)?;
+        // A silent partition leaves the victim's pooled bucket connections
+        // stuck in TCP retransmit back-off; the S3 client's socket timeout
+        // (10 s by default) bounds how long a request can stay stuck. Give
+        // the healed node that long to get its bucket I/O moving again
+        // before asking it to take part in an adoption.
+        let settle = std::env::var("SIEVE_S3_IO_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10_000)
+            + 2_000;
+        tokio::time::sleep(Duration::from_millis(settle)).await;
+        stale_serves += stale_probe(&mut probe, victim, &victim_cells).await;
+        // Rejoin: kill another node; the healed one must take part in
+        // adopting its cells.
+        if nodes >= 3 {
+            let second = (victim + 1) % nodes;
+            let second_cells: Vec<String> = (0..per_node)
+                .map(|j| cell_name(prefix, second, j))
+                .collect();
+            {
+                let mut st = sh.stats.lock().unwrap();
+                for c in &second_cells {
+                    st.get_mut(c).unwrap().recovered_ms = None;
+                }
+            }
+            if let Some(mut ch) = kids.0[second].take() {
+                ch.kill()?;
+                *sh.kill_at.lock().unwrap() = Some(Instant::now());
+                ch.wait()?;
+            }
+            let k2 = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let done = {
+                    let st = sh.stats.lock().unwrap();
+                    second_cells.iter().all(|c| st[c].recovered_ms.is_some())
+                };
+                if done || k2.elapsed() > limit {
+                    break;
+                }
+            }
+            let own = sh.owner.lock().unwrap();
+            rejoin_adopted = Some(second_cells.iter().filter(|c| own[*c] == victim).count());
+        }
+    }
     // Two more seconds on the survivors.
     let a1 = sh.acks.load(Ordering::Relaxed);
     let t1 = Instant::now();
@@ -618,19 +888,13 @@ async fn run_trial(
     let mut c = Conn {
         nodes,
         base_port: port0,
+        ips: crate::netns::node_ips(nodes),
         conns: HashMap::new(),
     };
     let (mut loss, mut dup, mut acked, mut unc) = (0u64, 0u64, 0u64, 0u64);
     let mut survivor_gap: f64 = 0.0;
     for cell in &all_cells {
-        let guess = {
-            let g = sh.owner.lock().unwrap()[cell];
-            if g == victim {
-                (victim + 1) % nodes
-            } else {
-                g
-            }
-        };
+        let guess = sh.owner.lock().unwrap()[cell];
         let v = read_back(&mut c, cell, guess, Duration::from_secs(30))
             .await
             .ok_or_else(|| anyhow!("could not read back {cell}"))?;
@@ -671,5 +935,9 @@ async fn run_trial(
         loss,
         dup,
         survivor_gap,
+        stale_serves,
+        rejoin_adopted,
+        idle_ops_s,
+        ops_per_write,
     })
 }

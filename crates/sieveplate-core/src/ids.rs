@@ -4,7 +4,34 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Process-wide counter. Starts at 0 meaning "not seeded yet": the first
+/// draw seeds it from the clock and the process id, so two processes (two
+/// hosts) almost never mint the same ids. Ids are still only guaranteed
+/// unique within one process; the fabric keys everything it tracks across
+/// hosts by (host, id).
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn seed() -> u64 {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = t ^ (u64::from(std::process::id()) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    // Leave 2^62 ids of headroom before wrapping; never 0.
+    (x >> 2) | 1
+}
+
+/// Reserve `n` ids from the shared counter (seeding it on first use).
+fn take(n: u64) -> u64 {
+    let cur = COUNTER.load(Ordering::Relaxed);
+    if cur == 0 {
+        let _ = COUNTER.compare_exchange(0, seed(), Ordering::Relaxed, Ordering::Relaxed);
+    }
+    COUNTER.fetch_add(n, Ordering::Relaxed)
+}
 
 /// Ids a thread reserves from the shared counter at a time.
 const BLOCK: u64 = 1024;
@@ -28,14 +55,14 @@ pub fn next_id() -> u64 {
                 r.set((next + 1, end));
                 next
             } else {
-                let start = COUNTER.fetch_add(BLOCK, Ordering::Relaxed);
+                let start = take(BLOCK);
                 r.set((start + 1, start + BLOCK));
                 start
             }
         })
         // Thread-local storage already torn down (thread exit): take one
         // id straight from the shared counter.
-        .unwrap_or_else(|_| COUNTER.fetch_add(1, Ordering::Relaxed))
+        .unwrap_or_else(|_| take(1))
 }
 
 #[cfg(test)]

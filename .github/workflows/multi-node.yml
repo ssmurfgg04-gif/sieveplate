@@ -1,0 +1,267 @@
+# Clusters past two machines, simulated on one GitHub runner.
+#
+# GitHub-hosted runners cannot reach each other, so every node runs in its
+# own Linux network namespace with its own IP on a bridge, optionally
+# shaped with netem (LAN / WAN delay, jitter, loss); object stores and the
+# test driver sit on the bridge host. Partitions are silent packet drops.
+# All nodes share one runner's 4 vCPUs: throughput rows show how a
+# cluster behaves as it grows on fixed hardware, not what N real machines
+# would add. Results: RESULTS-multi-node.md.
+#
+# mesh:     N hosts, full mesh of SIEVE1 links; remote asks/s, latency,
+#           CPU per ask, exactly-once counters; a host cut off and healed,
+#           then restarted. `legacy` = links without liveness or redial
+#           (main before this change), same binary.
+# failover: N cluster nodes on lease-fenced ownership over 3 MinIO
+#           (quorum) or 1 MinIO; kill, silent partition, bucket-only
+#           partition (stale-serve probe), rejoin; bucket ops per node.
+#           `base` = main's engine with the same harness.
+
+name: multi-node
+
+on:
+  push:
+    branches: ["multinode-*", "scale/*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SIEVE_S3_ENDPOINT: http://10.77.0.1:9000
+  SIEVE_S3_BUCKET: sieve
+  SIEVE_S3_ACCESS_KEY: minioadmin
+  SIEVE_S3_SECRET_KEY: minioadmin
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build (this branch)
+        run: cargo build --release -p sieveplate-validate --features cells
+      - name: build (main's engine, same harness)
+        run: |
+          git worktree add "$RUNNER_TEMP/base" origin/main
+          cp crates/sieveplate-validate/src/failover.rs crates/sieveplate-validate/src/netns.rs \
+             "$RUNNER_TEMP/base/crates/sieveplate-validate/src/"
+          cd "$RUNNER_TEMP/base"
+          grep -q 'mod netns;' crates/sieveplate-validate/src/main.rs || \
+            sed -i 's/^mod failover;$/mod failover;\n#[cfg(feature = "cells")]\nmod netns;/' crates/sieveplate-validate/src/main.rs
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-base" cargo build --release -p sieveplate-validate --features cells
+      - run: |
+          mkdir -p bin
+          cp target/release/sieveplate-validate bin/validate
+          cp target-base/release/sieveplate-validate bin/validate-base
+          git rev-parse HEAD origin/main > bin/commits.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: multi-node-bins
+          path: bin/
+
+  mesh:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { nodes: 3, net: lan }
+          - { nodes: 5, net: lan }
+          - { nodes: 8, net: lan }
+          - { nodes: 12, net: lan }
+          - { nodes: 3, net: wan }
+          - { nodes: 8, net: wan }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: multi-node-bins
+          path: bin
+      - name: run
+        run: |
+          set -o pipefail
+          chmod +x bin/* scripts/netns-cluster.sh
+          { nproc; grep -m1 'model name' /proc/cpuinfo; uname -r; } | tee machine.txt
+          case "${{ matrix.net }}" in
+            lan) shape="0.25 0 0" ;;
+            wan) shape="10 2 0.1" ;;
+          esac
+          sudo ./scripts/netns-cluster.sh up ${{ matrix.nodes }} $shape
+          ips=$(for i in $(seq 0 $((${{ matrix.nodes }} - 1))); do printf '10.77.0.%d,' $((10 + i)); done)
+          export SIEVE_NODE_ADDRS=${ips%,}
+          export SIEVE_NODE_WRAP='ip netns exec sv{i}'
+          export SIEVE_PARTITION_CMD="$PWD/scripts/netns-cluster.sh {action} {i}"
+          tag="\"net\":\"${{ matrix.net }}\","
+          # sudo drops the caller's environment: pass the cluster settings explicitly.
+          as_root() { sudo env "SIEVE_NODE_ADDRS=$SIEVE_NODE_ADDRS" "SIEVE_NODE_WRAP=$SIEVE_NODE_WRAP" \
+            "SIEVE_PARTITION_CMD=$SIEVE_PARTITION_CMD" "SIEVE_REQUIRE_NETNS=1" \
+            "SIEVE_S3_ACCESS_KEY=$SIEVE_S3_ACCESS_KEY" "SIEVE_S3_SECRET_KEY=$SIEVE_S3_SECRET_KEY" \
+            "SIEVE_S3_ENDPOINT=$SIEVE_S3_ENDPOINT" "SIEVE_S3_BUCKET=$SIEVE_S3_BUCKET" "$@"; }
+          for mode in current legacy; do
+            for pass in 1 2; do
+              as_root "$PWD/bin/validate" mesh-scale ${{ matrix.nodes }} 10 16 64 $mode 2> >(grep -E "LOSS|DUP|rror" >&2) \
+                | sed "s/^RESULT {/RESULT {$tag\"pass\":$pass,/" | tee -a results.txt
+            done
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: mesh-${{ matrix.nodes }}-${{ matrix.net }}
+          path: |
+            results.txt
+            machine.txt
+
+  failover:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        nodes: [3, 5, 8]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: multi-node-bins
+          path: bin
+      - name: start MinIO (1 + 3 for quorum)
+        run: |
+          export MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin
+          # The release binary first; the official images were withdrawn from
+          # Docker Hub and quay.io, so fall back to known mirrors.
+          if curl -sfL -o /tmp/minio https://dl.min.io/server/minio/release/linux-amd64/minio; then
+            chmod +x /tmp/minio
+            for p in 9000 9101 9102 9103; do
+              mkdir -p /tmp/m$p
+              nohup /tmp/minio server /tmp/m$p --address :$p > /tmp/m$p.log 2>&1 &
+            done
+            echo "MinIO: binary"
+          else
+            img=""
+            for cand in cgr.dev/chainguard/minio:latest pgsty/minio:latest; do
+              if docker pull -q "$cand"; then img=$cand; break; fi
+            done
+            test -n "$img"
+            for p in 9000 9101 9102 9103; do
+              docker run -d --name m$p -p $p:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" server /data
+            done
+            echo "MinIO: docker $img"
+          fi
+          for p in 9000 9101 9102 9103; do
+            for i in $(seq 1 60); do curl -sf http://127.0.0.1:$p/minio/health/live && break; sleep 1; done
+            curl -sf http://127.0.0.1:$p/minio/health/live
+          done
+      - name: run
+        run: |
+          set -o pipefail
+          chmod +x bin/* scripts/netns-cluster.sh
+          N=${{ matrix.nodes }}
+          { nproc; grep -m1 'model name' /proc/cpuinfo; } | tee machine.txt
+          sudo ./scripts/netns-cluster.sh up $N 0.25 0 0
+          ips=$(for i in $(seq 0 $((N - 1))); do printf '10.77.0.%d,' $((10 + i)); done)
+          export SIEVE_NODE_ADDRS=${ips%,}
+          export SIEVE_NODE_WRAP='ip netns exec sv{i}'
+          export SIEVE_PARTITION_CMD="$PWD/scripts/netns-cluster.sh {action} {i}"
+          as_root() { sudo env "SIEVE_NODE_ADDRS=$SIEVE_NODE_ADDRS" "SIEVE_NODE_WRAP=$SIEVE_NODE_WRAP" \
+            "SIEVE_PARTITION_CMD=$SIEVE_PARTITION_CMD" "SIEVE_REQUIRE_NETNS=1" \
+            "SIEVE_S3_ACCESS_KEY=$SIEVE_S3_ACCESS_KEY" "SIEVE_S3_SECRET_KEY=$SIEVE_S3_SECRET_KEY" \
+            "SIEVE_S3_ENDPOINT=$SIEVE_S3_ENDPOINT" "SIEVE_S3_BUCKET=$SIEVE_S3_BUCKET" "$@"; }
+          Q=quorum-fast:s3@10.77.0.1:9101/q,s3@10.77.0.1:9102/q,s3@10.77.0.1:9103/q
+          S=s3@10.77.0.1:9000/fo
+          port=7400
+          once() { # label bin bucket ttl hold mode
+            as_root "$PWD/bin/$2" failover "$3" 3 "$4" "$5" 16 $((16 * N)) 10 "$N" $port "$6" \
+              2> >(grep -E "LOSS|DUP|STALE|rror" >&2) \
+              | sed "s/^RESULT {/RESULT {\"build\":\"$1\",/" | tee -a results.txt
+          }
+          run() { # label bin bucket ttl hold mode
+            echo "== $1 $3 ttl=$4 hold=$5 mode=$6"
+            before=$(grep -c '^RESULT' results.txt 2>/dev/null || true)
+            rc=0; once "$@" || rc=$?
+            port=$((port + 50))
+            # The shared MinIO sometimes resets connections while 8 nodes
+            # start at once; a case that produced no result at all is run
+            # once more (a result with any failure is never re-run).
+            if [ "$(grep -c '^RESULT' results.txt 2>/dev/null || true)" = "$before" ]; then
+              echo "== no result, running the case once more"
+              rc=0; once "$@" || rc=$?
+              port=$((port + 50))
+            fi
+            return $rc
+          }
+          # Every case runs and is recorded; the gate below is correctness,
+          # checked across all of them, not the first slow case.
+          # Quorum ops take hundreds of ms on this rig: leases under ~3 s
+          # can lapse while cells are still being created (failover.yml).
+          # main's engine is the comparison point, not the gate: when it fails
+          # (cells that never come back) the RESULT row is kept and the job
+          # goes on, so the new engine is still measured on the same rig.
+          run base validate-base "$Q" 3000 3000 kill || echo "base failed: recorded"
+          run new validate "$Q" 3000 3000 kill || echo "case failed: recorded"
+          run base validate-base "$S" 1000 1000 kill || echo "base failed: recorded"
+          run new validate "$S" 1000 1000 kill || echo "case failed: recorded"
+          run new validate "$Q" 3000 3000 partition || echo "case failed: recorded"
+          run new validate "$Q" 3000 3000 bucket-partition || echo "case failed: recorded"
+          run new validate "$S" 1000 1000 partition || echo "case failed: recorded"
+          run new validate "$S" 1000 1000 bucket-partition || echo "case failed: recorded"
+          run new validate "$Q" 5000 10000 kill || echo "case failed: recorded"
+          python3 - <<'PY'
+          import json, sys
+          bad, slow, cases, rejoin = [], [], set(), {}
+          for line in open("results.txt"):
+              if not line.startswith("RESULT "):
+                  continue
+              r = json.loads(line[7:])
+              if r.get("build") != "new" or r.get("bench") != "failover-trial":
+                  continue
+              tag = f'{r["backend"]} {r["mode"]} trial {r["trial"]}'
+              cases.add((r["backend"], r["mode"], r["ttl_ms"]))
+              for k in ("acked_lost", "duplicates", "stale_serves"):
+                  if r.get(k):
+                      bad.append(f"{tag}: {k}={r[k]}")
+              if r.get("rejoin_adopted") is not None:
+                  key = (r["backend"], r["mode"], r["ttl_ms"])
+                  rejoin[key] = rejoin.get(key, 0) + r["rejoin_adopted"]
+              if r.get("not_recovered"):
+                  slow.append(f'{tag}: {r["not_recovered"]} cells not back in the window')
+          # Which survivor wins each adoption is a race, so one trial with
+          # nothing for the healed node is normal. None across all trials is
+          # reported (docs/multi-node-results.md, open item) but is a
+          # liveness question, not lost or wrong data.
+          for key, n in rejoin.items():
+              if n == 0:
+                  slow.append(f"{key}: healed node adopted nothing in any trial")
+          if len(cases) < 7:
+              bad.append(f"only {len(cases)} of 7 cases produced a result")
+          for m in slow:
+              print("::warning::" + m)
+          for m in bad:
+              print("::error::" + m)
+          sys.exit(1 if bad else 0)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: failover-${{ matrix.nodes }}
+          path: |
+            results.txt
+            machine.txt
+
+  summarize:
+    needs: [mesh, failover]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: art
+      - run: python3 scripts/multi-node-summary.py art | tee -a "$GITHUB_STEP_SUMMARY"

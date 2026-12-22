@@ -14,7 +14,7 @@ publish = false
 [features]
 # The heterogeneous-cell / wake-storm probe needs the whole engine (wasmtime);
 # keep it opt-in so the store-level probes build in seconds.
-cells = ["dep:sieveplate-core", "dep:sieveplate-engine", "dep:tokio", "dep:async-trait", "dep:bincode", "dep:serde"]
+cells = ["dep:sieveplate-core", "dep:sieveplate-engine", "dep:sieveplate-fabric", "dep:tokio", "dep:async-trait", "dep:bincode", "dep:serde"]
 
 [dependencies]
 sieveplate-store.workspace = true
@@ -22,6 +22,7 @@ serde_json.workspace = true
 anyhow.workspace = true
 sieveplate-core = { workspace = true, optional = true }
 sieveplate-engine = { workspace = true, optional = true, features = ["wasm"] }
+sieveplate-fabric = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 bincode = { workspace = true, optional = true }

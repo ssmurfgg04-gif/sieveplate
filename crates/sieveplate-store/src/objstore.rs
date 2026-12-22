@@ -351,6 +351,19 @@ impl S3Config {
     }
 }
 
+/// Idle timeout for one S3 socket read or write: `SIEVE_S3_IO_TIMEOUT_MS`,
+/// default 10 s.
+fn s3_io_timeout() -> Duration {
+    static T: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("SIEVE_S3_IO_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_secs(10))
+    })
+}
+
 /// S3-compatible bucket (path-style addressing, SigV4, HTTP/1.1).
 pub struct S3Bucket {
     cfg: S3Config,
@@ -511,7 +524,36 @@ impl S3Bucket {
         }
     }
 
+    /// One S3 request, retried twice (50 / 100 ms apart) on an I/O error
+    /// when that is safe: always for GET, HEAD, LIST and DELETE (they can
+    /// be repeated), and for PUT only when the connection could not be
+    /// opened (nothing was sent). MinIO and S3 reset connections now and
+    /// then under load; one reset used to fail a lease renewal or a node's
+    /// start-up outright.
     fn request(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, String)],
+        extra: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<Resp, ObjError> {
+        let mut attempt = 0u64;
+        loop {
+            match self.request_once(method, key, query, extra, body) {
+                Err(ObjError::Io(m))
+                    if attempt < 2 && (method != "PUT" || m.starts_with("connect ")) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(50 * attempt));
+                    let _ = m;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn request_once(
         &self,
         method: &str,
         key: &str,
@@ -585,8 +627,15 @@ impl S3Bucket {
         let addr = std::net::ToSocketAddrs::to_socket_addrs(&self.hostport.as_str())?
             .next()
             .ok_or_else(|| ObjError::Io(format!("cannot resolve {}", self.hostport)))?;
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-        s.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map_err(|e| ObjError::Io(format!("connect {}: {e}", self.hostport)))?;
+        // Idle limit per read/write call (data that keeps flowing is never
+        // cut). It was 30 s on reads and unbounded on writes: a request
+        // caught by a network partition then held lease renewals and
+        // orphan scans for half a minute after the network came back.
+        let idle = s3_io_timeout();
+        s.set_read_timeout(Some(idle))?;
+        s.set_write_timeout(Some(idle))?;
         s.set_nodelay(true)?;
         s.write_all(req.as_bytes())?;
         s.write_all(body)?;

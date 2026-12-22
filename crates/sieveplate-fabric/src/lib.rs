@@ -28,8 +28,9 @@ pub use identity::{
 };
 pub use mesh::{RouteAnnounce, RouteTable, POISON};
 pub use net::{
-    connect_peer, frame, serve, unframe, FrameLimits, LinkConfig, Network, PeerBudget,
-    DEFAULT_MAX_FRAME, DEFAULT_MAX_FRAME_VIOLATIONS, DEFAULT_PEER_INFLIGHT_BUDGET,
+    connect_peer, frame, keep_linked, serve, unframe, FrameLimits, LinkConfig, Network, PeerBudget,
+    CONNECT_TIMEOUT, DEFAULT_LINK_IDLE_TIMEOUT, DEFAULT_MAX_FRAME, DEFAULT_MAX_FRAME_VIOLATIONS,
+    DEFAULT_PEER_INFLIGHT_BUDGET,
 };
 pub use peer_gate::PeerGate;
 pub use router::{Fabric, DEFAULT_MAX_BLOCKED_SENDERS, KIND_ROUTES};

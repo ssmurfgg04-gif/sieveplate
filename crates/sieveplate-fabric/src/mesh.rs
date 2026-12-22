@@ -22,8 +22,12 @@
 //! 2. a candidate replaces the existing route when it is **strictly
 //!    shorter**, or when no route exists;
 //! 3. a **poisoned** entry (`hops >= POISON`, sent when a peer loses a
-//!    destination) deletes any route to `h` whose next hop is `P` — stale
+//!    destination, and as poison reverse for routes that go through the
+//!    receiver) deletes any route to `h` whose next hop is `P` — stale
 //!    routes die in one announcement instead of counting to infinity;
+//!    a route through `P` that `P`'s full table no longer lists is
+//!    withdrawn too, and a route through `P` follows `P`'s new cost even
+//!    when it got worse;
 //! 4. when the table changed, the new table is announced to all peers
 //!    (triggered, not periodic — convergence in O(diameter) messages).
 //!
@@ -129,19 +133,16 @@ impl RouteTable {
                 continue;
             }
             if e.hops >= POISON {
-                // Withdrawal from this peer. Two cases:
-                // 1. we routed the destination via this peer → forget it;
-                // 2. we still reach the destination another way → keep the
-                //    route AND re-announce, so the poisoned peer can
-                //    relearn through us (DV poison-response). Without this
-                //    a host that loses its only path stays blind while its
-                //    neighbours hold valid alternatives they never resend.
+                // Withdrawal from this peer (or its poison reverse: it
+                // routes the destination through us). Forget the route
+                // only if we used this peer for it. A peer that lost its
+                // only path relearns ours from the next periodic refresh
+                // (every second); answering every poison at once would
+                // echo poison-reverse entries back and forth for ever.
                 let via_sender =
                     matches!(inner.table.get(&e.host), Some(cur) if cur.learned_from == ann.from);
                 if via_sender {
                     inner.table.remove(&e.host);
-                    changed = true;
-                } else if inner.table.contains_key(&e.host) {
                     changed = true;
                 }
                 continue;
@@ -150,7 +151,22 @@ impl RouteTable {
             let self_host = inner.self_host.clone();
             let better = match inner.table.get(&e.host) {
                 // Never route to ourselves.
-                Some(cur) => e.host != self_host && candidate < cur.hops,
+                Some(cur) if e.host == self_host => {
+                    let _ = cur;
+                    false
+                }
+                // The peer we route through changed its own cost: follow
+                // it, worse included (DV update rule). Keeping the old,
+                // shorter number would keep a route that no longer exists.
+                Some(cur) if cur.learned_from == ann.from => {
+                    if candidate >= POISON {
+                        inner.table.remove(&e.host);
+                        changed = true;
+                        continue;
+                    }
+                    candidate != cur.hops
+                }
+                Some(cur) => candidate < cur.hops,
                 None => e.host != self_host,
             };
             if better {
@@ -164,6 +180,24 @@ impl RouteTable {
                 );
                 changed = true;
             }
+        }
+        // Announcements carry the sender's FULL table: a destination we
+        // route through the sender that it no longer lists is withdrawn.
+        // (Without this a route learned second-hand survived for good once
+        // the sender dropped it without an explicit poison entry.)
+        let listed: std::collections::HashSet<&str> =
+            ann.entries.iter().map(|e| e.host.as_str()).collect();
+        let stale: Vec<String> = inner
+            .table
+            .iter()
+            .filter(|(h, r)| {
+                r.learned_from == ann.from && h.as_str() != ann.from && !listed.contains(h.as_str())
+            })
+            .map(|(h, _)| h.clone())
+            .collect();
+        for h in stale {
+            inner.table.remove(&h);
+            changed = true;
         }
         if changed {
             inner.version += 1;
@@ -240,6 +274,26 @@ impl RouteTable {
             .iter()
             .map(|(h, e)| (h.clone(), e.next_hop.clone(), e.hops))
             .collect()
+    }
+
+    /// Announcement for one peer: the full table with poison reverse —
+    /// every route whose next hop IS that peer is announced back to it as
+    /// unreachable, so two hosts never keep a destination alive through
+    /// each other after the real path died (no count to infinity).
+    pub fn announce_for(&self, peer: &str) -> RouteAnnounce {
+        let mut ann = self.announce();
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for e in ann.entries.iter_mut() {
+            if e.host == peer {
+                continue;
+            }
+            if let Some(r) = inner.table.get(&e.host) {
+                if r.next_hop == peer {
+                    e.hops = POISON;
+                }
+            }
+        }
+        ann
     }
 
     /// Announcement payload built from the current table (self at 0,
@@ -331,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn poison_response_reannounces_alternative() {
+    fn poison_from_unrelated_peer_keeps_route_quietly() {
         let t = RouteTable::new("me");
         t.add_direct("d");
         // d announces c at 1 → we hold c@2 via d.
@@ -342,9 +396,11 @@ mod tests {
                 hops: 1,
             }],
         });
-        // An unrelated peer ("x") poisons c: our route via d survives, but
-        // the table changed so we re-announce (x may relearn c through us).
-        assert!(t.learn(&RouteAnnounce {
+        // An unrelated peer ("x") poisons c (a withdrawal, or poison
+        // reverse because x routes c through us): our route via d survives
+        // and nothing is re-announced at once; x relearns c from our next
+        // periodic refresh.
+        assert!(!t.learn(&RouteAnnounce {
             from: "x".into(),
             entries: vec![RouteAnnounceEntry {
                 host: "c".into(),
@@ -352,6 +408,62 @@ mod tests {
             }],
         }));
         assert_eq!(t.next_hop("c").unwrap(), "d");
+    }
+
+    #[test]
+    fn full_table_omission_withdraws_and_costs_follow_the_sender() {
+        let t = RouteTable::new("me");
+        t.add_direct("d");
+        let ann = |entries: Vec<(&str, u32)>| RouteAnnounce {
+            from: "d".into(),
+            entries: entries
+                .into_iter()
+                .map(|(h, n)| RouteAnnounceEntry {
+                    host: h.into(),
+                    hops: n,
+                })
+                .collect(),
+        };
+        t.learn(&ann(vec![("d", 0), ("c", 1), ("e", 2)]));
+        assert_eq!(t.hops("c"), Some(2));
+        assert_eq!(t.hops("e"), Some(3));
+        // d's path to c got longer: follow it.
+        assert!(t.learn(&ann(vec![("d", 0), ("c", 4), ("e", 2)])));
+        assert_eq!(t.hops("c"), Some(5));
+        // d no longer lists e: the route through d is gone.
+        assert!(t.learn(&ann(vec![("d", 0), ("c", 4)])));
+        assert_eq!(t.hops("e"), None);
+        assert_eq!(t.hops("d"), Some(1), "the peer itself stays");
+    }
+
+    #[test]
+    fn poison_reverse_toward_the_next_hop() {
+        let t = RouteTable::new("me");
+        t.add_direct("d");
+        t.add_direct("x");
+        t.learn(&RouteAnnounce {
+            from: "d".into(),
+            entries: vec![
+                RouteAnnounceEntry {
+                    host: "d".into(),
+                    hops: 0,
+                },
+                RouteAnnounceEntry {
+                    host: "c".into(),
+                    hops: 1,
+                },
+            ],
+        });
+        let to_d = t.announce_for("d");
+        let to_x = t.announce_for("x");
+        let hops =
+            |a: &RouteAnnounce, h: &str| a.entries.iter().find(|e| e.host == h).map(|e| e.hops);
+        assert_eq!(
+            hops(&to_d, "c"),
+            Some(POISON),
+            "c goes via d: poisoned back to d"
+        );
+        assert_eq!(hops(&to_x, "c"), Some(2));
     }
 
     #[test]

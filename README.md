@@ -226,6 +226,18 @@ Measured numbers, with what each one does and does not cover:
   Akka's time on ping-pong and 3.8–38× slower on the other benchmarks
   ([details](docs/benchmarks-standard-2026-12-15.md)).
 
+- **Several machines** (Dec 22, 3 to 12 nodes, each in its own network
+  namespace with its own IP and netem delay on one 4 vCPU runner: simulated
+  multi-host, not separate machines; [full tables and
+  limits](docs/multi-node-results.md)). 0 acknowledged asks lost or
+  duplicated in every run, including silent partitions, restarts and
+  frozen nodes. A silent host is noticed in about 3 s, the others keep
+  74-88% of their throughput meanwhile, and links come back 0.25-0.6 s
+  after the network heals. A dead node's cells are taken over in 2.3-4 s
+  on one S3 bucket (3-8 nodes) and 7-27 s on a 3-bucket quorum (3-5
+  nodes). Limit: 8 nodes on the quorum overloaded this rig (takeover
+  26-41 s), because every cell renews its own lease.
+
 Older measurements, the before/after tables from each round of fixes and
 the cost model are in [docs/benchmark-history.md](docs/benchmark-history.md).
 An interactive fleet simulator is at <https://sieveplate-demo.vercel.app>.

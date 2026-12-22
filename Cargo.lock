@@ -2991,6 +2991,7 @@ dependencies = [
  "serde_json",
  "sieveplate-core",
  "sieveplate-engine",
+ "sieveplate-fabric",
  "sieveplate-store",
  "tokio",
 ]

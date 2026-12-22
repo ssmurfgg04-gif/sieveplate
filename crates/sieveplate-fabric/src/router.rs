@@ -58,7 +58,10 @@ struct Inner {
     /// originated the call, or via a `__fault` envelope routed back to the
     /// original caller when we only forwarded it (multi-hop crash
     /// detection, ADR-0006).
-    inflight: RwLock<HashMap<PromiseId, InflightCall>>,
+    /// Keyed by (originating host, promise id): promise ids are only
+    /// unique within the host that minted them, so a forwarded call must
+    /// never be confused with one of our own that has the same number.
+    inflight: RwLock<HashMap<(String, PromiseId), InflightCall>>,
     /// Set (for good) by the first insert into `inflight`. Until then the
     /// map is empty, and the reply/fault path skips its write lock: every
     /// local `call` reply used to take this host-wide lock.
@@ -355,8 +358,9 @@ impl Fabric {
         }
     }
 
-    /// A reply or fault for `pid` arrived: the call is no longer in flight.
-    fn forget_inflight(&self, pid: PromiseId) {
+    /// A reply or fault for `pid` (minted by `origin`) arrived: the call is
+    /// no longer in flight.
+    fn forget_inflight(&self, origin: &str, pid: PromiseId) {
         if !self
             .inner
             .inflight_used
@@ -368,17 +372,23 @@ impl Fabric {
             .inflight
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&pid);
+            .remove(&(origin.to_string(), pid));
     }
 
-    /// True while a remote call with this promise id is in flight (sent
-    /// toward a peer, no reply/fault yet).
+    /// True while a remote call this host made with this promise id is in
+    /// flight (sent toward a peer, no reply/fault yet).
     pub fn is_inflight(&self, pid: PromiseId) -> bool {
+        self.is_inflight_for(&self.inner.host, pid)
+    }
+
+    /// True while a remote call minted by `origin` with this promise id is
+    /// in flight through this host (originated or forwarded here).
+    pub fn is_inflight_for(&self, origin: &str, pid: PromiseId) -> bool {
         self.inner
             .inflight
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .contains_key(&pid)
+            .contains_key(&(origin.to_string(), pid))
     }
 
     /// The multi-hop routing table (mesh, ADR-0006).
@@ -431,14 +441,23 @@ impl Fabric {
     /// change (ADR-0006). Triggered updates converge in O(diameter); the
     /// periodic refresh is the safety net that bounds recovery if ANY
     /// triggered edge is ever missed (lost frame, unlucky crash timing).
-    /// Default: 2 s on TCP links. Slow store-and-forward transports (the
-    /// GitHub issue bus) override this via [`Fabric::set_mesh_refresh`].
-    pub const MESH_REFRESH_SECS: u64 = 2;
+    /// Default: 1 s on TCP links (it doubles as the link heartbeat: a link
+    /// silent for [`crate::DEFAULT_LINK_IDLE_TIMEOUT`] is closed as dead).
+    /// Slow store-and-forward transports (the GitHub issue bus) override
+    /// this via [`Fabric::set_mesh_refresh`].
+    pub const MESH_REFRESH_SECS: u64 = 1;
 
     /// Register (or replace) a remote peer's frame sender. The peer joins
     /// the mesh at cost 1 and the full table is re-announced so both sides
     /// (and everyone else) converge. The first attach also starts the
     /// periodic refresh loop for this fabric.
+    /// The periodic mesh-refresh interval in seconds.
+    pub fn mesh_refresh_secs(&self) -> u64 {
+        self.inner
+            .mesh_refresh_secs
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Override the periodic mesh-refresh interval BEFORE the first peer
     /// attaches (the loop starts once, lazily, on first attach).
     pub fn set_mesh_refresh(&self, secs: u64) {
@@ -514,16 +533,19 @@ impl Fabric {
     pub fn spawn_announce(&self, poison: Option<Vec<String>>) {
         let this = self.clone();
         tokio::spawn(async move {
-            let ann = this.inner.mesh.announce();
-            let mut ann = ann;
-            if let Some(withdrawn) = poison {
-                for host in withdrawn {
-                    ann.entries.push(RouteAnnounceEntry { host, hops: POISON });
-                }
-            }
-            let payload = serde_json::to_vec(&ann).unwrap_or_default();
             for peer in this.peers() {
-                this.send_control(&peer, KIND_ROUTES, payload.clone());
+                // Per peer: routes through that peer go back to it poisoned.
+                let mut ann = this.inner.mesh.announce_for(&peer);
+                if let Some(withdrawn) = &poison {
+                    for host in withdrawn {
+                        ann.entries.push(RouteAnnounceEntry {
+                            host: host.clone(),
+                            hops: POISON,
+                        });
+                    }
+                }
+                let payload = serde_json::to_vec(&ann).unwrap_or_default();
+                this.send_control(&peer, KIND_ROUTES, payload);
             }
         });
     }
@@ -599,13 +621,14 @@ impl Fabric {
             .inflight
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        let dead: Vec<(PromiseId, InflightCall)> = inflight
+        let dead: Vec<((String, PromiseId), InflightCall)> = inflight
             .iter()
             .filter(|(_, c)| c.next_hop == host)
-            .map(|(pid, c)| (*pid, c.clone_for_fault()))
+            .map(|(k, c)| (k.clone(), c.clone_for_fault()))
             .collect();
-        for (pid, call) in dead {
-            inflight.remove(&pid);
+        for (key, call) in dead {
+            inflight.remove(&key);
+            let pid = key.1;
             if call.is_originator(&self_host) {
                 self.inner
                     .promises
@@ -635,11 +658,13 @@ impl Fabric {
 
     /// Register a link task for crash teardown.
     pub fn track_link(&self, task: tokio::task::JoinHandle<()>) {
-        self.inner
-            .links
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(task);
+        let mut links = self.inner.links.write().unwrap_or_else(|p| p.into_inner());
+        // Links come and go (redials): forget finished tasks so the list
+        // does not grow for the life of the host.
+        if links.len() >= 64 {
+            links.retain(|t| !t.is_finished());
+        }
+        links.push(task);
     }
 
     /// Set the listener task (so crash_links can stop accepting too).
@@ -840,8 +865,13 @@ impl Fabric {
             self.inner
                 .inflight_used
                 .store(true, std::sync::atomic::Ordering::Release);
+            let origin = env
+                .from
+                .as_ref()
+                .map(|p| p.host.to_string())
+                .unwrap_or_else(|| self.inner.host.clone());
             inflight.insert(
-                pid,
+                (origin, pid),
                 InflightCall {
                     next_hop: used_hop,
                     from: env.from.clone(),
@@ -872,23 +902,40 @@ impl Fabric {
 
 #[async_trait]
 impl Route for Fabric {
-    async fn deliver(&self, env: Envelope) -> Result<(), CellError> {
+    async fn deliver(&self, mut env: Envelope) -> Result<(), CellError> {
+        // In-process cell runtimes (Wasm cells) settle a promise with a
+        // reply addressed to no host at all: that means this host.
+        if env.to.host.is_empty()
+            && (env.kind == Envelope::KIND_REPLY || env.kind == Envelope::KIND_FAULT)
+        {
+            env.to.host = self.inner.host.as_str().into();
+        }
         // Faults from the mesh resolve their promise as a FAILURE (the
         // caller gets an error, never a fabricated value) and keep
         // routing home when this host is only a transit stop.
+        //
+        // Promise ids are only unique within the host that minted them (the
+        // reply's destination host): a host the reply merely transits must
+        // never settle its OWN promise that happens to carry the same
+        // number. Before this, a reply forwarded through a host resolved
+        // that host's unrelated pending call with a foreign payload.
+        let mine = env.to.host == self.inner.host;
         if env.kind == Envelope::KIND_FAULT {
-            self.forget_inflight(env.id);
-            let reason =
-                String::from_utf8(env.payload.clone()).unwrap_or_else(|_| "mesh fault".to_string());
-            self.inner.promises.resolve_fail(env.id, reason);
-            if env.to.host == self.inner.host {
+            self.forget_inflight(&env.to.host, env.id);
+            if mine {
+                let reason = String::from_utf8(env.payload.clone())
+                    .unwrap_or_else(|_| "mesh fault".to_string());
+                self.inner.promises.resolve_fail(env.id, reason);
                 return Ok(());
             }
         }
-        // Replies resolve their promise here (whoever receives them) and
-        // fire any piped continuations chained onto it.
-        if env.kind == Envelope::KIND_REPLY {
-            self.forget_inflight(env.id);
+        // Replies resolve their promise on the caller's host and fire any
+        // piped continuations chained onto it.
+        if env.kind == Envelope::KIND_REPLY && !mine {
+            self.forget_inflight(&env.to.host, env.id);
+        }
+        if env.kind == Envelope::KIND_REPLY && mine {
+            self.forget_inflight(&env.to.host, env.id);
             let conts = self
                 .inner
                 .promises
@@ -900,7 +947,7 @@ impl Route for Fabric {
             // A reply addressed to *our* host with no cell destination has
             // finished its journey here. Replies in transit (foreign host
             // destination) must continue routing below.
-            if env.to.cell.is_empty() && env.to.host == self.inner.host {
+            if env.to.cell.is_empty() {
                 return Ok(());
             }
         }
@@ -926,7 +973,7 @@ impl Route for Fabric {
             && env.to.cell.is_empty()
             && env.to.host == self.inner.host
         {
-            self.forget_inflight(env.id);
+            self.forget_inflight(&env.to.host, env.id);
             let payload = std::mem::take(&mut env.payload);
             return match self.inner.promises.resolve_unpiped(env.id, payload) {
                 None => None,
@@ -988,6 +1035,21 @@ impl Route for Fabric {
 mod admission_tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// Wasm and process cells answer with a reply addressed to no host;
+    /// that settles the promise on this host and is not routed onward.
+    #[tokio::test]
+    async fn hostless_reply_settles_on_this_host() {
+        use sieveplate_core::Route;
+        let promises = Promises::new();
+        let fabric = Fabric::new("h", promises.clone());
+        let pid = promises.mint();
+        let waiter = promises.waiter(pid);
+        let mut env = Envelope::new(Port::new("", "", ""), Envelope::KIND_REPLY, b"w".to_vec());
+        env.id = pid;
+        Route::deliver(&fabric, env).await.unwrap();
+        assert_eq!(waiter.await.unwrap().unwrap(), b"w".to_vec());
+    }
 
     /// A local driver's reply is settled by the non-blocking path; one with
     /// a continuation piped onto it goes back to `deliver`, which fires it.

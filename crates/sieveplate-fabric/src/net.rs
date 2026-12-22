@@ -178,6 +178,19 @@ const WRITE_BATCH: usize = 256 * 1024;
 /// pinning a task + fd each forever (security audit SA-03).
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A link that delivers no frame for this long is treated as dead (the
+/// peer crashed, hung, or the network silently drops packets). Every
+/// fabric re-announces its route table on every link every
+/// [`Fabric::MESH_REFRESH_SECS`], so a live peer is never quiet this long.
+/// Without it a silent partition (no FIN, no RST) left the link "up"
+/// forever: calls waited for their timeout and routes kept pointing at it.
+/// The effective timeout is never below 3x the fabric's mesh refresh.
+pub const DEFAULT_LINK_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Upper bound on an outbound TCP connect (a SYN into a partition can
+/// otherwise wait for the kernel's ~2 minute retry limit).
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Link security configuration: who we are, who we trust, and (after a
 /// key rotation) the rotation statement we present to stale peers.
 #[derive(Clone)]
@@ -194,6 +207,10 @@ pub struct LinkConfig {
     /// SA-12: sealed-frame size limit, violation tolerance and per-peer
     /// in-flight budget.
     pub frame_limits: FrameLimits,
+    /// Close a link that delivered nothing for this long (`None`: never,
+    /// for slow store-and-forward transports). See
+    /// [`DEFAULT_LINK_IDLE_TIMEOUT`].
+    pub idle_timeout: Option<std::time::Duration>,
 }
 
 impl LinkConfig {
@@ -204,7 +221,15 @@ impl LinkConfig {
             rotation: None,
             fabric_aliases: Default::default(),
             frame_limits: FrameLimits::default(),
+            idle_timeout: Some(DEFAULT_LINK_IDLE_TIMEOUT),
         }
+    }
+
+    /// Dead-link detection: close a link with no frame for `t` (`None`
+    /// disables it). Raised to at least 3x the fabric's mesh refresh.
+    pub fn with_idle_timeout(mut self, t: Option<std::time::Duration>) -> Self {
+        self.idle_timeout = t;
+        self
     }
 
     /// Allow the peer authenticated as `identity` to announce itself under
@@ -253,6 +278,7 @@ impl LinkConfig {
             rotation,
             fabric_aliases: Default::default(),
             frame_limits: FrameLimits::default(),
+            idle_timeout: Some(DEFAULT_LINK_IDLE_TIMEOUT),
         })
     }
 }
@@ -341,6 +367,7 @@ pub(crate) struct PeerAuth {
     identity: String,
     names: Vec<String>,
     limits: FrameLimits,
+    idle: Option<std::time::Duration>,
 }
 
 impl PeerAuth {
@@ -353,6 +380,7 @@ impl PeerAuth {
                 .cloned()
                 .unwrap_or_default(),
             limits: link.frame_limits.clone(),
+            idle: link.idle_timeout,
         }
     }
 
@@ -383,8 +411,31 @@ pub(crate) async fn pump<R>(
     let mut peer_name = attach_now;
     let limits = auth.limits.clone();
     let mut violations = 0u32;
+    // Live peers re-announce routes every mesh refresh, so silence for
+    // several refreshes means the peer (or the path to it) is gone.
+    let idle = auth.idle.map(|d| {
+        d.max(std::time::Duration::from_secs(
+            3 * fabric.mesh_refresh_secs().max(1),
+        ))
+    });
     loop {
-        let plain = match read_sealed(&mut rd, &limits, &auth.identity).await {
+        let next = match idle {
+            Some(d) => {
+                match tokio::time::timeout(d, read_sealed(&mut rd, &limits, &auth.identity)).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        tracing::warn!(
+                            peer = %peer_name,
+                            idle_s = d.as_secs_f64(),
+                            "no frame from peer within the idle timeout; closing link as dead"
+                        );
+                        break;
+                    }
+                }
+            }
+            None => read_sealed(&mut rd, &limits, &auth.identity).await,
+        };
+        let plain = match next {
             Ok(SealedRead::Frame(sealed, _reservation)) => match sec_rx.open(&sealed) {
                 Ok(p) => p,
                 Err(_) => break, // tamper/replay: link down
@@ -570,12 +621,77 @@ pub async fn connect_peer(
     link: &LinkConfig,
 ) -> Result<(), FabricError> {
     let alias = alias.to_string(); // owned: the reader task outlives this call
-    let stream = TcpStream::connect(addr).await?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| {
+            FabricError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("connect to {addr} timed out after {CONNECT_TIMEOUT:?}"),
+            ))
+        })??;
     stream.set_nodelay(true)?;
     let (rd, wr) = stream.into_split();
     // Buffered reads: one syscall can carry many small sealed frames.
     let rd = tokio::io::BufReader::with_capacity(READ_BUF, rd);
-    establish_outbound(fabric, rd, wr, &alias, link).await
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        establish_outbound(fabric, rd, wr, &alias, link),
+    )
+    .await
+    .map_err(|_| FabricError::Handshake(format!("timed out after {HANDSHAKE_TIMEOUT:?}")))?
+}
+
+/// Keep a link to `peer` (fabric name) at `addr` up for as long as the
+/// fabric lives: dial now, and redial with back-off (100 ms doubling to
+/// 5 s) whenever the link is gone — the peer was not up yet, crashed and
+/// restarted, or the link was closed as dead after a partition. Returns
+/// a handle that stops the supervisor (it is also tracked by the fabric,
+/// so a host shutdown stops it).
+///
+/// Run it on ONE side of each pair (for example the host whose name sorts
+/// lower); both sides redialing is harmless but makes duplicate sockets
+/// that the fabric then supersedes.
+pub fn keep_linked(
+    fabric: &Fabric,
+    peer: &str,
+    addr: &str,
+    link: LinkConfig,
+) -> tokio::task::AbortHandle {
+    let (fabric2, peer, addr) = (fabric.clone(), peer.to_string(), addr.to_string());
+    let task = tokio::spawn(async move {
+        let fabric = fabric2;
+        let mut backoff = std::time::Duration::from_millis(100);
+        let mut failures = 0u32;
+        loop {
+            if fabric.peers().iter().any(|p| p == &peer) {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+            match connect_peer(&fabric, &peer, &addr, &link).await {
+                Ok(()) => {
+                    if failures > 0 {
+                        tracing::info!(peer = %peer, %addr, failures, "link re-established");
+                    }
+                    failures = 0;
+                    backoff = std::time::Duration::from_millis(100);
+                    // Give hello/attach a moment before checking again.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                Err(e) => {
+                    failures += 1;
+                    if failures == 1 || failures.is_power_of_two() {
+                        tracing::warn!(peer = %peer, %addr, error = %e, failures, "dial failed; retrying");
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
+                }
+            }
+        }
+    });
+    let abort = task.abort_handle();
+    // Tracked like a link: a host crash/shutdown stops the redialing too.
+    fabric.track_link(task);
+    abort
 }
 
 /// Transport-agnostic outbound link: SIEVE1 initiator over ANY duplex byte

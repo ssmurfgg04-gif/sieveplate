@@ -14,6 +14,10 @@ mod gaps;
 mod gcrace;
 #[cfg(feature = "cells")]
 mod kvstate;
+#[cfg(feature = "cells")]
+mod mesh;
+#[cfg(feature = "cells")]
+mod netns;
 mod quorumbench;
 #[cfg(feature = "cells")]
 mod savina;
@@ -50,6 +54,10 @@ fn main() -> anyhow::Result<()> {
         #[cfg(feature = "cells")]
         "failover-node" => failover::node(rest),
         #[cfg(feature = "cells")]
+        "mesh-scale" => mesh::drive(rest),
+        #[cfg(feature = "cells")]
+        "mesh-node" => mesh::node(rest),
+        #[cfg(feature = "cells")]
         "tier-bench" => fencing::tier_bench(rest),
         #[cfg(feature = "cells")]
         "savina" => savina::run(rest),
@@ -60,7 +68,7 @@ fn main() -> anyhow::Result<()> {
         #[cfg(feature = "cells")]
         "kv-state" => kvstate::run(rest),
         _ => {
-            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf|takeover|failover|tier-bench|quorum-ack|savina|ycsb|gaps|kv-state> [args]");
+            eprintln!("usage: sieveplate-validate <store-bench|evlog-bench|crash|evlog-multiopen|torn-object|gc-race|cells|vat-perf|takeover|failover|mesh-scale|tier-bench|quorum-ack|savina|ycsb|gaps|kv-state> [args]");
             Ok(())
         }
     }
