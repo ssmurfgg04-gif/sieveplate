@@ -232,11 +232,11 @@ Measured numbers, with what each one does and does not cover:
   limits](docs/multi-node-results.md)). 0 acknowledged asks lost or
   duplicated in every run, including silent partitions, restarts and
   frozen nodes. A silent host is noticed in about 3 s, the others keep
-  74-83% of their throughput meanwhile, and links come back 0.3-0.6 s
-  after the network heals. A dead node's cells are taken over in 2.4-3.3 s
-  on one S3 bucket and 7-13 s on a 3-bucket quorum (3-5 nodes). Limit:
-  8 nodes on the quorum overloaded this rig (takeover 25-60 s), because
-  every cell renews its own lease.
+  74-88% of their throughput meanwhile, and links come back 0.25-0.6 s
+  after the network heals. A dead node's cells are taken over in 2.3-4 s
+  on one S3 bucket (3-8 nodes) and 7-27 s on a 3-bucket quorum (3-5
+  nodes). Limit: 8 nodes on the quorum overloaded this rig (takeover
+  26-41 s), because every cell renews its own lease.
 
 Older measurements, the before/after tables from each round of fixes and
 the cost model are in [docs/benchmark-history.md](docs/benchmark-history.md).
