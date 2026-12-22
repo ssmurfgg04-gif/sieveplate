@@ -254,7 +254,11 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                 Some(x) => x,
                 None => return Err(anyhow!("peer '{peer}' must be alias=addr")),
             };
-            sieveplate_fabric::connect_peer(&host.fabric, alias, addr, &link).await?;
+            // Kept up for the life of the host: dialed now and redialed
+            // after a peer restart or a partition, so nodes can start in
+            // any order (a peer that is not up yet no longer aborts the run).
+            let _ = sieveplate_fabric::keep_linked(&host.fabric, alias, addr, link.clone());
+            println!("\u{2713} keeping a link to {alias} at {addr}");
         }
     }
 

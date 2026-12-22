@@ -118,7 +118,8 @@ pub async fn run(args: BusArgs) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(args.window);
 
     // Identity + peers (TOFU pinning happens during the handshake itself).
-    let link = LinkConfig::open(&root.join("fabric"), &args.name)?;
+    // Issue-comment frames arrive minutes apart: no idle-timeout here.
+    let link = LinkConfig::open(&root.join("fabric"), &args.name)?.with_idle_timeout(None);
     let _identity = link.identity.clone();
 
     println!(
