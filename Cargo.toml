@@ -43,6 +43,9 @@ clap               = { version = "4", features = ["derive"] }
 os_pipe            = "1"
 inotify            = "0.11"
 zstd               = "0.13"
+# inline short strings: port names and message kinds without a heap
+# allocation per send (turn-path allocation work)
+compact_str        = { version = "0.9", features = ["serde"] }
 
 # crypto — secure host-to-host links (ADR-0004: hybrid post-quantum)
 x25519-dalek       = { version = "3", features = ["getrandom"] }

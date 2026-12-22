@@ -719,7 +719,7 @@ impl Fabric {
             .locals
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&env.to.vat)
+            .get(env.to.vat.as_str())
             .cloned();
         match tx {
             Some(tx) => {
@@ -728,7 +728,7 @@ impl Fabric {
                     &tx,
                     VatInput::Env(env),
                     &vat_name,
-                    move || CellError::VatClosed(vn),
+                    move || CellError::VatClosed(vn.to_string()),
                     admit,
                 )
                 .await
@@ -741,7 +741,7 @@ impl Fabric {
     }
 
     async fn deliver_remote(&self, env: Envelope) -> Result<(), CellError> {
-        let host_name = env.to.host.clone();
+        let host_name = env.to.host.to_string();
         // Mesh loop guard: every forwarding host consumes one unit of TTL
         // (ADR-0006). An envelope that cycles dies here instead of forever.
         let env = {
@@ -863,6 +863,42 @@ impl Route for Fabric {
             self.deliver_local(env, Admit::Wait).await
         } else {
             self.deliver_remote(env).await
+        }
+    }
+
+    fn deliver_now(&self, env: Envelope) -> Option<Envelope> {
+        // Same admission as `deliver` -> `deliver_local` when the first,
+        // non-blocking `try_send` succeeds; anything else (remote host,
+        // reply/fault bookkeeping, process-cell proxies, a full or closed
+        // mailbox, an unknown vat) goes back to the async path unchanged.
+        if env.to.host != self.inner.host
+            || env.kind == Envelope::KIND_FAULT
+            || env.kind == Envelope::KIND_REPLY
+        {
+            return Some(env);
+        }
+        if !self
+            .inner
+            .proxies
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+        {
+            return Some(env);
+        }
+        // `try_send` never blocks, so it runs under the read guard (no
+        // sender clone).
+        let locals = self.inner.locals.read().unwrap_or_else(|p| p.into_inner());
+        let Some(tx) = locals.get(env.to.vat.as_str()) else {
+            return Some(env);
+        };
+        match tx.try_send(VatInput::Env(env)) {
+            Ok(()) => None,
+            Err(
+                mpsc::error::TrySendError::Full(VatInput::Env(env))
+                | mpsc::error::TrySendError::Closed(VatInput::Env(env)),
+            ) => Some(env),
+            Err(_) => unreachable!("only an envelope was sent"),
         }
     }
 

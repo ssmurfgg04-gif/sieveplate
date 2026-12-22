@@ -82,7 +82,12 @@ jobs:
           # syscall (integer-only), PR_SET_CHILD_SUBREAPER prctl (integer-only),
           # kill(-pgid) of the command's process group, and kill + waitpid of
           # re-parented leftovers (our own children; no memory passed).
-          budget=26
+          # 27-29: test-only counting global allocator in
+          # crates/sieveplate-engine/tests/alloc_per_hop.rs (the turn-path
+          # allocation regression gate): `unsafe impl GlobalAlloc` with
+          # `alloc` and `dealloc`, each a direct call into `System` with the
+          # caller's layout. Not compiled into any library or binary.
+          budget=29
           if [ "$total" -gt "$budget" ]; then
             echo "::error::unsafe sites grew from $budget to $total — review and update the audit + budget"
             exit 1

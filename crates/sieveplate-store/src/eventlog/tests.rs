@@ -1329,3 +1329,36 @@ fn streaming_readers_match_records() {
     drop((v, log));
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The in-place packer writes exactly the bytes of the old
+/// format-and-join packing (entries `;`, fields `,`, `key=value`, values
+/// percent-escaped), so packed records stay readable by every reader.
+#[test]
+fn push_turn_batch_entry_matches_packed_format() {
+    let entries: Vec<Vec<(String, String)>> = vec![
+        vec![
+            ("cell".into(), "ring-0".into()),
+            ("msg".into(), "tok".into()),
+            ("us".into(), "12".into()),
+        ],
+        vec![
+            ("cell".into(), "a,b;c=d%e".into()),
+            ("msg".into(), "x".into()),
+        ],
+    ];
+    let expected = "cell=ring-0,msg=tok,us=12;cell=a%2Cb%3Bc%3Dd%25e,msg=x";
+    assert_eq!(super::pack_turn_batch_entries(&entries), expected);
+    let mut out = String::new();
+    for (i, e) in entries.iter().enumerate() {
+        super::push_turn_batch_entry(
+            &mut out,
+            i == 0,
+            e.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+    }
+    assert_eq!(out, expected);
+    assert_eq!(
+        super::escape_turn_batch_value("a,b;c=d%e"),
+        "a%2Cb%3Bc%3Dd%25e"
+    );
+}

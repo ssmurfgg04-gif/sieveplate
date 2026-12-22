@@ -32,6 +32,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 /// String-keyed maps on the turn path: foldhash (randomly seeded per
 /// process) instead of SipHash.
 type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+type FastSet<K> = HashSet<K, foldhash::fast::RandomState>;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,7 @@ use crate::cell::{AuditLevel, BoxedCell, RestartPolicy, SleepPolicy, TemplateReg
 use crate::envelope::Envelope;
 use crate::error::CellError;
 use crate::metrics::Metrics;
-use crate::port::Port;
+use crate::port::{Name, Port};
 use crate::promise::Promises;
 use crate::relay::{OutboxItem, OutboxRelay};
 use crate::route::Route;
@@ -277,7 +278,7 @@ const EVICT_RETRY_MAX: Duration = Duration::from_secs(1);
 /// Nothing of it is visible until the group commit flushes the store, appends
 /// and flushes its `turn.ok` record.
 struct PendingTurn {
-    cname: String,
+    cname: Name,
     env: Envelope,
     rollback_point: RollbackPoint,
     /// Chain position before this turn staged (restored on rollback).
@@ -298,12 +299,77 @@ struct TurnBatch {
     pending: Vec<PendingTurn>,
     /// Cells that ran a turn in this batch (supervisor + idle bookkeeping
     /// runs once the batch is committed).
-    touched: Vec<String>,
+    touched: Vec<Name>,
     /// Dedup keys staged in this batch but not yet marked seen.
     dedup: HashSet<String>,
     /// A non-durable audit entry was buffered this batch; schedule the lazy
     /// audit flush once at the end.
     audit_dirty: bool,
+}
+
+/// Audit-only entries of non-durable turns, packed in place in
+/// `turn_batch` form as each turn ends (the bytes
+/// `sieveplate_store::pack_turn_batch_entries` would produce), so a turn's
+/// audit record costs no allocation of its own.
+#[derive(Default)]
+struct AuditBuf {
+    /// Packed chunks of exactly `AUDIT_RECORD_MAX_ENTRIES` entries, oldest
+    /// first.
+    full: Vec<String>,
+    /// The chunk being filled, and its entry count.
+    cur: String,
+    cur_n: usize,
+    /// Scratch for formatting the turn time.
+    num: String,
+}
+
+impl AuditBuf {
+    fn is_empty(&self) -> bool {
+        self.full.is_empty() && self.cur_n == 0
+    }
+
+    fn len(&self) -> usize {
+        self.full.len() * AUDIT_RECORD_MAX_ENTRIES + self.cur_n
+    }
+
+    fn push<'a>(&mut self, attrs: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        if self.cur_n == AUDIT_RECORD_MAX_ENTRIES {
+            let cap = self.cur.len();
+            self.full
+                .push(std::mem::replace(&mut self.cur, String::with_capacity(cap)));
+            self.cur_n = 0;
+        }
+        sieveplate_store::push_turn_batch_entry(&mut self.cur, self.cur_n == 0, attrs);
+        self.cur_n += 1;
+    }
+
+    /// The `audit: full` entry of one turn: `cell`, `msg`, `us`.
+    fn push_full(&mut self, cell: &str, kind: &str, us: u64) {
+        use std::fmt::Write;
+        let mut num = std::mem::take(&mut self.num);
+        num.clear();
+        let _ = write!(num, "{us}");
+        self.push([("cell", cell), ("msg", kind), ("us", num.as_str())]);
+        self.num = num;
+    }
+
+    /// Every pending chunk with its entry count, oldest first; the buffer is
+    /// left empty (the current chunk's capacity is kept).
+    fn take_chunks(&mut self) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = std::mem::take(&mut self.full)
+            .into_iter()
+            .map(|c| (c, AUDIT_RECORD_MAX_ENTRIES))
+            .collect();
+        if self.cur_n > 0 {
+            let cap = self.cur.len();
+            out.push((
+                std::mem::replace(&mut self.cur, String::with_capacity(cap)),
+                self.cur_n,
+            ));
+            self.cur_n = 0;
+        }
+        out
+    }
 }
 
 /// One cell to inject via [`VatCtrl::CreateMany`]: the same payload as
@@ -564,10 +630,18 @@ struct Vat {
     audit_flush_at: Option<Instant>,
     /// Sampled-audit state per cell: (turn count, rolling digest).
     audit_digests: FastMap<String, (u64, [u8; 32])>,
-    /// Buffered audit-only `turn.ok` attribute sets not yet appended to the
-    /// log; drained as packed `turn_batch` records on flush (see
-    /// `AUDIT_FLUSH_DELAY`).
-    audit_pending: Vec<Vec<(String, String)>>,
+    /// Buffered audit-only `turn.ok` entries not yet appended to the log,
+    /// already packed in `turn_batch` form; drained as packed records on
+    /// flush (see `AUDIT_FLUSH_DELAY`).
+    audit: AuditBuf,
+    /// Reused per-turn buffers (turn-path allocation work): the outbox a
+    /// non-durable turn collects its sends in, the batch bookkeeping, the
+    /// set that dedups touched cells, and the mailbox batch. Each keeps its
+    /// capacity, so a warm vat turns without growing them again.
+    turn_outbox: Vec<Envelope>,
+    tb_spare: TurnBatch,
+    touched_seen: FastSet<Name>,
+    batch_buf: Vec<Envelope>,
     idle_hook: Option<Arc<dyn crate::cell::IdleHook>>,
     /// Same-vat fast path: envelopes released by a committed turn of this
     /// vat to a cell of this vat. They are run before any new mailbox input
@@ -608,7 +682,11 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         deadlines: BinaryHeap::new(),
         audit_flush_at: None,
         audit_digests: FastMap::default(),
-        audit_pending: Vec::new(),
+        audit: AuditBuf::default(),
+        turn_outbox: Vec::new(),
+        tb_spare: TurnBatch::default(),
+        touched_seen: FastSet::default(),
+        batch_buf: Vec::new(),
         idle_hook: deps.idle_hook,
         local: VecDeque::new(),
         mvcc: crate::mvcc::MvccStore::new(),
@@ -738,7 +816,7 @@ impl Vat {
                 // Same-vat sends are pending: keep turning without blocking,
                 // but admit whatever the mailbox already holds (bounded) so
                 // external senders and control commands are not starved.
-                let mut batch = Vec::new();
+                let mut batch = std::mem::take(&mut self.batch_buf);
                 let mut ctrl = None;
                 let mut closed = false;
                 while batch.len() < MAX_TURN_BATCH {
@@ -773,7 +851,8 @@ impl Vat {
                 {
                     self.sweep().await;
                 }
-                self.process_batch(batch).await;
+                self.process_batch(&mut batch).await;
+                self.batch_buf = batch;
                 if let Some(c) = ctrl {
                     if self.handle_ctrl(c).await {
                         break;
@@ -818,7 +897,8 @@ impl Vat {
                     // persist_on_turn turns of the batch share ONE store
                     // flush and ONE log flush (group commit). A control
                     // command ends the batch and runs after it, in order.
-                    let mut batch = vec![env];
+                    let mut batch = std::mem::take(&mut self.batch_buf);
+                    batch.push(env);
                     let mut ctrl = None;
                     while batch.len() < MAX_TURN_BATCH {
                         match rx.try_recv() {
@@ -830,7 +910,8 @@ impl Vat {
                             Err(_) => break,
                         }
                     }
-                    self.process_batch(batch).await;
+                    self.process_batch(&mut batch).await;
+                    self.batch_buf = batch;
                     if let Some(c) = ctrl {
                         if self.handle_ctrl(c).await {
                             break;
@@ -840,7 +921,7 @@ impl Vat {
             }
         }
         tracing::debug!(vat = %self.name, "vat loop exited");
-        if self.audit_flush_at.is_some() || !self.audit_pending.is_empty() {
+        if self.audit_flush_at.is_some() || !self.audit.is_empty() {
             self.flush_audit();
         }
         // Ack only once every resource (event log flock included) is gone,

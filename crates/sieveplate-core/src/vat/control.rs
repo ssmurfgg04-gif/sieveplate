@@ -367,7 +367,7 @@ impl Vat {
     /// store if sleeping) and reply `pong` — a handler-free wake probe.
     pub(super) async fn handle_ping(&mut self, env: Envelope) {
         let started = Instant::now();
-        let cname = env.to.cell.clone();
+        let cname = env.to.cell.to_string();
         match self.wake_if_sleeping(&cname) {
             Ok(WakeOutcome::Woke) => {
                 self.metrics

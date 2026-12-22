@@ -1615,15 +1615,7 @@ pub const TURN_BATCH_KIND: &str = "turn_batch";
 
 pub fn escape_turn_batch_value(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
-    for c in v.chars() {
-        match c {
-            '%' => out.push_str("%25"),
-            ',' => out.push_str("%2C"),
-            ';' => out.push_str("%3B"),
-            '=' => out.push_str("%3D"),
-            c => out.push(c),
-        }
-    }
+    push_escaped_turn_batch_value(&mut out, v);
     out
 }
 
@@ -1685,17 +1677,56 @@ fn utf8_len(first: u8) -> usize {
 /// `key=value` with separator characters in values percent-escaped. Expansion
 /// ([`expand_turn_batch`]) reconstructs the original per-turn records.
 pub fn pack_turn_batch_entries(entries: &[Vec<(String, String)>]) -> String {
-    entries
-        .iter()
-        .map(|attrs| {
-            attrs
-                .iter()
-                .map(|(k, v)| format!("{k}={}", escape_turn_batch_value(v)))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .collect::<Vec<_>>()
-        .join(";")
+    let mut out = String::new();
+    for (i, attrs) in entries.iter().enumerate() {
+        push_turn_batch_entry(
+            &mut out,
+            i == 0,
+            attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+    }
+    out
+}
+
+/// Append one entry to a packed `turn_batch` value in place (the same bytes
+/// [`pack_turn_batch_entries`] produces), escaping values as it writes: no
+/// allocation beyond growing `out`. `first` is true for the first entry of
+/// the value (no `;` separator before it). The vat's per-turn audit path
+/// packs each entry as its turn ends instead of keeping a `Vec` of owned
+/// attribute strings per turn.
+pub fn push_turn_batch_entry<'a>(
+    out: &mut String,
+    first: bool,
+    attrs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    if !first {
+        out.push(';');
+    }
+    for (i, (k, v)) in attrs.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(k);
+        out.push('=');
+        push_escaped_turn_batch_value(out, v);
+    }
+}
+
+fn push_escaped_turn_batch_value(out: &mut String, v: &str) {
+    // Fast path: most values (cell names, kinds, numbers) need no escape.
+    if !v.bytes().any(|b| matches!(b, b'%' | b',' | b';' | b'=')) {
+        out.push_str(v);
+        return;
+    }
+    for c in v.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ',' => out.push_str("%2C"),
+            ';' => out.push_str("%3B"),
+            '=' => out.push_str("%3D"),
+            c => out.push(c),
+        }
+    }
 }
 
 /// Expand one record: a `turn_batch` record becomes one synthetic `turn.ok`

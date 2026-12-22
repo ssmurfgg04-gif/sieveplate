@@ -20,6 +20,7 @@ futures.workspace = true
 # file through hashbrown).
 foldhash = "0.2"
 parking_lot = "0.12"
+compact_str.workspace = true
 
 [dev-dependencies]
 bincode.workspace = true

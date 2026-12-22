@@ -19,30 +19,28 @@ impl Vat {
     /// that chunk's audit (deliveries already escaped; same policy as the
     /// previous per-turn append) but are metered and logged, never silent.
     pub(super) fn drain_audit_pending(&mut self) {
-        if self.audit_pending.is_empty() {
+        if self.audit.is_empty() {
             return;
         }
-        let pending = std::mem::take(&mut self.audit_pending);
         let mut ok_batches = 0u64;
         let mut ok_records = 0u64;
-        for chunk in pending.chunks(AUDIT_RECORD_MAX_ENTRIES) {
-            let packed = sieveplate_store::pack_turn_batch_entries(chunk);
+        for (packed, n) in self.audit.take_chunks() {
             let attrs = vec![
                 ("vat".into(), self.name.clone()),
-                ("n".into(), chunk.len().to_string()),
+                ("n".into(), n.to_string()),
                 ("turns".into(), packed),
             ];
             if let Err(e) = self.log.append(sieveplate_store::TURN_BATCH_KIND, attrs) {
                 self.metrics.count("log_flush_failed");
                 self.metrics.count("audit_turn_batch_dropped");
                 tracing::error!(
-                    entries = chunk.len(),
+                    entries = n,
                     error = %e,
                     "turn_batch append failed (audit records lost; turns already delivered, state not persisted by policy)"
                 );
             } else {
                 ok_batches += 1;
-                ok_records += chunk.len() as u64;
+                ok_records += n as u64;
             }
         }
         if ok_batches > 0 {
@@ -77,9 +75,10 @@ impl Vat {
         }
     }
 
-    pub(super) async fn process_batch(&mut self, batch: Vec<Envelope>) {
-        let mut tb = TurnBatch::default();
-        for env in batch {
+    /// Runs and empties `batch` (the caller keeps the buffer).
+    pub(super) async fn process_batch(&mut self, batch: &mut Vec<Envelope>) {
+        let mut tb = std::mem::take(&mut self.tb_spare);
+        for env in batch.drain(..) {
             if is_special(&env) {
                 self.commit_group(&mut tb).await;
                 self.special_turn(env).await;
@@ -114,8 +113,10 @@ impl Vat {
             // delivered by policy): flushed lazily, see AUDIT_FLUSH_DELAY.
             self.audit_flush_at = Some(Instant::now() + AUDIT_FLUSH_DELAY);
         }
-        let mut seen_cells: HashSet<String> = HashSet::new();
-        for cname in std::mem::take(&mut tb.touched) {
+        let mut touched = std::mem::take(&mut tb.touched);
+        let mut seen_cells = std::mem::take(&mut self.touched_seen);
+        seen_cells.clear();
+        for cname in touched.drain(..) {
             if !seen_cells.insert(cname.clone()) {
                 continue;
             }
@@ -129,6 +130,14 @@ impl Vat {
             // Scale-to-zero if idle past policy.
             self.maybe_evict(&cname).await;
         }
+        seen_cells.clear();
+        self.touched_seen = seen_cells;
+        // Hand the (now empty) buffers back for the next batch.
+        tb.touched = touched;
+        tb.pending.clear();
+        tb.dedup.clear();
+        tb.audit_dirty = false;
+        self.tb_spare = tb;
     }
 
     pub(super) async fn special_turn(&mut self, env: Envelope) {
@@ -177,7 +186,7 @@ impl Vat {
                     let _ = self.log.append(
                         "cell.wake",
                         vec![
-                            ("cell".into(), cname.clone()),
+                            ("cell".into(), cname.to_string()),
                             ("us".into(), started.elapsed().as_micros().to_string()),
                         ],
                     );
@@ -202,7 +211,7 @@ impl Vat {
         // with incremental state — change tracking from the current state
         // (no whole-state serialization on the durable path).
         let rollback_point = {
-            let entry = match self.entries.get_mut(&cname) {
+            let entry = match self.entries.get_mut(cname.as_str()) {
                 Some(VatEntry::Live(e)) => e,
                 _ => unreachable!("live entry invariant"),
             };
@@ -218,12 +227,18 @@ impl Vat {
             }
         };
 
-        let mut outbox: Vec<Envelope> = Vec::new();
+        // Reused across turns (cleared before it goes back): sends collect
+        // here and, on commit, become the delivery set in place.
+        let mut outbox: Vec<Envelope> = std::mem::take(&mut self.turn_outbox);
         let mut reply: Option<Vec<u8>> = None;
 
-        let self_port = Port::new(&self.host, &self.name, &cname);
+        let self_port = Port {
+            host: Name::new(&self.host),
+            vat: Name::new(&self.name),
+            cell: cname.clone(),
+        };
         let outcome = {
-            let entry = match self.entries.get_mut(&cname) {
+            let entry = match self.entries.get_mut(cname.as_str()) {
                 Some(VatEntry::Live(e)) => e,
                 _ => unreachable!("live entry invariant"),
             };
@@ -241,7 +256,7 @@ impl Vat {
             AssertUnwindSafe(fut).catch_unwind().await
         };
 
-        let persist_on_turn = match self.entries.get(&cname) {
+        let persist_on_turn = match self.entries.get(cname.as_str()) {
             Some(VatEntry::Live(e)) => e.policy.persist_on_turn,
             _ => unreachable!("live entry invariant"),
         };
@@ -249,33 +264,35 @@ impl Vat {
 
         match outcome {
             Ok(Ok(())) => {
-                // Build the delivery set: the auto-reply plus every outbox
-                // send, sender stamped.
-                let mut durable: Vec<Envelope> = Vec::new();
-                if let Some(pid) = env.reply_to {
-                    durable.push(Envelope {
-                        id: pid,
-                        from: Some(self_port.clone()),
-                        to: env
-                            .from
-                            .clone()
-                            .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
-                        reply_to: None,
-                        depends_on: None,
-                        kind: Envelope::KIND_REPLY.into(),
-                        payload: reply.clone().unwrap_or_default(),
-                        ttl: crate::MAX_HOPS,
-                        dedup: None,
-                    });
-                }
-                for mut o in outbox.drain(..) {
+                // Build the delivery set in place: the auto-reply first,
+                // then every outbox send, sender stamped.
+                let mut durable = outbox;
+                for o in durable.iter_mut() {
                     if o.from.is_none() {
                         o.from = Some(self_port.clone());
                     }
                     if persist_on_turn && o.dedup.is_none() {
                         o.dedup = Some(self.mint_dedup_key());
                     }
-                    durable.push(o);
+                }
+                if let Some(pid) = env.reply_to {
+                    durable.insert(
+                        0,
+                        Envelope {
+                            id: pid,
+                            from: Some(self_port.clone()),
+                            to: env
+                                .from
+                                .clone()
+                                .unwrap_or_else(|| Port::new(&self.host, &self.name, "")),
+                            reply_to: None,
+                            depends_on: None,
+                            kind: Name::const_new(Envelope::KIND_REPLY),
+                            payload: reply.take().unwrap_or_default(),
+                            ttl: crate::MAX_HOPS,
+                            dedup: None,
+                        },
+                    );
                 }
                 if persist_on_turn {
                     // COMMIT BOUNDARY (the fix for ack-before-durability):
@@ -303,7 +320,7 @@ impl Vat {
                     // Incremental state: capture this turn's redo/undo.
                     let (rollback_point, redo) = match rollback_point {
                         RollbackPoint::Tracked => {
-                            match self.entries.get_mut(&cname).and_then(|e| match e {
+                            match self.entries.get_mut(cname.as_str()).and_then(|e| match e {
                                 VatEntry::Live(e) => e.cell.take_delta(),
                                 VatEntry::Stub(_) => None,
                             }) {
@@ -324,7 +341,7 @@ impl Vat {
                     let (redo, rebase) = redo;
                     let staged = self.stage_turn(
                         &cname,
-                        env.kind.clone(),
+                        env.kind.to_string(),
                         elapsed_us,
                         &durable,
                         env.dedup.as_deref(),
@@ -367,33 +384,39 @@ impl Vat {
                     // the audit record afterwards is fire-and-forget (its
                     // flush is batched). A failed delivery is dropped
                     // (at-most-once boundary).
-                    self.publish_and_deliver(&cname, durable, None, None, elapsed_us)
+                    self.publish_and_deliver(&cname, &mut durable, None, None, elapsed_us)
                         .await;
+                    durable.clear();
+                    self.turn_outbox = durable;
                     // Deliveries have already escaped, so a failed audit
                     // write can neither be rolled back nor retried here —
                     // but it must not be silently ignored either.
-                    let audit = match self.entries.get(&cname) {
+                    let audit = match self.entries.get(cname.as_str()) {
                         Some(VatEntry::Live(e)) => e.policy.audit,
                         _ => AuditLevel::Full,
                     };
-                    let attrs = match audit {
-                        AuditLevel::Full => Some(vec![
-                            ("cell".into(), cname.clone()),
-                            ("msg".into(), env.kind.clone()),
-                            ("us".into(), elapsed_us.to_string()),
-                        ]),
+                    // Buffer instead of appending one log record per turn:
+                    // packed in place now, drained as `turn_batch` records
+                    // on the lazy audit flush (see AUDIT_FLUSH_DELAY). The
+                    // push cannot fail; append errors surface at drain time.
+                    let attrs: Option<Vec<(String, String)>> = match audit {
+                        AuditLevel::Full => {
+                            self.audit.push_full(&cname, &env.kind, elapsed_us);
+                            tb.audit_dirty = true;
+                            None
+                        }
                         AuditLevel::None => None,
                         AuditLevel::Sampled(n) => {
-                            let st = match self.audit_digests.get_mut(&cname) {
+                            let st = match self.audit_digests.get_mut(cname.as_str()) {
                                 Some(st) => st,
-                                None => self.audit_digests.entry(cname.clone()).or_default(),
+                                None => self.audit_digests.entry(cname.to_string()).or_default(),
                             };
                             st.0 += 1;
                             st.1 = audit_digest_step(&st.1, env.id);
                             if st.0 % u64::from(n.max(1)) == 0 {
                                 Some(vec![
-                                    ("cell".into(), cname.clone()),
-                                    ("msg".into(), env.kind.clone()),
+                                    ("cell".into(), cname.to_string()),
+                                    ("msg".into(), env.kind.to_string()),
                                     ("us".into(), elapsed_us.to_string()),
                                     ("sampled".into(), n.to_string()),
                                     ("count".into(), st.0.to_string()),
@@ -404,18 +427,15 @@ impl Vat {
                             }
                         }
                     };
-                    // Buffer instead of appending one log record per turn:
-                    // drained as packed `turn_batch` records on the lazy
-                    // audit flush (see AUDIT_FLUSH_DELAY). The push cannot
-                    // fail; append errors surface at drain time.
                     if let Some(a) = attrs {
-                        self.audit_pending.push(a);
+                        self.audit
+                            .push(a.iter().map(|(k, v)| (k.as_str(), v.as_str())));
                         tb.audit_dirty = true;
-                        if self.audit_pending.len() >= AUDIT_PENDING_DRAIN_AT {
-                            self.drain_audit_pending();
-                        }
                     } else if audit != AuditLevel::None {
                         tb.audit_dirty = true;
+                    }
+                    if self.audit.len() >= AUDIT_PENDING_DRAIN_AT {
+                        self.drain_audit_pending();
                     }
                     if let Some(k) = &env.dedup {
                         self.mark_seen(k);
@@ -423,10 +443,15 @@ impl Vat {
                 }
             }
             Ok(Err(e)) => {
+                // The failed turn's sends never leave: discard them.
+                outbox.clear();
+                self.turn_outbox = outbox;
                 self.rollback(&cname, &env, &rollback_point, e.to_string(), elapsed_us)
                     .await;
             }
             Err(panic) => {
+                outbox.clear();
+                self.turn_outbox = outbox;
                 let msg = panic_message(panic);
                 self.rollback(&cname, &env, &rollback_point, msg, elapsed_us)
                     .await;
@@ -595,7 +620,7 @@ impl Vat {
                 self.metrics
                     .bump("turn_commit_failed", pending.len() as u64);
                 for p in pending.into_iter().rev() {
-                    if let Some(VatEntry::Live(e)) = self.entries.get_mut(&p.cname) {
+                    if let Some(VatEntry::Live(e)) = self.entries.get_mut(p.cname.as_str()) {
                         e.chain = p.prev_chain.clone();
                     }
                     self.rollback(
@@ -612,13 +637,13 @@ impl Vat {
                 self.metrics.inc(crate::metrics::Ctr::GroupCommits, 1);
                 self.metrics
                     .bump("group_commit_turns", pending.len() as u64);
-                for p in pending {
+                for mut p in pending {
                     if let Some(k) = &p.env.dedup {
                         self.mark_seen(k);
                     }
                     self.publish_and_deliver(
                         &p.cname,
-                        p.durable,
+                        &mut p.durable,
                         Some(p.oseq),
                         Some(p.snap),
                         p.elapsed_us,
@@ -645,7 +670,7 @@ impl Vat {
     pub(super) async fn publish_and_deliver(
         &mut self,
         cname: &str,
-        durable: Vec<Envelope>,
+        durable: &mut Vec<Envelope>,
         committed_oseq: Option<u64>,
         snapshot_hash: Option<Hash>,
         elapsed_us: u64,
@@ -659,7 +684,7 @@ impl Vat {
         if let Some(h) = &snapshot_hash {
             entry.last_snapshot = hex_to_bytes32(h);
         }
-        for (idx, item) in durable.into_iter().enumerate() {
+        for (idx, item) in durable.drain(..).enumerate() {
             let idx = idx as u32;
             if self.is_same_vat_cell(&item) {
                 // Same-vat fast path: accepted into this vat's own queue
@@ -680,7 +705,18 @@ impl Vat {
                 }
                 continue;
             }
-            match self.fabric.deliver(item.clone()).await {
+            // Only a committed send can be handed to the relay after a
+            // failed delivery, so only it needs a copy kept back; a
+            // non-durable send goes as is (dropped on failure, by policy).
+            let (item, keep) = match (&self.relay, committed_oseq) {
+                (Some(_), Some(_)) => (item.clone(), Some(item)),
+                _ => (item, None),
+            };
+            let res = match self.fabric.deliver_now(item) {
+                None => Ok(()),
+                Some(item) => self.fabric.deliver(item).await,
+            };
+            match res {
                 Ok(()) => {
                     self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
                     if let Some(oseq) = committed_oseq {
@@ -696,8 +732,8 @@ impl Vat {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, idx, "outbox delivery failed");
-                    match (&self.relay, committed_oseq) {
-                        (Some(relay), Some(oseq)) => {
+                    match (&self.relay, committed_oseq, keep) {
+                        (Some(relay), Some(oseq), Some(item)) => {
                             // The turn IS committed; the relay owns this
                             // envelope until the fabric accepts it.
                             relay
@@ -732,7 +768,7 @@ impl Vat {
             && env.to.vat == self.name
             && !env.to.cell.is_empty()
             && !is_special(env)
-            && self.entries.contains_key(&env.to.cell)
+            && self.entries.contains_key(env.to.cell.as_str())
     }
 
     pub(super) async fn rollback(
@@ -789,7 +825,7 @@ impl Vat {
             "turn.fail",
             vec![
                 ("cell".into(), cname.to_string()),
-                ("msg".into(), env.kind.clone()),
+                ("msg".into(), env.kind.to_string()),
                 ("reason".into(), reason.clone()),
                 ("us".into(), elapsed_us.to_string()),
             ],

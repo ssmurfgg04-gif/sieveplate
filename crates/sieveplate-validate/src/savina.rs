@@ -368,7 +368,7 @@ async fn build(rig: &Rig, plan: &Plan) -> anyhow::Result<Vec<Port>> {
         rig.host
             .create_cell(&CellSpec {
                 name: name.clone(),
-                vat: ports[i].vat.clone(),
+                vat: ports[i].vat.to_string(),
                 template: TEMPLATE.into(),
                 caps,
                 sleep_after_ms: None,

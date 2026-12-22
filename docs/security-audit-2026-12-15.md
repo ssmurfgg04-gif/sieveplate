@@ -337,3 +337,12 @@ The existing `pre_exec` site now runs in a single-threaded process
 (`exec` dispatches before the Tokio runtime starts), so the allocations in
 the Landlock setup after `fork` are safe. Regression tests:
 `crates/sieveplate-ctl/tests/exec_sandbox.rs`.
+
+## Addendum 2026-12-22: allocation regression test
+
+Three new `unsafe` sites (budget 26 → 29), all test-only, in
+`crates/sieveplate-engine/tests/alloc_per_hop.rs`: a counting global
+allocator (`unsafe impl GlobalAlloc` with `alloc` and `dealloc`) that
+forwards each call to `std::alloc::System` with the caller's layout and
+only increments a counter. It is compiled into that test binary alone, and
+gates the turn-path allocation count per message hop.

@@ -101,7 +101,7 @@ impl Route for RecordingRoute {
             .lock()
             .unwrap()
             .iter()
-            .any(|k| k == &env.kind)
+            .any(|k| *k == env.kind)
         {
             return Err(CellError::Other(format!("route down: {}", env.kind)));
         }

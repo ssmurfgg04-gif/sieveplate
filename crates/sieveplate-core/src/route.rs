@@ -16,6 +16,17 @@ pub trait Route: Send + Sync {
     /// enqueue and return (zero-poll, no synchronous round trips).
     async fn deliver(&self, env: Envelope) -> Result<(), CellError>;
 
+    /// Synchronous fast path for [`Self::deliver`]: accept the envelope at
+    /// once when that needs no waiting and no special routing (for the
+    /// fabric: a plain message to a local vat whose mailbox has room).
+    /// `None` means it was accepted, exactly as `deliver` returning `Ok`
+    /// would; `Some(env)` hands it back untouched and the caller must use
+    /// `deliver`, which also reports any error. Saves the boxed future of
+    /// the async call on the vat's hot path. Default: always hand back.
+    fn deliver_now(&self, env: Envelope) -> Option<Envelope> {
+        Some(env)
+    }
+
     /// Queue a pipelined continuation on a promise. When the promise
     /// resolves, the router delivers the continuation with the resolved
     /// payload (and resolves `cont.next` with the continuation's own reply,

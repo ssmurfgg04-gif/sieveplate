@@ -40,7 +40,7 @@ pub use cell::{
 pub use envelope::{Envelope, PromiseId, MAX_HOPS};
 pub use error::CellError;
 pub use metrics::{Metrics, MetricsSnapshot, Summary};
-pub use port::{parse_port, validate_name, Port, MAX_NAME_LEN};
+pub use port::{parse_port, validate_name, Name, Port, MAX_NAME_LEN};
 pub use promise::{Continuation, Promises};
 pub use relay::{OutboxItem, OutboxRelay};
 pub use route::Route;
