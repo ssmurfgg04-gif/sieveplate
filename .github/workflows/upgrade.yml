@@ -1,0 +1,58 @@
+# Upgrade gate: data written by every earlier release must open, verify
+# and keep its state under this build (scripts/upgrade-check.sh).
+# Add each new release tag to the matrix when it ships.
+
+name: upgrade
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/sieveplate-store/**"
+      - "crates/sieveplate-core/**"
+      - "crates/sieveplate-engine/**"
+      - "crates/sieveplate-sysdef/**"
+      - "crates/sieveplate-ctl/**"
+      - "crates/sieveplate-fabric/**"
+      - "scripts/upgrade-check.sh"
+      - ".github/workflows/upgrade.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [v0.1.0, v0.1.1]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/rust-setup
+      - run: cargo build --release -p sieveplate-ctl --locked
+      - name: old release binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p old && cd old
+          gh release download "${{ matrix.from }}" -R "$GITHUB_REPOSITORY" -p 'sieve-linux-x86_64.tar.gz'
+          tar xzf sieve-linux-x86_64.tar.gz
+          ./sieve --version
+      - name: upgrade ${{ matrix.from }} -> this build
+        run: scripts/upgrade-check.sh old/sieve target/release/sieve
+      - name: downgrade is refused cleanly
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d)
+          printf '[system]\nname = "down"\n' > "$d/s.toml"
+          timeout -s INT 3 target/release/sieve run -f "$d/s.toml" --root "$d/data" || true
+          python3 -c "import json,sys; p=sys.argv[1]; m=json.load(open(p)); m['format']+=1; json.dump(m,open(p,'w'))" "$d/data/FORMAT"
+          if timeout 10 target/release/sieve run -f "$d/s.toml" --root "$d/data" > "$d/out" 2>&1; then
+            echo "a newer data format was accepted"; exit 1
+          fi
+          grep -q "reads up to format" "$d/out"
+          cat "$d/out" | tail -2
