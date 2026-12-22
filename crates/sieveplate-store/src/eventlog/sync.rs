@@ -152,7 +152,7 @@ pub(super) struct SyncReq {
     pub(super) reply: mpsc::Sender<Result<(), (ErrorKind, String)>>,
     /// `flush_async`: the coordinator must barrier the writer first (the
     /// caller did not wait for its appends to be written).
-    pub(super) barrier: Option<mpsc::SyncSender<Msg>>,
+    pub(super) barrier: Option<super::WriterTx>,
 }
 
 #[derive(Default)]

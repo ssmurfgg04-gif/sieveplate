@@ -401,6 +401,37 @@ fn classify(msg: Msg, appends: &mut Vec<(usize, Pending)>, actions: &mut Vec<Act
     }
 }
 
+/// How long the writer waits, after waking for an append on an idle log,
+/// for more appends to queue before it writes. While it waits it is not
+/// blocked on the channel, so appenders enqueue without a wake-up each
+/// (that per-record futex wake was ~9% of the time of a create/destroy
+/// heavy workload). Barriers, compaction and new shards unpark it at once
+/// (see [`WriterTx`]), so `flush`/`sync` latency does not include it.
+/// Appends are fire-and-forget either way: only a flush makes them
+/// durable, and a flush is never delayed by this window.
+const APPEND_COALESCE: std::time::Duration = std::time::Duration::from_micros(200);
+
+/// The writer's inbox: sends a message and wakes the writer early for
+/// anything but an append (see [`APPEND_COALESCE`]).
+#[derive(Clone)]
+struct WriterTx {
+    tx: mpsc::SyncSender<Msg>,
+    wake: Arc<std::sync::OnceLock<std::thread::Thread>>,
+}
+
+impl WriterTx {
+    fn send(&self, msg: Msg) -> Result<(), mpsc::SendError<Msg>> {
+        let urgent = !matches!(msg, Msg::Append { .. });
+        let r = self.tx.send(msg);
+        if urgent {
+            if let Some(t) = self.wake.get() {
+                t.unpark();
+            }
+        }
+        r
+    }
+}
+
 /// Upper bound on appends coalesced into one write syscall, so a sustained
 /// flood cannot starve barriers/flushes queued behind it indefinitely.
 const MAX_BATCH: usize = 4096;
@@ -420,6 +451,16 @@ fn run_writer(rx: mpsc::Receiver<Msg>, mut ws: Vec<Writer>) {
             Err(_) => break,
         };
         classify(first, &mut appends, &mut actions);
+        // Woken from idle by an append: give the appends behind it time to
+        // queue (no wake-up each) before writing. Under load (more already
+        // queued) there is no wait.
+        if actions.is_empty() {
+            match rx.try_recv() {
+                Ok(m) => classify(m, &mut appends, &mut actions),
+                Err(mpsc::TryRecvError::Empty) => std::thread::park_timeout(APPEND_COALESCE),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
         // Batch drain: everything already queued goes into ONE write_all.
         // Stop early at the first non-append so a barrier/flush is answered
         // only after exactly the appends enqueued before it are written.
@@ -722,12 +763,12 @@ struct Shard {
     /// single appender): drives the rotation decision in `append`.
     est_bytes: AtomicU64,
     threshold: u64,
-    tx: mpsc::SyncSender<Msg>,
+    tx: WriterTx,
     sync: Arc<ShardSync>,
 }
 
 impl Shard {
-    fn new(idx: usize, w: &Writer, tx: mpsc::SyncSender<Msg>) -> Shard {
+    fn new(idx: usize, w: &Writer, tx: WriterTx) -> Shard {
         Shard {
             idx,
             est_bytes: AtomicU64::new(w.seg_bytes),
@@ -884,6 +925,11 @@ impl EventLog {
         let max = writers.iter().map(|(_, w)| w.seq).max().unwrap_or(0);
         counter.store(max, Ordering::SeqCst);
         let (tx, rx) = mpsc::sync_channel::<Msg>(APPEND_QUEUE_CAPACITY);
+        let wake = Arc::new(std::sync::OnceLock::new());
+        let tx = WriterTx {
+            tx,
+            wake: Arc::clone(&wake),
+        };
         let mut map = HashMap::new();
         let mut ws = Vec::new();
         for (idx, (name, w)) in writers.into_iter().enumerate() {
@@ -895,6 +941,7 @@ impl EventLog {
             .name("eventlog-writer".to_string())
             .spawn(move || run_writer(rx, ws))
             .map_err(StoreError::from)?;
+        let _ = wake.set(writer.thread().clone());
         let stats = Arc::new(CoordStats::default());
         let (ctx, crx) = mpsc::channel::<SyncReq>();
         let st = Arc::clone(&stats);
