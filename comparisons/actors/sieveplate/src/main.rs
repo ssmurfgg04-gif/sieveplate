@@ -12,7 +12,7 @@
 //! A fresh host is started for every iteration, outside the timed region.
 
 use actor_bench_common::{self as c, check, ms_since, work, Backlog, Iter, Lat, Params, RssPeak};
-use sieveplate_core::{AuditLevel, Cell, CellError, CellFactory, Envelope, Port, Route, TurnCtx};
+use sieveplate_core::{AuditLevel, Cell, CellError, CellFactory, Envelope, Port, TurnCtx};
 use sieveplate_engine::{CapSpec, CellSpec, Host, HostConfig, Isolation};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

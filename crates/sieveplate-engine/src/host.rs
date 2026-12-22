@@ -808,28 +808,22 @@ impl Host {
         caps: &CapTable,
         audit: sieveplate_core::AuditLevel,
     ) -> Result<(), CellError> {
-        let caps = bincode::serialize(caps)
-            .map_err(|e| CellError::Store(format!("caps encode failed: {e}")))?;
-        let caps = crate::recovery::StoredSpec::encode_caps(&caps);
-        let spec = crate::recovery::StoredSpecRef {
+        with_spec_json(
             vat,
             name,
             template,
             persist_on_turn,
             sleep_after_ms,
-            caps: &caps,
-            isolation: None,
-            cellspec: None,
+            caps,
             audit,
-            max_restarts: 0,
-        };
-        let json = serde_json::to_string(&spec)
-            .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
-        self.log.append_attrs(
-            crate::recovery::KIND_SPEC,
-            &[("vat", vat), ("cell", name), ("spec", &json)],
-        )?;
-        Ok(())
+            |json| {
+                self.log.append_attrs(
+                    crate::recovery::KIND_SPEC,
+                    &[("vat", vat), ("cell", name), ("spec", json)],
+                )?;
+                Ok(())
+            },
+        )
     }
 
     /// Spec record for a process/wasm cell: the whole `CellSpec` as JSON so
@@ -2261,4 +2255,112 @@ fn gc_pass(
 fn dedup_seed(log: &EventLog, store: &ContentStore, vat: &str) -> Vec<String> {
     let records = log.records().unwrap_or_default();
     crate::compaction::dedup_keys(&records, store, vat)
+}
+
+/// A thread cell's `cell.spec` JSON, encoded in per-thread scratch buffers
+/// (caps bytes, their base64, the JSON) instead of three fresh allocations
+/// per cell creation, and handed to `f`. Same bytes as encoding
+/// [`crate::recovery::StoredSpecRef`] with fresh buffers
+/// (`spec_json_matches_fresh_encoding`).
+#[allow(clippy::too_many_arguments)]
+fn with_spec_json<R>(
+    vat: &str,
+    name: &str,
+    template: &str,
+    persist_on_turn: bool,
+    sleep_after_ms: Option<u64>,
+    caps: &CapTable,
+    audit: sieveplate_core::AuditLevel,
+    f: impl FnOnce(&str) -> Result<R, CellError>,
+) -> Result<R, CellError> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<u8>, String, Vec<u8>)> =
+            const { std::cell::RefCell::new((Vec::new(), String::new(), Vec::new())) };
+    }
+    SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        let (bin, b64, json) = &mut *s;
+        bin.clear();
+        b64.clear();
+        json.clear();
+        bincode::serialize_into(&mut *bin, caps)
+            .map_err(|e| CellError::Store(format!("caps encode failed: {e}")))?;
+        base64::Engine::encode_string(&base64::engine::general_purpose::STANDARD, &*bin, b64);
+        let spec = crate::recovery::StoredSpecRef {
+            vat,
+            name,
+            template,
+            persist_on_turn,
+            sleep_after_ms,
+            caps: b64,
+            isolation: None,
+            cellspec: None,
+            audit,
+            max_restarts: 0,
+        };
+        serde_json::to_writer(&mut *json, &spec)
+            .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
+        let big = json.len() > 64 * 1024;
+        let out = f(std::str::from_utf8(json)
+            .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?);
+        // Do not keep a rare huge spec's buffers for the thread's life.
+        if big {
+            *s = Default::default();
+        }
+        out
+    })
+}
+
+#[cfg(test)]
+mod spec_json_tests {
+    use super::*;
+
+    #[test]
+    fn spec_json_matches_fresh_encoding() {
+        for (n, audit) in [
+            (0usize, sieveplate_core::AuditLevel::default()),
+            (3, sieveplate_core::AuditLevel::None),
+            (40, sieveplate_core::AuditLevel::default()),
+        ] {
+            let mut t = CapTable::default();
+            for i in 0..n {
+                t.insert(Cap {
+                    target: Port::new("h", "v1", format!("peer-{i}")),
+                    rights: Rights::parse(&["send".to_string()]).unwrap(),
+                });
+            }
+            let fresh = {
+                let b = bincode::serialize(&t).unwrap();
+                let b64 = crate::recovery::StoredSpec::encode_caps(&b);
+                serde_json::to_string(&crate::recovery::StoredSpecRef {
+                    vat: "v\"0",
+                    name: "s-1",
+                    template: "bench:session",
+                    persist_on_turn: n % 2 == 0,
+                    sleep_after_ms: Some(5),
+                    caps: &b64,
+                    isolation: None,
+                    cellspec: None,
+                    audit,
+                    max_restarts: 0,
+                })
+                .unwrap()
+            };
+            // Twice: the second run reuses the warm scratch buffers.
+            for _ in 0..2 {
+                let got = with_spec_json(
+                    "v\"0",
+                    "s-1",
+                    "bench:session",
+                    n % 2 == 0,
+                    Some(5),
+                    &t,
+                    audit,
+                    |j| Ok(j.to_string()),
+                )
+                .unwrap();
+                assert_eq!(got, fresh);
+            }
+        }
+    }
 }

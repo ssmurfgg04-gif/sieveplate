@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use sieveplate_core::{Envelope, Port, Route as _};
+use sieveplate_core::{Envelope, Port};
 use sieveplate_engine::{CellSpec, Host, HostConfig, Isolation};
 
 fn mk_host(root: &std::path::Path) -> Host {
