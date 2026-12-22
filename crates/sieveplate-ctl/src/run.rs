@@ -184,6 +184,33 @@ fn cell_spec(c: &sieveplate_sysdef::CellCfg) -> Result<sieveplate_engine::CellSp
 /// start with a conditional lease claim, so when several nodes boot at
 /// once each cell gets one owner and the others leave it alone. Returns
 /// how many cells this node took.
+/// Block until the shared store answers. Nodes started together with
+/// their bucket (docker compose, a reboot of the whole rack) would
+/// otherwise boot against a store they cannot read yet.
+async fn wait_for_bucket(bucket: &Arc<dyn sieveplate_store::ObjectStore>) {
+    let mut wait = std::time::Duration::from_millis(200);
+    let mut logged = false;
+    loop {
+        let b = bucket.clone();
+        let r = tokio::task::spawn_blocking(move || b.list("lease/").map(|_| ())).await;
+        match r {
+            Ok(Ok(())) => {
+                if logged {
+                    eprintln!("sieve: shared store is reachable");
+                }
+                return;
+            }
+            Ok(Err(e)) if !logged => {
+                eprintln!("sieve: waiting for the shared store: {e}");
+                logged = true;
+            }
+            _ => {}
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(std::time::Duration::from_secs(5));
+    }
+}
+
 async fn cluster_boot(
     node: &Arc<sieveplate_engine::ClusterNode>,
     specs: &[sieveplate_engine::CellSpec],
@@ -195,11 +222,28 @@ async fn cluster_boot(
             continue;
         }
         let id = format!("{}/{}", cs.vat, cs.name);
-        let has_ckpt = {
-            let (n, id) = (node.clone(), id.clone());
-            tokio::task::spawn_blocking(move || n.checkpoints().get(&id).ok().flatten().is_some())
-                .await
-                .unwrap_or(false)
+        // "Can't read the bucket" must not pass for "no checkpoint": that
+        // would create a fresh cell over one that exists.
+        let mut has_ckpt = None;
+        for attempt in 0..5u32 {
+            let (n, cid) = (node.clone(), id.clone());
+            match tokio::task::spawn_blocking(move || n.checkpoints().get(&cid)).await {
+                Ok(Ok(c)) => {
+                    has_ckpt = Some(c.is_some());
+                    break;
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(cell = %id, error = %e, attempt, "cluster: checkpoint read failed")
+                }
+                Err(e) => {
+                    tracing::warn!(cell = %id, error = %e, "cluster: checkpoint read panicked")
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let Some(has_ckpt) = has_ckpt else {
+            tracing::warn!(cell = %id, "cluster: bucket unreadable, not booting this cell here");
+            continue;
         };
         let r = if has_ckpt {
             node.adopt(&cs.vat, &cs.name, None).await.map(|_| ())
@@ -286,6 +330,7 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                 safety_margin: ttl / 10,
             },
         ));
+        wait_for_bucket(&bucket).await;
         cluster_tasks.push(node.start_renewal());
         let mine = cluster_boot(&node, &specs).await;
         let scan = std::time::Duration::from_millis(
