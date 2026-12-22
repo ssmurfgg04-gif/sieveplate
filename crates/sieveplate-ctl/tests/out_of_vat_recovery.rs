@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use sieveplate_core::{Envelope, Port, Route as _};
+use sieveplate_core::{Envelope, Port};
 use sieveplate_engine::{CapSpec, CellSpec, Host, HostConfig, Isolation};
 use sieveplate_jail::SandboxPolicy;
 

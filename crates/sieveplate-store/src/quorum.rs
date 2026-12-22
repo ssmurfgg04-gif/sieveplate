@@ -172,22 +172,119 @@ pub enum QuorumMutation {
 struct Backend {
     store: Arc<dyn ObjectStore>,
     /// key → (acceptor, backend etag) last seen by this client.
+    ///
+    /// Several steps on one key and backend can run at once (a phase
+    /// returns at a majority; its stragglers keep running in the
+    /// background), and they finish in any order. An entry is therefore
+    /// only replaced by a step that started from it (see
+    /// [`Backend::remember`]); otherwise a straggler finishing late would
+    /// put back an etag the backend no longer has. On a backend serving
+    /// stale GETs that cached etag is the only way this client can write
+    /// there, so losing it cost the backend for the rest of the run (a
+    /// one-down, one-stale set then had no majority).
     cache: Mutex<HashMap<String, (Acceptor, String)>>,
+    /// Test hook: hold cache updates of steps started while set.
+    gate: Mutex<Option<Arc<CacheGate>>>,
+}
+
+/// Test hook ([`QuorumStore::hold_cache_updates`]): steps started while a
+/// gate is set block just before updating the client cache, after their
+/// conditional write, until [`CacheGate::release`]. This replays, on
+/// demand, a straggler from an earlier phase updating the cache after a
+/// later step already did.
+#[doc(hidden)]
+pub struct CacheGate {
+    /// (released, steps running, steps held)
+    state: Mutex<(bool, usize, usize)>,
+    cv: std::sync::Condvar,
+}
+
+impl CacheGate {
+    fn begin(&self) {
+        self.state.lock().unwrap().1 += 1;
+        self.cv.notify_all();
+    }
+    fn end(&self) {
+        self.state.lock().unwrap().1 -= 1;
+        self.cv.notify_all();
+    }
+    fn hold(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.2 += 1;
+        self.cv.notify_all();
+        while !g.0 {
+            g = self.cv.wait(g).unwrap();
+        }
+        g.2 -= 1;
+        self.cv.notify_all();
+    }
+    /// Wait until every gated step has either ended or is held, and at
+    /// least one is held. Returns the number held (0 on timeout).
+    pub fn wait_settled(&self, timeout: Duration) -> usize {
+        let end = Instant::now() + timeout;
+        let mut g = self.state.lock().unwrap();
+        while !(g.2 >= 1 && g.1 == g.2) {
+            let now = Instant::now();
+            if now >= end {
+                return 0;
+            }
+            g = self.cv.wait_timeout(g, end - now).unwrap().0;
+        }
+        g.2
+    }
+    /// Let every held step finish, and wait until all gated steps ended.
+    pub fn release(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.0 = true;
+        self.cv.notify_all();
+        while g.1 > 0 {
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+}
+
+/// Ends a gated step on every return path.
+struct GateGuard(Option<Arc<CacheGate>>);
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        if let Some(g) = &self.0 {
+            g.end();
+        }
+    }
 }
 
 impl Backend {
     fn cached(&self, key: &str) -> Option<(Acceptor, String)> {
         self.cache.lock().unwrap().get(key).cloned()
     }
-    fn remember(&self, key: &str, a: Acceptor, etag: String) {
+
+    /// Record `a` (backend etag `etag`), written by a step that started
+    /// from `basis` (the etag its conditional write named; `None` = it
+    /// wrote with IfAbsent). Replaces the entry only if the entry is still
+    /// `basis`, or there is none: an entry that changed meanwhile came from
+    /// a step that started later than this one, so it is at least as new.
+    fn remember(&self, key: &str, basis: Option<&str>, a: Acceptor, etag: String) {
         let mut c = self.cache.lock().unwrap();
+        match c.get(key) {
+            Some((_, cur)) if Some(cur.as_str()) != basis => return,
+            _ => {}
+        }
         if c.len() > 50_000 {
             c.clear();
         }
         c.insert(key.to_string(), (a, etag));
     }
-    fn forget(&self, key: &str) {
-        self.cache.lock().unwrap().remove(key);
+
+    /// Drop the entry if it is still `stale` (the etag a step just found to
+    /// be out of date). A different entry is newer: keep it.
+    fn forget(&self, key: &str, stale: Option<&str>) {
+        let mut c = self.cache.lock().unwrap();
+        if let Some((_, cur)) = c.get(key) {
+            if Some(cur.as_str()) == stale {
+                c.remove(key);
+            }
+        }
     }
 
     fn read(&self, key: &str) -> Result<(Acceptor, Option<String>), ObjError> {
@@ -200,12 +297,19 @@ impl Backend {
     /// Atomically transform this backend's acceptor record. `step` returns
     /// `Err(higher)` to reject, `Ok(new)` to write. Returns the record as it
     /// was before the step.
+    ///
+    /// A rejection needs no re-read: `promised` only grows on a backend, so
+    /// a record that rejects `b`, cached or not, means the backend does too.
     fn step(
         &self,
         key: &str,
         retries: u32,
         step: &dyn Fn(&Acceptor) -> Result<Acceptor, Ballot>,
     ) -> Result<Result<Acceptor, Ballot>, ObjError> {
+        let gate = GateGuard(self.gate.lock().unwrap().clone());
+        if let Some(g) = &gate.0 {
+            g.begin();
+        }
         let mut cur = self.cached(key).map(|(a, e)| (a, Some(e)));
         for _ in 0..=retries {
             let (rec, etag) = match cur.take() {
@@ -213,10 +317,7 @@ impl Backend {
                 None => self.read(key)?,
             };
             let new = match step(&rec) {
-                Err(h) => {
-                    // Rejection from a cached record may be stale: re-read once.
-                    return Ok(Err(h));
-                }
+                Err(h) => return Ok(Err(h)),
                 Ok(n) => n,
             };
             let cond = match &etag {
@@ -225,15 +326,25 @@ impl Backend {
             };
             match self.store.put(key, &new.encode(), cond) {
                 Ok(e) => {
-                    self.remember(key, new, e);
+                    if let Some(g) = &gate.0 {
+                        g.hold();
+                    }
+                    self.remember(key, etag.as_deref(), new, e);
                     return Ok(Ok(rec));
                 }
                 Err(ObjError::PreconditionFailed) => {
-                    self.forget(key);
+                    self.forget(key, etag.as_deref());
+                    // A concurrent step of this client may have cached a
+                    // newer etag than a (possibly stale) GET would give.
+                    cur = self
+                        .cached(key)
+                        .filter(|(_, e)| Some(e) != etag.as_ref())
+                        .map(|(a, e)| (a, Some(e)));
                     continue;
                 }
                 Err(e) => {
-                    self.forget(key);
+                    // Maybe applied, reply lost: the etag is unknown now.
+                    self.forget(key, etag.as_deref());
                     return Err(e);
                 }
             }
@@ -305,6 +416,7 @@ impl QuorumStore {
                     Arc::new(Backend {
                         store,
                         cache: Mutex::new(HashMap::new()),
+                        gate: Mutex::new(None),
                     })
                 })
                 .collect(),
@@ -327,6 +439,25 @@ impl QuorumStore {
     /// majority accepted (decided but unacknowledged).
     pub fn crash_after_accept(&self, n: u32) {
         self.crash_after_accept.store(n, Ordering::SeqCst);
+    }
+
+    /// Test hook: steps on backend `idx` that start from now on hold their
+    /// client-cache update until the returned gate is released (see
+    /// [`CacheGate`]). Steps started after the next call (or after
+    /// [`QuorumStore::clear_cache_gate`]) are not held.
+    #[doc(hidden)]
+    pub fn hold_cache_updates(&self, idx: usize) -> Arc<CacheGate> {
+        let g = Arc::new(CacheGate {
+            state: Mutex::new((false, 0, 0)),
+            cv: std::sync::Condvar::new(),
+        });
+        *self.backends[idx].gate.lock().unwrap() = Some(g.clone());
+        g
+    }
+
+    #[doc(hidden)]
+    pub fn clear_cache_gate(&self, idx: usize) {
+        *self.backends[idx].gate.lock().unwrap() = None;
     }
 
     fn take_crash_token(&self) -> bool {
@@ -464,10 +595,7 @@ impl QuorumStore {
                     }
                 }) {
                     Ok(Ok(prev)) => PhaseOut::Ok((prev.accepted, prev.value)),
-                    Ok(Err(h)) => {
-                        be.forget(&k);
-                        PhaseOut::Rejected(h)
-                    }
+                    Ok(Err(h)) => PhaseOut::Rejected(h),
                     Err(e) => PhaseOut::Failed(e),
                 }
             });
@@ -559,10 +687,7 @@ impl QuorumStore {
                     }
                 }) {
                     Ok(Ok(_)) => PhaseOut::Ok(()),
-                    Ok(Err(h)) => {
-                        be.forget(&k);
-                        PhaseOut::Rejected(h)
-                    }
+                    Ok(Err(h)) => PhaseOut::Rejected(h),
                     Err(e) => PhaseOut::Failed(e),
                 }
             });

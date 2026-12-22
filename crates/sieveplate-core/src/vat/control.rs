@@ -19,8 +19,19 @@ impl Vat {
                 reply,
             } => {
                 let existed = self.entries.remove(&name).is_some();
+                // What `schedule` does for a fresh entry, done before the
+                // insert so the name moves into the map instead of being
+                // cloned for it.
+                let now = Instant::now();
+                let sched = policy.idle_policy().map(|idle| now + idle.after);
+                if let Some(d) = sched {
+                    self.deadlines.push(Reverse((d, name.clone())));
+                }
+                if !existed {
+                    let _ = self.log.append_attrs("cell.create", &[("cell", &name)]);
+                }
                 self.entries.insert(
-                    name.clone(),
+                    name,
                     VatEntry::Live(CellEntry {
                         cell,
                         caps,
@@ -29,15 +40,11 @@ impl Vat {
                         template,
                         last_snapshot: None,
                         chain: None,
-                        last_activity: Instant::now(),
+                        last_activity: now,
                         fail_count: 0,
-                        sched: None,
+                        sched,
                     }),
                 );
-                self.schedule(&name);
-                if !existed {
-                    let _ = self.log.append_attrs("cell.create", &[("cell", &name)]);
-                }
                 let _ = reply.send(Ok(()));
                 false
             }

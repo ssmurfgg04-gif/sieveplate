@@ -13,7 +13,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sieveplate_core::{Envelope, Port, Route};
+use sieveplate_core::{Envelope, Port};
 use sieveplate_engine::{CellSpec, Host, HostConfig, Isolation};
 use sieveplate_fabric::{connect_peer, serve, HostIdentity, KnownPeers, LinkConfig};
 

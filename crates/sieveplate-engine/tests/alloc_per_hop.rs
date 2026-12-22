@@ -9,7 +9,7 @@
 //! is counted is the runtime's cost per hop. The asserted ceilings are the regression
 //! gate: raise them only with a measured reason.
 
-use sieveplate_core::{AuditLevel, Cell, CellError, CellFactory, Envelope, Port, Route, TurnCtx};
+use sieveplate_core::{AuditLevel, Cell, CellError, CellFactory, Envelope, Port, TurnCtx};
 use sieveplate_engine::{CapSpec, CellSpec, Host, HostConfig, Isolation};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -211,17 +211,17 @@ Measured numbers, with what each one does and does not cover:
 
   | workload | Kameo | Ractor | Actix (spread / one arbiter) | Orleans |
   |---|---|---|---|---|
-  | ping-pong | 0.68× | 0.99× | 3.3× / 3.2× | 0.11× |
-  | ring | 2.0× | 2.8× | 0.17× / 15.9× | 0.71× |
-  | fan-out | 0.85× | 2.1× | 0.53× / 2.1× | 0.64× |
-  | mailbox pressure | 0.99× | 1.58× | 1.33× / 2.35× | 0.50× |
-  | supervision | 1.21× | 3.1× | 1.71× / 1.73× | 1.02× |
-  | mixed (spawn, message, stop) | 1.75× | 3.0× | 3.55× / 1.57× | 0.21× |
+  | ping-pong | 0.64× | 0.93× | 3.25× / 3.18× | 0.12× |
+  | ring | 1.60× | 2.56× | 0.18× / 11.3× | 0.85× |
+  | fan-out | 1.07× | 2.60× | 0.52× / 2.10× | 0.65× |
+  | mailbox pressure | 1.06× | 1.44× | 1.43× / 2.30× | 0.52× |
+  | supervision | 0.95× | 2.28× | 1.32× / 1.30× | 1.01× |
+  | mixed (spawn, message, stop) | 1.84× | 2.95× | 3.50× / 1.44× | 0.21× |
 
   Part of the gap is the price of durability: Sieveplate logs work so
   cells survive a restart, and Kameo, Ractor and Actix keep nothing on
   disk. In the supervision test Sieveplate lost no queued messages, and
-  Ractor's restart dropped about 97,000 of 200,000.
+  Ractor's restart dropped about 91,000 of 200,000.
 - **Against Akka** (Savina suite, per-message audit records on): 0.9×
   Akka's time on ping-pong and 3.8–38× slower on the other benchmarks
   ([details](docs/benchmarks-standard-2026-12-15.md)).

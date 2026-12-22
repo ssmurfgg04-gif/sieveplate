@@ -66,7 +66,6 @@ async fn process_cell_computes_and_survives_eviction() {
     let pcounter = sieveplate_core::Port::new("node-a", "core", "pcounter");
     // Compute through the real process boundary. `add` is fire-and-forget;
     // `get` returns the count.
-    use sieveplate_core::Route as _;
     host.fabric
         .deliver(sieveplate_core::Envelope::new(
             pcounter.clone(),
@@ -173,7 +172,6 @@ async fn sandboxless_worker_still_runs_but_is_reported() {
     host.create_cell(&proc_spec("loose", "builtin:counter", policy))
         .await
         .unwrap();
-    use sieveplate_core::Route as _;
     host.fabric
         .deliver(sieveplate_core::Envelope::new(
             sieveplate_core::Port::new("node-a", "core", "loose"),

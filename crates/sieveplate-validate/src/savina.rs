@@ -27,7 +27,7 @@
 
 use crate::pct;
 use serde::{Deserialize, Serialize};
-use sieveplate_core::{Cell, CellError, CellFactory, Envelope, Port, Route, TurnCtx};
+use sieveplate_core::{Cell, CellError, CellFactory, Envelope, Port, TurnCtx};
 use sieveplate_engine::{CapSpec, CellSpec, Host, HostConfig, Isolation};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

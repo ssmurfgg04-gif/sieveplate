@@ -25,7 +25,7 @@ use crate::error::FabricError;
 use crate::identity::{HostIdentity, KnownPeers, RotationStatement};
 use crate::router::{Fabric, PeerTx};
 use crate::secure;
-use sieveplate_core::{Envelope, Port, Route};
+use sieveplate_core::{Envelope, Port};
 
 /// Hard upper bound for any frame length field (plaintext or sealed).
 const MAX_FRAME: u32 = 64 * 1024 * 1024;

@@ -304,6 +304,21 @@ impl Fabric {
         }
     }
 
+    /// [`Route::deliver`] for callers holding the concrete fabric (the
+    /// host API, `call`): an envelope [`Route::deliver_now`] can accept
+    /// (a plain message to a local mailbox with room, a reply to a local
+    /// driver) is accepted without creating the trait's boxed future.
+    /// Anything else takes `Route::deliver` unchanged. That boxed future
+    /// holds the envelope, so it is large enough that glibc consolidates
+    /// its free lists on each allocation: ~2.5% of the CPU of the actor
+    /// comparison's mixed workload went to that alone, per client send.
+    pub async fn deliver(&self, env: Envelope) -> Result<(), CellError> {
+        match Route::deliver_now(self, env) {
+            None => Ok(()),
+            Some(env) => Route::deliver(self, env).await,
+        }
+    }
+
     async fn deliver_with(&self, env: Envelope, admit: Admit) -> Result<(), CellError> {
         if env.to.host == self.inner.host
             && env.kind != Envelope::KIND_FAULT

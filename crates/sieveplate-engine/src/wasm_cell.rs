@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use sieveplate_core::{Cap, CapTable, CellError, Envelope, Metrics, Port, Rights, Route};
+use sieveplate_core::{Cap, CapTable, CellError, Envelope, Metrics, Port, Rights};
 use sieveplate_store::{ContentStore, Hash};
 use tokio::sync::mpsc;
 use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
