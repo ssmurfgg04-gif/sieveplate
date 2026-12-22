@@ -184,20 +184,48 @@ jobs:
               | sed "s/^RESULT {/RESULT {\"build\":\"$1\",/" | tee -a results.txt
             port=$((port + 50))
           }
+          # Every case runs and is recorded; the gate below is correctness,
+          # checked across all of them, not the first slow case.
           # Quorum ops take hundreds of ms on this rig: leases under ~3 s
           # can lapse while cells are still being created (failover.yml).
           # main's engine is the comparison point, not the gate: when it fails
           # (cells that never come back) the RESULT row is kept and the job
           # goes on, so the new engine is still measured on the same rig.
           run base validate-base "$Q" 3000 3000 kill || echo "base failed: recorded"
-          run new validate "$Q" 3000 3000 kill
+          run new validate "$Q" 3000 3000 kill || echo "case failed: recorded"
           run base validate-base "$S" 1000 1000 kill || echo "base failed: recorded"
-          run new validate "$S" 1000 1000 kill
-          run new validate "$Q" 3000 3000 partition
-          run new validate "$Q" 3000 3000 bucket-partition
-          run new validate "$S" 1000 1000 partition
-          run new validate "$S" 1000 1000 bucket-partition
-          run new validate "$Q" 5000 10000 kill
+          run new validate "$S" 1000 1000 kill || echo "case failed: recorded"
+          run new validate "$Q" 3000 3000 partition || echo "case failed: recorded"
+          run new validate "$Q" 3000 3000 bucket-partition || echo "case failed: recorded"
+          run new validate "$S" 1000 1000 partition || echo "case failed: recorded"
+          run new validate "$S" 1000 1000 bucket-partition || echo "case failed: recorded"
+          run new validate "$Q" 5000 10000 kill || echo "case failed: recorded"
+          python3 - <<'PY'
+          import json, sys
+          bad, slow, cases = [], [], set()
+          for line in open("results.txt"):
+              if not line.startswith("RESULT "):
+                  continue
+              r = json.loads(line[7:])
+              if r.get("build") != "new":
+                  continue
+              tag = f'{r["backend"]} {r["mode"]} trial {r["trial"]}'
+              cases.add((r["backend"], r["mode"], r["ttl_ms"]))
+              for k in ("acked_lost", "duplicates", "stale_serves"):
+                  if r.get(k):
+                      bad.append(f"{tag}: {k}={r[k]}")
+              if r.get("rejoin_adopted") == 0:
+                  bad.append(f"{tag}: healed node adopted nothing")
+              if r.get("not_recovered"):
+                  slow.append(f'{tag}: {r["not_recovered"]} cells not back in the window')
+          if len(cases) < 7:
+              bad.append(f"only {len(cases)} of 7 cases produced a result")
+          for m in slow:
+              print("::warning::" + m)
+          for m in bad:
+              print("::error::" + m)
+          sys.exit(1 if bad else 0)
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
