@@ -351,6 +351,19 @@ impl S3Config {
     }
 }
 
+/// Idle timeout for one S3 socket read or write: `SIEVE_S3_IO_TIMEOUT_MS`,
+/// default 10 s.
+fn s3_io_timeout() -> Duration {
+    static T: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("SIEVE_S3_IO_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_secs(10))
+    })
+}
+
 /// S3-compatible bucket (path-style addressing, SigV4, HTTP/1.1).
 pub struct S3Bucket {
     cfg: S3Config,
@@ -586,7 +599,13 @@ impl S3Bucket {
             .next()
             .ok_or_else(|| ObjError::Io(format!("cannot resolve {}", self.hostport)))?;
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-        s.set_read_timeout(Some(Duration::from_secs(30)))?;
+        // Idle limit per read/write call (data that keeps flowing is never
+        // cut). It was 30 s on reads and unbounded on writes: a request
+        // caught by a network partition then held lease renewals and
+        // orphan scans for half a minute after the network came back.
+        let idle = s3_io_timeout();
+        s.set_read_timeout(Some(idle))?;
+        s.set_write_timeout(Some(idle))?;
         s.set_nodelay(true)?;
         s.write_all(req.as_bytes())?;
         s.write_all(body)?;

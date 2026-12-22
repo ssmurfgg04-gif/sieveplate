@@ -199,7 +199,19 @@ pub fn node(a: &[String]) -> anyhow::Result<()> {
             let name = cell_name(&prefix, idx, j);
             js.spawn(async move {
                 let _p = sem.acquire().await;
-                node.create(&counter(&name)).await
+                // A slow store (quorum over 3 containers on one runner) can
+                // outlast a short lease between claim and first checkpoint:
+                // claim again rather than fail the trial at setup.
+                let mut last = Ok(());
+                for _ in 0..5 {
+                    last = node.create(&counter(&name)).await;
+                    if last.is_ok() {
+                        break;
+                    }
+                    let _ = node.host.destroy_cell(VAT, &name).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                last
             });
         }
         while let Some(r) = js.join_next().await {

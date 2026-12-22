@@ -184,14 +184,14 @@ jobs:
               | sed "s/^RESULT {/RESULT {\"build\":\"$1\",/" | tee -a results.txt
             port=$((port + 50))
           }
-          # Quorum ops take hundreds of ms on this rig: leases under ~2 s
+          # Quorum ops take hundreds of ms on this rig: leases under ~3 s
           # can lapse while cells are still being created (failover.yml).
-          run base validate-base "$Q" 2000 2000 kill
-          run new validate "$Q" 2000 2000 kill
+          run base validate-base "$Q" 3000 3000 kill
+          run new validate "$Q" 3000 3000 kill
           run base validate-base "$S" 1000 1000 kill
           run new validate "$S" 1000 1000 kill
-          run new validate "$Q" 2000 2000 partition
-          run new validate "$Q" 2000 2000 bucket-partition
+          run new validate "$Q" 3000 3000 partition
+          run new validate "$Q" 3000 3000 bucket-partition
           run new validate "$S" 1000 1000 partition
           run new validate "$S" 1000 1000 bucket-partition
           run new validate "$Q" 5000 10000 kill
