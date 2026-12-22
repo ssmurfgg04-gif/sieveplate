@@ -12,8 +12,10 @@ x-node: &node
   command: ["run", "-f", "/etc/sieve/cluster.toml", "--root", "/data"]
   volumes:
     - ./cluster.toml:/etc/sieve/cluster.toml:ro
-  depends_on:
-    minio: { condition: service_healthy }
+  # sieve waits for the bucket and creates it if missing; until MinIO
+  # answers, /v1/ready stays 503 (the MinIO image has no shell or curl for
+  # a compose health check).
+  depends_on: [minio]
   restart: unless-stopped
   environment: &env
     SIEVE_API_TOKEN: ${SIEVE_API_TOKEN:?set SIEVE_API_TOKEN}
@@ -30,10 +32,6 @@ services:
       MINIO_ROOT_USER: ${MINIO_USER:-sieveadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-change-me-please}
     volumes: [minio-data:/data]
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/minio/health/live || exit 1"]
-      interval: 3s
-      retries: 40
 
   n1:
     <<: *node
