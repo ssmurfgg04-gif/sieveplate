@@ -14,6 +14,12 @@ on:
 permissions:
   contents: read
 
+# macOS runners are scarce: a newer push to the same branch or pull
+# request replaces the older run instead of queueing behind it.
+concurrency:
+  group: macos-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
