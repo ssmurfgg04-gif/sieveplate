@@ -69,6 +69,60 @@ pub struct SystemSpec {
     /// Skipped when absent so existing specs keep their closure hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<ApiCfg>,
+    /// Optional cluster mode: several `sieve run` nodes share one object
+    /// store, each cell is owned by one node at a time (lease-fenced), and
+    /// a dead node's cells are taken over automatically. Skipped when
+    /// absent so existing specs keep their closure hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterCfg>,
+}
+
+/// `[cluster]` (see `docs/cluster-mode.md`). Every node runs the same spec;
+/// the node name and the address it advertises come from the environment
+/// (`SIEVE_NODE`, `SIEVE_API_URL`) or the fields below.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClusterCfg {
+    /// Object store shared by every node: `fs:<dir>`, `s3:<prefix>`,
+    /// `s3@<host:port>/<prefix>`, `quorum:<m>,<m>,<m>` or
+    /// `quorum-fast:<m>,<m>,<m>` (S3 credentials from `SIEVE_S3_*`).
+    pub bucket: String,
+    /// This node's name (overridden by `SIEVE_NODE`). Must be unique.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// URL clients use to reach this node's `[api]` (overridden by
+    /// `SIEVE_API_URL`); other nodes redirect callers here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    /// Lease time-to-live: how long a silent owner keeps its cells.
+    #[serde(default = "default_lease_ttl_ms")]
+    pub lease_ttl_ms: u64,
+    /// Extra wait after a lease lapses before another node may claim it.
+    #[serde(default = "default_loss_hold_ms")]
+    pub loss_hold_ms: u64,
+}
+
+fn default_lease_ttl_ms() -> u64 {
+    5000
+}
+fn default_loss_hold_ms() -> u64 {
+    5000
+}
+
+impl ClusterCfg {
+    fn validate(&self) -> Result<(), SpecError> {
+        let err = |m: String| Err(SpecError::Validation(m));
+        let known = ["fs:", "s3:", "s3@", "quorum:", "quorum-fast:"];
+        if !known.iter().any(|p| self.bucket.starts_with(p)) {
+            return err(format!(
+                "[cluster] bucket '{}' must start with one of {known:?}",
+                self.bucket
+            ));
+        }
+        if self.lease_ttl_ms < 200 {
+            return err("[cluster] lease_ttl_ms must be at least 200".into());
+        }
+        Ok(())
+    }
 }
 
 /// `[api]`: HTTP/1.1 request/reply API for applications (see
@@ -101,6 +155,11 @@ pub struct ApiAllow {
     pub cell: String,
     /// Message kinds callers may send; `["*"]` allows every kind.
     pub kinds: Vec<String>,
+    /// In cluster mode, kinds that only read: answered without writing a
+    /// checkpoint to the shared store. Every other kind is acknowledged only
+    /// after the store confirmed the cell's new state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_kinds: Vec<String>,
 }
 
 fn default_api_timeout_ms() -> u64 {
@@ -111,6 +170,13 @@ fn default_api_max_body() -> usize {
 }
 
 impl ApiCfg {
+    /// Is `kind` on `vat/cell` listed as read-only (cluster mode)?
+    pub fn is_read(&self, vat: &str, cell: &str, kind: &str) -> bool {
+        self.allow.iter().any(|a| {
+            a.cell.split_once('/') == Some((vat, cell)) && a.read_kinds.iter().any(|k| k == kind)
+        })
+    }
+
     /// Is a call of `kind` to `vat/cell` allowed?
     pub fn allows(&self, vat: &str, cell: &str, kind: &str) -> bool {
         self.allow.iter().any(|a| {
@@ -119,7 +185,8 @@ impl ApiCfg {
         })
     }
 
-    fn validate(&self) -> Result<(), SpecError> {
+    /// Check the settings (also run on values overridden at boot).
+    pub fn validate(&self) -> Result<(), SpecError> {
         let err = |m: String| Err(SpecError::Validation(m));
         let addr: std::net::SocketAddr = match self.listen.parse() {
             Ok(a) => a,
@@ -472,6 +539,9 @@ impl SystemSpec {
         self.validate_web_search()?;
         if let Some(a) = &self.api {
             a.validate()?;
+        }
+        if let Some(c) = &self.cluster {
+            c.validate()?;
         }
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.senses {

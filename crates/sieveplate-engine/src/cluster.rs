@@ -147,6 +147,43 @@ impl ClusterNode {
         self.host.shutdown().await;
     }
 
+    /// Graceful leave: write a last checkpoint of every owned cell, release
+    /// its lease and stop serving, so other nodes can claim the cells at
+    /// once instead of waiting out the lease and the loss hold. Returns how
+    /// many leases were released. A cell whose last checkpoint fails keeps
+    /// its lease (it lapses as after a crash: the bucket still holds the
+    /// last acknowledged state).
+    pub async fn leave(&self) -> usize {
+        let held: Vec<Held> = self.owned.lock().unwrap().values().cloned().collect();
+        let mut released = 0;
+        for h in held {
+            let Some((vat, name)) = h.id.split_once('/') else {
+                continue;
+            };
+            let (vat, name) = (vat.to_string(), name.to_string());
+            if self.checkpoint(&vat, &name).await.is_err() {
+                continue;
+            }
+            self.owned.lock().unwrap().remove(&h.id);
+            if self.leases.release(&h).is_ok() {
+                released += 1;
+            }
+        }
+        self.dead.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Mark this node gone, so orphan scans read its (released) leases
+        // now instead of skipping them while its liveness record is fresh.
+        let gone = AliveRecord {
+            node: self.id.clone(),
+            expires_wall_ms: 0,
+        };
+        if let Ok(b) = serde_json::to_vec(&gone) {
+            let _ = self
+                .bucket
+                .put(&format!("alive/{}", self.id), &b, PutCond::None);
+        }
+        released
+    }
+
     /// The current lease incarnation, if this node validly owns the cell.
     pub fn incarnation(&self, vat: &str, name: &str) -> Option<u64> {
         if self.is_dead() {
@@ -464,10 +501,14 @@ impl ClusterNode {
                 .unwrap_or(0),
             _ => 0,
         };
+        // Re-read at least every TTL/4 even while valid: a node that left
+        // gracefully marks its record expired, and peers should notice
+        // that well before the old expiry.
+        let recheck = now + (self.ttl.as_millis() as u64 / 4).max(1);
         self.alive_until
             .lock()
             .unwrap()
-            .insert(node.to_string(), until);
+            .insert(node.to_string(), until.min(recheck));
         until
     }
 
@@ -508,6 +549,19 @@ impl ClusterNode {
             if owned.contains(id) {
                 continue;
             }
+            // Holder last seen: alive -> skip; gone (left or lapsed) ->
+            // read now, even if the lease itself was cached as valid
+            // (a node that left released its leases before its expiry).
+            if let Some(h) = holders.get(id) {
+                let live = *live_nodes
+                    .entry(h.clone())
+                    .or_insert_with(|| h != &self.id && self.alive_until(h, now) > now);
+                if live {
+                    continue;
+                }
+                todo.push(id.to_string());
+                continue;
+            }
             if self
                 .seen_valid
                 .lock()
@@ -516,14 +570,6 @@ impl ClusterNode {
                 .is_some_and(|until| *until > now)
             {
                 continue;
-            }
-            if let Some(h) = holders.get(id) {
-                let live = *live_nodes
-                    .entry(h.clone())
-                    .or_insert_with(|| h != &self.id && self.alive_until(h, now) > now);
-                if live {
-                    continue;
-                }
             }
             todo.push(id.to_string());
         }
@@ -616,6 +662,8 @@ impl ClusterNode {
                 if node.finish_adopt(&vat, &name, held).await.is_err() {
                     // e.g. no checkpoint (a deleted cell): back off this id
                     let until = sieveplate_store::fencing::wall_ms() + ORPHAN_RETRY_MS;
+                    // Forget the holder so the back-off below applies.
+                    node.holders.lock().unwrap().remove(&id);
                     node.seen_valid.lock().unwrap().insert(id, until);
                     return None;
                 }

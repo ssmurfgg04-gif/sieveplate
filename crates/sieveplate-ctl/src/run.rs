@@ -100,17 +100,30 @@ pub fn status(root: &str) -> Result<()> {
 /// Execute a declarative system until Ctrl-C.
 /// A booted system: everything `sieve run` sets up, held for teardown.
 pub struct Booted {
-    pub host: Host,
+    pub host: Arc<Host>,
     pub sense_handles: Vec<tokio::task::JoinHandle<()>>,
     pub pump_handle: tokio::task::JoinHandle<()>,
     pub network: Option<sieveplate_fabric::Network>,
     pub api: Option<crate::api::ApiServer>,
+    /// Cluster mode: this node (renews leases, adopts orphans).
+    pub cluster: Option<Arc<sieveplate_engine::ClusterNode>>,
+    pub cluster_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Tear a booted system down cleanly.
 pub async fn teardown(b: Booted) {
     if let Some(a) = &b.api {
         a.stop();
+    }
+    // Cluster mode: last checkpoints + lease releases first, so other
+    // nodes take this node's cells over at once (a rolling restart does
+    // not wait out the lease).
+    if let Some(node) = &b.cluster {
+        let n = node.leave().await;
+        tracing::info!(released = n, "cluster: left, leases released");
+    }
+    for t in b.cluster_tasks {
+        t.abort();
     }
     for h in b.sense_handles {
         h.abort();
@@ -123,10 +136,92 @@ pub async fn teardown(b: Booted) {
 }
 
 /// Boot the declarative spec: host + cells + secure links + senses + pump.
+/// Cluster mode: this node's name (`SIEVE_NODE` over `[cluster] node`).
+fn cluster_node_name(c: &sieveplate_sysdef::ClusterCfg) -> Result<String> {
+    std::env::var("SIEVE_NODE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| c.node.clone())
+        .ok_or_else(|| anyhow!("[cluster] needs a node name: set SIEVE_NODE or [cluster] node"))
+}
+
+/// The engine's spec for a declared cell.
+fn cell_spec(c: &sieveplate_sysdef::CellCfg) -> Result<sieveplate_engine::CellSpec> {
+    Ok(sieveplate_engine::CellSpec {
+        name: c.name.clone(),
+        vat: c.vat.clone(),
+        template: c.template.clone(),
+        caps: c
+            .caps
+            .iter()
+            .map(|cap| sieveplate_engine::CapSpec {
+                to: cap.to.clone(),
+                rights: cap.rights.clone(),
+            })
+            .collect(),
+        sleep_after_ms: c.sleep_after_ms,
+        persist_on_turn: match c.durability.as_deref() {
+            Some(d) => d
+                .parse::<sieveplate_core::Durability>()
+                .map_err(|e| anyhow::anyhow!("cell {}: {e}", c.name))?
+                .persist_on_turn(),
+            None => c.persist_on_turn,
+        },
+        max_restarts: c.max_restarts,
+        isolation: match c.isolation.as_deref() {
+            Some("process") => sieveplate_engine::Isolation::Process,
+            Some("wasm") => sieveplate_engine::Isolation::Wasm,
+            _ => sieveplate_engine::Isolation::Thread,
+        },
+        sandbox: c.sandbox.clone().unwrap_or_default(),
+        audit: Default::default(),
+    })
+}
+
+/// Cluster mode boot: every declared cell is owned by exactly one node.
+/// A cell with a checkpoint in the shared store is adopted from it (state
+/// survives a restart of the whole cluster); one without is created. Both
+/// start with a conditional lease claim, so when several nodes boot at
+/// once each cell gets one owner and the others leave it alone. Returns
+/// how many cells this node took.
+async fn cluster_boot(
+    node: &Arc<sieveplate_engine::ClusterNode>,
+    specs: &[sieveplate_engine::CellSpec],
+) -> usize {
+    let mut mine = 0;
+    for cs in specs {
+        if node.serves(&cs.vat, &cs.name) {
+            mine += 1;
+            continue;
+        }
+        let id = format!("{}/{}", cs.vat, cs.name);
+        let has_ckpt = {
+            let (n, id) = (node.clone(), id.clone());
+            tokio::task::spawn_blocking(move || n.checkpoints().get(&id).ok().flatten().is_some())
+                .await
+                .unwrap_or(false)
+        };
+        let r = if has_ckpt {
+            node.adopt(&cs.vat, &cs.name, None).await.map(|_| ())
+        } else {
+            node.create(cs).await
+        };
+        match r {
+            Ok(()) => mine += 1,
+            Err(e) => tracing::debug!(cell = %id, error = %e, "cluster: cell owned elsewhere"),
+        }
+    }
+    mine
+}
+
 pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
+    let host_name = match &spec.cluster {
+        Some(c) => cluster_node_name(c)?,
+        None => spec.system.name.clone(),
+    };
     let host = Host::start(
         HostConfig {
-            host: spec.system.name.clone(),
+            host: host_name,
             vats: dedup_vats(spec),
             mailbox_capacity: 1024,
             worker_exe: None,
@@ -170,7 +265,58 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
     // Restart recovery: cells committed by a previous run come back at
     // their last durable snapshot. A missing snapshot is fatal — silently
     // recreating the cell empty would lose state without telling anyone.
-    let recovered = host.recover_cells().await?;
+    let host = Arc::new(host);
+    let specs: Vec<sieveplate_engine::CellSpec> =
+        spec.cells.iter().map(cell_spec).collect::<Result<_>>()?;
+    let mut cluster = None;
+    let mut cluster_tasks = Vec::new();
+    if let Some(cc) = &spec.cluster {
+        // Cluster mode: cells live in the shared store, not this host's
+        // log. Local recovery is skipped: resurrecting a cell another node
+        // now owns would serve stale state.
+        let bucket = sieveplate_store::open_bucket_spec(&cc.bucket)
+            .map_err(|e| anyhow!("[cluster] bucket: {e}"))?;
+        let ttl = std::time::Duration::from_millis(cc.lease_ttl_ms);
+        let node = Arc::new(sieveplate_engine::ClusterNode::new(
+            host.clone(),
+            bucket.clone(),
+            sieveplate_store::LeaseConfig {
+                ttl,
+                loss_hold: std::time::Duration::from_millis(cc.loss_hold_ms),
+                safety_margin: ttl / 10,
+            },
+        ));
+        cluster_tasks.push(node.start_renewal());
+        let mine = cluster_boot(&node, &specs).await;
+        let scan = std::time::Duration::from_millis(
+            (cc.lease_ttl_ms.min(cc.loss_hold_ms) / 5).clamp(20, 500),
+        );
+        cluster_tasks.push(node.start_failover("", scan, 16));
+        // Advertise where clients reach this node (redirect target).
+        let url = std::env::var("SIEVE_API_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cc.api_url.clone());
+        if let Some(u) = url {
+            let (b, k) = (bucket.clone(), crate::api::api_url_key(&node.id));
+            tokio::task::spawn_blocking(move || {
+                b.put(&k, u.as_bytes(), sieveplate_store::PutCond::None)
+            })
+            .await?
+            .map_err(|e| anyhow!("[cluster] advertising api_url: {e}"))?;
+        }
+        println!(
+            "\u{2713} cluster node {} owns {mine} of {} cells",
+            node.id,
+            specs.len()
+        );
+        cluster = Some(crate::api::ClusterCtx { node, bucket });
+    }
+    let recovered = if cluster.is_some() {
+        sieveplate_engine::RecoveryReport::default()
+    } else {
+        host.recover_cells().await?
+    };
     if !recovered.is_clean() {
         return Err(anyhow!(
             "cell recovery incomplete: missing snapshots {:?}, failures {:?}",
@@ -181,40 +327,13 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
     let already: std::collections::HashSet<String> = recovered.present().cloned().collect();
 
     // Create cells (declaratively), skipping those just recovered.
-    for c in &spec.cells {
-        if already.contains(&format!("{}/{}", c.vat, c.name)) {
-            continue;
+    if cluster.is_none() {
+        for cs in &specs {
+            if already.contains(&format!("{}/{}", cs.vat, cs.name)) {
+                continue;
+            }
+            host.create_cell(cs).await?;
         }
-        let cs = sieveplate_engine::CellSpec {
-            name: c.name.clone(),
-            vat: c.vat.clone(),
-            template: c.template.clone(),
-            caps: c
-                .caps
-                .iter()
-                .map(|cap| sieveplate_engine::CapSpec {
-                    to: cap.to.clone(),
-                    rights: cap.rights.clone(),
-                })
-                .collect(),
-            sleep_after_ms: c.sleep_after_ms,
-            persist_on_turn: match c.durability.as_deref() {
-                Some(d) => d
-                    .parse::<sieveplate_core::Durability>()
-                    .map_err(|e| anyhow::anyhow!("cell {}: {e}", c.name))?
-                    .persist_on_turn(),
-                None => c.persist_on_turn,
-            },
-            max_restarts: c.max_restarts,
-            isolation: match c.isolation.as_deref() {
-                Some("process") => sieveplate_engine::Isolation::Process,
-                Some("wasm") => sieveplate_engine::Isolation::Wasm,
-                _ => sieveplate_engine::Isolation::Thread,
-            },
-            sandbox: c.sandbox.clone().unwrap_or_default(),
-            audit: Default::default(),
-        };
-        host.create_cell(&cs).await?;
     }
 
     if let (Some(cfg), Some(w)) = (&web_search, spec.web_search_on()) {
@@ -310,7 +429,7 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                 return None;
             }
             let sense_name = r.from["sense:".len()..].to_string();
-            let target = sieveplate_core::parse_port(&r.to, &spec.system.name, "core").ok()?;
+            let target = sieveplate_core::parse_port(&r.to, &host.host, "core").ok()?;
             Some(SignalRoute {
                 sense_name,
                 target,
@@ -331,10 +450,26 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
     // (recovery, cells, links, senses) is up.
     let api = match &spec.api {
         Some(cfg) => {
+            // Per-node override (cluster nodes share one spec).
+            let mut cfg = cfg.clone();
+            if let Ok(l) = std::env::var("SIEVE_API_LISTEN") {
+                if !l.trim().is_empty() {
+                    cfg.listen = l;
+                    cfg.validate()
+                        .map_err(|e| anyhow!("SIEVE_API_LISTEN: {e}"))?;
+                }
+            }
+            let cfg = &cfg;
             let token = crate::api::token_from_env(cfg)?;
             Some(
-                crate::api::serve(cfg.clone(), host.host.clone(), host.fabric.clone(), token)
-                    .await?,
+                crate::api::serve(
+                    cfg.clone(),
+                    host.host.clone(),
+                    host.fabric.clone(),
+                    token,
+                    cluster.clone(),
+                )
+                .await?,
             )
         }
         None => None,
@@ -346,6 +481,8 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         pump_handle,
         network,
         api,
+        cluster: cluster.map(|c| c.node),
+        cluster_tasks,
     })
 }
 
@@ -377,7 +514,12 @@ pub async fn run_file(file: &str, root: &str) -> Result<()> {
     }
 
     println!("Sieveplate running \u{2014} Ctrl-C to stop");
-    tokio::signal::ctrl_c().await?;
+    // Ctrl-C or SIGTERM (systemd, docker stop): both shut down cleanly.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => r?,
+        _ = term.recv() => {}
+    }
 
     println!("shutting down\u{2026}");
     teardown(booted).await;

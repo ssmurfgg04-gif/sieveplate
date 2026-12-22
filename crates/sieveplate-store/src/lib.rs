@@ -10,6 +10,7 @@
 //!    over the projected event log.
 
 pub mod backup;
+pub mod bucket_spec;
 pub mod cas;
 pub mod chunkdedup;
 pub mod compress;
@@ -26,6 +27,7 @@ pub mod quorum;
 pub mod replog;
 pub mod scrub;
 
+pub use bucket_spec::open_bucket_spec;
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
 pub use chunkdedup::{
     chunk_hashes, get_manifest, get_snapshot, materialize, put_chunks, put_manifest, put_snapshot,
