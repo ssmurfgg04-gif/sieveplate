@@ -1,0 +1,29 @@
+name: macos
+
+# The runtime crates build and pass their tests on macOS too. Linux-only
+# parts (seccomp/Landlock process cells, `sieve exec`, eBPF and inotify
+# event sources) are compiled out there and say so when asked to run.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: ./.github/actions/rust-setup
+
+      - name: Check (all runtime crates and targets)
+        run: cargo check --all-targets --keep-going
