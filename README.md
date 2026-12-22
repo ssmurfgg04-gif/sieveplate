@@ -153,26 +153,25 @@ this round's fixes the PingPong gap to Akka was 148×.
 **Against Rust and .NET actor frameworks** (Dec 22, three GitHub runners,
 every framework on the same machine, plus the previous Sieveplate code
 interleaved on the same machines; method and full tables in
-[comparisons/actors](comparisons/actors/RESULTS.md)): this round found
-that every send scanned the sender's whole capability table (1,000 entries
-for the fan-out dispatcher) and that every message wrote to counters,
-locks and an id counter shared by all vats. With those fixed, Sieveplate
-moves **7.1× more messages in fan-out** than the previous code on the same
-machines and 6–18% more on the other single-node workloads. It is **faster
-than Kameo on ping-pong** (1.27×) and within 6% of Ractor there. On the
-other single-node workloads (ring, fan-out, mailbox pressure, supervision,
-mixed spawn/message/stop) it has **not** shown superiority: Kameo was
-1.25–3.5× faster on those five (fan-out down from about 8.9× against the
-previous code) and Ractor 1.7–5.5× (fan-out down from about 23× to 3.2×);
-Actix was 2.0–32× faster with its actors on one arbiter and 0.27–5× with
-them spread over cores. Sieveplate was ahead of Orleans on ping-pong,
-fan-out, pressure and mixed, lost no queued messages under supervised
-failures (Ractor lost about 59%), and kept memory bounded under overload
-where Ractor's mailbox grew to about a million messages. Between two nodes
-Sieveplate's remote asks/s were level with Ractor's (0.99×) and 2.3×
-Kameo's, behind Orleans' client-to-silo asks. The largest remaining gaps
-are cross-vat hand-offs (ring, spread over vats) and cell spawn/stop,
-which Sieveplate logs so cells survive a restart.
+[comparisons/actors](comparisons/actors/RESULTS.md)): two rounds of fixes
+found by these benchmarks made fan-out 7.1× faster and then, this round,
+ring 1.31× and mixed spawn/message/stop 1.27× faster than the code before
+it on the same machines (other single-node workloads 5–13%). Sieveplate is
+now **faster than Kameo on ping-pong (1.47×) and fan-out (1.18×)**, level
+with Kameo on mailbox pressure and level with Ractor on ping-pong. It has
+**not** shown superiority on the rest: Kameo is 1.2–2.0× faster on ring,
+supervision and mixed (ring down from 2.7×, mixed from 2.2× against the
+previous code), and Ractor 1.6–3.1× faster on ring, fan-out, pressure,
+supervision and mixed; Actix is 1.6–16× faster with its actors on one
+arbiter and 0.17–3.6× with them spread over cores. Sieveplate was ahead of
+Orleans on ping-pong, ring, fan-out, pressure and mixed, lost no queued
+messages under supervised failures (Ractor lost about 48%), and kept memory
+bounded under overload where Ractor's mailbox grew to about a million
+messages. Between two nodes Sieveplate's remote asks/s were 1.2× Ractor's
+and 3.1× Kameo's, behind Orleans' client-to-silo asks. The largest
+remaining gaps are per-message work on cross-vat hand-offs (ring) and cell
+spawn/stop with a shared hot cell (mixed), which Sieveplate logs so cells
+survive a restart.
 
 ---
 
