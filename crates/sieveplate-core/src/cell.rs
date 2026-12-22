@@ -124,8 +124,18 @@ impl<'a> TurnCtx<'a> {
                 target: target.to_path(),
             });
         }
-        self.outbox
-            .push(Envelope::new(target, kind, payload).with_from(self.self_port.clone()));
+        // Built in place (no builder moves: an envelope is ~260 bytes).
+        self.outbox.push(Envelope {
+            id: crate::ids::next_id(),
+            from: Some(self.self_port.clone()),
+            to: target,
+            reply_to: None,
+            depends_on: None,
+            kind: crate::port::Name::new(kind),
+            payload,
+            ttl: crate::envelope::MAX_HOPS,
+            dedup: None,
+        });
         Ok(())
     }
 

@@ -74,7 +74,19 @@ pub fn parse_port(
     default_host: &str,
     default_vat: &str,
 ) -> Result<Port, crate::error::CellError> {
-    // Hot path (every capability-checked send): no intermediate Vec.
+    // Hot path (every capability-checked send): no intermediate Vec, and
+    // the common `host/vat/cell` form without empty segments is split by
+    // a byte scan (no `Split` iterator; same result as below).
+    let b = s.as_bytes();
+    if let Some(i) = b.iter().position(|&c| c == b'/') {
+        if let Some(j) = b[i + 1..].iter().position(|&c| c == b'/') {
+            let j = i + 1 + j;
+            let (h, v, c) = (&s[..i], &s[i + 1..j], &s[j + 1..]);
+            if !h.is_empty() && !v.is_empty() && !c.is_empty() && !c.contains('/') {
+                return Ok(Port::new(h, v, c));
+            }
+        }
+    }
     let mut it = s.split('/').filter(|p| !p.is_empty());
     let parts = (it.next(), it.next(), it.next(), it.next());
     match parts {

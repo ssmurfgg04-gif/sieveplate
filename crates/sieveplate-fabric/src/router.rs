@@ -59,6 +59,10 @@ struct Inner {
     /// original caller when we only forwarded it (multi-hop crash
     /// detection, ADR-0006).
     inflight: RwLock<HashMap<PromiseId, InflightCall>>,
+    /// Set (for good) by the first insert into `inflight`. Until then the
+    /// map is empty, and the reply/fault path skips its write lock: every
+    /// local `call` reply used to take this host-wide lock.
+    inflight_used: std::sync::atomic::AtomicBool,
     /// Live link tasks (accept loops + connection pumps). `crash_links`
     /// aborts them all, closing every socket — a host-level crash.
     links: RwLock<Vec<tokio::task::JoinHandle<()>>>,
@@ -139,6 +143,7 @@ impl Fabric {
                 host: host.clone(),
                 mesh_refresh_secs: std::sync::atomic::AtomicU64::new(Self::MESH_REFRESH_SECS),
                 inflight: RwLock::new(HashMap::new()),
+                inflight_used: std::sync::atomic::AtomicBool::new(false),
                 links: RwLock::new(Vec::new()),
                 listener: RwLock::new(None),
                 locals: ReadMostly::new(LocalVats::default()),
@@ -333,6 +338,22 @@ impl Fabric {
             Some(g) => g.admit(peer, env),
             None => Ok(()),
         }
+    }
+
+    /// A reply or fault for `pid` arrived: the call is no longer in flight.
+    fn forget_inflight(&self, pid: PromiseId) {
+        if !self
+            .inner
+            .inflight_used
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        self.inner
+            .inflight
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&pid);
     }
 
     /// True while a remote call with this promise id is in flight (sent
@@ -794,17 +815,23 @@ impl Fabric {
         // Track the call against the LINK it actually uses, so a link
         // death fails exactly the calls that depended on it.
         if let Some(pid) = env.reply_to {
-            self.inner
+            let mut inflight = self
+                .inner
                 .inflight
                 .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(
-                    pid,
-                    InflightCall {
-                        next_hop: used_hop,
-                        from: env.from.clone(),
-                    },
-                );
+                .unwrap_or_else(|p| p.into_inner());
+            // Under the write lock: a reply can only be processed after its
+            // call was sent, which is after this store.
+            self.inner
+                .inflight_used
+                .store(true, std::sync::atomic::Ordering::Release);
+            inflight.insert(
+                pid,
+                InflightCall {
+                    next_hop: used_hop,
+                    from: env.from.clone(),
+                },
+            );
         }
         match tx {
             Some(tx) => tx
@@ -835,11 +862,7 @@ impl Route for Fabric {
         // caller gets an error, never a fabricated value) and keep
         // routing home when this host is only a transit stop.
         if env.kind == Envelope::KIND_FAULT {
-            self.inner
-                .inflight
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&env.id);
+            self.forget_inflight(env.id);
             let reason =
                 String::from_utf8(env.payload.clone()).unwrap_or_else(|_| "mesh fault".to_string());
             self.inner.promises.resolve_fail(env.id, reason);
@@ -850,11 +873,7 @@ impl Route for Fabric {
         // Replies resolve their promise here (whoever receives them) and
         // fire any piped continuations chained onto it.
         if env.kind == Envelope::KIND_REPLY {
-            self.inner
-                .inflight
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&env.id);
+            self.forget_inflight(env.id);
             let conts = self
                 .inner
                 .promises
@@ -871,7 +890,14 @@ impl Route for Fabric {
             }
         }
         if env.to.host == self.inner.host {
-            self.deliver_local(env, Admit::Wait).await
+            // Mailbox with room: the same non-blocking admission as the
+            // first `try_send` of `deliver_local`, without its proxy-table
+            // read lock and mailbox-sender clone (both shared by every
+            // sender of the host). Anything else takes the full path.
+            match self.deliver_now(env) {
+                None => Ok(()),
+                Some(env) => self.deliver_local(env, Admit::Wait).await,
+            }
         } else {
             self.deliver_remote(env).await
         }

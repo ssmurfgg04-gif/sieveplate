@@ -36,9 +36,7 @@ impl Vat {
                 );
                 self.schedule(&name);
                 if !existed {
-                    let _ = self
-                        .log
-                        .append("cell.create", vec![("cell".into(), name.clone())]);
+                    let _ = self.log.append_attrs("cell.create", &[("cell", &name)]);
                 }
                 let _ = reply.send(Ok(()));
                 false

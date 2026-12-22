@@ -231,6 +231,11 @@ const MAX_LOCAL_TURNS: usize = 1024;
 const REMOTE_FLUSH_AT: usize = 64;
 
 fn is_special(env: &Envelope) -> bool {
+    // Every runtime kind starts with "__" (`Envelope::is_reserved_kind`):
+    // one byte compare rejects every ordinary message.
+    if !env.kind.as_bytes().starts_with(b"__") {
+        return false;
+    }
     env.kind == Envelope::KIND_REPLY
         || env.kind == Envelope::KIND_FAULT
         || env.kind == Envelope::KIND_PING
@@ -323,8 +328,22 @@ struct AuditBuf {
     /// The chunk being filled, and its entry count.
     cur: String,
     cur_n: usize,
-    /// Scratch for formatting the turn time.
-    num: String,
+}
+
+/// Decimal digits of `v` in `buf`, without the `fmt` machinery (same text
+/// as `v.to_string()`; this runs once per audited turn).
+fn fmt_u64(mut v: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    // Only ASCII digits were written.
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
 }
 
 impl AuditBuf {
@@ -349,12 +368,9 @@ impl AuditBuf {
 
     /// The `audit: full` entry of one turn: `cell`, `msg`, `us`.
     fn push_full(&mut self, cell: &str, kind: &str, us: u64) {
-        use std::fmt::Write;
-        let mut num = std::mem::take(&mut self.num);
-        num.clear();
-        let _ = write!(num, "{us}");
-        self.push([("cell", cell), ("msg", kind), ("us", num.as_str())]);
-        self.num = num;
+        let mut buf = [0u8; 20];
+        let num = fmt_u64(us, &mut buf);
+        self.push([("cell", cell), ("msg", kind), ("us", num)]);
     }
 
     /// Every pending chunk with its entry count, oldest first; the buffer is

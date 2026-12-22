@@ -39,7 +39,10 @@ pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 /// character the record then failed to decode, and the next open dropped
 /// it and everything after it as crash damage) and silently dropped
 /// attributes past 65,535.
-pub(super) fn check_record(kind: &str, attrs: &[(String, String)]) -> Result<(), StoreError> {
+pub(super) fn check_record<K: AsRef<str>, V: AsRef<str>>(
+    kind: &str,
+    attrs: &[(K, V)],
+) -> Result<(), StoreError> {
     let invalid = |why: String| {
         Err(StoreError::Io(io::Error::new(
             ErrorKind::InvalidInput,
@@ -56,7 +59,7 @@ pub(super) fn check_record(kind: &str, attrs: &[(String, String)]) -> Result<(),
         + kind.len()
         + attrs
             .iter()
-            .map(|(k, v)| 8 + k.len() + v.len())
+            .map(|(k, v)| 8 + k.as_ref().len() + v.as_ref().len())
             .sum::<usize>();
     if total > MAX_RECORD_BYTES {
         return invalid(format!("{total} bytes (max {MAX_RECORD_BYTES})"));
@@ -66,10 +69,13 @@ pub(super) fn check_record(kind: &str, attrs: &[(String, String)]) -> Result<(),
 
 /// Encode `kind`/`attrs` (callers check [`check_record`] first; the
 /// clamps below only keep internal records well-formed).
-pub(super) fn record_fragment(kind: &str, attrs: &[(String, String)]) -> Vec<u8> {
+pub(super) fn record_fragment<K: AsRef<str>, V: AsRef<str>>(
+    kind: &str,
+    attrs: &[(K, V)],
+) -> Vec<u8> {
     let mut n = 2 + kind.len() + 2;
     for (k, v) in attrs {
-        n += 8 + k.len() + v.len();
+        n += 8 + k.as_ref().len() + v.as_ref().len();
     }
     let mut f = Vec::with_capacity(n);
     let kb = &kind.as_bytes()[..kind.len().min(u16::MAX as usize)];
@@ -78,6 +84,7 @@ pub(super) fn record_fragment(kind: &str, attrs: &[(String, String)]) -> Vec<u8>
     let na = attrs.len().min(u16::MAX as usize);
     f.extend_from_slice(&(na as u16).to_le_bytes());
     for (k, v) in &attrs[..na] {
+        let (k, v) = (k.as_ref(), v.as_ref());
         f.extend_from_slice(&(k.len() as u32).to_le_bytes());
         f.extend_from_slice(k.as_bytes());
         f.extend_from_slice(&(v.len() as u32).to_le_bytes());

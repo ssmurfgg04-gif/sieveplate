@@ -119,19 +119,49 @@ impl Vat {
         let mut touched = std::mem::take(&mut tb.touched);
         let mut seen_cells = std::mem::take(&mut self.touched_seen);
         seen_cells.clear();
+        let single = touched.len() == 1;
         for cname in touched.drain(..) {
-            if !seen_cells.insert(cname.clone()) {
+            // (A one-turn batch, the cross-vat common case, touched one
+            // cell: no dedup set needed.)
+            if !single && !seen_cells.insert(cname.clone()) {
                 continue;
             }
-            // Supervisor: exponential backoff restart on repeated failures.
-            let restart = entry_restart(&mut self.entries, &cname);
-            if restart.exceeded {
-                self.metrics.count("supervisor_restarts");
-                let _ = self.respawn(&cname).await;
+            // Fast path, ONE lookup: no restart due — arm the idle deadline
+            // (`schedule`) and check whether the cell is already idle past
+            // its policy (`maybe_evict`), exactly as the slow path does.
+            let fast = match self.entries.get_mut(cname.as_str()) {
+                Some(VatEntry::Live(e)) if e.fail_count <= e.max_restarts => {
+                    let mut due = false;
+                    if let Some(idle) = e.policy.idle_policy() {
+                        if e.sched.is_none() {
+                            let d = e.last_activity + idle.after;
+                            e.sched = Some(d);
+                            self.deadlines.push(Reverse((d, cname.to_string())));
+                        }
+                        due = e.last_activity.elapsed() >= idle.after;
+                    }
+                    Some(due)
+                }
+                _ => None,
+            };
+            match fast {
+                Some(false) => {}
+                Some(true) => {
+                    let _ = self.passivate(&[cname.to_string()]).await;
+                }
+                None => {
+                    // Supervisor: exponential backoff restart on repeated
+                    // failures.
+                    let restart = entry_restart(&mut self.entries, &cname);
+                    if restart.exceeded {
+                        self.metrics.count("supervisor_restarts");
+                        let _ = self.respawn(&cname).await;
+                    }
+                    self.schedule(&cname);
+                    // Scale-to-zero if idle past policy.
+                    self.maybe_evict(&cname).await;
+                }
             }
-            self.schedule(&cname);
-            // Scale-to-zero if idle past policy.
-            self.maybe_evict(&cname).await;
         }
         seen_cells.clear();
         self.touched_seen = seen_cells;
@@ -245,29 +275,6 @@ impl Vat {
             tb.touched.push(cname.clone());
         }
 
-        // Rollback point: a full pre-turn snapshot, or — for durable cells
-        // with incremental state — change tracking from the current state
-        // (no whole-state serialization on the durable path).
-        // The policy is read once here: the handler cannot change it.
-        let (rollback_point, persist_on_turn, audit) = {
-            let entry = match self.entries.get_mut(cname.as_str()) {
-                Some(VatEntry::Live(e)) => e,
-                _ => unreachable!("live entry invariant"),
-            };
-            let (persist_on_turn, audit) = (entry.policy.persist_on_turn, entry.policy.audit);
-            let rp = if persist_on_turn && entry.cell.delta_begin() {
-                RollbackPoint::Tracked
-            } else {
-                let snap = entry.cell.snapshot();
-                if let Ok(b) = &snap {
-                    self.metrics
-                        .inc(crate::metrics::Ctr::StateBytesSerialized, b.len() as u64);
-                }
-                RollbackPoint::Full(snap)
-            };
-            (rp, persist_on_turn, audit)
-        };
-
         // Reused across turns (cleared before it goes back): sends collect
         // here and, on commit, become the delivery set in place.
         let mut outbox: Vec<Envelope> = std::mem::take(&mut self.turn_outbox);
@@ -278,10 +285,27 @@ impl Vat {
             vat: Name::new(&self.name),
             cell: cname.clone(),
         };
-        let outcome = {
+        // ONE entry lookup for the rollback point and the handler.
+        let (rollback_point, persist_on_turn, audit, outcome) = {
             let entry = match self.entries.get_mut(cname.as_str()) {
                 Some(VatEntry::Live(e)) => e,
                 _ => unreachable!("live entry invariant"),
+            };
+            // Rollback point: a full pre-turn snapshot, or — for durable
+            // cells with incremental state — change tracking from the
+            // current state (no whole-state serialization on the durable
+            // path). The policy is read once here: the handler cannot
+            // change it.
+            let (persist_on_turn, audit) = (entry.policy.persist_on_turn, entry.policy.audit);
+            let rp = if persist_on_turn && entry.cell.delta_begin() {
+                RollbackPoint::Tracked
+            } else {
+                let snap = entry.cell.snapshot();
+                if let Ok(b) = &snap {
+                    self.metrics
+                        .inc(crate::metrics::Ctr::StateBytesSerialized, b.len() as u64);
+                }
+                RollbackPoint::Full(snap)
             };
             let CellEntry { cell, caps, .. } = &mut *entry;
             let mut ctx = TurnCtx {
@@ -294,7 +318,8 @@ impl Vat {
             };
             // Run the handler; panics are caught and become rollbacks.
             let fut = cell.handle(&env, &mut ctx);
-            AssertUnwindSafe(fut).catch_unwind().await
+            let outcome = AssertUnwindSafe(fut).catch_unwind().await;
+            (rp, persist_on_turn, audit, outcome)
         };
 
         // One clock read for the turn's duration and the cell's activity
@@ -735,12 +760,13 @@ impl Vat {
                 self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
                 self.metrics.inc(crate::metrics::Ctr::LocalFastPath, 1);
                 if let Some(oseq) = committed_oseq {
-                    let _ = self.log.append(
+                    let (mut ob, mut ib) = ([0u8; 20], [0u8; 20]);
+                    let _ = self.log.append_attrs(
                         "outbox.del",
-                        vec![
-                            ("vat".into(), self.name.clone()),
-                            ("oseq".into(), oseq.to_string()),
-                            ("idx".into(), idx.to_string()),
+                        &[
+                            ("vat", &self.name),
+                            ("oseq", fmt_u64(oseq, &mut ob)),
+                            ("idx", fmt_u64(u64::from(idx), &mut ib)),
                         ],
                     );
                 }
@@ -770,12 +796,13 @@ impl Vat {
                 Ok(()) => {
                     self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
                     if let Some(oseq) = committed_oseq {
-                        let _ = self.log.append(
+                        let (mut ob, mut ib) = ([0u8; 20], [0u8; 20]);
+                        let _ = self.log.append_attrs(
                             "outbox.del",
-                            vec![
-                                ("vat".into(), self.name.clone()),
-                                ("oseq".into(), oseq.to_string()),
-                                ("idx".into(), idx.to_string()),
+                            &[
+                                ("vat", &self.name),
+                                ("oseq", fmt_u64(oseq, &mut ob)),
+                                ("idx", fmt_u64(u64::from(idx), &mut ib)),
                             ],
                         );
                     }

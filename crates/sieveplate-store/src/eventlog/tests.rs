@@ -792,7 +792,10 @@ fn binary_record_roundtrips_and_is_pinned() {
     let h = build_record(
         1,
         1_700_000_000_000,
-        &record_fragment("cell.create", &[("cell".into(), "counter".into())]),
+        &record_fragment(
+            "cell.create",
+            &[("cell".to_string(), "counter".to_string())],
+        ),
         &GENESIS_RAW,
         &mut out,
     );

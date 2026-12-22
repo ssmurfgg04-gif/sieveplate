@@ -824,13 +824,9 @@ impl Host {
         };
         let json = serde_json::to_string(&spec)
             .map_err(|e| CellError::Store(format!("spec encode failed: {e}")))?;
-        self.log.append(
+        self.log.append_attrs(
             crate::recovery::KIND_SPEC,
-            vec![
-                ("vat".into(), vat.into()),
-                ("cell".into(), name.into()),
-                ("spec".into(), json),
-            ],
+            &[("vat", vat), ("cell", name), ("spec", &json)],
         )?;
         Ok(())
     }
@@ -1686,10 +1682,9 @@ impl Host {
             .await?;
         rx.await
             .map_err(|_| CellError::VatClosed(vat.to_string()))??;
-        let _ = self.log.append(
-            "cell.destroy",
-            vec![("cell".into(), name.into()), ("vat".into(), vat.into())],
-        );
+        let _ = self
+            .log
+            .append_attrs("cell.destroy", &[("cell", name), ("vat", vat)]);
         Ok(())
     }
 
