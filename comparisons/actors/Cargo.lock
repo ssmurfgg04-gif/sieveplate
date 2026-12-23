@@ -1518,7 +1518,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sieveplate-cells"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1552,7 +1552,7 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-fabric"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-jail"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1618,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.4",

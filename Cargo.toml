@@ -8,7 +8,7 @@ members = ["crates/sieveplate-store", "crates/sieveplate-core", "crates/sievepla
 default-members = ["crates/sieveplate-store", "crates/sieveplate-core", "crates/sieveplate-cells", "crates/sieveplate-fabric", "crates/sieveplate-engine", "crates/sieveplate-senses", "crates/sieveplate-sysdef", "crates/sieveplate-hearth", "crates/sieveplate-jail", "crates/sieveplate-ctl", "crates/sieveplate-testkit"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/ssmurfgg04-gif/sieveplate"
@@ -18,15 +18,15 @@ categories = ["concurrency", "asynchronous"]
 
 [workspace.dependencies]
 # internal
-sieveplate-store   = { version = "0.1.1", path = "crates/sieveplate-store" }
-sieveplate-core    = { version = "0.1.1", path = "crates/sieveplate-core" }
-sieveplate-cells   = { version = "0.1.1", path = "crates/sieveplate-cells" }
-sieveplate-fabric  = { version = "0.1.1", path = "crates/sieveplate-fabric" }
-sieveplate-engine  = { version = "0.1.1", path = "crates/sieveplate-engine", default-features = false }
-sieveplate-senses  = { version = "0.1.1", path = "crates/sieveplate-senses" }
-sieveplate-sysdef  = { version = "0.1.1", path = "crates/sieveplate-sysdef" }
-sieveplate-hearth  = { version = "0.1.1", path = "crates/sieveplate-hearth" }
-sieveplate-jail    = { version = "0.1.1", path = "crates/sieveplate-jail" }
+sieveplate-store   = { version = "0.1.2", path = "crates/sieveplate-store" }
+sieveplate-core    = { version = "0.1.2", path = "crates/sieveplate-core" }
+sieveplate-cells   = { version = "0.1.2", path = "crates/sieveplate-cells" }
+sieveplate-fabric  = { version = "0.1.2", path = "crates/sieveplate-fabric" }
+sieveplate-engine  = { version = "0.1.2", path = "crates/sieveplate-engine", default-features = false }
+sieveplate-senses  = { version = "0.1.2", path = "crates/sieveplate-senses" }
+sieveplate-sysdef  = { version = "0.1.2", path = "crates/sieveplate-sysdef" }
+sieveplate-hearth  = { version = "0.1.2", path = "crates/sieveplate-hearth" }
+sieveplate-jail    = { version = "0.1.2", path = "crates/sieveplate-jail" }
 
 # external
 serde              = { version = "1", features = ["derive"] }
