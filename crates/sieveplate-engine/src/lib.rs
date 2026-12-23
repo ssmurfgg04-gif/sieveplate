@@ -23,8 +23,8 @@ pub use cluster::{handoff, wake_placed, ClusterNode, HandoffOutcome, PlacementPo
 pub use compaction::{CompactionPlan, CompactionReport};
 pub use facets::{FacetClone, FacetMember};
 pub use host::{
-    CapSpec, CellExport, CellSpec, CellStatus, GcConfig, Host, HostConfig, Isolation, ScrubConfig,
-    DEFAULT_MAX_BLOCKED_SENDERS,
+    check_data_format, CapSpec, CellExport, CellSpec, CellStatus, DataFormat, GcConfig, Host,
+    HostConfig, Isolation, ScrubConfig, DATA_FORMAT, DEFAULT_MAX_BLOCKED_SENDERS,
 };
 pub use migration::{relocate_cell, MigrationRegistry};
 pub use objtier::{restore_host_from_bucket, DurabilityTier, ObjectTier};

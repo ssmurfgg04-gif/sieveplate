@@ -1,0 +1,51 @@
+# Upgrades and data compatibility
+
+**Rule: every release reads the data every earlier release wrote.** No
+migration step, no export and re-import: stop the old `sieve`, start the
+new one on the same `--root`.
+
+How this is held to:
+
+- `scripts/upgrade-check.sh <old-sieve> <new-sieve>` writes data with an
+  old release (a durable counter fed 25 known values, a kv cell, a host
+  identity), stops it with Ctrl-C, and checks that the new build verifies
+  the hash-chained event log, recovers the cells with their exact values,
+  keeps the host identity, writes on top of the old log, and verifies the
+  mixed log again.
+- The `upgrade` workflow runs it for every earlier release (v0.1.0 and
+  v0.1.1 today) on each change to the runtime crates and on `main`. Add the
+  new tag to its matrix when a release ships.
+- Event log records: format 1 (JSON lines) and format 2 (binary) are both
+  read; one log can hold both (`docs/event-log-format.md`).
+
+## Data format marker
+
+Each data directory holds `FORMAT` (`{"format": 2, "written_by": "0.1.1"}`),
+written on start. A build that finds a **newer** format than it reads
+refuses to start, says which version wrote the data, and changes nothing:
+
+```text
+./runtime holds data format 3 (written by sieveplate 0.3.0); this build (0.2.0)
+reads up to format 2. Run a newer sieveplate, or restore a backup taken
+before the upgrade. The data was not changed.
+```
+
+Directories from before the marker (v0.1.0, v0.1.1) are format 2 or older
+and are read as usual.
+
+## Going back (downgrade)
+
+Older builds are not guaranteed to read newer data (v0.1.1 cannot read
+the format 2 log records written since December 2026). To be able to go
+back, take a backup before upgrading:
+
+```bash
+sieve store backup --root ./runtime --destination ./backup-before-0.2
+```
+
+and restore it with `sieve store restore --backup ./backup-before-0.2 --destination ./runtime` if you need the old version.
+
+Cluster mode keeps cell state in the shared store as checkpoints: nodes
+of the old and new versions can run side by side during a rolling upgrade
+only if both read the checkpoint format; upgrade all nodes within one
+release step.
