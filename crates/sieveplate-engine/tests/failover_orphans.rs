@@ -88,15 +88,18 @@ async fn survivors_adopt_a_crashed_nodes_cells() {
     let a = node("fa", &b, cfg);
     let bn = node("fb", &b, cfg);
     let c = node("fc", &b, cfg);
+    // Renew from the start, as `sieve run` does: on a slow, loaded runner
+    // (macOS Intel) creating eight cells took longer than ttl - margin, so
+    // the first leases lapsed before a renewal started late could keep them.
+    let _ra = a.start_renewal();
+    let _rb = bn.start_renewal();
+    let _rc = c.start_renewal();
     let mine: Vec<String> = (0..6).map(|i| format!("t-a{i}")).collect();
     for cell in &mine {
         a.create(&kv(cell)).await.unwrap();
     }
     bn.create(&kv("t-b0")).await.unwrap();
     c.create(&kv("t-c0")).await.unwrap();
-    let _ra = a.start_renewal();
-    let _rb = bn.start_renewal();
-    let _rc = c.start_renewal();
     let _fb = bn.start_failover("core/t-", Duration::from_millis(100), 8);
     let _fc = c.start_failover("core/t-", Duration::from_millis(100), 8);
 
