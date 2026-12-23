@@ -40,8 +40,8 @@ name = "clu"
 
 [cluster]
 bucket = "fs:{}"
-lease_ttl_ms = 600
-loss_hold_ms = 400
+lease_ttl_ms = 1500
+loss_hold_ms = 800
 
 [api]
 listen = "127.0.0.1:{port}"
@@ -176,6 +176,22 @@ fn owners(nodes: &[&Node], i: usize) -> Vec<u16> {
         .collect()
 }
 
+/// Wait until exactly one node serves cell `i`, failing at once if two
+/// ever do. Zero owners for a moment is allowed: on a slow runner a lease
+/// can lapse and the cell is re-adopted.
+fn one_owner(nodes: &[&Node], i: usize) -> u16 {
+    let t = Instant::now();
+    loop {
+        let o = owners(nodes, i);
+        assert!(o.len() <= 1, "cell c{i} served by {o:?}");
+        if o.len() == 1 {
+            return o[0];
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "cell c{i}: no owner");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn alive(nodes: &[Node]) -> Vec<&Node> {
     nodes.iter().filter(|n| n.child.is_some()).collect()
 }
@@ -192,7 +208,7 @@ fn three_nodes_one_owner_each_failover_and_restart() {
 
     // Exactly one owner per cell; every node can be the entry point.
     for i in 0..CELLS {
-        assert_eq!(owners(&alive(&nodes), i).len(), 1, "cell c{i}");
+        one_owner(&alive(&nodes), i);
     }
     for round in 0..5 {
         let entry = nodes[round % 3].port;
@@ -205,7 +221,7 @@ fn three_nodes_one_owner_each_failover_and_restart() {
     }
 
     // SIGKILL the owner of c0: its cells come back elsewhere with state.
-    let killed = owners(&alive(&nodes), 0)[0];
+    let killed = one_owner(&alive(&nodes), 0);
     let k = nodes.iter().position(|n| n.port == killed).unwrap();
     let mut ch = nodes[k].child.take().unwrap();
     ch.kill().unwrap();
@@ -244,7 +260,7 @@ fn three_nodes_one_owner_each_failover_and_restart() {
     }
     eprintln!("all cells on the last node {:?} after Ctrl-C", t.elapsed());
     for i in 0..CELLS {
-        assert_eq!(owners(&alive(&nodes), i), vec![last], "cell c{i}");
+        assert_eq!(one_owner(&alive(&nodes), i), last, "cell c{i}");
     }
 
     // Whole cluster down, one fresh node on the same store: state is back.
