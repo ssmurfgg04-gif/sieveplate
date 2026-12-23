@@ -577,19 +577,15 @@ impl QuorumStore {
     /// decided before `op_timeout` (seen on the Intel Mac runner: 8 racers,
     /// 0 winners). Jitter keeps them out of lockstep.
     fn backoff(&self, attempt: u32, round: Duration) {
-        // xorshift, advanced atomically so racing threads draw different
-        // values.
-        let step = |mut x: u64| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let prev = self
+        // splitmix64 over an atomic Weyl sequence: every call, from any
+        // thread, draws a different value (racers stay out of lockstep).
+        let mut x = self
             .rng
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| Some(step(x)))
-            .unwrap_or_else(|x| x);
-        let x = step(prev);
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
         let unit = round.max(Duration::from_micros(200));
         let window = unit
             .saturating_mul(1u32 << attempt.min(5))
