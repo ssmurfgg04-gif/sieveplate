@@ -8,6 +8,7 @@
 //! POST /v1/send/{vat}/{cell}/{kind}   one-way; 202 once the cell's vat took it
 //! GET  /v1/health                     200 while the process runs
 //! GET  /v1/ready                      200 once the system booted, 503 while it shuts down
+//! GET  /metrics                       Prometheus text (bearer token if one is set)
 //! ```
 //!
 //! Nothing is reachable unless an `[[api.allow]]` entry names the cell and
@@ -58,7 +59,11 @@ struct Api {
     token: Option<Vec<u8>>,
     ready: Arc<AtomicBool>,
     cluster: Option<ClusterCtx>,
+    metrics: MetricsFn,
 }
+
+/// Renders the host's metrics as Prometheus text.
+pub type MetricsFn = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// A running API listener.
 pub struct ApiServer {
@@ -95,6 +100,7 @@ pub async fn serve(
     fabric: Fabric,
     token: Option<Vec<u8>>,
     cluster: Option<ClusterCtx>,
+    metrics: MetricsFn,
 ) -> Result<ApiServer> {
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     let local_addr = listener.local_addr()?;
@@ -109,6 +115,7 @@ pub async fn serve(
         token,
         ready: ready.clone(),
         cluster,
+        metrics,
     });
     let task = tokio::spawn(async move {
         loop {
@@ -203,6 +210,17 @@ impl Api {
                     .insert("www-authenticate", "Bearer".parse().unwrap());
                 return r;
             }
+        }
+        if path == "/metrics" {
+            return if req.method() == Method::GET {
+                reply(
+                    StatusCode::OK,
+                    (self.metrics)(),
+                    "text/plain; version=0.0.4",
+                )
+            } else {
+                error(StatusCode::METHOD_NOT_ALLOWED, "use GET")
+            };
         }
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let (mode, vat, cell, kind) = match parts.as_slice() {

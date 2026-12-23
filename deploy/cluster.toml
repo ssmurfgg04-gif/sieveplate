@@ -1,0 +1,44 @@
+# Three-node cluster over MinIO (docker compose: deploy/docker-compose.yml).
+# Node name, advertised URL and secrets come from each container's env.
+
+[system]
+name = "sieve-cluster"
+
+[cluster]
+bucket = "s3:cells"
+lease_ttl_ms = 3000
+loss_hold_ms = 3000
+
+[api]
+listen = "0.0.0.0:7790"
+token_env = "SIEVE_API_TOKEN"
+
+[[cell]]
+name = "orders"
+vat = "core"
+template = "builtin:counter"
+
+[[cell]]
+name = "visits"
+vat = "core"
+template = "builtin:counter"
+
+[[cell]]
+name = "stock"
+vat = "core"
+template = "builtin:kv"
+
+[[api.allow]]
+cell = "core/orders"
+kinds = ["add", "get"]
+read_kinds = ["get"]
+
+[[api.allow]]
+cell = "core/visits"
+kinds = ["add", "get"]
+read_kinds = ["get"]
+
+[[api.allow]]
+cell = "core/stock"
+kinds = ["put", "get"]
+read_kinds = ["get"]

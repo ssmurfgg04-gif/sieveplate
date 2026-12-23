@@ -318,8 +318,22 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         // Cluster mode: cells live in the shared store, not this host's
         // log. Local recovery is skipped: resurrecting a cell another node
         // now owns would serve stale state.
-        let bucket = sieveplate_store::open_bucket_spec(&cc.bucket)
-            .map_err(|e| anyhow!("[cluster] bucket: {e}"))?;
+        // The store may still be starting (nodes and bucket brought up
+        // together): retry opening it for a minute before giving up.
+        let mut tries = 0u32;
+        let bucket = loop {
+            match sieveplate_store::open_bucket_spec(&cc.bucket) {
+                Ok(b) => break b,
+                Err(e) if tries < 30 => {
+                    if tries == 0 {
+                        eprintln!("sieve: waiting for the shared store: {e}");
+                    }
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Err(e) => return Err(anyhow!("[cluster] bucket: {e}")),
+            }
+        };
         let ttl = std::time::Duration::from_millis(cc.lease_ttl_ms);
         let node = Arc::new(sieveplate_engine::ClusterNode::new(
             host.clone(),
@@ -513,6 +527,22 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                     host.fabric.clone(),
                     token,
                     cluster.clone(),
+                    {
+                        let h = host.clone();
+                        let node = cluster.as_ref().map(|c| c.node.clone());
+                        Arc::new(move || {
+                            let mut t = crate::metrics_cmd::render(&h.metrics_snapshot(), "prometheus")
+                                .unwrap_or_default();
+                            t.push_str("# TYPE sieveplate_up gauge\nsieveplate_up 1\n");
+                            if let Some(n) = &node {
+                                t.push_str(&format!(
+                                    "# TYPE sieveplate_cluster_owned_cells gauge\nsieveplate_cluster_owned_cells {}\n",
+                                    n.owned_count()
+                                ));
+                            }
+                            t
+                        })
+                    },
                 )
                 .await?,
             )

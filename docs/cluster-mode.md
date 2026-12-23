@@ -43,7 +43,7 @@ sieve run -f cluster.toml --root /var/lib/sieve
 |---|---|
 | Nodes start (any order, all at once) | Each declared cell is claimed by exactly one node (conditional lease write). A cell with a checkpoint in the store is adopted from it, so a full cluster restart keeps every cell's state. |
 | A call reaches the owner | The turn runs; for kinds not in `read_kinds` the reply is sent only after the store confirmed the cell's new state (survives the loss of this node). |
-| A call reaches another node | `307 Temporary Redirect` to the owner's `SIEVE_API_URL` (`curl -L` and most HTTP clients follow it, body included). |
+| A call reaches another node | `307 Temporary Redirect` to the owner's `SIEVE_API_URL` (most HTTP clients follow it, body included). Clients drop the `Authorization` header when the redirect goes to another host or port, so send the token again: `curl --location-trusted`, or follow the `Location` yourself. |
 | A cell is being taken over | `503` with `Retry-After: 1`. |
 | A node is killed or cut off | Its leases lapse after `lease_ttl_ms`; after `loss_hold_ms` another node claims each cell, fences the old owner out, and imports the last acknowledged state. A cut-off node stops serving before its lease can be claimed (safety margin), so two nodes never serve one cell. |
 | A node stops (Ctrl-C or SIGTERM) | Last checkpoint of each cell, leases released, node marked gone: the others take over within a scan (about 0.1 s in tests). |

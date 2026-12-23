@@ -1,0 +1,31 @@
+# Container image + 3-node docker compose cluster, smoke-tested
+# (scripts/deploy-smoke.sh). Builds the image locally; nothing is pushed.
+
+name: deploy
+
+on:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "deploy/**"
+      - "scripts/deploy-smoke.sh"
+      - ".github/workflows/deploy.yml"
+      - "crates/sieveplate-ctl/**"
+      - "crates/sieveplate-engine/**"
+      - "crates/sieveplate-store/**"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: cluster smoke test
+        run: scripts/deploy-smoke.sh
