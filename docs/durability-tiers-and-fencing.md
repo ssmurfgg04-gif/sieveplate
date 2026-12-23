@@ -206,9 +206,18 @@ are non-decreasing. A write with unknown outcome poisons the handle until
 * **Liveness needs a majority** of backends reachable from the client. With a
   majority down every write returns `ObjError::Io` and is never acked (and,
   if prepare never reached a majority, never decided either). Dueling
-  proposers back off randomly; no decision within `op_timeout` (10 s) = Io,
-  reported as "outcome unknown" if a partial accept happened — never as
-  success.
+  proposers back off randomly. Losing a conditional write to another
+  proposer on a backend that answers is contention, retried in a new round;
+  only a backend that errors, or keeps serving the record that just failed
+  (stale reads), counts as failed for that round. No decision within
+  `op_timeout` (10 s) = Io, reported as "outcome unknown" if a partial accept
+  happened — never as success.
+* **Blobs** (write-once checkpoint data) are put to a majority and deleted
+  from every reachable backend. A put still finishing on a slow backend when
+  the same client deletes the blob deletes it again when it lands, so a
+  delete is not undone. (A slow put from another process, e.g. a crashed
+  old owner, can still leave one stray blob, as a crash between the meta
+  write and the delete always could.)
 * Cost: a write is 2 conditional-write rounds to all backends in parallel
   (each backend's own fsync/HTTP latency), a read 1 round.
 
@@ -226,6 +235,10 @@ are non-decreasing. A write with unknown outcome poisons the handle until
   requests and lost replies, 2–5 ms leases): no index acked twice, every ack
   in the final log, ballots non-decreasing, no payload twice. The harness is
   mutation-checked: `QuorumOfOne` and `IgnoreAccepted` are caught on seed 1.
+* `quorum_contention.rs`: 8 proposers racing `IfAbsent` on slow backends
+  (one down, or one down + one stale) get exactly one winner every round;
+  a blob delete is not undone by a slow background put, and a re-put after
+  a delete stays.
 * `quorum_rollback.rs`: characterization (not tolerance) for a backend rolled
   back to an old snapshot — an out-of-contract fault. Rollback alone is masked
   by the intact majority + read repair; rollback plus loss of the other witness

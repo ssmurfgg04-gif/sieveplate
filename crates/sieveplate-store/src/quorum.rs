@@ -21,7 +21,9 @@
 //! * **Liveness needs a majority.** An operation completes iff a majority
 //!   (⌊N/2⌋+1) of backends answer; with a majority down every write fails
 //!   with `ObjError::Io` and is never acknowledged. Dueling proposers back
-//!   off randomly; an operation that cannot decide within
+//!   off randomly; losing a conditional write to another proposer on a
+//!   backend that answers is contention, retried like a rejection, never
+//!   counted as that backend failing; an operation that cannot decide within
 //!   [`QuorumConfig::op_timeout`] fails with `Io` (outcome unknown if a
 //!   partial accept happened — never reported as success).
 //!
@@ -136,8 +138,10 @@ impl Acceptor {
 pub struct QuorumConfig {
     /// Give up (Io) if no decision within this time.
     pub op_timeout: Duration,
-    /// Conditional-write retries per acceptor step before counting that
-    /// backend as failed for this step (stale-read backends).
+    /// Conditional-write retries per acceptor step. When they run out on a
+    /// backend whose reads stay stale, that backend counts as failed for
+    /// this step; when they run out because other proposers kept winning,
+    /// the whole round is retried (with backoff) instead.
     pub acceptor_retries: u32,
     /// Answer reads from one parallel GET when a majority agree, without a
     /// conditional write. Only safe when every backend's GET is
@@ -295,29 +299,42 @@ impl Backend {
     }
 
     /// Atomically transform this backend's acceptor record. `step` returns
-    /// `Err(higher)` to reject, `Ok(new)` to write. Returns the record as it
-    /// was before the step.
+    /// `Err(higher)` to reject, `Ok(new)` to write. On success returns the
+    /// record as it was before the step.
     ///
     /// A rejection needs no re-read: `promised` only grows on a backend, so
     /// a record that rejects `b`, cached or not, means the backend does too.
+    ///
+    /// When every try loses its conditional write, the last re-read tells
+    /// two cases apart. It showed a newer record: other steps keep winning
+    /// on a backend that answers ([`StepOut::Contended`], transient). It
+    /// showed the very record that just failed: the backend serves stale
+    /// reads, so this client cannot write there now (an error, as for a
+    /// backend that is down).
     fn step(
         &self,
         key: &str,
         retries: u32,
         step: &dyn Fn(&Acceptor) -> Result<Acceptor, Ballot>,
-    ) -> Result<Result<Acceptor, Ballot>, ObjError> {
+    ) -> Result<StepOut, ObjError> {
         let gate = GateGuard(self.gate.lock().unwrap().clone());
         if let Some(g) = &gate.0 {
             g.begin();
         }
         let mut cur = self.cached(key).map(|(a, e)| (a, Some(e)));
+        // The etag of the last write that failed its condition.
+        let mut failed: Option<Option<String>> = None;
+        let mut moved = false;
         for _ in 0..=retries {
             let (rec, etag) = match cur.take() {
                 Some(x) => x,
                 None => self.read(key)?,
             };
+            if let Some(f) = &failed {
+                moved = *f != etag;
+            }
             let new = match step(&rec) {
-                Err(h) => return Ok(Err(h)),
+                Err(h) => return Ok(StepOut::Rejected(h)),
                 Ok(n) => n,
             };
             let cond = match &etag {
@@ -330,10 +347,11 @@ impl Backend {
                         g.hold();
                     }
                     self.remember(key, etag.as_deref(), new, e);
-                    return Ok(Ok(rec));
+                    return Ok(StepOut::Done(rec));
                 }
                 Err(ObjError::PreconditionFailed) => {
                     self.forget(key, etag.as_deref());
+                    failed = Some(etag.clone());
                     // A concurrent step of this client may have cached a
                     // newer etag than a (possibly stale) GET would give.
                     cur = self
@@ -349,8 +367,25 @@ impl Backend {
                 }
             }
         }
-        Err(ObjError::Io("quorum: acceptor contended".into()))
+        if moved {
+            return Ok(StepOut::Contended);
+        }
+        Err(ObjError::Io(
+            "quorum: acceptor write keeps failing on a stale read".into(),
+        ))
     }
+}
+
+/// Outcome of one acceptor step on one backend ([`Backend::step`]).
+enum StepOut {
+    /// Written; the record as it was before.
+    Done(Acceptor),
+    /// The backend already promised this higher ballot.
+    Rejected(Ballot),
+    /// Other steps on this key kept winning the conditional write on a
+    /// backend that answers. Transient: retried in a new round, like a
+    /// rejection.
+    Contended,
 }
 
 /// The caller's requested change.
@@ -372,6 +407,18 @@ pub struct QuorumStore {
     /// "crash between majority write and ack" window). The write is decided;
     /// the caller sees an error.
     crash_after_accept: AtomicU32,
+    /// Blob puts of this client still running on some backend, by backend
+    /// key (see [`ObjectStore::put_blob`]).
+    blobs_in_flight: Arc<Mutex<HashMap<String, BlobFlight>>>,
+}
+
+/// Background blob puts of one key ([`QuorumStore::blobs_in_flight`]).
+#[derive(Default)]
+struct BlobFlight {
+    /// Backend puts not finished yet.
+    pending: usize,
+    /// Deleted after the latest put of the key started.
+    deleted: bool,
 }
 
 fn random_u64() -> u64 {
@@ -389,7 +436,26 @@ fn random_op() -> String {
 enum PhaseOut<T> {
     Ok(T),
     Rejected(Ballot),
+    /// Lost to concurrent steps on a backend that answers (see
+    /// [`StepOut::Contended`]).
+    Contended,
     Failed(ObjError),
+}
+
+/// What one [`QuorumStore::fanout`] collected before it returned.
+struct Round<T> {
+    oks: Vec<(usize, T)>,
+    rejected: Vec<Ballot>,
+    contended: usize,
+    errs: Vec<ObjError>,
+}
+
+impl<T> Round<T> {
+    /// Some backend refused or lost a race this round: another round
+    /// (higher ballot, after a backoff) can still decide.
+    fn retryable(&self) -> bool {
+        !self.rejected.is_empty() || self.contended > 0
+    }
 }
 
 impl QuorumStore {
@@ -426,6 +492,7 @@ impl QuorumStore {
             rng: AtomicU64::new(random_u64() | 1),
             mutation: QuorumMutation::None,
             crash_after_accept: AtomicU32::new(0),
+            blobs_in_flight: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -520,7 +587,7 @@ impl QuorumStore {
         &self,
         need: usize,
         f: impl Fn(&Backend) -> PhaseOut<T> + Send + Sync + 'static,
-    ) -> (Vec<(usize, T)>, Vec<Ballot>, Vec<ObjError>) {
+    ) -> Round<T> {
         let f = Arc::new(f);
         let (tx, rx) = mpsc::channel();
         for (i, b) in self.backends.iter().enumerate() {
@@ -531,20 +598,26 @@ impl QuorumStore {
         }
         drop(tx);
         let n = self.backends.len();
-        let (mut oks, mut rej, mut errs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut r = Round {
+            oks: Vec::new(),
+            rejected: Vec::new(),
+            contended: 0,
+            errs: Vec::new(),
+        };
         let mut done = 0;
-        while let Ok((i, r)) = rx.recv() {
+        while let Ok((i, out)) = rx.recv() {
             done += 1;
-            match r {
-                PhaseOut::Ok(t) => oks.push((i, t)),
-                PhaseOut::Rejected(b) => rej.push(b),
-                PhaseOut::Failed(e) => errs.push(e),
+            match out {
+                PhaseOut::Ok(t) => r.oks.push((i, t)),
+                PhaseOut::Rejected(b) => r.rejected.push(b),
+                PhaseOut::Contended => r.contended += 1,
+                PhaseOut::Failed(e) => r.errs.push(e),
             }
-            if oks.len() >= need || oks.len() + (n - done) < need {
+            if r.oks.len() >= need || r.oks.len() + (n - done) < need {
                 break;
             }
         }
-        (oks, rej, errs)
+        r
     }
 
     fn unavailable(&self, errs: &[ObjError], what: &str) -> ObjError {
@@ -583,7 +656,7 @@ impl QuorumStore {
 
             // ---- phase 1: prepare
             let k = key.to_string();
-            let (promises, rej, errs) = self.fanout(need, move |be| {
+            let round = self.fanout(need, move |be| {
                 match be.step(&k, retries, &|a: &Acceptor| {
                     if b > a.promised {
                         Ok(Acceptor {
@@ -594,21 +667,23 @@ impl QuorumStore {
                         Err(a.promised)
                     }
                 }) {
-                    Ok(Ok(prev)) => PhaseOut::Ok((prev.accepted, prev.value)),
-                    Ok(Err(h)) => PhaseOut::Rejected(h),
+                    Ok(StepOut::Done(prev)) => PhaseOut::Ok((prev.accepted, prev.value)),
+                    Ok(StepOut::Rejected(h)) => PhaseOut::Rejected(h),
+                    Ok(StepOut::Contended) => PhaseOut::Contended,
                     Err(e) => PhaseOut::Failed(e),
                 }
             });
-            if promises.len() < need {
-                if rej.is_empty() {
-                    return Err(self.unavailable(&errs, "prepare"));
+            if round.oks.len() < need {
+                if !round.retryable() {
+                    return Err(self.unavailable(&round.errs, "prepare"));
                 }
-                for h in rej {
+                for h in round.rejected {
                     self.observe(h);
                 }
                 self.backoff(attempt);
                 continue;
             }
+            let promises = round.oks;
             let (cur_ballot, cur) = if self.mutation == QuorumMutation::IgnoreAccepted {
                 ((0, 0), None)
             } else {
@@ -673,7 +748,7 @@ impl QuorumStore {
 
             // ---- phase 2: accept
             let (k, nv) = (key.to_string(), new.clone());
-            let (accepts, rej, errs) = self.fanout(need, move |be| {
+            let round = self.fanout(need, move |be| {
                 let nv = nv.clone();
                 match be.step(&k, retries, &move |a: &Acceptor| {
                     if b >= a.promised {
@@ -686,12 +761,13 @@ impl QuorumStore {
                         Err(a.promised)
                     }
                 }) {
-                    Ok(Ok(_)) => PhaseOut::Ok(()),
-                    Ok(Err(h)) => PhaseOut::Rejected(h),
+                    Ok(StepOut::Done(_)) => PhaseOut::Ok(()),
+                    Ok(StepOut::Rejected(h)) => PhaseOut::Rejected(h),
+                    Ok(StepOut::Contended) => PhaseOut::Contended,
                     Err(e) => PhaseOut::Failed(e),
                 }
             });
-            if accepts.len() >= need {
+            if round.oks.len() >= need {
                 if let Some(e) = fail {
                     return Err(e);
                 }
@@ -702,11 +778,11 @@ impl QuorumStore {
                 }
                 return Ok(new);
             }
-            if !accepts.is_empty() && !unchanged {
+            if !round.oks.is_empty() && !unchanged {
                 maybe_applied = true;
             }
-            if rej.is_empty() {
-                let mut e = self.unavailable(&errs, "accept");
+            if !round.retryable() {
+                let mut e = self.unavailable(&round.errs, "accept");
                 if maybe_applied {
                     if let ObjError::Io(s) = &mut e {
                         s.push_str(" (outcome unknown)");
@@ -714,7 +790,7 @@ impl QuorumStore {
                 }
                 return Err(e);
             }
-            for h in rej {
+            for h in round.rejected {
                 self.observe(h);
             }
             self.backoff(attempt);
@@ -812,7 +888,7 @@ impl ObjectStore for QuorumStore {
         // linearizable read of each candidate.
         let need = self.majority();
         let p = prefix.to_string();
-        let (oks, _, errs) = self.fanout(need, move |be| match be.store.list(&p) {
+        let Round { oks, errs, .. } = self.fanout(need, move |be| match be.store.list(&p) {
             Ok(v) => PhaseOut::Ok(v),
             Err(e) => PhaseOut::Failed(e),
         });
@@ -834,7 +910,7 @@ impl ObjectStore for QuorumStore {
         // Blobs (see put_blob) are listed by presence: written to a
         // majority, deleted from every reachable backend.
         let p = blob_key_prefix(prefix);
-        let (oks, _, errs) = self.fanout(need, move |be| match be.store.list(&p) {
+        let Round { oks, errs, .. } = self.fanout(need, move |be| match be.store.list(&p) {
             Ok(v) => PhaseOut::Ok(v),
             Err(e) => PhaseOut::Failed(e),
         });
@@ -863,15 +939,44 @@ impl ObjectStore for QuorumStore {
     /// reader that saw the pointer reaches at least one replica holding it.
     /// Stored raw (not as an acceptor record) under `qblob/<key>` on each
     /// backend, so blob and consensus keys never mix.
+    ///
+    /// The put returns at a majority; the other backends' puts finish in
+    /// the background. A [`ObjectStore::delete_blob`] of the key that comes
+    /// meanwhile must not be undone by one of them landing late (the blob
+    /// would be back on that backend and listed for good), so each one
+    /// checks, after its put, whether the key was deleted since, and if so
+    /// deletes it again on its backend.
     fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), ObjError> {
         validate_key(key)?;
         let need = self.majority();
         let (k, b) = (blob_key(key), Arc::new(bytes.to_vec()));
-        let (oks, _, errs) =
-            self.fanout(need, move |be| match be.store.put(&k, &b, PutCond::None) {
+        {
+            let mut f = self.blobs_in_flight.lock().unwrap();
+            let e = f.entry(k.clone()).or_default();
+            e.pending += self.backends.len();
+            e.deleted = false;
+        }
+        let flights = self.blobs_in_flight.clone();
+        let Round { oks, errs, .. } = self.fanout(need, move |be| {
+            let r = be.store.put(&k, &b, PutCond::None);
+            let deleted = {
+                let mut f = flights.lock().unwrap();
+                let e = f.get_mut(&k).expect("blob put in flight");
+                e.pending -= 1;
+                let d = e.deleted;
+                if e.pending == 0 {
+                    f.remove(&k);
+                }
+                d
+            };
+            if deleted && r.is_ok() {
+                let _ = be.store.delete(&k);
+            }
+            match r {
                 Ok(_) => PhaseOut::Ok(()),
                 Err(e) => PhaseOut::Failed(e),
-            });
+            }
+        });
         if oks.len() >= need {
             Ok(())
         } else {
@@ -904,9 +1009,14 @@ impl ObjectStore for QuorumStore {
     }
     /// Deletes on every reachable backend (not just a majority), so a
     /// listing right after shows no stragglers when all backends are up.
+    /// Puts of the key still finishing in the background delete it again
+    /// when they land (see [`ObjectStore::put_blob`]).
     fn delete_blob(&self, key: &str) -> Result<(), ObjError> {
         validate_key(key)?;
         let k = blob_key(key);
+        if let Some(e) = self.blobs_in_flight.lock().unwrap().get_mut(&k) {
+            e.deleted = true;
+        }
         let results: Vec<Result<(), ObjError>> = std::thread::scope(|sc| {
             let hs: Vec<_> = self
                 .backends

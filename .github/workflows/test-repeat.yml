@@ -1,4 +1,5 @@
-# Runs one test binary many times, on several runners, to measure how often
+# Runs one test binary many times, on several runners (Linux, Intel Mac and
+# Apple-chip Mac, two of each), to measure how often
 # a test fails at random (a flake). Compares the commit under test with a
 # baseline commit on the same runner, with and without CPU overload (N test
 # binaries at once on the runner's cores). Failure counts per test are
@@ -17,13 +18,13 @@ on:
         default: sieveplate-store
       test:
         description: integration test target (tests/<name>.rs)
-        default: quorum_faults
+        default: objstore_contract
       runs:
         description: runs per runner, per commit, per load level
-        default: "300"
+        default: "100"
       baseline_ref:
         description: commit to compare against (empty = none)
-        default: 8bfd75eb5f8102302d49f1dcca8161a69ca065d2
+        default: 7ba4a83633f1ee90aafdc16be0c7b914eb7d9b79
 
 permissions:
   contents: read
@@ -31,9 +32,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   PKG: ${{ github.event.inputs.package || 'sieveplate-store' }}
-  TEST: ${{ github.event.inputs.test || 'quorum_faults' }}
-  RUNS: ${{ github.event.inputs.runs || '300' }}
-  BASE: ${{ github.event.inputs.baseline_ref || '8bfd75eb5f8102302d49f1dcca8161a69ca065d2' }}
+  TEST: ${{ github.event.inputs.test || 'objstore_contract' }}
+  RUNS: ${{ github.event.inputs.runs || '100' }}
+  BASE: ${{ github.event.inputs.baseline_ref || '7ba4a83633f1ee90aafdc16be0c7b914eb7d9b79' }}
   # Seeded rehearsal runs per binary run (the default is 200; the
   # 1,000-seed run is objstore-fencing's job).
   QUORUM_SEEDS: "20"
@@ -43,9 +44,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [1, 2, 3, 4]
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+        # The Intel Mac is the slowest runner and showed the quorum
+        # contention bug first (Dec 23).
+        os: [ubuntu-latest, macos-15-intel, macos-latest]
+        copy: [1, 2]
+    name: repeat (${{ matrix.os }}, ${{ matrix.copy }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -53,7 +58,8 @@ jobs:
       - uses: ./.github/actions/rust-setup
       - name: build
         run: |
-          nproc; grep -m1 'model name' /proc/cpuinfo
+          getconf _NPROCESSORS_ONLN
+          grep -m1 'model name' /proc/cpuinfo 2>/dev/null || sysctl -n machdep.cpu.brand_string
           build() {
             cargo test --release -p "$PKG" --test "$TEST" --no-run --message-format=json 2>/dev/null \
               | jq -r 'select(.profile.test == true and .target.name == env.TEST) | .executable' | tail -1
@@ -69,7 +75,7 @@ jobs:
           set +e
           echo "| commit | parallel binaries | runs | failed runs | failures by test |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
-          P2=$(( $(nproc) * 2 ))
+          P2=$(( $(getconf _NPROCESSORS_ONLN) * 2 ))
           for bin in head base; do
             [ -x "/tmp/$bin-bin" ] || continue
             for par in 1 "$P2"; do
@@ -80,10 +86,10 @@ jobs:
               bytest=$(grep -h "panicked at" /tmp/out/*.log 2>/dev/null \
                 | sed -E "s/^thread '([^']+)'.*/\1/" | sort | uniq -c \
                 | awk '{printf "%s %s; ", $2, $1}')
-              echo "RESULT commit=$bin par=$par runs=$RUNS failed=$failed secs=$(( $(date +%s) - start )) tests: ${bytest:-none}"
+              echo "RESULT os=$RUNNER_OS-$RUNNER_ARCH commit=$bin par=$par runs=$RUNS failed=$failed secs=$(( $(date +%s) - start )) tests: ${bytest:-none}"
               grep -h -A1 "panicked at" /tmp/out/*.log 2>/dev/null | grep -v "panicked at" \
                 | cut -c1-200 | sort | uniq -c | sort -rn | head -5
-              echo "| $bin | $par | $RUNS | $failed | ${bytest:-none} |" >> "$GITHUB_STEP_SUMMARY"
+              echo "| $bin ($RUNNER_OS $RUNNER_ARCH) | $par | $RUNS | $failed | ${bytest:-none} |" >> "$GITHUB_STEP_SUMMARY"
             done
           done
           exit 0

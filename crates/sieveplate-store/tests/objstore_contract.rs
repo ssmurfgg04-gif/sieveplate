@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sieveplate_store::fencing::FenceError;
 use sieveplate_store::{
@@ -202,7 +202,16 @@ fn contract_lease_exclusive_hold_and_takeover() {
             matches!(a.renew(&ha), Err(FenceError::Lost { .. })),
             "{k}: old holder's renew must fail after takeover"
         );
-        assert_eq!(c.owner("cell1").unwrap().as_deref(), Some("host-b"));
+        // The new holder is the owner while its lease is valid. On a slow
+        // runner the read may finish after the lease lapsed: then there is
+        // no owner, and never the old holder.
+        let hc = c.renew(&hc).unwrap();
+        let owner = c.owner("cell1").unwrap();
+        if Instant::now() < hc.valid_until {
+            assert_eq!(owner.as_deref(), Some("host-b"), "{k}");
+        } else {
+            assert_ne!(owner.as_deref(), Some("host-a"), "{k}");
+        }
         // Release skips the hold.
         c.release(&hc).unwrap();
         let ha2 = a.claim("cell1").unwrap();
