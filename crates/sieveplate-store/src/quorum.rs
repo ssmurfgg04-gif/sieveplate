@@ -21,7 +21,7 @@
 //! * **Liveness needs a majority.** An operation completes iff a majority
 //!   (⌊N/2⌋+1) of backends answer; with a majority down every write fails
 //!   with `ObjError::Io` and is never acknowledged. Dueling proposers back
-//!   off randomly; losing a conditional write to another proposer on a
+//!   off randomly, for a window measured in rounds; losing a conditional write to another proposer on a
 //!   backend that answers is contention, retried like a rejection, never
 //!   counted as that backend failing; an operation that cannot decide within
 //!   [`QuorumConfig::op_timeout`] fails with `Io` (outcome unknown if a
@@ -569,15 +569,33 @@ impl QuorumStore {
         self.counter.fetch_max(b.0, Ordering::SeqCst);
     }
 
-    fn backoff(&self, attempt: u32) {
-        // xorshift; jitter avoids dueling proposers in lockstep.
-        let mut x = self.rng.load(Ordering::Relaxed);
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng.store(x, Ordering::Relaxed);
-        let cap_us = (200u64 << attempt.min(6)).min(20_000);
-        std::thread::sleep(Duration::from_micros(x % cap_us));
+    /// Random pause before round `attempt + 1`, after a round that took
+    /// `round`. The window grows with the attempt and is measured in rounds,
+    /// not fixed time: on a slow backend (a disk that fsyncs under its lock)
+    /// one round can take 100 ms or more, and proposers that came back
+    /// sooner than a round lasts kept pre-empting each other until none
+    /// decided before `op_timeout` (seen on the Intel Mac runner: 8 racers,
+    /// 0 winners). Jitter keeps them out of lockstep.
+    fn backoff(&self, attempt: u32, round: Duration) {
+        // xorshift, advanced atomically so racing threads draw different
+        // values.
+        let step = |mut x: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let prev = self
+            .rng
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| Some(step(x)))
+            .unwrap_or_else(|x| x);
+        let x = step(prev);
+        let unit = round.max(Duration::from_micros(200));
+        let window = unit
+            .saturating_mul(1u32 << attempt.min(5))
+            .min(Duration::from_secs(1));
+        let us = window.as_micros().max(1) as u64;
+        std::thread::sleep(Duration::from_micros(x % us));
     }
 
     /// Run `f` on every backend in parallel; return as soon as `need`
@@ -652,6 +670,7 @@ impl QuorumStore {
                 )));
             }
             attempt += 1;
+            let round_start = Instant::now();
             let b = self.next_ballot();
 
             // ---- phase 1: prepare
@@ -680,7 +699,7 @@ impl QuorumStore {
                 for h in round.rejected {
                     self.observe(h);
                 }
-                self.backoff(attempt);
+                self.backoff(attempt, round_start.elapsed());
                 continue;
             }
             let promises = round.oks;
@@ -793,7 +812,7 @@ impl QuorumStore {
             for h in round.rejected {
                 self.observe(h);
             }
-            self.backoff(attempt);
+            self.backoff(attempt, round_start.elapsed());
         }
     }
 

@@ -184,18 +184,45 @@ fn contract_lease_exclusive_hold_and_takeover() {
         let c = LeaseManager::new(b.clone(), "host-b", fast());
         let ha = a.claim("cell1").unwrap();
         assert_eq!(ha.incarnation, 1);
-        assert!(
-            matches!(c.claim("cell1"), Err(FenceError::Held { .. })),
-            "{k}: live lease must not be claimable"
-        );
+        // While the lease is valid it is held. On a slow runner (fsync-heavy
+        // quorum writes) the 300 ms lease can lapse before the second claim
+        // reads it: then the claim may only start the loss hold, never win.
+        let r = c.claim("cell1");
+        let lapsed_early = Instant::now() >= ha.valid_until;
+        if !lapsed_early {
+            assert!(
+                matches!(r, Err(FenceError::Held { .. })),
+                "{k}: live lease must not be claimable, got {r:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    r,
+                    Err(FenceError::Held { .. } | FenceError::LossHold { .. })
+                ),
+                "{k}: lapsed lease must not be claimable before the loss hold, got {r:?}"
+            );
+        }
         let ha = a.renew(&ha).unwrap();
         assert_eq!(ha.incarnation, 1, "{k}: renew keeps incarnation");
         // Holder dies: wait past expiry. First claim starts the hold.
         std::thread::sleep(Duration::from_millis(350));
-        assert!(
-            matches!(c.claim("cell1"), Err(FenceError::LossHold { .. })),
-            "{k}: expired lease needs the confirmed-loss hold"
-        );
+        let r = c.claim("cell1");
+        if !lapsed_early {
+            assert!(
+                matches!(r, Err(FenceError::LossHold { .. })),
+                "{k}: expired lease needs the confirmed-loss hold, got {r:?}"
+            );
+        } else {
+            // The hold may have started (and ended) at the early claim.
+            assert!(
+                matches!(
+                    r,
+                    Ok(_) | Err(FenceError::Held { .. } | FenceError::LossHold { .. })
+                ),
+                "{k}: got {r:?}"
+            );
+        }
         let hc = c.claim_blocking("cell1", Duration::from_secs(5)).unwrap();
         assert_eq!(hc.incarnation, 2, "{k}: takeover bumps incarnation");
         assert!(

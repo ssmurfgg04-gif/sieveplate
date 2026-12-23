@@ -206,7 +206,9 @@ are non-decreasing. A write with unknown outcome poisons the handle until
 * **Liveness needs a majority** of backends reachable from the client. With a
   majority down every write returns `ObjError::Io` and is never acked (and,
   if prepare never reached a majority, never decided either). Dueling
-  proposers back off randomly. Losing a conditional write to another
+  proposers back off randomly, over a window measured in rounds (the last
+  round's duration, doubling per attempt, at most 1 s), so a slow backend
+  (fsync under a lock) does not turn a race into a livelock. Losing a conditional write to another
   proposer on a backend that answers is contention, retried in a new round;
   only a backend that errors, or keeps serving the record that just failed
   (stale reads), counts as failed for that round. No decision within
@@ -236,7 +238,8 @@ are non-decreasing. A write with unknown outcome poisons the handle until
   in the final log, ballots non-decreasing, no payload twice. The harness is
   mutation-checked: `QuorumOfOne` and `IgnoreAccepted` are caught on seed 1.
 * `quorum_contention.rs`: 8 proposers racing `IfAbsent` on slow backends
-  (one down, or one down + one stale) get exactly one winner every round;
+  (one down, or one down + one stale, or serialized 15 ms writes) get exactly
+  one winner every round, in time;
   a blob delete is not undone by a slow background put, and a re-put after
   a delete stays.
 * `quorum_rollback.rs`: characterization (not tolerance) for a backend rolled

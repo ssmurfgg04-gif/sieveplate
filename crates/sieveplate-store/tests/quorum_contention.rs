@@ -6,13 +6,18 @@
 //!   backend counted it as failed, so with one backend down every racer of
 //!   an `IfAbsent` could give up and the key got no owner at all (seen on
 //!   the Intel Mac runner: 8 racers, 0 winners).
+//! * On a backend whose writes are slow and serialized (a disk fsyncing
+//!   under its lock, as on the Intel Mac), one round takes 100 ms or more.
+//!   The retry pause was capped near 13 ms, so racers kept pre-empting each
+//!   other until all of them hit `op_timeout` (livelock, 0 winners). The
+//!   pause is now measured in rounds.
 //! * A blob put returns at a majority and the other backends' puts finish
 //!   in the background. Before the fix, a delete that came meanwhile was
 //!   undone on the slow backend when its put landed, and the blob stayed
 //!   listed for good (seen as two checkpoint data objects instead of one).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 use sieveplate_store::{
@@ -89,6 +94,54 @@ fn mem3_slow_third(delay: Duration) -> (Vec<Arc<MemBucket>>, QuorumStore) {
         })
         .collect();
     (raw, QuorumStore::new(bs).unwrap())
+}
+
+/// Writes hold a lock while they wait `delay` (an fsync under the bucket's
+/// lock, so racing writes queue up); reads are immediate. `down` fails
+/// every call.
+struct FsyncUnderLock {
+    inner: MemBucket,
+    lock: Mutex<()>,
+    delay: Duration,
+    down: bool,
+}
+
+impl FsyncUnderLock {
+    fn check(&self) -> Result<(), ObjError> {
+        if self.down {
+            return Err(ObjError::Io("backend down".into()));
+        }
+        Ok(())
+    }
+}
+
+impl ObjectStore for FsyncUnderLock {
+    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
+        self.check()?;
+        let _g = self.lock.lock().unwrap();
+        std::thread::sleep(self.delay);
+        self.inner.put(key, bytes, cond)
+    }
+    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
+        self.check()?;
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &str) -> Result<(), ObjError> {
+        self.check()?;
+        let _g = self.lock.lock().unwrap();
+        std::thread::sleep(self.delay);
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
+        self.check()?;
+        self.inner.list(prefix)
+    }
+    fn kind(&self) -> &'static str {
+        "fsync-under-lock"
+    }
+    fn durability_boundary(&self) -> &'static str {
+        "memory"
+    }
 }
 
 /// Few conditional-write retries per step, so racers exhaust them often.
@@ -172,6 +225,38 @@ fn if_absent_race_on_slow_backends_has_exactly_one_winner() {
             // The key is owned, and the winner's value is what everyone reads.
             assert!(q.get(&key).unwrap().is_some(), "{name}, round {round}");
         }
+    }
+}
+
+#[test]
+fn if_absent_race_on_serialized_slow_writes_decides_in_time() {
+    // 15 ms per write, queued per backend; one of 3 backends down. With the
+    // old fixed retry pause, most rounds hit the 10 s timeout with no winner.
+    let q = Arc::new(
+        QuorumStore::new(
+            (0..3)
+                .map(|i| {
+                    Arc::new(FsyncUnderLock {
+                        inner: MemBucket::new(),
+                        lock: Mutex::new(()),
+                        delay: Duration::from_millis(15),
+                        down: i == 1,
+                    }) as Arc<dyn ObjectStore>
+                })
+                .collect(),
+        )
+        .unwrap(),
+    );
+    for round in 0..4 {
+        let key = format!("slow/{round}");
+        let t = std::time::Instant::now();
+        let (wins, odd) = race(&q, &key, 8);
+        assert_eq!(
+            wins,
+            1,
+            "round {round} ({:?}): other errors: {odd:?}",
+            t.elapsed()
+        );
     }
 }
 
