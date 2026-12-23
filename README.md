@@ -18,7 +18,7 @@ CPU and about 2 KB until the next message wakes it (55 µs median on a
 laptop). Cells run on **vats** (single-threaded event loops), and a
 cell can only send to cells it holds a **capability** for.
 
-It is early: version 0.1, one developer, not yet used in production. The
+It is early: version 0.2, one developer, not yet used in production. The
 numbers below and their limits are in [LIMITATIONS.md](docs/LIMITATIONS.md)
 and the linked benchmark reports.
 
@@ -179,8 +179,8 @@ The crates are on [crates.io](https://crates.io/crates/sieveplate-engine):
 
 ```toml
 [dependencies]
-sieveplate-core = "0.1"
-sieveplate-engine = { version = "0.1", default-features = false }
+sieveplate-core = "0.2"
+sieveplate-engine = { version = "0.2", default-features = false }
 async-trait = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
