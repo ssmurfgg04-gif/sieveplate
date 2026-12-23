@@ -247,3 +247,44 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
     );
     assert_eq!(get(&c, "lx", "k").await.unwrap(), "v1");
 }
+
+/// A write that ran but could not be checkpointed is reported as failed;
+/// the node must then not keep serving (or later checkpoint) it, or a
+/// retry would apply the change twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unacked_write_is_not_kept() {
+    use sieveplate_store::{FaultMode, FaultyBucket};
+    let fb = Arc::new(FaultyBucket::new(
+        Arc::new(FsBucket::open(tmp("unacked")).unwrap()),
+        7,
+    ));
+    let b: Arc<dyn ObjectStore> = fb.clone();
+    let cfg = LeaseConfig {
+        ttl: Duration::from_millis(300),
+        loss_hold: Duration::from_millis(100),
+        safety_margin: Duration::from_millis(30),
+    };
+    let a = node("ua", &b, cfg);
+    let _r = a.start_renewal();
+    a.create(&kv("u0")).await.unwrap();
+    put(&a, "u0", "k", "v1").await.unwrap();
+
+    fb.set_mode(FaultMode::Down);
+    assert!(put(&a, "u0", "k", "v2").await.is_err());
+    fb.set_mode(FaultMode::Up);
+
+    // The cell comes back from its last acknowledged checkpoint.
+    let _f = a.start_failover("core/u", Duration::from_millis(50), 4);
+    let t = Instant::now();
+    let v = loop {
+        if let Ok(v) = get(&a, "u0", "k").await {
+            break v;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "cell never came back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(v, "v1", "a write reported as failed was kept");
+}

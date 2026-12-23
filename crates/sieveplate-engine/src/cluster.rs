@@ -276,17 +276,51 @@ impl ClusterNode {
             .clone();
         let _g = lock.lock().await;
         let reply = self.call(vat, name, kind, payload).await?;
+        match self.ack_checkpoint(vat, name, &id).await {
+            Ok(()) => Ok(reply),
+            Err(e) => {
+                // The turn ran but was not made durable, so the caller gets
+                // an error. Keeping the cell would serve (and later
+                // checkpoint) a change the caller was told failed, and a
+                // retry would apply it twice. Give the cell up instead: its
+                // next owner (possibly this node again) starts from the
+                // last acknowledged checkpoint.
+                self.abandon(vat, name, &id).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn ack_checkpoint(&self, vat: &str, name: &str, id: &str) -> Result<(), CellError> {
         let inc = self
             .incarnation(vat, name)
             .ok_or_else(|| CellError::Other(format!("lost ownership of {id} before ack")))?;
         let e = self.host.export_cell(vat, name).await?;
         let bytes = encode_export(&e)?;
-        let ckpts = self.ckpts.clone();
+        let (ckpts, id) = (self.ckpts.clone(), id.to_string());
         tokio::task::spawn_blocking(move || ckpts.put(&id, inc, &bytes))
             .await
             .map_err(|e| CellError::Other(format!("checkpoint task: {e}")))?
-            .map_err(fence_err)?;
-        Ok(reply)
+            .map(|_| ())
+            .map_err(fence_err)
+    }
+
+    /// Stop owning and serving a cell whose in-memory state may be ahead of
+    /// its last acknowledged checkpoint: drop the local copy and release
+    /// the lease (best effort; if the store is unreachable the lease simply
+    /// lapses).
+    async fn abandon(&self, vat: &str, name: &str, id: &str) {
+        let held = self.owned.lock().unwrap().remove(id);
+        if self.host.destroy_cell(vat, name).await.is_err() {
+            self.stale
+                .lock()
+                .unwrap()
+                .insert((vat.to_string(), name.to_string()));
+        }
+        if let Some(h) = held {
+            let _ = self.leases.release(&h);
+        }
+        tracing::warn!(cell = %id, "cluster: write not made durable; cell given up for re-adoption from its last checkpoint");
     }
 
     fn claim_and_fence(&self, id: &str, timeout: Option<Duration>) -> Result<Held, CellError> {
