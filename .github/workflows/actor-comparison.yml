@@ -73,7 +73,7 @@ jobs:
       - name: build
         working-directory: comparisons/actors
         env:
-          SIEVEPLATE_REV: "0.1.1+${{ github.sha }}"
+          SIEVEPLATE_REV: "0.2.0+${{ github.sha }}"
         run: cargo build --release
       - name: build baseline Sieveplate (same-machine before/after)
         if: ${{ github.event.inputs.baseline_ref != '' && github.event.inputs.baseline_ref != null }}
@@ -84,7 +84,7 @@ jobs:
           git worktree add "$RUNNER_TEMP/base" FETCH_HEAD
           BASE_SHA=$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)
           cd "$RUNNER_TEMP/base/comparisons/actors"
-          SIEVEPLATE_REV="0.1.1+$BASE_SHA" cargo build --release -p bench-sieveplate
+          SIEVEPLATE_REV="0.2.0+$BASE_SHA" cargo build --release -p bench-sieveplate
       - name: build two-node ports (separate workspace)
         working-directory: comparisons/actors/distributed
         run: |

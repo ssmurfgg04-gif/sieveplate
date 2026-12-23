@@ -26,3 +26,26 @@ jobs:
 
       - name: cargo publish --workspace --dry-run
         run: cargo publish --workspace --dry-run
+
+  # Is the new version number honest? Compares every publishable library
+  # crate with the version already on crates.io (cargo-semver-checks). A
+  # breaking change in a 0.x patch or minor bump that semver forbids is
+  # reported here before anything is published.
+  semver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: ./.github/actions/rust-setup
+
+      - name: Install cargo-semver-checks
+        run: cargo install cargo-semver-checks --locked
+
+      - name: cargo semver-checks against crates.io
+        run: |
+          set -euo pipefail
+          cargo semver-checks --workspace \
+            --exclude sieveplate-ctl --exclude sieveplate-os \
+            --exclude sieveplate-testkit --exclude sieveplate-validate \
+            2>&1 | tee semver.log

@@ -1087,7 +1087,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sieveplate-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-fabric"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-fuzz"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libfuzzer-sys",
  "serde_json",
@@ -1143,7 +1143,7 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-senses"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "inotify",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-store"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.4",
