@@ -15,6 +15,9 @@
 //!   in the background. Before the fix, a delete that came meanwhile was
 //!   undone on the slow backend when its put landed, and the blob stayed
 //!   listed for good (seen as two checkpoint data objects instead of one).
+//! * Blob listings took the first majority to answer. That majority could
+//!   be a stale-read backend plus the one whose put was still in flight,
+//!   and miss a blob a majority held (seen as zero data objects).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -138,6 +141,36 @@ impl ObjectStore for FsyncUnderLock {
     }
     fn kind(&self) -> &'static str {
         "fsync-under-lock"
+    }
+    fn durability_boundary(&self) -> &'static str {
+        "memory"
+    }
+}
+
+/// Delays on puts and on listings, over any bucket.
+struct SlowOps {
+    inner: Arc<dyn ObjectStore>,
+    put: Duration,
+    list: Duration,
+}
+
+impl ObjectStore for SlowOps {
+    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
+        std::thread::sleep(self.put);
+        self.inner.put(key, bytes, cond)
+    }
+    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &str) -> Result<(), ObjError> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
+        std::thread::sleep(self.list);
+        self.inner.list(prefix)
+    }
+    fn kind(&self) -> &'static str {
+        "slow-ops"
     }
     fn durability_boundary(&self) -> &'static str {
         "memory"
@@ -295,4 +328,30 @@ fn blob_put_after_delete_of_same_key_survives() {
         );
     }
     assert_eq!(q.get_blob("b/k").unwrap().as_deref(), Some(&b"v"[..]));
+}
+
+#[test]
+fn blob_listing_sees_a_majority_blob_past_a_stale_backend() {
+    // Backend 0 serves stale reads (its listing is frozen, empty), backend
+    // 1 holds the blob but lists slowly, backend 2's put is still in
+    // flight. The first two listings to answer (0 and 2) miss the blob.
+    let ms = Duration::from_millis;
+    let stale = FaultyBucket::new(Arc::new(MemBucket::new()), 1);
+    stale.set_mode(FaultMode::StaleReads);
+    let q = QuorumStore::new(vec![
+        Arc::new(stale) as Arc<dyn ObjectStore>,
+        Arc::new(SlowOps {
+            inner: Arc::new(MemBucket::new()),
+            put: ms(0),
+            list: ms(200),
+        }),
+        Arc::new(SlowOps {
+            inner: Arc::new(MemBucket::new()),
+            put: ms(1000),
+            list: ms(0),
+        }),
+    ])
+    .unwrap();
+    q.put_blob("ckpt/c/d-1", b"data").unwrap();
+    assert_eq!(q.list("ckpt/").unwrap(), vec!["ckpt/c/d-1".to_string()]);
 }

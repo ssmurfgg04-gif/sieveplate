@@ -927,16 +927,34 @@ impl ObjectStore for QuorumStore {
             }
         }
         // Blobs (see put_blob) are listed by presence: written to a
-        // majority, deleted from every reachable backend.
+        // majority, deleted from every reachable backend. The listing asks
+        // every backend, not the first majority to answer: that majority
+        // can be a stale-read backend (its listing frozen) plus one whose
+        // put of a new blob is still in flight, and miss a blob that a
+        // majority already holds.
         let p = blob_key_prefix(prefix);
-        let Round { oks, errs, .. } = self.fanout(need, move |be| match be.store.list(&p) {
-            Ok(v) => PhaseOut::Ok(v),
-            Err(e) => PhaseOut::Failed(e),
+        let results: Vec<Result<Vec<String>, ObjError>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = self
+                .backends
+                .iter()
+                .map(|b| {
+                    let p = &p;
+                    sc.spawn(move || b.store.list(p))
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(ObjError::Io("blob list panicked".into())))
+                })
+                .collect()
         });
+        let (oks, errs): (Vec<_>, Vec<_>) = results.into_iter().partition(|r| r.is_ok());
         if oks.len() < need {
+            let errs: Vec<ObjError> = errs.into_iter().filter_map(|r| r.err()).collect();
             return Err(self.unavailable(&errs, "list"));
         }
-        for k in oks.into_iter().flat_map(|(_, v)| v) {
+        for k in oks.into_iter().flat_map(|r| r.unwrap_or_default()) {
             if let Some(b) = k.strip_prefix(BLOB_PREFIX) {
                 blobs.insert(b.to_string());
             }

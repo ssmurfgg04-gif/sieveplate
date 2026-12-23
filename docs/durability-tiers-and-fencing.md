@@ -217,7 +217,9 @@ are non-decreasing. A write with unknown outcome poisons the handle until
 * **Blobs** (write-once checkpoint data) are put to a majority and deleted
   from every reachable backend. A put still finishing on a slow backend when
   the same client deletes the blob deletes it again when it lands, so a
-  delete is not undone. (A slow put from another process, e.g. a crashed
+  delete is not undone. Blob listings ask every backend (not the first
+  majority to answer), so a stale-read backend's frozen listing plus a put
+  still in flight cannot hide a blob a majority holds. (A slow put from another process, e.g. a crashed
   old owner, can still leave one stray blob, as a crash between the meta
   write and the delete always could.)
 * Cost: a write is 2 conditional-write rounds to all backends in parallel
@@ -241,7 +243,7 @@ are non-decreasing. A write with unknown outcome poisons the handle until
   (one down, or one down + one stale, or serialized 15 ms writes) get exactly
   one winner every round, in time;
   a blob delete is not undone by a slow background put, and a re-put after
-  a delete stays.
+  a delete stays; a blob held by a majority is listed past a stale backend.
 * `quorum_rollback.rs`: characterization (not tolerance) for a backend rolled
   back to an old snapshot — an out-of-contract fault. Rollback alone is masked
   by the intact majority + read repair; rollback plus loss of the other witness
