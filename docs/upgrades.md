@@ -12,8 +12,8 @@ How this is held to:
   the hash-chained event log, recovers the cells with their exact values,
   keeps the host identity, writes on top of the old log, and verifies the
   mixed log again.
-- The `upgrade` workflow runs it for every earlier release (v0.1.0 and
-  v0.1.1 today) on each change to the runtime crates and on `main`. Add the
+- The `upgrade` workflow runs it for every earlier release (v0.1.0,
+  v0.1.1 and v0.2.0 today) on each change to the runtime crates and on `main`. Add the
   new tag to its matrix when a release ships.
 - Event log records: format 1 (JSON lines) and format 2 (binary) are both
   read; one log can hold both (`docs/event-log-format.md`).
