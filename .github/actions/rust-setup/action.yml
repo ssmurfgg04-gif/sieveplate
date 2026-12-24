@@ -13,6 +13,10 @@ inputs:
     description: 'Comma-separated targets to install'
     required: false
     default: ''
+  workspaces:
+    description: 'Cargo workspaces to cache, as "dir -> target dir"'
+    required: false
+    default: '. -> target'
 runs:
   using: 'composite'
   steps:
@@ -22,3 +26,5 @@ runs:
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        workspaces: ${{ inputs.workspaces }}

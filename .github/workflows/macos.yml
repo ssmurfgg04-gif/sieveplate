@@ -2,8 +2,8 @@ name: macos
 
 # The runtime builds and its tests pass on macOS. Linux-only parts are
 # compiled out there and refuse clearly when asked for: process cells and
-# `sieve exec` (seccomp + Landlock), inotify/eBPF event sources, microVM
-# cells and the OS image (see README "Platforms").
+# `sieve exec` (seccomp + Landlock), and inotify/eBPF event sources
+# (see README "Platforms").
 
 on:
   push:

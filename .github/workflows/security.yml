@@ -87,7 +87,9 @@ jobs:
           # allocation regression gate): `unsafe impl GlobalAlloc` with
           # `alloc` and `dealloc`, each a direct call into `System` with the
           # caller's layout. Not compiled into any library or binary.
-          budget=29
+          # 22 (Dec 24): sieveplate-os (7 sites) moved to the platforms/
+          # workspace, which has its own budget in platforms.yml.
+          budget=22
           if [ "$total" -gt "$budget" ]; then
             echo "::error::unsafe sites grew from $budget to $total — review and update the audit + budget"
             exit 1

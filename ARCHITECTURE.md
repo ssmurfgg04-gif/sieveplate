@@ -17,18 +17,19 @@ what runs today, and what is a port target.
 | L1 | eBPF Sensory Layer ("the nerves") | `sieveplate-senses::ebpf` + `ebpf/` | timer/TCP/inotify run; **real bpf(2) loader** (root-gated, CI-verified as root) |
 | L0 | Memory-Centric Hardware Path (+ quantum as a capability-guarded peripheral — a note, not a phase) | abstraction only | future |
 | — | Process isolation ("the membrane's teeth") | `sieveplate-jail` | **runs** — seccomp+Landlock, adversarially tested |
-| — | MicroVM cells | `sieveplate-microvm` | config-tested; launch gated on KVM + binary, honestly unavailable elsewhere |
 | — | Reference cells | `sieveplate-cells` | **runs** — counter, greeter, echo, kv |
 | — | CLI | `sieveplate-ctl` (`sieve`) | **runs** — demo, run, apply/plan/rollback, bench, store, hearth, exec, bus |
-| — | Bootable OS image | `sieveplate-os` | boots under QEMU in CI (peripheral) |
 | — | Validation harness | `sieveplate-validate` | durability matrix and scale probes (peripheral) |
 | — | Rehearsal testkit | `sieveplate-testkit` | seeded, virtual-time multi-host fault tests |
 
-The 7 spec layers map onto 7 of the 14 crates; the other 7 are the rows
+The 7 spec layers map onto 7 of the 12 crates; the other 5 are the rows
 marked —. Main CI builds and tests the runtime (the workspace
-`default-members`); `sieveplate-os`, `sieveplate-microvm` and
-`sieveplate-validate` are peripheral and run in `peripheral.yml` when their
-files change.
+`default-members`); `sieveplate-validate` is peripheral and runs in
+`peripheral.yml` when its files change.
+
+The bootable OS image, the microVM launcher and the seL4 build are outside
+this workspace, in [`platforms/`](platforms/README.md). They use the
+runtime from crates.io; no runtime crate depends on them.
 
 ## Design decisions that shape everything
 
@@ -136,12 +137,12 @@ error** rather than faking events; CI runs the load test as root.
 
 ## What is NOT here (honest scope)
 
-- **Hardware isolation is opt-in per cell.** Thread cells isolate by
+- **Kernel isolation is opt-in per cell.** Thread cells isolate by
   discipline; `isolation = "process"` cells get kernel-enforced seccomp/
-  Landlock sandboxing (ADR-0005); `isolation = "microvm"` cells get
-  hardware virtualization **only where KVM and a hypervisor actually
-  exist** — `sieveplate-microvm` refuses to launch otherwise and says
-  exactly what is missing. The seL4 port target completes the ladder.
+  Landlock sandboxing (ADR-0005); `isolation = "wasm"` cells run in a
+  Wasmtime sandbox (ADR-0008). There is no virtual-machine level: the
+  launcher in `platforms/microvm` is not connected to cells. The seL4
+  port target completes the ladder.
 - **WASI cells are implemented** using Wasmtime and WASI Preview 1: one
   instance runs each turn, state is rematerialized from the CAS, and
   outgoing messages are capability-checked. See ADR-0008 and
@@ -168,12 +169,11 @@ error** rather than faking events; CI runs the load test as root.
 ## Platform matrix
 
 The isolation substrates do NOT stack ("seL4 under everything" was
-incoherent with eBPF-as-a-Linux-feature and Firecracker-needs-KVM).
+incoherent with eBPF-as-a-Linux-feature).
 There are two platform modes; L3–L7 are shared unchanged:
 
 | | **Linux host mode** (primary, CI-verified) | **seL4 mode** (port target) |
 |---|---|---|
 | cell isolation | thread + process (seccomp/Landlock) | Microkit protection domains |
-| microVM cells | Firecracker / cloud-hypervisor under KVM | unikernel images replace them |
 | senses | timer/TCP/inotify/**eBPF** | IRQ-driven driver PDs (no eBPF on seL4) |
 | drivers | Linux | LionsOS/native PDs (system-VM fallback keeps its big-TCB cost on the ledger) |

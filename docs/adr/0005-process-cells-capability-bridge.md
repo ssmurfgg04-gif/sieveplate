@@ -16,6 +16,12 @@ in a turn context) and seL4 kernel capabilities (unforgeable kernel
 objects). "One maps directly to the other" is false — bridging them is
 adapter work with its own trust assumptions, not a correspondence.
 
+> **Amended Dec 24 2026.** The `microvm` level below was never connected
+> to the runtime: a cell declared with it ran as a plain `thread` cell.
+> Specs that ask for it are now rejected. The levels are `thread`,
+> `process` and `wasm` (ADR-0008). The launcher itself moved out of the
+> runtime workspace to `platforms/microvm`; see `platforms/README.md`.
+
 ## Decision
 
 ### 1. Three isolation levels, one cell trait
