@@ -1,0 +1,88 @@
+# Cluster ownership and saving, before and after, in one job per rig.
+#
+# Every row compares this branch with the pinned 1.0.0 release (its own
+# engine and its own harness, built from the tag's commit) on the same
+# runner, one after the other, so a slow runner slows both. The rig is the
+# one from multi-node.yml: each node is a process in its own network
+# namespace with its own IP, the object stores and the test driver sit on
+# the bridge host, partitions are silent packet drops. All of it shares one
+# 4 vCPU runner: compare rows within a job, not absolute numbers.
+#
+# s3:     one MinIO. quorum: Paxos over three MinIO processes.
+# Results: docs/multi-node-results.md.
+
+name: cluster-scale
+
+on:
+  push:
+    branches: ["cluster/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cluster-scale-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE_COMMIT: 8460244  # 1.0.0
+  SIEVE_S3_ENDPOINT: http://10.77.0.1:9000
+  SIEVE_S3_BUCKET: sieve
+  SIEVE_S3_ACCESS_KEY: minioadmin
+  SIEVE_S3_SECRET_KEY: minioadmin
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build (this branch)
+        run: cargo build --release -p sieveplate-validate --features cells
+      - name: build (1.0.0)
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "$BASE_COMMIT"
+          cd "$RUNNER_TEMP/base"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-base" cargo build --release -p sieveplate-validate --features cells
+      - run: |
+          mkdir -p bin
+          cp target/release/sieveplate-validate bin/validate
+          cp target-base/release/sieveplate-validate bin/validate-base
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cluster-scale-bins
+          path: bin/
+
+  failover:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        nodes: [3, 5, 8]
+        store: [s3, quorum]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cluster-scale-bins
+          path: bin
+      - name: run
+        run: ./scripts/cluster-scale.sh ${{ matrix.nodes }} ${{ matrix.store }}
+      - name: check
+        if: always()
+        shell: bash  # with pipefail: the table's verdict counts
+        run: python3 scripts/cluster-scale-check.py results.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: cluster-scale-${{ matrix.nodes }}-${{ matrix.store }}
+          path: |
+            results.txt
+            machine.txt

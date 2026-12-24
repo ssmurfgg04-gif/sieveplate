@@ -24,8 +24,14 @@
 //! them once another node took them over — a "stale serve"). After a
 //! partition heals, a second node is killed and the healed node must
 //! take part in adopting its cells (it rejoined as a working member).
+//! `kill-pair` (needs `SIEVE_SAVE_ACK=second-machine`) SIGKILLs the victim
+//! and the node after it, its replica, at the same moment; five seconds
+//! later the replica starts again on its old disk, and every acknowledged
+//! write must be there.
 //! Nodes can run in their own network namespaces: `SIEVE_NODE_ADDRS`
 //! (one IP per node) and `SIEVE_NODE_WRAP` (`ip netns exec sv{i}`).
+//! `SIEVE_OLD_NODE_EXE` runs every second node from another build (a
+//! cluster in the middle of an upgrade).
 //! Every node counts its object-store operations (`STATS`), reported
 //! idle (lease renewal + orphan scans) and per acknowledged write.
 //!
@@ -37,7 +43,7 @@
 //! never retries a write with an unknown outcome, so a duplicate can only
 //! come from the system itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -89,6 +95,13 @@ impl sieveplate_store::ObjectStore for Counted {
     fn list(&self, prefix: &str) -> Result<Vec<String>, sieveplate_store::ObjError> {
         self.ops.list.fetch_add(1, Ordering::Relaxed);
         self.inner.list(prefix)
+    }
+    fn list_candidates(
+        &self,
+        prefix: &str,
+    ) -> Result<(Vec<String>, bool), sieveplate_store::ObjError> {
+        self.ops.list.fetch_add(1, Ordering::Relaxed);
+        self.inner.list_candidates(prefix)
     }
     fn kind(&self) -> &'static str {
         self.inner.kind()
@@ -182,7 +195,9 @@ pub fn node(a: &[String]) -> anyhow::Result<()> {
         .cloned()
         .unwrap_or_else(|| "127.0.0.1".into());
     let root = std::env::temp_dir().join(format!("sieve-failover-{prefix}-{id}"));
-    let _ = std::fs::remove_dir_all(&root);
+    if std::env::var_os("SIEVE_KEEP_ROOT").is_none() {
+        let _ = std::fs::remove_dir_all(&root);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -199,7 +214,15 @@ pub fn node(a: &[String]) -> anyhow::Result<()> {
             },
             &root,
         )?);
-        let node = Arc::new(ClusterNode::new(host, bucket, lease_cfg(ttl, hold)));
+        if std::env::var_os("SIEVE_SAVE_ACK").is_some_and(|v| v == "second-machine") {
+            std::env::set_var("SIEVE_REPLICA_LISTEN", format!("{bind_ip}:{}", port + 1000));
+        }
+        let node = Arc::new(ClusterNode::with_saving(
+            host,
+            bucket,
+            lease_cfg(ttl, hold),
+            sieveplate_engine::SaveOptions::from_env()?,
+        )?);
         let _renew = node.start_renewal();
         // Create the cells (claim + create + durable checkpoint), 16 at once.
         let sem = Arc::new(tokio::sync::Semaphore::new(16));
@@ -373,7 +396,16 @@ fn node_index(h: &str) -> Option<usize> {
     h.trim().trim_start_matches('n').parse().ok()
 }
 
-async fn writer(sh: Arc<Shared>, cells: Vec<String>, nodes: usize, base_port: u16) {
+/// `stays_up`: a victim that clients still reach, and its cells: those count
+/// as back only once another node serves them (the victim may go on serving
+/// them until its claim runs out).
+async fn writer(
+    sh: Arc<Shared>,
+    cells: Vec<String>,
+    nodes: usize,
+    base_port: u16,
+    stays_up: Option<(usize, HashSet<String>)>,
+) {
     let mut c = Conn {
         nodes,
         base_port,
@@ -420,7 +452,10 @@ async fn writer(sh: Arc<Shared>, cells: Vec<String>, nodes: usize, base_port: u1
                     }
                     s.last_ok = Some(now);
                     if let Some(k) = kill {
-                        if s.recovered_ms.is_none() && st > k {
+                        let still_there = stays_up
+                            .as_ref()
+                            .is_some_and(|(v, c)| *v == node && c.contains(cell));
+                        if s.recovered_ms.is_none() && st > k && !still_there {
                             s.recovered_ms = Some(now.duration_since(k).as_secs_f64() * 1e3);
                         }
                     }
@@ -504,7 +539,15 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
     // taken over, then SIGCONT (a zombie that must be fenced out);
     // partition / bucket-partition: see the module docs.
     let mode = a.get(9).cloned().unwrap_or_else(|| "kill".into());
-    if !["kill", "pause", "partition", "bucket-partition"].contains(&mode.as_str()) {
+    if ![
+        "kill",
+        "kill-pair",
+        "pause",
+        "partition",
+        "bucket-partition",
+    ]
+    .contains(&mode.as_str())
+    {
         return Err(anyhow!("unknown mode {mode}"));
     }
     if mode.contains("partition") && std::env::var("SIEVE_PARTITION_CMD").is_err() {
@@ -531,11 +574,17 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
         let prefix = format!("f{}t{trial}", sieveplate_store::fencing::wall_ms());
         let port0 = base + (trial as u16 % 50) * 10;
         let mut kids = Nodes(Vec::new());
-        for i in 0..nodes {
+        let start = |i: usize, cells: usize, again: bool| -> anyhow::Result<Child> {
             let mut argv = crate::netns::wrap_cmd(i);
-            argv.push(exe.to_string_lossy().into_owned());
-            let child = Command::new(&argv[0])
-                .args(&argv[1..])
+            argv.push(match std::env::var("SIEVE_OLD_NODE_EXE") {
+                Ok(old) if i % 2 == 1 => old,
+                _ => exe.to_string_lossy().into_owned(),
+            });
+            let mut cmd = Command::new(&argv[0]);
+            if again {
+                cmd.env("SIEVE_KEEP_ROOT", "1");
+            }
+            cmd.args(&argv[1..])
                 .args([
                     "failover-node",
                     &spec,
@@ -543,13 +592,15 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
                     &(port0 + i as u16).to_string(),
                     &ttl.to_string(),
                     &hold.to_string(),
-                    &per_node.to_string(),
+                    &cells.to_string(),
                     &prefix,
                 ])
                 .stdout(Stdio::piped())
                 .spawn()
-                .context("spawn node")?;
-            kids.0.push(Some(child));
+                .context("spawn node")
+        };
+        for i in 0..nodes {
+            kids.0.push(Some(start(i, per_node, false)?));
         }
         for k in kids.0.iter_mut().flatten() {
             let mut line = String::new();
@@ -572,6 +623,7 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
             hold,
             &mode,
             trial == 0,
+            &|i| start(i, 0, true),
         ))?;
         drop(kids);
         let mut rec: Vec<f64> = res.recovered.clone();
@@ -710,6 +762,7 @@ async fn run_trial(
     hold: u64,
     mode: &str,
     measure_idle: bool,
+    start_again: &dyn Fn(usize) -> anyhow::Result<Child>,
 ) -> anyhow::Result<TrialOut> {
     let pause = mode == "pause";
     let ips = crate::netns::node_ips(nodes);
@@ -759,7 +812,11 @@ async fn run_trial(
             .filter(|(k, _)| k % nwriters == w)
             .map(|(_, c)| c.clone())
             .collect();
-        js.spawn(writer(sh.clone(), mine, nodes, port0));
+        let stays_up = (mode == "bucket-partition").then(|| {
+            let cells = (0..per_node).map(|j| cell_name(prefix, victim, j));
+            (victim, cells.collect())
+        });
+        js.spawn(writer(sh.clone(), mine, nodes, port0, stays_up));
     }
     // Warm-up then measure the steady state on all nodes.
     let warm = (load_s * 0.2).max(1.0);
@@ -804,7 +861,18 @@ async fn run_trial(
     } else if let Some(mut c) = kids.0[victim].take() {
         c.kill()?; // SIGKILL
         *sh.kill_at.lock().unwrap() = Some(Instant::now());
-        c.wait()?;
+        if mode == "kill-pair" {
+            let replica = (victim + 1) % nodes;
+            if let Some(mut r) = kids.0[replica].take() {
+                r.kill()?;
+                r.wait()?;
+            }
+            c.wait()?;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            kids.0[replica] = Some(start_again(replica)?);
+        } else {
+            c.wait()?;
+        }
     }
     let kill = sh.kill_at.lock().unwrap().unwrap();
     let limit = Duration::from_millis(ttl + hold + 60_000);

@@ -66,9 +66,11 @@ fn host(name: &str, root: &std::path::Path) -> Arc<Host> {
 
 /// TTL generous enough that a loaded CI runner finishes create+write+handoff
 /// inside one lease (tests do not run a renew loop).
+/// Long enough that a node without a renewal loop gets a cell made and saved
+/// on a disk that stalls.
 fn fast() -> LeaseConfig {
     LeaseConfig {
-        ttl: Duration::from_millis(2000),
+        ttl: Duration::from_millis(3000),
         loss_hold: Duration::from_millis(300),
         safety_margin: Duration::from_millis(50),
     }
@@ -340,27 +342,57 @@ async fn handoff_crash_at_every_step_survivor_recovers_with_zero_loss() {
     }
 }
 
+/// A bucket that takes a third of a TTL and more to answer every call is slow, not lost:
+/// the node never stops serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_bucket_does_not_interrupt_ownership() {
+    let _g = SERIAL.lock().await;
+    let cfg = LeaseConfig {
+        ttl: Duration::from_millis(4000),
+        loss_hold: Duration::from_millis(100),
+        safety_margin: Duration::from_millis(400),
+    };
+    let fb = Arc::new(sieveplate_store::FaultyBucket::new(
+        Arc::new(sieveplate_store::MemBucket::new()),
+        7,
+    ));
+    let b: Arc<dyn ObjectStore> = fb.clone();
+    let n = Arc::new(ClusterNode::new(host("hS", &tmp("r-s")), b, cfg));
+    n.create(&kv("slow")).await.unwrap();
+    let _task = n.start_renewal();
+    // Two calls fit into a claim with 0.8 s to spare; two calls and a pause
+    // of a third of a TTL do not.
+    fb.set_delay(Duration::from_millis(1400));
+    let t = std::time::Instant::now();
+    while t.elapsed() < Duration::from_secs(9) {
+        assert!(n.serves("core", "slow"), "lapsed after {:?}", t.elapsed());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    n.host.shutdown().await;
+}
+
 /// A node keeps its leases only while something renews them. With the
 /// built-in renewal task it serves well past one TTL; without it, it stops
 /// serving after the TTL (fencing working as designed).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn renewal_task_keeps_ownership_past_ttl() {
     let _g = SERIAL.lock().await;
-    // 1 s lease, observed over 3.5 TTLs: tight enough to prove the lease
-    // would lapse without renewal, loose enough that one slow fsync on a
-    // busy CI runner cannot (a 150 ms lease flaked there).
+    // Observed over 3 TTLs: tight enough to prove the lease would lapse
+    // without renewal, loose enough that one slow fsync on a busy CI runner
+    // cannot (150 ms and 1 s leases flaked there; Mac disks stall for half a
+    // second).
     let short = LeaseConfig {
-        ttl: Duration::from_millis(1000),
+        ttl: Duration::from_millis(2000),
         loss_hold: Duration::from_millis(100),
-        safety_margin: Duration::from_millis(100),
+        safety_margin: Duration::from_millis(200),
     };
     let b = bucket("renew");
     let kept = Arc::new(ClusterNode::new(host("hR", &tmp("r-a")), b.clone(), short));
     let lapsed = ClusterNode::new(host("hL", &tmp("r-b")), b.clone(), short);
+    let _task = kept.start_renewal();
     kept.create(&kv("kept")).await.unwrap();
     lapsed.create(&kv("lapsed")).await.unwrap();
-    let _task = kept.start_renewal();
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    tokio::time::sleep(Duration::from_millis(6000)).await;
     assert!(
         kept.serves("core", "kept"),
         "renewed lease must still be held"

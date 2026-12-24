@@ -261,6 +261,42 @@ fn if_absent_race_on_slow_backends_has_exactly_one_winner() {
     }
 }
 
+/// Threads of one process take turns; separate clients (other nodes) cannot.
+/// Their rounds do collide, and still exactly one wins.
+#[test]
+fn if_absent_race_of_separate_clients_has_exactly_one_winner() {
+    let mems: Vec<Arc<dyn ObjectStore>> = (0..3).map(|_| Arc::new(MemBucket::new()) as _).collect();
+    let clients: Vec<QuorumStore> = (0..5)
+        .map(|c| {
+            let over = |(i, m): (usize, &Arc<dyn ObjectStore>)| {
+                let delay = Duration::from_millis(1 + i as u64);
+                slow(m.clone(), (c * 3 + i) as u64 + 1, delay, FaultMode::Up)
+            };
+            QuorumStore::with_config(mems.iter().enumerate().map(over).collect(), cfg()).unwrap()
+        })
+        .collect();
+    for round in 0..15 {
+        let key = format!("race/{round}");
+        let bar = Barrier::new(clients.len());
+        let got: Vec<Result<String, ObjError>> = std::thread::scope(|s| {
+            let (bar, key) = (&bar, &key);
+            let hs: Vec<_> = clients
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    s.spawn(move || {
+                        bar.wait();
+                        c.put(key, &[i as u8], PutCond::IfAbsent)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let wins = got.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(wins, 1, "round {round}: {got:?}");
+    }
+}
+
 #[test]
 fn if_absent_race_on_serialized_slow_writes_decides_in_time() {
     // 15 ms per write, queued per backend; one of 3 backends down. With the
@@ -354,4 +390,85 @@ fn blob_listing_sees_a_majority_blob_past_a_stale_backend() {
     .unwrap();
     q.put_blob("ckpt/c/d-1", b"data").unwrap();
     assert_eq!(q.list("ckpt/").unwrap(), vec!["ckpt/c/d-1".to_string()]);
+}
+
+/// Conditional writes to the backends, counted.
+struct CountPuts(Arc<dyn ObjectStore>, AtomicUsize);
+impl ObjectStore for CountPuts {
+    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.put(key, bytes, cond)
+    }
+    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
+        self.0.get(key)
+    }
+    fn delete(&self, key: &str) -> Result<(), ObjError> {
+        self.0.delete(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
+        self.0.list(prefix)
+    }
+    fn kind(&self) -> &'static str {
+        self.0.kind()
+    }
+    fn durability_boundary(&self) -> &'static str {
+        self.0.durability_boundary()
+    }
+}
+
+/// A node rewrites its session record without a pause while the others read
+/// it. Reads that catch it between two backends must not start a round of
+/// their own: that rejects the writer's and holds up both. (Before the fix
+/// a third of the reads did, and a takeover on three loaded stores waited
+/// up to 10 s for "no decision".)
+#[test]
+fn readers_of_a_busy_record_do_not_compete_with_its_writer() {
+    let mems: Vec<Arc<dyn ObjectStore>> = (0..3).map(|_| Arc::new(MemBucket::new()) as _).collect();
+    let cfg = QuorumConfig {
+        fast_reads: true,
+        ..QuorumConfig::default()
+    };
+    let over = |delay: [u64; 3]| -> Vec<Arc<dyn ObjectStore>> {
+        let ms = |i: usize| Duration::from_millis(delay[i]);
+        (0..3)
+            .map(|i| slow(mems[i].clone(), i as u64 + 1, ms(i), FaultMode::Up))
+            .collect()
+    };
+    // Its writes reach the backends at different times.
+    let w = QuorumStore::with_config(over([1, 3, 6]), cfg).unwrap();
+    let counters: Vec<Arc<CountPuts>> = over([1, 1, 1])
+        .into_iter()
+        .map(|b| Arc::new(CountPuts(b, AtomicUsize::new(0))))
+        .collect();
+    let r = QuorumStore::with_config(counters.iter().map(|c| c.clone() as _).collect(), cfg);
+    let r = r.unwrap();
+    let mut etag = w.put("session/a/1", b"0", PutCond::IfAbsent).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                let mut last = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let (b, _) = r.get("session/a/1").unwrap().unwrap();
+                    let v: usize = String::from_utf8(b).unwrap().parse().unwrap();
+                    assert!(v >= last, "went back from {last} to {v}");
+                    last = v;
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        for i in 1..=150usize {
+            let body = i.to_string();
+            etag = w
+                .put("session/a/1", body.as_bytes(), PutCond::IfMatch(etag))
+                .unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let reads = reads.into_inner();
+    let puts: usize = counters.iter().map(|c| c.1.load(Ordering::Relaxed)).sum();
+    // A full round is at least three.
+    println!("{puts} writes by {reads} reads");
+    assert!(puts / 3 <= reads / 20, "{puts} writes by {reads} reads");
 }
