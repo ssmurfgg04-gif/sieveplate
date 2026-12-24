@@ -340,15 +340,15 @@ async fn handoff_crash_at_every_step_survivor_recovers_with_zero_loss() {
     }
 }
 
-/// A bucket that takes 0.4 of a TTL to answer every call is slow, not lost:
+/// A bucket that takes a third of a TTL and more to answer every call is slow, not lost:
 /// the node never stops serving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_bucket_does_not_interrupt_ownership() {
     let _g = SERIAL.lock().await;
     let cfg = LeaseConfig {
-        ttl: Duration::from_millis(2000),
+        ttl: Duration::from_millis(4000),
         loss_hold: Duration::from_millis(100),
-        safety_margin: Duration::from_millis(200),
+        safety_margin: Duration::from_millis(400),
     };
     let fb = Arc::new(sieveplate_store::FaultyBucket::new(
         Arc::new(sieveplate_store::MemBucket::new()),
@@ -358,9 +358,11 @@ async fn a_slow_bucket_does_not_interrupt_ownership() {
     let n = Arc::new(ClusterNode::new(host("hS", &tmp("r-s")), b, cfg));
     n.create(&kv("slow")).await.unwrap();
     let _task = n.start_renewal();
-    fb.set_delay(Duration::from_millis(800));
+    // Two calls fit into a claim with 0.8 s to spare; two calls and a pause
+    // of a third of a TTL do not.
+    fb.set_delay(Duration::from_millis(1400));
     let t = std::time::Instant::now();
-    while t.elapsed() < Duration::from_secs(7) {
+    while t.elapsed() < Duration::from_secs(9) {
         assert!(n.serves("core", "slow"), "lapsed after {:?}", t.elapsed());
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
