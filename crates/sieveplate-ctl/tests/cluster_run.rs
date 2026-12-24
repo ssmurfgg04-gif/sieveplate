@@ -198,17 +198,25 @@ fn mail_spec(bucket: &std::path::Path, port: u16) -> String {
 /// have sent is what the counters have got.
 #[test]
 fn messages_between_cells_survive_killed_nodes() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let dir = std::env::temp_dir().join(format!("sp-cluster-mail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let bucket = dir.join("bucket");
     let node = |name: &str| start_with(&dir, name, |port| mail_spec(&bucket, port));
     let mut nodes: Vec<Node> = ["n0", "n1", "n2"].iter().map(|n| node(n)).collect();
     let ports = std::sync::Mutex::new(nodes.iter().map(|n| n.port).collect::<Vec<_>>());
-    let stop = AtomicBool::new(false);
+    let (stop, answered) = (AtomicBool::new(false), AtomicU64::new(0));
+    // However slow the machine is: this many more sends were answered.
+    let progress = |n: u64| {
+        let (t, from) = (Instant::now(), answered.load(Ordering::SeqCst));
+        while answered.load(Ordering::SeqCst) < from + n {
+            assert!(t.elapsed() < Duration::from_secs(60), "senders are stuck");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     std::thread::scope(|sc| {
         for i in 0..SENDERS {
-            let (ports, stop) = (&ports, &stop);
+            let (ports, stop, answered) = (&ports, &stop, &answered);
             sc.spawn(move || {
                 let mut n = 0usize;
                 while !stop.load(Ordering::SeqCst) {
@@ -224,6 +232,9 @@ fn messages_between_cells_survive_killed_nodes() {
                     };
                     for _ in 0..3 {
                         let (st, loc, _) = http(port, &format!("/v1/call/core/s{i}/send"), &p);
+                        if st == 200 {
+                            answered.fetch_add(1, Ordering::SeqCst);
+                        }
                         let Some(loc) = loc.filter(|_| st == 307) else {
                             break;
                         };
@@ -236,6 +247,7 @@ fn messages_between_cells_survive_killed_nodes() {
         }
         for round in 0..4usize {
             std::thread::sleep(Duration::from_millis(1200));
+            progress(20);
             // The one that has the first counter, or a sender.
             let live = ports.lock().unwrap().clone();
             let cell = ["ta/get", "s0/sent", "tb/get", "s1/sent"][round];
@@ -270,7 +282,7 @@ fn messages_between_cells_survive_killed_nodes() {
         std::thread::sleep(Duration::from_millis(100));
     }
     std::thread::sleep(Duration::from_millis(500));
-    assert!(sent > 100, "barely ran: {sent}");
+    assert!(sent >= answered.load(Ordering::SeqCst), "sends forgotten");
     assert_eq!(
         got(),
         sent,

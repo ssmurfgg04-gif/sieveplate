@@ -7,7 +7,7 @@
 //! a number beyond the sender's last.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -242,18 +242,31 @@ fn send_all_the_time(
     nodes: Arc<Mutex<Vec<Arc<ClusterNode>>>>,
     from: &'static str,
     stop: Arc<AtomicBool>,
+    answered: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<u64> {
     tokio::spawn(async move {
         let mut acked = 0;
         while !stop.load(Ordering::SeqCst) {
             let now = nodes.lock().unwrap().clone();
             match ask(&now, from, "go", 3).await {
-                Some(b) => acked = num(&b),
+                Some(b) => {
+                    acked = num(&b);
+                    answered.fetch_add(1, Ordering::SeqCst);
+                }
                 None => tokio::time::sleep(Duration::from_millis(5)).await,
             }
         }
         acked
     })
+}
+
+/// Wait until `n` more calls were answered, however slow the machine is.
+async fn progress(answered: &AtomicU64, n: u64) {
+    let (t, from) = (Instant::now(), answered.load(Ordering::SeqCst));
+    while answered.load(Ordering::SeqCst) < from + n {
+        assert!(t.elapsed() < Duration::from_secs(60), "the sender is stuck");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Sender and receiver on one machine, which dies; the next one takes both
@@ -279,8 +292,10 @@ async fn machines_die_in_turn(durable: bool) {
     slow.set_delay(Duration::from_millis(4));
     let nodes = Arc::new(Mutex::new(vec![first]));
     let stop = Arc::new(AtomicBool::new(false));
-    let sender = send_all_the_time(nodes.clone(), "from", stop.clone());
+    let answered = Arc::new(AtomicU64::new(0));
+    let sender = send_all_the_time(nodes.clone(), "from", stop.clone(), answered.clone());
     for round in 1..=4u64 {
+        progress(&answered, 10).await;
         tokio::time::sleep(Duration::from_millis(500 + 37 * round)).await;
         let next = boot(&format!("m{round}"), &b);
         let dead = nodes.lock().unwrap().remove(0);
@@ -300,7 +315,7 @@ async fn machines_die_in_turn(durable: bool) {
     let acked = sender.await.unwrap();
     let now = nodes.lock().unwrap().clone();
     let last = check(&now, "from", &["to", "further"]).await;
-    assert!(acked > 100 && last >= acked, "acked {acked}, last {last}");
+    assert!(last >= acked, "acked {acked}, last {last}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -338,8 +353,10 @@ async fn machines_dying_between_sender_and_receiver_lose_no_message() {
     net.lossy.store(true, Ordering::SeqCst);
     let nodes = Arc::new(Mutex::new(all));
     let stop = Arc::new(AtomicBool::new(false));
-    let sender = send_all_the_time(nodes.clone(), "from", stop.clone());
+    let answered = Arc::new(AtomicU64::new(0));
+    let sender = send_all_the_time(nodes.clone(), "from", stop.clone(), answered.clone());
     for round in 0..6u64 {
+        progress(&answered, 10).await;
         tokio::time::sleep(Duration::from_millis(400 + 53 * round)).await;
         let next = join(&net, &format!("n{}", 3 + round), &b).await;
         let dead = nodes.lock().unwrap().remove(0);
@@ -360,7 +377,7 @@ async fn machines_dying_between_sender_and_receiver_lose_no_message() {
     let acked = sender.await.unwrap();
     let now = nodes.lock().unwrap().clone();
     let last = check(&now, "from", &["to", "also", "further"]).await;
-    assert!(acked > 100 && last >= acked, "acked {acked}, last {last}");
+    assert!(last >= acked, "acked {acked}, last {last}");
     assert!(net.carried.load(Ordering::SeqCst) > 20, "all on one node?");
     // Everything has arrived, and the senders know.
     let t = Instant::now();
@@ -383,8 +400,10 @@ async fn moving_cells_lose_no_message() {
     let nodes = vec![x.clone(), y.clone()];
     let stop = Arc::new(AtomicBool::new(false));
     let list = Arc::new(Mutex::new(nodes.clone()));
-    let sender = send_all_the_time(list, "from", stop.clone());
+    let answered = Arc::new(AtomicU64::new(0));
+    let sender = send_all_the_time(list, "from", stop.clone(), answered.clone());
     for i in 0..12 {
+        progress(&answered, 5).await;
         tokio::time::sleep(Duration::from_millis(40)).await;
         let cell = if i % 3 == 0 { "from" } else { "to" };
         let (a, b) = if x.serves("core", cell) {
@@ -398,8 +417,7 @@ async fn moving_cells_lose_no_message() {
     }
     stop.store(true, Ordering::SeqCst);
     sender.await.unwrap();
-    let last = check(&nodes, "from", &["to"]).await;
-    assert!(last > 100, "{last}");
+    check(&nodes, "from", &["to"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
