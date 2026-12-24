@@ -734,6 +734,13 @@ async fn kill_nine(from: &str, kind: &str) {
         tokio::time::sleep(Duration::from_millis(600)).await;
         sum = num(&ask(&h, "two", "to", "get", 0).await.unwrap());
     }
+    // A message that was applied before the crash, but not ticked off, comes
+    // again. If its cell is not back yet, that takes a few tries, which can
+    // be further apart than the pause above.
+    let t0 = Instant::now();
+    while unsettled(&h) > 0 && t0.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let left = unsettled(&h);
     // Before any assert: a wasm cell's pump would keep a failed test alive.
     h.shutdown().await;
