@@ -1,10 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/sieveplate-store", "crates/sieveplate-core", "crates/sieveplate-cells", "crates/sieveplate-fabric", "crates/sieveplate-engine", "crates/sieveplate-senses", "crates/sieveplate-sysdef", "crates/sieveplate-hearth", "crates/sieveplate-jail", "crates/sieveplate-microvm", "crates/sieveplate-os", "crates/sieveplate-ctl", "crates/sieveplate-validate", "crates/sieveplate-testkit"]
+members = ["crates/sieveplate-store", "crates/sieveplate-core", "crates/sieveplate-cells", "crates/sieveplate-fabric", "crates/sieveplate-engine", "crates/sieveplate-senses", "crates/sieveplate-sysdef", "crates/sieveplate-hearth", "crates/sieveplate-jail", "crates/sieveplate-ctl", "crates/sieveplate-validate", "crates/sieveplate-testkit"]
+# The bootable OS and the microVM launcher are a separate workspace with
+# their own lock file and checks (platforms/README.md).
+exclude = ["platforms"]
 # The runtime: what `cargo build` / `cargo test` cover and what main CI
-# gates. The OS image, microVM launcher and validation harness are
-# peripheral (review I10): they stay in the workspace but are built and
-# tested by .github/workflows/peripheral.yml when their files change.
+# gates. The validation harness is peripheral (review I10): it stays in the
+# workspace but is built and tested by .github/workflows/peripheral.yml
+# when its files change.
 default-members = ["crates/sieveplate-store", "crates/sieveplate-core", "crates/sieveplate-cells", "crates/sieveplate-fabric", "crates/sieveplate-engine", "crates/sieveplate-senses", "crates/sieveplate-sysdef", "crates/sieveplate-hearth", "crates/sieveplate-jail", "crates/sieveplate-ctl", "crates/sieveplate-testkit"]
 
 [workspace.package]

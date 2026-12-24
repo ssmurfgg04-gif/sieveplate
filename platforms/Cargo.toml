@@ -1,0 +1,22 @@
+# Standalone workspace: the bootable OS image and the microVM launcher are
+# not part of the sieveplate runtime. They have their own Cargo.lock,
+# version and checks (.github/workflows/platforms.yml), and use the runtime
+# the way anyone else does: as crates from crates.io. See README.md.
+[workspace]
+resolver = "2"
+members = ["os", "microvm"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/ssmurfgg04-gif/sieveplate"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Same reason as the runtime workspace: wasmtime makes debug objects huge.
+[profile.dev]
+debug = 0

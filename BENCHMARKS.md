@@ -106,8 +106,7 @@ these are the numbers from the latest green run, quoted verbatim:
 ## What these numbers do NOT measure
 
 - **VM boot.** No Firecracker/Unikraft boot is benchmarked (no KVM in the
-  measurement environment). MicroVM cell templates are config-tested, and
-  launch refuses to run without KVM rather than faking it.
+  measurement environment), and cells have no VM isolation level.
 - **Network RTT.** `handshake` and `turn` rows run over in-memory duplex
   or loopback sockets; add real wire latency for cross-host numbers.
 - **seL4/Microkit cells.** The seL4 port target has its own CI job
@@ -147,7 +146,7 @@ in this repo instead of imported from a different one.
 
 ## External comparisons & scale proofs (2026-12-14)
 
-Added after the first end-to-end OS persistence proof (`os.yml`
+Added after the first end-to-end OS persistence proof (now `platforms.yml`,
 `CELL-CREATED -> reboot -> CELL-RESTORED`, green) and the solar-fleet
 destructive test. Local = i5-8350U laptop; runner = GitHub
 `ubuntu-latest`. Categories matter: in-process rows are not

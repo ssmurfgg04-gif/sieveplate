@@ -16,7 +16,8 @@ Dependabot keeps the pins current (`.github/dependabot.yml`).
 | `security` | Push to main, security-*, validation-*, PRs, manual, weekly Mondays | cargo-deny and cargo-audit, the unsafe-block inventory against its budget, jail sandbox tests, clippy security lints. |
 | `rehearsal` | Push to main, validation-*, security-*, PRs | Seeded fault rehearsal runs (testkit). |
 | `validation-benches` | Push to main, durability-hardening, validation-*, security-*, PRs, manual | Crash harness on the runner's default filesystem, million-cells probe (100k and 1M), storage bench, economics bench. Results as artifacts. |
-| `peripheral` | PRs and pushes to main that touch os, microvm, validate, platforms or the nix flake; weekly Mondays; manual | Clippy and tests for the three crates outside the default members (os, microvm, validate), the seL4 build and the nix flake check. |
+| `peripheral` | PRs and pushes to main that touch validate, the root `Cargo.toml` or `Cargo.lock`, or the nix flake; weekly Mondays; manual | Clippy and tests for the validation harness (outside the default members) and the nix flake check. |
+| `platforms` | PRs and pushes to main that touch `platforms/`; pushes to main that touch the root `Cargo.toml` (releases); weekly Mondays; manual | The separate `platforms/` workspace: format, clippy, tests, cargo-deny and unsafe budget for the OS and microVM crates; boots the real OS image in QEMU and asserts the milestone chain (boot, cell created, restored after reboot, network, package install, app run, clean shutdown), once with the published runtime and once with this checkout's; builds and boots the seL4 smoke system. |
 | `fuzz-smoke` | PRs that touch a fuzzed parser, weekly Sundays, manual | Seven cargo-fuzz targets (event log segment, snapshot manifest, compressed framing, network handshake, sealed frame, bus batch, Modbus response), each for a fixed time on its seed corpus. A crash fails the job and uploads the input. |
 
 ## Release and demos
@@ -24,7 +25,6 @@ Dependabot keeps the pins current (`.github/dependabot.yml`).
 | Workflow | Runs when | What it does |
 |---|---|---|
 | `release` | GitHub release published, or manual with a tag input | Builds `sieve` (sieveplate-ctl) on ubuntu-latest x86_64 and uploads `sieve-linux-x86_64.tar.gz` + sha256 to the release. Needs `contents: write`. |
-| `os` | Push to main on OS paths, manual | Boots the real OS image in QEMU and asserts the milestone chain (boot, cell created, restored after reboot, network, package install, app run, clean shutdown). |
 | `three-host-demo` | Push to main on fabric/ctl paths, manual | Three-runner mesh demo over the GitHub issue bus with sealed frames and signed receipts. Needs `issues: write`. |
 
 ## Benchmarks and probes (not gates)

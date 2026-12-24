@@ -1,0 +1,16 @@
+[package]
+name = "sieveplate-microvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# Versions up to 1.0.0 are on crates.io. No newer ones are planned: nothing
+# in the runtime uses this crate.
+publish.workspace = true
+description = "MicroVM launcher: Firecracker / cloud-hypervisor launch templates, hypervisor detection, and honest capability gating"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread"] }

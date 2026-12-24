@@ -1,0 +1,35 @@
+[package]
+name = "sieveplate-os"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# A bootable image (PID 1 + image builder), not a crate anyone installs.
+publish.workspace = true
+description = "The sieveplate OS: PID-1 init, spore package manager (Arch .pkg.tar.zst), bootable-image builder"
+
+[[bin]]
+name = "sieve-os"
+path = "src/bin/sieve-os.rs"
+
+[dependencies]
+# the runtime, as published
+sieveplate-core = "1"
+sieveplate-store = "1"
+sieveplate-cells = "1"
+sieveplate-fabric = "1"
+sieveplate-engine = { version = "1", default-features = false, features = ["wasm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process", "fs", "signal", "io-std"] }
+libc = "0.2"
+# HTTP (Arch mirrors) with rustls — static-musl friendly, no system certs needed
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }
+# package extraction
+tar = "0.4"
+zstd = "0.13"
+flate2 = "1"
+sha2 = { version = "0.10", features = ["asm"] }
+hex = "0.4"
+tracing = "0.1"
