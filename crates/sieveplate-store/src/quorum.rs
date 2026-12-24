@@ -54,9 +54,9 @@
 //! [`QuorumConfig::fast_reads`] answers from one parallel GET when a
 //! majority agree — valid only if backend GETs are linearizable.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -395,6 +395,43 @@ enum Change {
     Identity,
 }
 
+/// One decision per key at a time within this process. Proposers on one key
+/// reject each other's rounds; those that share a process can simply queue.
+/// (Between processes only the random pauses keep them apart.)
+#[derive(Default)]
+struct Turns {
+    busy: Mutex<HashSet<String>>,
+    freed: Condvar,
+}
+
+struct Turn<'a>(&'a Turns, String);
+
+impl Turns {
+    /// `None`: not free before `deadline`.
+    fn wait(&self, key: &str, deadline: Instant) -> Option<Turn<'_>> {
+        let mut busy = self.busy.lock().unwrap_or_else(|p| p.into_inner());
+        while busy.contains(key) {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            busy = self
+                .freed
+                .wait_timeout(busy, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        busy.insert(key.to_string());
+        Some(Turn(self, key.to_string()))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.0.busy.lock().unwrap_or_else(|p| p.into_inner());
+        busy.remove(&self.1);
+        drop(busy);
+        self.0.freed.notify_all();
+    }
+}
+
 /// An [`ObjectStore`] over N backends with majority-quorum consensus per key.
 pub struct QuorumStore {
     backends: Vec<Arc<Backend>>,
@@ -402,6 +439,7 @@ pub struct QuorumStore {
     proposer: u64,
     counter: AtomicU64,
     rng: AtomicU64,
+    turns: Turns,
     mutation: QuorumMutation,
     /// Test hook: fail the next N writes AFTER a majority accepted (the
     /// "crash between majority write and ack" window). The write is decided;
@@ -490,6 +528,7 @@ impl QuorumStore {
             proposer: random_u64() | 1,
             counter: AtomicU64::new(0),
             rng: AtomicU64::new(random_u64() | 1),
+            turns: Turns::default(),
             mutation: QuorumMutation::None,
             crash_after_accept: AtomicU32::new(0),
             blobs_in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -575,7 +614,9 @@ impl QuorumStore {
     /// one round can take 100 ms or more, and proposers that came back
     /// sooner than a round lasts kept pre-empting each other until none
     /// decided before `op_timeout` (seen on the Intel Mac runner: 8 racers,
-    /// 0 winners). Jitter keeps them out of lockstep.
+    /// 0 winners). Jitter keeps them out of lockstep. The longest window is
+    /// a quarter of `op_timeout`: a flat 1 s was less than a few of the
+    /// slowest rounds, and some races still ended without a decision.
     fn backoff(&self, attempt: u32, round: Duration) {
         // splitmix64 over an atomic Weyl sequence: every call, from any
         // thread, draws a different value (racers stay out of lockstep).
@@ -589,7 +630,7 @@ impl QuorumStore {
         let unit = round.max(Duration::from_micros(200));
         let window = unit
             .saturating_mul(1u32 << attempt.min(5))
-            .min(Duration::from_secs(1));
+            .min(Duration::from_secs(1).max(self.cfg.op_timeout / 4));
         let us = window.as_micros().max(1) as u64;
         std::thread::sleep(Duration::from_micros(x % us));
     }
@@ -649,6 +690,12 @@ impl QuorumStore {
     fn decide(&self, key: &str, change: Change) -> Result<Option<QVal>, ObjError> {
         let op = random_op();
         let deadline = Instant::now() + self.cfg.op_timeout;
+        let Some(_turn) = self.turns.wait(key, deadline) else {
+            return Err(ObjError::Io(format!(
+                "quorum: no decision on {key} within {:?} (others were being decided)",
+                self.cfg.op_timeout
+            )));
+        };
         let need = self.majority();
         let retries = self.cfg.acceptor_retries;
         let mut maybe_applied = false;
@@ -812,11 +859,45 @@ impl QuorumStore {
         }
     }
 
-    /// Linearizable read (fast path, or a repairing round).
+    /// Linearizable read: one read of a majority that agrees, or a repairing
+    /// round.
+    ///
+    /// A record that is being rewritten all the time (a node's session) can
+    /// be caught with no two backends alike. A full round then would compete
+    /// with the writer and hold up both, so the read is first repeated a few
+    /// times, longer while newer writes keep arriving. If nobody finishes
+    /// the write, a full round does, once: from then on a majority agrees.
     fn read(&self, key: &str) -> Result<Option<QVal>, ObjError> {
         if !self.cfg.fast_reads {
             return self.decide(key, Change::Identity);
         }
+        let mut newest = None;
+        // Reads left to see a newer write arrive, or this one settle.
+        let mut patience = READ_AGAIN;
+        for _ in 0..READ_AGAIN * 3 {
+            let t = Instant::now();
+            match self.read_once(key)? {
+                Ok(v) => return Ok(v),
+                Err(seen) if newest.is_some_and(|n| seen <= n) => patience -= 1,
+                Err(seen) => {
+                    newest = Some(seen);
+                    patience = READ_AGAIN;
+                }
+            }
+            if patience == 0 {
+                break;
+            }
+            // A round of the writer takes about as long as a few reads.
+            let once = t.elapsed().max(Duration::from_millis(1));
+            std::thread::sleep(once * (1 << (READ_AGAIN - patience)));
+        }
+        // Nobody is finishing this: decide (and write back) here.
+        self.decide(key, Change::Identity)
+    }
+
+    /// One read of all backends: the value a majority agrees on, or the
+    /// highest ballot seen where they disagree.
+    fn read_once(&self, key: &str) -> Result<Result<Option<QVal>, Ballot>, ObjError> {
         let need = self.majority();
         let (tx, rx) = mpsc::channel();
         for (i, b) in self.backends.iter().enumerate() {
@@ -828,20 +909,19 @@ impl QuorumStore {
         drop(tx);
         let n = self.backends.len();
         let mut groups: HashMap<Ballot, (usize, Option<QVal>)> = HashMap::new();
-        let (mut done, mut answered, mut laggard) = (0, 0, false);
+        let (mut done, mut answered) = (0, 0);
         while let Ok((_, r)) = rx.recv() {
             done += 1;
             if let Ok((a, _)) = r {
                 answered += 1;
-                let g = groups.entry(a.accepted).or_insert((0, a.value.clone()));
+                let g = groups.entry(a.accepted).or_insert((0, a.value));
                 g.0 += 1;
-                if groups.len() > 1 {
-                    laggard = true;
-                }
-                if !laggard && self.mutation != QuorumMutation::IgnoreAccepted {
-                    if let Some((_, (c, v))) = groups.iter().find(|(_, (c, _))| *c >= need) {
-                        let _ = c;
-                        return Ok(v.clone());
+                // Decided, whatever the others say: had a newer write been
+                // decided before this read began, one of these backends
+                // would have shown it.
+                if self.mutation != QuorumMutation::IgnoreAccepted {
+                    if let Some((_, v)) = groups.values().find(|(c, _)| *c >= need) {
+                        return Ok(Ok(v.clone()));
                     }
                 }
             }
@@ -849,58 +929,18 @@ impl QuorumStore {
                 break;
             }
         }
-        if answered < need && !laggard {
+        if answered < need && groups.len() <= 1 {
             return Err(ObjError::Io(format!(
                 "quorum: read {key}: fewer than {need} of {n} backends answered"
             )));
         }
-        // Disagreement: decide (and write back) through a full round.
-        self.decide(key, Change::Identity)
+        Ok(Err(groups.into_keys().max().unwrap_or_default()))
     }
 
-    /// Number of backends currently answering a trivial list (diagnostics).
-    pub fn reachable(&self) -> usize {
-        self.backends
-            .iter()
-            .filter(|b| b.store.list("~probe/").is_ok())
-            .count()
-    }
-}
-
-/// Backend namespace for blobs (see [`ObjectStore::put_blob`]).
-const BLOB_PREFIX: &str = "qblob/";
-
-fn blob_key(key: &str) -> String {
-    format!("{BLOB_PREFIX}{key}")
-}
-
-fn blob_key_prefix(prefix: &str) -> String {
-    format!("{BLOB_PREFIX}{prefix}")
-}
-
-impl ObjectStore for QuorumStore {
-    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
-        validate_key(key)?;
-        match self.decide(key, Change::Put(cond, bytes.to_vec()))? {
-            Some(v) => Ok(v.op),
-            None => Err(ObjError::Io("quorum: put decided absent".into())),
-        }
-    }
-
-    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
-        validate_key(key)?;
-        Ok(self.read(key)?.map(|v| (v.bytes, v.op)))
-    }
-
-    fn delete(&self, key: &str) -> Result<(), ObjError> {
-        validate_key(key)?;
-        self.decide(key, Change::Delete).map(|_| ())
-    }
-
-    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
+    /// Record keys (deleted ones included) and blobs under `prefix`.
+    fn union(&self, prefix: &str) -> Result<(Vec<String>, BTreeSet<String>), ObjError> {
         // Union of keys from a majority of backends (any decided key was
-        // accepted by a majority, so it appears), then drop tombstones by a
-        // linearizable read of each candidate.
+        // accepted by a majority, so it appears).
         let need = self.majority();
         let p = prefix.to_string();
         let Round { oks, errs, .. } = self.fanout(need, move |be| match be.store.list(&p) {
@@ -955,9 +995,64 @@ impl ObjectStore for QuorumStore {
                 blobs.insert(b.to_string());
             }
         }
+        let keys = keys
+            .into_iter()
+            .filter(|k| validate_key(k).is_ok())
+            .collect();
+        Ok((keys, blobs))
+    }
+
+    /// Number of backends currently answering a trivial list (diagnostics).
+    pub fn reachable(&self) -> usize {
+        self.backends
+            .iter()
+            .filter(|b| b.store.list("~probe/").is_ok())
+            .count()
+    }
+}
+
+/// Backend namespace for blobs (see [`ObjectStore::put_blob`]).
+const BLOB_PREFIX: &str = "qblob/";
+
+fn blob_key(key: &str) -> String {
+    format!("{BLOB_PREFIX}{key}")
+}
+
+fn blob_key_prefix(prefix: &str) -> String {
+    format!("{BLOB_PREFIX}{prefix}")
+}
+
+/// Most reads one listing runs at once.
+const LIST_READERS: usize = 16;
+/// Reads that find no majority and nothing newer before a full round.
+const READ_AGAIN: u32 = 3;
+
+impl ObjectStore for QuorumStore {
+    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
+        validate_key(key)?;
+        match self.decide(key, Change::Put(cond, bytes.to_vec()))? {
+            Some(v) => Ok(v.op),
+            None => Err(ObjError::Io("quorum: put decided absent".into())),
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
+        validate_key(key)?;
+        Ok(self.read(key)?.map(|v| (v.bytes, v.op)))
+    }
+
+    fn delete(&self, key: &str) -> Result<(), ObjError> {
+        validate_key(key)?;
+        self.decide(key, Change::Delete).map(|_| ())
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
+        let (keys, blobs) = self.union(prefix)?;
+        // Drop tombstones by a linearizable read of each key.
+        let present = crate::parallel(&keys, LIST_READERS, |k| self.read(k));
         let mut out = Vec::new();
-        for k in keys {
-            if validate_key(&k).is_ok() && self.read(&k)?.is_some() {
+        for (k, p) in keys.into_iter().zip(present) {
+            if p?.is_some() {
                 out.push(k);
             }
         }
@@ -965,6 +1060,14 @@ impl ObjectStore for QuorumStore {
         out.sort();
         out.dedup();
         Ok(out)
+    }
+
+    fn list_candidates(&self, prefix: &str) -> Result<(Vec<String>, bool), ObjError> {
+        let (mut keys, blobs) = self.union(prefix)?;
+        keys.extend(blobs);
+        keys.sort();
+        keys.dedup();
+        Ok((keys, false))
     }
 
     /// Blobs skip consensus: a write-once key needs no ordering, only

@@ -11,7 +11,9 @@ pub mod peer_gate;
 pub mod proc_cell;
 pub mod recovery;
 pub mod relay;
+mod replica_net;
 pub mod replication;
+pub mod saver;
 pub mod timer_service;
 pub mod versioning;
 #[cfg(feature = "wasm")]
@@ -32,5 +34,6 @@ pub use peer_gate::{CapImportPolicy, HostPeerGate};
 pub use proc_cell::{ProcCell, ProcCellManager};
 pub use recovery::{CellTable, RecoveryReport};
 pub use replication::{ReplicaManifest, ReplicationLedger};
+pub use saver::{SaveAck, SaveOptions, SaveStats};
 pub use timer_service::{Clock, SystemClock, TimerService};
 pub use versioning::{LiveTemplates, VersionedTemplate};
