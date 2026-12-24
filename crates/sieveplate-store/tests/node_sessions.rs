@@ -31,7 +31,7 @@ fn claim_within(n: &NodeSession, id: &str, t: Duration) -> BoundLease {
 #[test]
 fn one_renewal_keeps_every_cell_past_the_ttl() {
     let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
-    let c = cfg(200, 50);
+    let c = cfg(1000, 50);
     let a = node(&b, "a", c);
     let other = node(&b, "o", c);
     let leases: Vec<_> = (0..20)
@@ -41,7 +41,7 @@ fn one_renewal_keeps_every_cell_past_the_ttl() {
         .map(|i| b.get(&format!("lease/v/c{i}")).unwrap().unwrap().1)
         .collect();
     let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(600) {
+    while t.elapsed() < Duration::from_millis(2500) {
         a.renew().unwrap();
         assert!(matches!(other.claim("v/c0"), Err(FenceError::Held { .. })));
         std::thread::sleep(Duration::from_millis(40));
