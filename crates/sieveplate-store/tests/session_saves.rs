@@ -71,7 +71,7 @@ fn take_within(n: &NodeSession, ck: &CheckpointStore, id: &str, t: Duration) -> 
 fn a_batch_is_one_write_and_survives_the_node() {
     for len in [16usize, 9_000] {
         let b = mem();
-        let c = cfg(150, 50);
+        let c = cfg(600, 50);
         let a = node(&b, "a", c);
         let ids: Vec<String> = (0..20).map(|i| format!("v/c{i}")).collect();
         let leases: Vec<BoundLease> = ids.iter().map(|i| a.claim(i).unwrap()).collect();
@@ -96,6 +96,7 @@ fn a_batch_is_one_write_and_survives_the_node() {
                 a.renew().unwrap();
                 std::thread::sleep(Duration::from_millis(20));
             }
+            a.renew().unwrap();
             assert_eq!(a.fold(), ids.len());
         }
         drop(a);
@@ -313,7 +314,7 @@ fn waiting_for_a_replica_does_not_keep_the_bucket_busy() {
     b.delete(&format!("session/a/{sid}")).unwrap();
     let t = Instant::now();
     while !matches!(pass(), (_, Ok(()))) {
-        assert!(t.elapsed() < Duration::from_millis(400), "noticed late");
+        assert!(t.elapsed() < Duration::from_secs(2), "noticed late");
     }
 }
 

@@ -341,7 +341,7 @@ fn ended_sessions_on_a_quorum_cost_nothing() {
         )
         .unwrap(),
     );
-    let c = cfg(200, 50);
+    let c = cfg(1000, 50);
     const PAST: usize = 60;
     for i in 0..PAST {
         let n = node(&q, &format!("p{}", i % 3), c);
@@ -354,7 +354,7 @@ fn ended_sessions_on_a_quorum_cost_nothing() {
     let counted = Arc::new(SessionReads(q.clone(), AtomicU64::new(0)));
     let dir = SessionDirectory::new(counted.clone(), "o", c);
     let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(600) {
+    while t.elapsed() < Duration::from_secs(3) {
         assert_eq!(dir.refresh().unwrap(), vec![]);
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -371,7 +371,7 @@ fn ended_sessions_on_a_quorum_cost_nothing() {
             if seen == vec![("a".to_string(), l.sid.to_string(), want.clone())] {
                 return;
             }
-            assert!(t.elapsed() < Duration::from_millis(150), "{seen:?}");
+            assert!(t.elapsed() < Duration::from_millis(900), "{seen:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
     };

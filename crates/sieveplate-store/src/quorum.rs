@@ -575,7 +575,9 @@ impl QuorumStore {
     /// one round can take 100 ms or more, and proposers that came back
     /// sooner than a round lasts kept pre-empting each other until none
     /// decided before `op_timeout` (seen on the Intel Mac runner: 8 racers,
-    /// 0 winners). Jitter keeps them out of lockstep.
+    /// 0 winners). Jitter keeps them out of lockstep. The longest window is
+    /// a quarter of `op_timeout`: a flat 1 s was less than a few of the
+    /// slowest rounds, and some races still ended without a decision.
     fn backoff(&self, attempt: u32, round: Duration) {
         // splitmix64 over an atomic Weyl sequence: every call, from any
         // thread, draws a different value (racers stay out of lockstep).
@@ -589,7 +591,7 @@ impl QuorumStore {
         let unit = round.max(Duration::from_micros(200));
         let window = unit
             .saturating_mul(1u32 << attempt.min(5))
-            .min(Duration::from_secs(1));
+            .min(Duration::from_secs(1).max(self.cfg.op_timeout / 4));
         let us = window.as_micros().max(1) as u64;
         std::thread::sleep(Duration::from_micros(x % us));
     }

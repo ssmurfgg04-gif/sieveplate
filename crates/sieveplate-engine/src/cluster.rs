@@ -896,8 +896,10 @@ impl ClusterNode {
         // Bucket reads without the scan state locked.
         let ids: Vec<String> = self
             .bucket
-            .list(&format!("lease/{scope}"))
+            // Leases this node knows are not read again just to list them.
+            .list_candidates(&format!("lease/{scope}"))
             .map_err(|e| CellError::Store(e.to_string()))?
+            .0
             .into_iter()
             .filter_map(|k| k.strip_prefix("lease/").map(str::to_string))
             .filter(|id| !owned.contains(id))
