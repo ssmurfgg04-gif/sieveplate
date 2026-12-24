@@ -72,10 +72,10 @@ class Client:
         except ValueError:
             raise CellError(f"{self.url} answered HTTP {r.status}, not a sieveplate app", "unavailable") from None
         if r.status >= 400:
-            e = out.get("error") or {}
-            if e.get("code") == "refused":
-                raise Refused(e.get("message", ""))
-            raise CellError(e.get("message", f"HTTP {r.status}"), e.get("code", "failed"))
+            err = out.get("error") or {}
+            if err.get("code") == "refused":
+                raise Refused(err.get("message", ""))
+            raise CellError(err.get("message", f"HTTP {r.status}"), err.get("code", "failed"))
         return out
 
 
