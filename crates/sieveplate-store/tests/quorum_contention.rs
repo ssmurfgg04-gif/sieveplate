@@ -433,5 +433,6 @@ fn readers_of_a_busy_record_do_not_compete_with_its_writer() {
     let reads = reads.into_inner();
     let puts: usize = counters.iter().map(|c| c.1.load(Ordering::Relaxed)).sum();
     // A full round is at least three.
+    println!("{puts} writes by {reads} reads");
     assert!(puts / 3 <= reads / 20, "{puts} writes by {reads} reads");
 }

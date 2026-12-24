@@ -817,19 +817,32 @@ impl QuorumStore {
     ///
     /// A record that is being rewritten all the time (a node's session) can
     /// be caught with no two backends alike. A full round then would compete
-    /// with the writer and hold up both, so the read is repeated for as long
-    /// as it keeps seeing newer writes.
+    /// with the writer and hold up both, so the read is first repeated a few
+    /// times, longer while newer writes keep arriving. If nobody finishes
+    /// the write, a full round does, once: from then on a majority agrees.
     fn read(&self, key: &str) -> Result<Option<QVal>, ObjError> {
         if !self.cfg.fast_reads {
             return self.decide(key, Change::Identity);
         }
         let mut newest = None;
-        for _ in 0..READ_AGAIN {
+        // Reads left to see a newer write arrive, or this one settle.
+        let mut patience = READ_AGAIN;
+        for _ in 0..READ_AGAIN * 3 {
+            let t = Instant::now();
             match self.read_once(key)? {
                 Ok(v) => return Ok(v),
-                Err(seen) if newest.is_some_and(|n| seen <= n) => break,
-                Err(seen) => newest = Some(seen),
+                Err(seen) if newest.is_some_and(|n| seen <= n) => patience -= 1,
+                Err(seen) => {
+                    newest = Some(seen);
+                    patience = READ_AGAIN;
+                }
             }
+            if patience == 0 {
+                break;
+            }
+            // A round of the writer takes about as long as a few reads.
+            let once = t.elapsed().max(Duration::from_millis(1));
+            std::thread::sleep(once * (1 << (READ_AGAIN - patience)));
         }
         // Nobody is finishing this: decide (and write back) here.
         self.decide(key, Change::Identity)
@@ -964,8 +977,8 @@ fn blob_key_prefix(prefix: &str) -> String {
 
 /// Most reads one listing runs at once.
 const LIST_READERS: usize = 16;
-/// Most plain reads of a record that keeps changing before a full round.
-const READ_AGAIN: usize = 6;
+/// Reads that find no majority and nothing newer before a full round.
+const READ_AGAIN: u32 = 3;
 
 impl ObjectStore for QuorumStore {
     fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
