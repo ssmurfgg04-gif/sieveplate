@@ -23,6 +23,10 @@ kinds = ["add", "get"]           # ["*"] allows every kind
 | `GET /v1/health` | `200` while the process runs (no token needed) |
 | `GET /v1/ready` | `200` once the system booted; `503` while shutting down (no token needed) |
 
+`POST /v1/peer` is for the nodes of a [cluster](cluster-mode.md) only: they
+hand each other messages there, and a request without the node's own seal is
+refused.
+
 Errors are JSON `{"error": "..."}`: `401` missing or wrong token, `403` not
 in `[[api.allow]]` (or the cell lacks a capability), `404` unknown endpoint or
 cell, `405` not POST, `413` body too large, `503` the cell's vat is

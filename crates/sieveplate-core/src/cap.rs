@@ -228,6 +228,18 @@ impl CapTable {
         }
     }
 
+    /// Point capabilities elsewhere: `to` says where, for each target that
+    /// changes. Slots keep their index and rights.
+    pub fn retarget(&mut self, to: impl Fn(&Port) -> Option<Port>) {
+        let mut slots = std::mem::take(self.slots_mut());
+        for c in slots.iter_mut().flatten() {
+            if let Some(p) = to(&c.target) {
+                c.target = p;
+            }
+        }
+        *self = Self::from_slots(slots);
+    }
+
     /// Insert a capability into the next free slot; returns the slot index
     /// (the CPtr the cell uses to refer to it).
     pub fn insert(&mut self, cap: Cap) -> u32 {

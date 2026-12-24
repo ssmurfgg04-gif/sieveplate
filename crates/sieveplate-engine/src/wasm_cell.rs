@@ -537,9 +537,11 @@ impl WasmCellManager {
                 let Some(s) = &staged else {
                     return Ok(Vec::new());
                 };
-                cell.store.flush().map_err(|e| {
-                    TurnFailure::NotSaved(format!("turn not committed (outbox flush): {e}"))
-                })?;
+                if s.flush {
+                    cell.store.flush().map_err(|e| {
+                        TurnFailure::NotSaved(format!("turn not committed (outbox flush): {e}"))
+                    })?;
+                }
                 Ok(s.attrs.clone())
             })?;
             self.metrics

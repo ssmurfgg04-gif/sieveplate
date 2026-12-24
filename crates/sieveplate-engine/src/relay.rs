@@ -35,7 +35,10 @@ use sieveplate_core::{
 };
 use sieveplate_store::{ContentStore, EventLog};
 
-use crate::compaction::OUT_OF_VAT;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+
+use crate::compaction::{Sends, OUT_OF_VAT};
 
 /// Retry loop cadence. A test host can tick faster via
 /// [`RelayService::with_tick_interval`].
@@ -52,6 +55,8 @@ const AGAIN_WAIT_MAX: Duration = Duration::from_secs(10);
 const CELL_GRACE: Duration = Duration::from_secs(60);
 /// A message that ended its cell's process this often is given up.
 const MAX_DEATHS: u32 = 5;
+/// Sends of a turn up to this size are kept in the record that commits it.
+const SENDS_IN_RECORD: usize = 16 * 1024;
 /// Keys in one receipt.
 const RECEIPT_KEYS: usize = 1024;
 
@@ -101,6 +106,8 @@ pub(crate) struct StagedSends {
     oseq: u64,
     sends: Vec<Envelope>,
     pub attrs: Vec<(String, String)>,
+    /// The store has to be flushed before the record is written.
+    pub flush: bool,
 }
 
 pub struct RelayService {
@@ -127,6 +134,8 @@ pub struct RelayService {
     /// Receipts owed, per host the messages came from.
     owed: Mutex<HashMap<String, Vec<String>>>,
     owed_bell: tokio::sync::Notify,
+    /// Cluster mode: who keeps the cells here saved.
+    mail: std::sync::OnceLock<std::sync::Weak<crate::mail::Mail>>,
     /// Handles of the spawned loops, so shutdown can stop them and release
     /// the event log (the tasks hold `Arc`s that pin the flock).
     handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -168,6 +177,7 @@ impl RelayService {
             out_of_vat: Mutex::default(),
             owed: Mutex::default(),
             owed_bell: tokio::sync::Notify::new(),
+            mail: std::sync::OnceLock::new(),
             handles: Mutex::default(),
         })
     }
@@ -190,11 +200,11 @@ impl RelayService {
                 applied.insert(&k);
             }
         }
-        let mut enqueued: Vec<(String, u64, String)> = Vec::new();
+        let mut enqueued: Vec<(String, u64, Sends<'_>)> = Vec::new();
         let mut marked: HashSet<(String, u64, u32)> = HashSet::new();
         for r in &records {
-            if let Some((owner, hash, oseq)) = crate::compaction::outbox_of(r) {
-                enqueued.push((owner.to_string(), oseq, hash.to_string()));
+            if let Some((owner, sends, oseq)) = crate::compaction::outbox_of(r) {
+                enqueued.push((owner.to_string(), oseq, sends));
                 continue;
             }
             if r.kind != "outbox.del" {
@@ -222,25 +232,25 @@ impl RelayService {
             .into_iter()
             .collect();
         let mut recovered = 0usize;
-        for (vat, oseq, hash) in enqueued {
+        for (vat, oseq, sends) in enqueued {
             let slot = max_seq.entry(vat.clone()).or_insert(0);
             if oseq > *slot {
                 *slot = oseq;
             }
-            let bytes = match self.store.get(&hash).map_err(CellError::from)? {
-                Some(bytes) => bytes,
-                None => {
-                    // A committed outbox object is flushed before its record
-                    // is appended, so absence means store corruption; the
-                    // audit record still proves the send was committed.
-                    self.metrics.count("outbox_object_missing");
-                    tracing::error!(host = %self.host, vat = %vat, oseq, "committed outbox object missing from the CAS");
-                    continue;
-                }
+            let stored = match sends {
+                Sends::Stored(hash) => self.store.get(hash).map_err(CellError::from)?,
+                Sends::Here(b) => BASE64.decode(b).ok(),
             };
-            let envelopes: Vec<Envelope> = bincode::deserialize(&bytes).map_err(|e| {
-                CellError::Store(format!("outbox object {hash} decode failed: {e}"))
-            })?;
+            let Some(bytes) = stored else {
+                // A committed outbox object is flushed before its record is
+                // appended, so absence means store corruption; the audit
+                // record still proves the send was committed.
+                self.metrics.count("outbox_object_missing");
+                tracing::error!(host = %self.host, vat = %vat, oseq, "committed outbox missing");
+                continue;
+            };
+            let envelopes: Vec<Envelope> = bincode::deserialize(&bytes)
+                .map_err(|e| CellError::Store(format!("outbox {vat}/{oseq} decode failed: {e}")))?;
             for (idx, envelope) in envelopes.into_iter().enumerate() {
                 let place = (vat.clone(), oseq, idx as u32);
                 if marked.contains(&place) {
@@ -271,6 +281,10 @@ impl RelayService {
             tracing::info!(host = %self.host, recovered, "relay recovered committed-but-undelivered outboxes");
         }
         Ok(max_seq)
+    }
+
+    pub(crate) fn set_mail(&self, mail: &Arc<crate::mail::Mail>) {
+        let _ = self.mail.set(Arc::downgrade(mail));
     }
 
     /// Spawn the loops, remembering their handles for
@@ -411,8 +425,8 @@ impl RelayService {
     }
 
     /// Put what a process or wasm cell sends in the outbox: gives each send
-    /// its key, writes them to the store (not flushed) and returns the
-    /// attributes that make them part of the record that commits the turn.
+    /// its key and returns the attributes that make them part of the record
+    /// that commits the turn.
     /// Once that record is durable, [`Self::release`] them.
     pub(crate) fn stage(&self, sends: Vec<Envelope>) -> Result<StagedSends, CellError> {
         let oseq = self.out_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -423,12 +437,24 @@ impl RelayService {
         }
         let bytes = bincode::serialize(&sends)
             .map_err(|e| CellError::Store(format!("outbox encode failed: {e}")))?;
+        // Usually small enough to need no object, and no flush, of its own.
+        let flush = bytes.len() > SENDS_IN_RECORD;
+        let place = if flush {
+            ("outbox".into(), self.store.put_deferred(&bytes)?)
+        } else {
+            ("sends".into(), BASE64.encode(&bytes))
+        };
         let attrs = vec![
-            ("outbox".into(), self.store.put_deferred(&bytes)?),
+            place,
             ("oseq".into(), oseq.to_string()),
             ("n".into(), sends.len().to_string()),
         ];
-        Ok(StagedSends { oseq, sends, attrs })
+        Ok(StagedSends {
+            oseq,
+            sends,
+            attrs,
+            flush,
+        })
     }
 
     /// Deliver committed sends, in order. From here on they are looked
@@ -597,6 +623,18 @@ impl OutboxRelay for RelayService {
                 .or_default()
                 .push(key.clone());
             self.owed_bell.notify_one();
+        }
+    }
+
+    fn posted(&self, vat: &str, cell: &str, awaited: bool) {
+        if let Some(m) = self.mail.get().and_then(std::sync::Weak::upgrade) {
+            m.posted(vat, cell, awaited);
+        }
+    }
+
+    fn post_read(&self, vat: &str, cell: &str, key: &str) {
+        if let Some(m) = self.mail.get().and_then(std::sync::Weak::upgrade) {
+            m.read(vat, cell, key);
         }
     }
 

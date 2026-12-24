@@ -5,6 +5,7 @@ pub mod cluster;
 pub mod compaction;
 pub mod facets;
 pub mod host;
+mod mail;
 pub mod migration;
 pub mod objtier;
 pub mod peer_gate;
@@ -28,6 +29,7 @@ pub use host::{
     check_data_format, CapSpec, CellExport, CellSpec, CellStatus, DataFormat, GcConfig, Host,
     HostConfig, Isolation, ScrubConfig, DATA_FORMAT, DEFAULT_MAX_BLOCKED_SENDERS,
 };
+pub use mail::PeerCarrier;
 pub use migration::{relocate_cell, MigrationRegistry};
 pub use objtier::{restore_host_from_bucket, DurabilityTier, ObjectTier};
 pub use peer_gate::{CapImportPolicy, HostPeerGate};

@@ -41,6 +41,14 @@ says its cell has it. A 1.0.0 host never says so, so messages to it count
 as delivered once the link has taken them, as before: if it crashes at
 that moment, they are lost. Upgrade both ends to close that gap.
 
+## Clusters of different versions
+
+Nodes of a cluster can be upgraded one by one. Messages between cells are
+only safe between nodes newer than 1.0.0: a message to a cell on a 1.0.0
+node waits until that node is upgraded or its cell moves, and a cell that a
+1.0.0 node takes over loses the messages it had not delivered yet, as every
+cell did before, and forgets which ones it has applied.
+
 ## Going back (downgrade)
 
 Older builds are not guaranteed to read newer data (v0.1.1 cannot read

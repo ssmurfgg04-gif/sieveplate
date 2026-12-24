@@ -45,16 +45,27 @@ fn dedup_owner(r: &EventRecord) -> Option<&str> {
     }
 }
 
-/// Whose outbox a record commits messages to, with the outbox's object and
+/// Where the messages of an outbox are.
+pub(crate) enum Sends<'a> {
+    /// In this object of the content store.
+    Stored(&'a str),
+    /// In the record itself (base64), if they are few and small.
+    Here(&'a str),
+}
+
+/// Whose outbox a record commits messages to, with the messages and the
 /// sequence number: a vat's, or the one that process and wasm cells share.
-pub(crate) fn outbox_of(r: &EventRecord) -> Option<(&str, &str, u64)> {
+pub(crate) fn outbox_of(r: &EventRecord) -> Option<(&str, Sends<'_>, u64)> {
     let owner = match r.kind.as_str() {
         "turn.ok" => attr(r, "vat")?,
         "cell.pstate" => OUT_OF_VAT,
         k if k == REC_INPUT => OUT_OF_VAT,
         _ => return None,
     };
-    Some((owner, attr(r, "outbox")?, attr(r, "oseq")?.parse().ok()?))
+    let sends = attr(r, "outbox")
+        .map(Sends::Stored)
+        .or_else(|| attr(r, "sends").map(Sends::Here))?;
+    Some((owner, sends, attr(r, "oseq")?.parse().ok()?))
 }
 
 /// Receiver dedup memory carried per vat (matches the boot seed cap).

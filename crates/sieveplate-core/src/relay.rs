@@ -111,6 +111,17 @@ pub trait OutboxRelay: Send + Sync {
     fn try_again(&self, _env: &Envelope, _why: Unsettled) -> bool {
         false
     }
+
+    /// A cell with a [`crate::post::Post`] has changed in a way that has to
+    /// be saved: it has sent something, or applied a message of another cell
+    /// here. `awaited`: whoever sent the message that made it do so waits
+    /// for the turn, and probably saves the cell.
+    fn posted(&self, _vat: &str, _cell: &str, _awaited: bool) {}
+
+    /// The vat is through with a message from a [`crate::post::Post`]
+    /// (`key` is its [`Envelope::dedup`]), whatever came of it: the
+    /// receiver's own post tells that.
+    fn post_read(&self, _vat: &str, _cell: &str, _key: &str) {}
 }
 
 #[cfg(test)]

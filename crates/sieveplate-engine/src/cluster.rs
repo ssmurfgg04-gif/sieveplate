@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sieveplate_core::{CellError, Port};
+use sieveplate_core::{CapTable, CellError, Port, Post};
 use sieveplate_store::failpoint;
 use sieveplate_store::session::{
     lease_state, BoundLease, LeaseState, NodeSession, SessionDirectory, SessionPhase,
@@ -40,7 +40,8 @@ use sieveplate_store::{
 };
 
 use crate::host::{CellSpec, Host};
-use crate::objtier::{cell_id, decode_export, encode_export, fence_err};
+use crate::mail::{cluster_hosts, Mail, PeerCarrier, Trailer};
+use crate::objtier::{cell_id, decode_export, fence_err};
 use crate::saver::{SaveError, SaveOptions, SaveStats, Saver};
 
 /// Where a request for a cell should go, from one node's point of view.
@@ -75,6 +76,7 @@ pub struct ClusterNode {
     ckpts: Arc<CheckpointStore>,
     owned: Arc<Mutex<HashMap<String, BoundLease>>>,
     saver: Arc<Saver>,
+    mail: Arc<Mail>,
     handing_off: Mutex<HashSet<String>>,
     stale: Mutex<HashSet<(String, String)>>,
     dead: std::sync::atomic::AtomicBool,
@@ -222,6 +224,8 @@ impl ClusterNode {
         let dir = Arc::new(SessionDirectory::new(bucket.clone(), &id, cfg));
         let session = Arc::new(NodeSession::new(bucket.clone(), &id, cfg, dir.clone()));
         let owned = Arc::new(Mutex::new(HashMap::new()));
+        let leases = Arc::new(LeaseManager::with_sessions(bucket.clone(), &id, cfg, dir));
+        let mail = Mail::new(host.clone(), bucket.clone(), leases.clone());
         Self {
             renew_every,
             ttl: cfg.ttl,
@@ -229,10 +233,12 @@ impl ClusterNode {
                 host.clone(),
                 session.clone(),
                 owned.clone(),
+                mail.clone(),
                 opts,
             )),
+            mail,
             session,
-            leases: Arc::new(LeaseManager::with_sessions(bucket.clone(), &id, cfg, dir)),
+            leases,
             ckpts: Arc::new(CheckpointStore::with_background_deletes(bucket.clone())),
             id,
             host,
@@ -278,7 +284,41 @@ impl ClusterNode {
         &self.ckpts
     }
 
-    fn cell_lock(&self, id: &str) -> Arc<tokio::sync::RwLock<()>> {
+    /// Take messages for this node's cells from other nodes, which reach it
+    /// at `url`, and give them theirs, over `carrier`. Until then a message
+    /// to a cell on another node waits (it is saved with its sender), unless
+    /// a fabric link leads there. Whatever arrives at `url` goes to
+    /// [`ClusterNode::take_mail`].
+    pub async fn serve_peers(
+        &self,
+        url: &str,
+        carrier: Arc<dyn PeerCarrier>,
+    ) -> Result<(), CellError> {
+        self.mail.serve_peers(url, carrier).await
+    }
+
+    /// Messages another node brings; the result is the answer for it.
+    /// `None`: they are not from a node of this cluster.
+    pub async fn take_mail(self: &Arc<Self>, body: &[u8]) -> Option<Vec<u8>> {
+        if self.is_dead() {
+            return None;
+        }
+        self.mail.take_sealed(self, body).await
+    }
+
+    /// Saved messages of this node's cells that their receivers have not
+    /// saved yet.
+    pub fn undelivered(&self) -> usize {
+        self.mail.pending()
+    }
+
+    fn start_mail(self: &Arc<Self>) {
+        if let Some(t) = self.mail.start(self) {
+            lock(&self.tasks).push(t);
+        }
+    }
+
+    pub(crate) fn cell_lock(&self, id: &str) -> Arc<tokio::sync::RwLock<()>> {
         lock(&self.cell_locks)
             .entry(id.to_string())
             .or_default()
@@ -318,10 +358,11 @@ impl ClusterNode {
             if !self.session.is_valid(&l.sid) {
                 continue;
             }
-            let Ok(bytes) = self.export_bytes(vat, name).await else {
+            let Ok((bytes, _)) = self.export_bytes(vat, name).await else {
                 continue;
             };
             lock(&self.owned).remove(&l.id);
+            self.mail.forget(&l.id);
             let (session, sem) = (self.session.clone(), sem.clone());
             js.spawn(async move {
                 let _g = g;
@@ -459,8 +500,22 @@ impl ClusterNode {
                 "lost ownership of {id} before ack"
             )));
         };
+        self.save_turn(shared, vat, name, &id, inc).await?;
+        Ok(reply)
+    }
+
+    /// Save a cell after a turn it ran under `shared` as copy `inc`. Returns
+    /// its post as saved.
+    pub(crate) async fn save_turn(
+        &self,
+        shared: tokio::sync::OwnedRwLockReadGuard<()>,
+        vat: &str,
+        name: &str,
+        id: &str,
+        inc: u64,
+    ) -> Result<Arc<Post>, CellError> {
         match self.saver.save(vat, name, inc).await {
-            Ok(()) => Ok(reply),
+            Ok(post) => Ok(post),
             Err(e) => {
                 drop(shared);
                 if let SaveError::Cell(_) = e {
@@ -471,22 +526,31 @@ impl ClusterNode {
                     // next owner (possibly this node again) starts from the
                     // last acknowledged state. (With the whole session gone
                     // that happens to all of its cells anyway.)
-                    self.abandon(vat, name, &id, inc).await;
+                    self.abandon(vat, name, id, inc).await;
                 }
                 Err(e.into())
             }
         }
     }
 
+    /// Save a cell that changed without anybody waiting for it.
+    pub(crate) async fn save_quietly(&self, id: &str) {
+        let Some((vat, name)) = id.split_once('/') else {
+            return;
+        };
+        let shared = self.cell_lock(id).read_owned().await;
+        if let Some(inc) = self.incarnation(vat, name) {
+            let _ = self.save_turn(shared, vat, name, id, inc).await;
+        }
+    }
+
     /// A cell's current state, ready to be stored.
-    async fn export_bytes(&self, vat: &str, name: &str) -> Result<Vec<u8>, CellError> {
-        let e = self
-            .host
-            .export_states(vat, vec![name.to_string()])
+    async fn export_bytes(&self, vat: &str, name: &str) -> Result<(Vec<u8>, Post), CellError> {
+        self.host
+            .export_saved(vat, vec![name.to_string()])
             .await?
             .pop()
-            .unwrap_or_else(|| Err(CellError::NotFound(name.to_string())))?;
-        encode_export(&e)
+            .unwrap_or_else(|| Err(CellError::NotFound(name.to_string())))
     }
 
     /// Stop owning and serving a cell whose in-memory state may be ahead of
@@ -504,6 +568,7 @@ impl ClusterNode {
                 _ => return,
             }
         };
+        self.mail.forget(id);
         if self.host.destroy_cell(vat, name).await.is_err() {
             lock(&self.stale).insert((vat.to_string(), name.to_string()));
         }
@@ -560,6 +625,9 @@ impl ClusterNode {
         let id = cell_id(&spec.vat, &spec.name);
         let _g = self.cell_lock(&id).write_owned().await;
         let (lease, _) = self.claim_async(&id, None).await.map_err(fence_err)?;
+        self.host
+            .vat_handle(&spec.vat)?
+            .set_post(&spec.name, Post::new(lease.incarnation));
         lock(&self.owned).insert(id, lease);
         self.host.create_cell(spec).await?;
         // Its first state goes straight to its ordinary checkpoint: that a
@@ -567,7 +635,7 @@ impl ClusterNode {
         let inc = self
             .incarnation(&spec.vat, &spec.name)
             .ok_or_else(|| CellError::Other(format!("lost ownership of {}", spec.name)))?;
-        let bytes = self.export_bytes(&spec.vat, &spec.name).await?;
+        let (bytes, _) = self.export_bytes(&spec.vat, &spec.name).await?;
         let (ckpts, id) = (self.ckpts.clone(), cell_id(&spec.vat, &spec.name));
         tokio::task::spawn_blocking(move || ckpts.put(&id, inc, &bytes))
             .await
@@ -624,16 +692,18 @@ impl ClusterNode {
     ) -> Result<u64, CellError> {
         let inc = lease.incarnation;
         let res = match bytes {
-            Some(b) => self.import_bytes(&b).await,
+            Some(b) => self.import_bytes(&b, inc).await,
             None => Err(CellError::Store(format!("no checkpoint for {}", lease.id))),
         };
         match res {
             // The import can outlast a short session. That is safe (the cell
             // is served only while the session is valid), but success here
             // means "serving", so check.
-            Ok(()) if self.session.is_valid(&lease.sid) => {
+            Ok(post) if self.session.is_valid(&lease.sid) => {
                 lock(&self.scan).loose.remove(&lease.id);
-                lock(&self.owned).insert(lease.id.clone(), lease);
+                let id = lease.id.clone();
+                lock(&self.owned).insert(id.clone(), lease);
+                self.mail.saved(&id, &post);
                 Ok(inc)
             }
             r => {
@@ -651,18 +721,33 @@ impl ClusterNode {
         }
     }
 
-    async fn import_from_bucket(&self, id: &str) -> Result<(), CellError> {
+    async fn import_from_bucket(&self, id: &str, inc: u64) -> Result<Post, CellError> {
         let (ckpts, i) = (self.ckpts.clone(), id.to_string());
         let (_, _, bytes) = tokio::task::spawn_blocking(move || ckpts.get(&i))
             .await
             .map_err(|e| CellError::Other(format!("checkpoint task: {e}")))?
             .map_err(fence_err)?
             .ok_or_else(|| CellError::Store(format!("no checkpoint for {id}")))?;
-        self.import_bytes(&bytes).await
+        self.import_bytes(&bytes, inc).await
     }
 
-    async fn import_bytes(&self, bytes: &[u8]) -> Result<(), CellError> {
-        let export = decode_export(bytes)?;
+    /// Bring a saved cell to life here, as copy `inc`. Returns its post:
+    /// the messages in it are saved, and to be delivered once this node
+    /// serves the cell.
+    async fn import_bytes(&self, bytes: &[u8], inc: u64) -> Result<Post, CellError> {
+        let mut export = decode_export(bytes)?;
+        let (saver, post) = match Trailer::read(bytes) {
+            Some(t) => (Some(t.host), t.post),
+            None => (None, Post::default()),
+        };
+        // One that has not been used is as good as new; none at all may
+        // follow one that a node of an older version has dropped.
+        let post = if post.is_unused() {
+            Post::new(inc)
+        } else {
+            post
+        };
+        export.cell.caps = self.localize_caps(&export.cell.caps, saver).await?;
         let (vat, name) = (export.vat.clone(), export.cell.name.clone());
         // A leftover local copy (e.g. failed destroy earlier) is replaced.
         if self
@@ -674,9 +759,42 @@ impl ClusterNode {
         {
             self.host.destroy_cell(&vat, &name).await?;
         }
+        self.host.vat_handle(&vat)?.set_post(&name, post.clone());
         self.stale.lock().unwrap().remove(&(vat, name));
         self.host.import_cell(export).await?;
-        Ok(())
+        Ok(post)
+    }
+
+    /// A cell addresses the cells of the cluster as cells of the node it
+    /// runs on. Its capabilities still name the node it comes from.
+    async fn localize_caps(
+        &self,
+        caps: &[u8],
+        saver: Option<String>,
+    ) -> Result<Vec<u8>, CellError> {
+        let bad = |e: bincode::Error| CellError::Store(format!("saved caps: {e}"));
+        let mut table: CapTable = bincode::deserialize(caps).map_err(bad)?;
+        let hosts: HashSet<String> = table
+            .list()
+            .iter()
+            .map(|(_, c)| c.target.host.to_string())
+            .filter(|h| *h != self.id && !h.is_empty())
+            .collect();
+        if hosts.is_empty() {
+            return Ok(caps.to_vec());
+        }
+        let bucket = self.bucket.clone();
+        let nodes = tokio::task::spawn_blocking(move || {
+            cluster_hosts(bucket.as_ref(), hosts, saver.as_deref())
+        })
+        .await
+        .map_err(|e| CellError::Other(e.to_string()))?;
+        table.retarget(|p| {
+            nodes
+                .contains(p.host.as_str())
+                .then(|| Port::new(&self.id, p.vat.as_str(), p.cell.as_str()))
+        });
+        bincode::serialize(&table).map_err(bad)
     }
 
     /// Re-claim a cell whose live copy is still here (handoff rollback
@@ -688,6 +806,8 @@ impl ClusterNode {
             .await
             .map_err(fence_err)?;
         lock(&self.owned).insert(id.to_string(), lease);
+        // Its messages are this node's to deliver again.
+        self.mail.save_within(id.to_string(), Duration::ZERO);
         Ok(())
     }
 
@@ -695,7 +815,9 @@ impl ClusterNode {
     /// node crashes or is dropped. Without this (or a caller-driven
     /// [`ClusterNode::renew_all`] loop) a node loses its cells after one
     /// TTL and, correctly, stops serving.
+    /// The node then also delivers what its cells send each other.
     pub fn start_renewal(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        self.start_mail();
         let me = Arc::downgrade(self);
         let every = self.renew_every;
         tokio::spawn(async move {
@@ -751,6 +873,7 @@ impl ClusterNode {
         if !lost.is_empty() {
             let mut stale = lock(&self.stale);
             for id in &lost {
+                self.mail.forget(id);
                 if let Some((v, n)) = id.split_once('/') {
                     stale.insert((v.to_string(), n.to_string()));
                 }
@@ -1161,6 +1284,7 @@ impl ClusterNode {
         every: Duration,
         parallel: usize,
     ) -> tokio::task::JoinHandle<()> {
+        self.start_mail();
         let me = Arc::downgrade(self);
         let scope = scope.to_string();
         tokio::spawn(async move {
@@ -1266,7 +1390,7 @@ pub async fn handoff(
     // 1+2. export + upload under the source incarnation. Failure: rollback.
     let pre = async {
         fp("handoff.export")?;
-        let bytes = from.export_bytes(vat, name).await?;
+        let (bytes, _) = from.export_bytes(vat, name).await?;
         fp("handoff.upload")?;
         let (session, l) = (from.session.clone(), held.clone());
         tokio::task::spawn_blocking(move || {
@@ -1283,6 +1407,7 @@ pub async fn handoff(
         return Err(e);
     }
     from.owned.lock().unwrap().remove(&id);
+    from.mail.forget(&id);
 
     // 4. target claims (released lease: no hold) + fences.
     let claimed = match fp("handoff.claim") {
@@ -1302,18 +1427,22 @@ pub async fn handoff(
     // 5. target imports from the bucket.
     let imported = async {
         fp("handoff.import")?;
-        to.import_from_bucket(&id).await
+        to.import_from_bucket(&id, new_held.incarnation).await
     }
     .await;
-    if let Err(e) = imported {
-        to.release_async(new_held).await;
-        let r = from.reclaim_local(&id).await;
-        unmark();
-        r?;
-        return Err(e);
-    }
+    let post = match imported {
+        Ok(p) => p,
+        Err(e) => {
+            to.release_async(new_held).await;
+            let r = from.reclaim_local(&id).await;
+            unmark();
+            r?;
+            return Err(e);
+        }
+    };
     let inc = new_held.incarnation;
     to.owned.lock().unwrap().insert(id.clone(), new_held);
+    to.mail.saved(&id, &post);
 
     // 6. source destroys its (now inert) copy.
     let destroyed = async {

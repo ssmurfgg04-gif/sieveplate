@@ -236,7 +236,21 @@ impl Vat {
     }
 
     pub(super) async fn run_turn(&mut self, env: Envelope, tb: &mut TurnBatch) {
-        if let Some(k) = &env.dedup {
+        let from_post = match self.judge_post(&env) {
+            None => false,
+            Some(Verdict::Apply) => true,
+            Some(Verdict::Repeat) => {
+                self.metrics
+                    .inc(crate::metrics::Ctr::DuplicateDeliveryDropped, 1);
+                self.post_done(&env);
+                return;
+            }
+            Some(Verdict::Early) => {
+                self.post_done(&env);
+                return;
+            }
+        };
+        if let Some(k) = env.dedup.as_ref().filter(|_| !from_post) {
             let done = self.seen.contains(k);
             if done || tb.dedup.contains(k) {
                 // Second delivery of a send we already applied (relay
@@ -342,6 +356,30 @@ impl Vat {
         // stamp (clock reads were ~8% of a turn).
         let ended = Instant::now();
         let elapsed_us = ended.duration_since(started).as_micros() as u64;
+
+        // Cluster cells: what goes to other cells waits in the cell's post.
+        let mut posted: Vec<Envelope> = Vec::new();
+        if let (Some(post), Ok(Ok(()))) = (self.posts.get(cname.as_str()), &outcome) {
+            if outbox.iter().any(Post::takes) {
+                let all = std::mem::take(&mut outbox);
+                (posted, outbox) = all.into_iter().partition(Post::takes);
+                if post.unsettled() + posted.len() > crate::post::MAX_UNSETTLED {
+                    let why = format!(
+                        "cell '{cname}' has {} undelivered messages: no more until some arrive",
+                        post.unsettled()
+                    );
+                    self.rollback(&cname, &env, &rollback_point, why, elapsed_us)
+                        .await;
+                    // (A message from a post stays there and comes again.)
+                    if from_post {
+                        self.post_done(&env);
+                    } else {
+                        self.refused(&env);
+                    }
+                    return;
+                }
+            }
+        }
 
         match outcome {
             Ok(Ok(())) => {
@@ -449,10 +487,16 @@ impl Vat {
                                 elapsed_us,
                             )
                             .await;
-                            self.not_saved(&env);
+                            if from_post {
+                                self.post_done(&env);
+                            } else {
+                                self.not_saved(&env);
+                            }
                         }
                         Ok((snap, oseq, attrs, prev_chain)) => {
-                            if let Some(k) = &env.dedup {
+                            // (Put back if the commit fails.)
+                            let read = self.read_post(&env);
+                            if let Some(k) = env.dedup.as_ref().filter(|_| read.is_none()) {
                                 tb.dedup.insert(k.clone());
                             }
                             tb.pending.push(PendingTurn {
@@ -461,6 +505,8 @@ impl Vat {
                                 rollback_point,
                                 prev_chain,
                                 durable,
+                                posted,
+                                read,
                                 snap,
                                 oseq,
                                 attrs,
@@ -475,6 +521,11 @@ impl Vat {
                     // the audit record afterwards is fire-and-forget (its
                     // flush is batched). A failed delivery is dropped
                     // (at-most-once boundary).
+                    let read = self.read_post(&env);
+                    self.post(&cname, &env, posted);
+                    if read.is_some() {
+                        self.post_done(&env);
+                    }
                     self.publish_and_deliver(&cname, &mut durable, None, None, elapsed_us, ended)
                         .await;
                     durable.clear();
@@ -524,7 +575,7 @@ impl Vat {
                     if self.audit.len() >= AUDIT_PENDING_DRAIN_AT {
                         self.drain_audit_pending();
                     }
-                    if let Some(k) = &env.dedup {
+                    if let Some(k) = env.dedup.as_ref().filter(|_| read.is_none()) {
                         self.mark_seen(k);
                         self.settle_send(&env);
                     }
@@ -716,6 +767,12 @@ impl Vat {
                     if let Some(VatEntry::Live(e)) = self.entries.get_mut(p.cname.as_str()) {
                         e.chain = p.prev_chain.clone();
                     }
+                    let from_post = p.read.is_some();
+                    if let (Some((stream, before)), Some(post)) =
+                        (p.read, self.posts.get_mut(p.cname.as_str()))
+                    {
+                        post.unsee(&stream, before);
+                    }
                     self.rollback(
                         &p.cname,
                         &p.env,
@@ -724,7 +781,12 @@ impl Vat {
                         p.elapsed_us,
                     )
                     .await;
-                    self.not_saved(&p.env);
+                    // (One from a post stays there and comes again.)
+                    if from_post {
+                        self.post_done(&p.env);
+                    } else {
+                        self.not_saved(&p.env);
+                    }
                 }
             }
             Ok(()) => {
@@ -732,9 +794,13 @@ impl Vat {
                 self.metrics
                     .bump("group_commit_turns", pending.len() as u64);
                 for mut p in pending {
-                    if let Some(k) = &p.env.dedup {
+                    if let Some(k) = p.env.dedup.as_ref().filter(|_| p.read.is_none()) {
                         self.mark_seen(k);
                         self.settle_send(&p.env);
+                    }
+                    self.post(&p.cname, &p.env, std::mem::take(&mut p.posted));
+                    if p.read.is_some() {
+                        self.post_done(&p.env);
                     }
                     self.publish_and_deliver(
                         &p.cname,
@@ -859,9 +925,65 @@ impl Vat {
         }
     }
 
+    /// If `env` comes from another cell's [`Post`] and goes to a cell that
+    /// has one: whether it is its turn.
+    fn judge_post(&self, env: &Envelope) -> Option<Verdict> {
+        if self.posts.is_empty() {
+            return None;
+        }
+        let key = PostKey::parse(env.dedup.as_deref()?)?;
+        Some(self.posts.get(env.to.cell.as_str())?.judge(&key))
+    }
+
+    /// Remember `env` as read, if it comes from a post: returns its stream
+    /// and what stood there before.
+    fn read_post(&mut self, env: &Envelope) -> Option<(String, Option<Seen>)> {
+        if self.posts.is_empty() {
+            return None;
+        }
+        let key = PostKey::parse(env.dedup.as_deref()?)?;
+        let post = self.posts.get_mut(env.to.cell.as_str())?;
+        let before = post.see(&key, crate::timer::now_ms() as u64);
+        Some((key.stream.to_string(), before))
+    }
+
+    /// Through with a message from a post, whatever came of it.
+    fn post_done(&self, env: &Envelope) {
+        if let (Some(r), Some(k)) = (&self.relay, &env.dedup) {
+            r.post_read(&self.name, &env.to.cell, k);
+        }
+    }
+
+    /// `cname` has committed the turn that `env` started: put what it sends
+    /// in its post, and say so if the cell now has to be saved.
+    fn post(&mut self, cname: &str, env: &Envelope, sends: Vec<Envelope>) {
+        let Some(post) = self.posts.get_mut(cname) else {
+            return;
+        };
+        let from_post = env
+            .dedup
+            .as_deref()
+            .is_some_and(|k| PostKey::parse(k).is_some());
+        let from_cell = env.from.as_ref().is_some_and(|p| !p.cell.is_empty());
+        let awaited = env.reply_to.is_some() || from_post;
+        if sends.is_empty() && (awaited || !from_cell) {
+            return;
+        }
+        for e in sends {
+            post.push(e, &self.host);
+        }
+        if let Some(r) = &self.relay {
+            r.posted(&self.name, cname, awaited);
+        }
+    }
+
     /// The handler refused a message (it failed): the sender's outbox is
     /// done with it all the same.
     fn refused(&mut self, env: &Envelope) {
+        if self.read_post(env).is_some() {
+            self.post_done(env);
+            return;
+        }
         if let Some(k) = &env.dedup {
             self.mark_seen(k);
             self.settle_send(env);

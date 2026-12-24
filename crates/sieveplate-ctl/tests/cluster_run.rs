@@ -63,12 +63,17 @@ timeout_ms = 3000
 }
 
 fn start(dir: &std::path::Path, bucket: &std::path::Path, name: &str) -> Node {
+    start_with(dir, name, |port| spec(bucket, port))
+}
+
+/// Start a node on an empty disk.
+fn start_with(dir: &std::path::Path, name: &str, spec: impl Fn(u16) -> String) -> Node {
     let port = free_port();
     let nd = dir.join(name);
     let _ = std::fs::remove_dir_all(&nd);
     std::fs::create_dir_all(&nd).unwrap();
     let file = nd.join("system.toml");
-    std::fs::write(&file, spec(bucket, port)).unwrap();
+    std::fs::write(&file, spec(port)).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_sieve"))
         .args(["run", "-f"])
         .arg(&file)
@@ -164,6 +169,115 @@ fn add(entry: u16, i: usize) {
         &1u64.to_le_bytes(),
         Duration::from_secs(20),
     );
+}
+
+const SENDERS: usize = 3;
+
+/// Senders that each send ones to the same two counters.
+fn mail_spec(bucket: &std::path::Path, port: u16) -> String {
+    let mut s = spec(bucket, port);
+    s.truncate(s.find("\n[[cell]]").unwrap());
+    for t in ["ta", "tb"] {
+        s.push_str(&format!(
+            "\n[[cell]]\nname = \"{t}\"\nvat = \"core\"\ntemplate = \"builtin:counter\"\n\
+             \n[[api.allow]]\ncell = \"core/{t}\"\nkinds = [\"get\"]\nread_kinds = [\"get\"]\n"
+        ));
+    }
+    for i in 0..SENDERS {
+        s.push_str(&format!(
+            "\n[[cell]]\nname = \"s{i}\"\nvat = \"core\"\ntemplate = \"builtin:sender\"\n\
+             caps = [{{ to = \"core/ta\", rights = [\"send\"] }}, {{ to = \"core/tb\", rights = [\"send\"] }}]\n\
+             \n[[api.allow]]\ncell = \"core/s{i}\"\nkinds = [\"send\", \"sent\"]\n"
+        ));
+    }
+    s
+}
+
+/// Cells on three nodes message each other over the network while node
+/// after node is killed (kill -9, disk gone) and replaced. What the senders
+/// have sent is what the counters have got.
+#[test]
+fn messages_between_cells_survive_killed_nodes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("sp-cluster-mail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bucket = dir.join("bucket");
+    let node = |name: &str| start_with(&dir, name, |port| mail_spec(&bucket, port));
+    let mut nodes: Vec<Node> = ["n0", "n1", "n2"].iter().map(|n| node(n)).collect();
+    let ports = std::sync::Mutex::new(nodes.iter().map(|n| n.port).collect::<Vec<_>>());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        for i in 0..SENDERS {
+            let (ports, stop) = (&ports, &stop);
+            sc.spawn(move || {
+                let mut n = 0usize;
+                while !stop.load(Ordering::SeqCst) {
+                    n += 1;
+                    let to = if n.is_multiple_of(2) { "ta" } else { "tb" };
+                    let mut p = format!("core/{to}\n").into_bytes();
+                    p.extend(1u64.to_le_bytes());
+                    // Through any node; a call that got no answer is not
+                    // repeated, the sender's own count tells what it did.
+                    let mut port = {
+                        let p = ports.lock().unwrap();
+                        p[n % p.len()]
+                    };
+                    for _ in 0..3 {
+                        let (st, loc, _) = http(port, &format!("/v1/call/core/s{i}/send"), &p);
+                        let Some(loc) = loc.filter(|_| st == 307) else {
+                            break;
+                        };
+                        let hp = loc.trim_start_matches("http://").split('/').next().unwrap();
+                        port = hp.rsplit(':').next().unwrap().parse().unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+        }
+        for round in 0..4usize {
+            std::thread::sleep(Duration::from_millis(1200));
+            // The one that has the first counter, or a sender.
+            let live = ports.lock().unwrap().clone();
+            let cell = ["ta/get", "s0/sent", "tb/get", "s1/sent"][round];
+            let t = Instant::now();
+            let k = loop {
+                let path = format!("/v1/call/core/{cell}");
+                match live.iter().position(|p| http(*p, &path, b"").0 == 200) {
+                    Some(k) => break k,
+                    None => assert!(t.elapsed() < Duration::from_secs(20), "{cell}: no owner"),
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            nodes.remove(k); // SIGKILL
+            ports.lock().unwrap().remove(k);
+            let next = node(&format!("n{}", 3 + round));
+            ports.lock().unwrap().push(next.port);
+            nodes.push(next);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        stop.store(true, Ordering::SeqCst);
+    });
+    let entry = nodes[0].port;
+    let limit = Duration::from_secs(20);
+    let read = |cell: &str, kind: &str| {
+        let b = call(entry, &format!("/v1/call/core/{cell}/{kind}"), b"", limit);
+        u64::from_le_bytes(b[..8].try_into().unwrap())
+    };
+    let sent: u64 = (0..SENDERS).map(|i| read(&format!("s{i}"), "sent")).sum();
+    let got = || read("ta", "get") + read("tb", "get");
+    let t = Instant::now();
+    while got() < sent && t.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(sent > 100, "barely ran: {sent}");
+    assert_eq!(
+        got(),
+        sent,
+        "sent {sent}: less = lost, more = applied twice"
+    );
+    eprintln!("{sent} messages, each applied once");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Ports of the nodes that answer 200 for cell `i` directly (no redirect).

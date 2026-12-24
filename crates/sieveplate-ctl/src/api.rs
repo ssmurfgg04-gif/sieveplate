@@ -18,11 +18,14 @@
 //! writes are acknowledged after the shared store confirmed the cell's new
 //! state (kinds in `read_kinds` skip that), another node answers
 //! `307 Temporary Redirect` to the owner's advertised URL, and a cell that
-//! is being taken over answers `503` with `Retry-After: 1`. With `token_env` set,
+//! is being taken over answers `503` with `Retry-After: 1`. The nodes also
+//! bring each other the messages of their cells here (`POST /v1/peer`, sealed
+//! with a key that only readers of the shared store have). With `token_env` set,
 //! every request needs `Authorization: Bearer <token>`; a listener that is
 //! not on loopback must have one (the spec refuses to load otherwise).
 
 use std::convert::Infallible;
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +45,56 @@ use sieveplate_sysdef::ApiCfg;
 pub struct ClusterCtx {
     pub node: Arc<ClusterNode>,
     pub bucket: Arc<dyn ObjectStore>,
+}
+
+/// Where a node takes the messages of other nodes' cells.
+const PEER_PATH: &str = "/v1/peer";
+/// Largest batch of them accepted: one message can be as large as the
+/// API's largest body, whatever that is set to.
+const MAX_PEER_BODY: usize = 64 << 20;
+
+/// Brings messages for other nodes' cells to those nodes' APIs.
+pub struct HttpCarrier {
+    agent: ureq::Agent,
+    token: Option<String>,
+}
+
+impl HttpCarrier {
+    pub fn new(token: Option<&[u8]>) -> Self {
+        Self {
+            agent: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(2))
+                // Longer than a node lets a batch take.
+                .timeout(Duration::from_secs(20))
+                .redirects(0)
+                .build(),
+            token: token.map(|t| String::from_utf8_lossy(t).into_owned()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl sieveplate_engine::PeerCarrier for HttpCarrier {
+    async fn carry(&self, url: &str, body: Vec<u8>) -> Result<Vec<u8>, String> {
+        let mut req = self
+            .agent
+            .post(&format!("{}{PEER_PATH}", url.trim_end_matches('/')))
+            .set("content-type", "application/octet-stream");
+        if let Some(t) = &self.token {
+            req = req.set("authorization", &format!("Bearer {t}"));
+        }
+        tokio::task::spawn_blocking(move || {
+            let resp = req.send_bytes(&body).map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            // An answer is a few bytes, or an error text.
+            std::io::Read::take(resp.into_reader(), 1 << 20)
+                .read_to_end(&mut out)
+                .map_err(|e| e.to_string())?;
+            Ok(out)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
 }
 
 /// Bucket key under which a node advertises its API URL.
@@ -224,6 +277,16 @@ impl Api {
                 )
             } else {
                 error(StatusCode::METHOD_NOT_ALLOWED, "use GET")
+            };
+        }
+        if let (PEER_PATH, Some(cl)) = (path.as_str(), &self.cluster) {
+            let body = match Limited::new(req.into_body(), MAX_PEER_BODY).collect().await {
+                Ok(b) => b.to_bytes(),
+                Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "batch too large"),
+            };
+            return match cl.node.take_mail(&body).await {
+                Some(answer) => reply(StatusCode::OK, answer, "application/octet-stream"),
+                None => error(StatusCode::FORBIDDEN, "not from a node of this cluster"),
             };
         }
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();

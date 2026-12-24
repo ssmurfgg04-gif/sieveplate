@@ -1601,6 +1601,31 @@ impl Host {
             .collect())
     }
 
+    /// [`Self::export_states`], each in the form a cluster saves it in:
+    /// with the cell's post, which is also returned.
+    pub(crate) async fn export_saved(
+        &self,
+        vat: &str,
+        names: Vec<String>,
+    ) -> Result<Vec<Result<(Vec<u8>, sieveplate_core::Post), CellError>>, CellError> {
+        let cells = self.vat_handle(vat)?.export_posts(names).await?;
+        let one = |(state, post): (Result<_, CellError>, Option<sieveplate_core::Post>)| {
+            let (cell, bytes) = state?;
+            let mut b = crate::objtier::encode_export(&CellExport {
+                vat: vat.to_string(),
+                cell,
+                bytes,
+            })?;
+            let t = crate::mail::Trailer {
+                host: self.host.clone(),
+                post: post.unwrap_or_default(),
+            };
+            t.append(&mut b)?;
+            Ok((b, t.post))
+        };
+        Ok(cells.into_iter().map(one).collect())
+    }
+
     /// Migration import: store the transferred bytes (hash must match —
     /// content addressing IS the integrity check), rebuild the cell with
     /// its migrated capability table and persist policy, and audit the
