@@ -25,6 +25,7 @@ Dependabot keeps the pins current (`.github/dependabot.yml`).
 | Workflow | Runs when | What it does |
 |---|---|---|
 | `release` | GitHub release published, or manual with a tag input | Builds `sieve` (sieveplate-ctl) on ubuntu-latest x86_64 and uploads `sieve-linux-x86_64.tar.gz` + sha256 to the release. Needs `contents: write`. |
+| `kits-publish` | Manual, main only, with `publish kits <version>` typed in | Runs `kits`, then uploads its packages to PyPI (trusted publishing) and npm. Without the confirmation it uploads nothing. |
 | `os` | Push to main on OS paths, manual | Boots the real OS image in QEMU and asserts the milestone chain (boot, cell created, restored after reboot, network, package install, app run, clean shutdown). |
 | `three-host-demo` | Push to main on fabric/ctl paths, manual | Three-runner mesh demo over the GitHub issue bus with sealed frames and signed receipts. Needs `issues: write`. |
 
