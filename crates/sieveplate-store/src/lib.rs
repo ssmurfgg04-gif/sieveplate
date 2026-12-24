@@ -54,3 +54,36 @@ pub use fencing::{CheckpointStore, FenceError, Held, LeaseConfig, LeaseManager};
 pub use objstore::{FsBucket, MemBucket, ObjError, ObjectStore, PutCond, S3Bucket, S3Config};
 pub use quorum::{FaultMode, FaultyBucket, QuorumConfig, QuorumStore};
 pub use replog::{LogEntry, LogError, LogLeader, QuorumLog};
+
+/// Run `f` over `items` on up to `workers` threads; results in order.
+pub(crate) fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let workers = workers.min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let mut done: Vec<(usize, R)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..workers)
+            .map(|w| {
+                let f = &f;
+                sc.spawn(move || {
+                    items
+                        .iter()
+                        .enumerate()
+                        .skip(w)
+                        .step_by(workers)
+                        .map(|(i, x)| (i, f(x)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .flat_map(|h| h.join().expect("worker"))
+            .collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
+}

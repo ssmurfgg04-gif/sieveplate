@@ -878,6 +878,9 @@ fn blob_key_prefix(prefix: &str) -> String {
     format!("{BLOB_PREFIX}{prefix}")
 }
 
+/// Most reads one listing runs at once.
+const LIST_READERS: usize = 16;
+
 impl ObjectStore for QuorumStore {
     fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
         validate_key(key)?;
@@ -955,9 +958,14 @@ impl ObjectStore for QuorumStore {
                 blobs.insert(b.to_string());
             }
         }
+        let keys: Vec<String> = keys
+            .into_iter()
+            .filter(|k| validate_key(k).is_ok())
+            .collect();
+        let present = crate::parallel(&keys, LIST_READERS, |k| self.read(k));
         let mut out = Vec::new();
-        for k in keys {
-            if validate_key(&k).is_ok() && self.read(&k)?.is_some() {
+        for (k, p) in keys.into_iter().zip(present) {
+            if p?.is_some() {
                 out.push(k);
             }
         }

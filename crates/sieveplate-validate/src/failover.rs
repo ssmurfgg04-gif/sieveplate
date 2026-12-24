@@ -30,6 +30,8 @@
 //! write must be there.
 //! Nodes can run in their own network namespaces: `SIEVE_NODE_ADDRS`
 //! (one IP per node) and `SIEVE_NODE_WRAP` (`ip netns exec sv{i}`).
+//! `SIEVE_OLD_NODE_EXE` runs every second node from another build (a
+//! cluster in the middle of an upgrade).
 //! Every node counts its object-store operations (`STATS`), reported
 //! idle (lease renewal + orphan scans) and per acknowledged write.
 //!
@@ -41,7 +43,7 @@
 //! never retries a write with an unknown outcome, so a duplicate can only
 //! come from the system itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -387,7 +389,16 @@ fn node_index(h: &str) -> Option<usize> {
     h.trim().trim_start_matches('n').parse().ok()
 }
 
-async fn writer(sh: Arc<Shared>, cells: Vec<String>, nodes: usize, base_port: u16) {
+/// `stays_up`: a victim that clients still reach, and its cells: those count
+/// as back only once another node serves them (the victim may go on serving
+/// them until its claim runs out).
+async fn writer(
+    sh: Arc<Shared>,
+    cells: Vec<String>,
+    nodes: usize,
+    base_port: u16,
+    stays_up: Option<(usize, HashSet<String>)>,
+) {
     let mut c = Conn {
         nodes,
         base_port,
@@ -434,7 +445,10 @@ async fn writer(sh: Arc<Shared>, cells: Vec<String>, nodes: usize, base_port: u1
                     }
                     s.last_ok = Some(now);
                     if let Some(k) = kill {
-                        if s.recovered_ms.is_none() && st > k {
+                        let still_there = stays_up
+                            .as_ref()
+                            .is_some_and(|(v, c)| *v == node && c.contains(cell));
+                        if s.recovered_ms.is_none() && st > k && !still_there {
                             s.recovered_ms = Some(now.duration_since(k).as_secs_f64() * 1e3);
                         }
                     }
@@ -555,7 +569,10 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
         let mut kids = Nodes(Vec::new());
         let start = |i: usize, cells: usize, again: bool| -> anyhow::Result<Child> {
             let mut argv = crate::netns::wrap_cmd(i);
-            argv.push(exe.to_string_lossy().into_owned());
+            argv.push(match std::env::var("SIEVE_OLD_NODE_EXE") {
+                Ok(old) if i % 2 == 1 => old,
+                _ => exe.to_string_lossy().into_owned(),
+            });
             let mut cmd = Command::new(&argv[0]);
             if again {
                 cmd.env("SIEVE_KEEP_ROOT", "1");
@@ -788,7 +805,11 @@ async fn run_trial(
             .filter(|(k, _)| k % nwriters == w)
             .map(|(_, c)| c.clone())
             .collect();
-        js.spawn(writer(sh.clone(), mine, nodes, port0));
+        let stays_up = (mode == "bucket-partition").then(|| {
+            let cells = (0..per_node).map(|j| cell_name(prefix, victim, j));
+            (victim, cells.collect())
+        });
+        js.spawn(writer(sh.clone(), mine, nodes, port0, stays_up));
     }
     // Warm-up then measure the steady state on all nodes.
     let warm = (load_s * 0.2).max(1.0);

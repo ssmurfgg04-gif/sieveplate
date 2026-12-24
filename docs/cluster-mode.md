@@ -37,15 +37,31 @@ export SIEVE_API_TOKEN=...
 sieve run -f cluster.toml --root /var/lib/sieve
 ```
 
+Optional, for much faster saves: acknowledge a write once a **second
+machine** has it on disk, and let the store follow within 200 ms. Set it on
+every node:
+
+```bash
+export SIEVE_SAVE_ACK=second-machine          # default: bucket
+export SIEVE_REPLICA_LISTEN=10.0.0.11:7792    # takes other nodes' saves here
+export SIEVE_REPLICA_ADDR=10.0.0.11:7792      # only if others reach it elsewhere
+```
+
+What that trades away, and the other settings:
+[durability-tiers-and-fencing.md](durability-tiers-and-fencing.md#where-a-save-is-acknowledged).
+In short: losing one machine loses nothing; if two machines die within the
+same moment, the cells wait for the second one's disk to come back.
+
 ## What happens
 
 | Event | Behaviour |
 |---|---|
 | Nodes start (any order, all at once) | Each declared cell is claimed by exactly one node (conditional lease write). A cell with a checkpoint in the store is adopted from it, so a full cluster restart keeps every cell's state. |
-| A call reaches the owner | The turn runs; for kinds not in `read_kinds` the reply is sent only after the store confirmed the cell's new state (survives the loss of this node). |
+| A call reaches the owner | The turn runs; for kinds not in `read_kinds` the reply is sent only after the cell's new state was saved: confirmed by the store, or by a second machine if so configured. Calls that arrive together share one write. |
 | A call reaches another node | `307 Temporary Redirect` to the owner's `SIEVE_API_URL` (most HTTP clients follow it, body included). Clients drop the `Authorization` header when the redirect goes to another host or port, so send the token again: `curl --location-trusted`, or follow the `Location` yourself. |
 | A cell is being taken over | `503` with `Retry-After: 1`. |
-| A node is killed or cut off | Its leases lapse after `lease_ttl_ms`; after `loss_hold_ms` another node claims each cell, fences the old owner out, and imports the last acknowledged state. A cut-off node stops serving before its lease can be claimed (safety margin), so two nodes never serve one cell. |
+| A node is killed or cut off | Its one claim lapses after `lease_ttl_ms`; after `loss_hold_ms` more another node ends it for good, and the remaining nodes share its cells out, each starting from the last acknowledged state. A cut-off node stops serving before that (safety margin), so two nodes never serve one cell. |
+| A node restarts after a crash | It ends its own earlier claim at once and takes part again; no waiting. |
 | A node stops (Ctrl-C or SIGTERM) | Last checkpoint of each cell, leases released, node marked gone: the others take over within a scan (about 0.1 s in tests). |
 
 Store choices for `bucket`: `fs:<dir>` (one machine, or a shared POSIX
@@ -54,7 +70,7 @@ file system with working `flock`), `s3:<prefix>` / `s3@host:port/<prefix>`
 (Paxos over independent buckets: a minority of them may be down).
 
 Measured on GitHub runners (simulated multi-host, see
-[RESULTS-multi-node.md](../RESULTS-multi-node.md)): zero acknowledged writes
+[multi-node-results.md](multi-node-results.md)): zero acknowledged writes
 lost and zero duplicates across kills, silent partitions and
 store-only partitions, at 3, 5 and 8 nodes.
 
@@ -64,5 +80,6 @@ store-only partitions, at 3, 5 and 8 nodes.
   rebalancing yet when a node joins (new nodes take cells only on
   failover).
 - Senses (`[[sense]]`) feed cells owned by the node they run on.
-- Every write is one checkpoint of the whole cell to the store: keep
-  per-cell state small, or use read kinds for reads.
+- Every write saves the whole state of the cell: keep per-cell state small,
+  or use read kinds for reads. Cells written together share one store write
+  (up to 64 KiB in total; two writes above that).

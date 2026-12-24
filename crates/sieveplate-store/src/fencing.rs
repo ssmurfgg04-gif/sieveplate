@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::objstore::{ObjError, ObjectStore, PutCond};
+use crate::savelog::Save;
 use crate::session::SessionDirectory;
 
 /// Fencing errors.
@@ -584,7 +585,11 @@ impl CheckpointStore {
     /// Every write gets its own key: two writers that work from the same
     /// record (a slow owner and the node draining its session) must not
     /// overwrite each other's data behind a record already written.
-    fn data_key(id: &str, incarnation: u64, seq: u64) -> String {
+    ///
+    /// A write that brings the checkpoint up to a save of the owner's save
+    /// log carries the incarnation and version of that save in its name: see
+    /// [`CheckpointStore::holds_save`].
+    fn data_key(id: &str, incarnation: u64, seq: u64, save: Option<(u64, u64)>) -> String {
         static N: AtomicU64 = AtomicU64::new(0);
         static PROCESS: OnceLock<u64> = OnceLock::new();
         let p = PROCESS.get_or_init(|| {
@@ -593,12 +598,41 @@ impl CheckpointStore {
             u64::from_le_bytes(r) ^ wall_ms().rotate_left(20) ^ u64::from(std::process::id())
         });
         let n = N.fetch_add(1, Ordering::Relaxed);
-        format!("ckpt/{id}/d-{incarnation:016x}-{seq:016x}-{p:016x}{n:x}")
+        let v = save
+            .map(|(i, v)| format!("-v{i:016x}-{v:016x}"))
+            .unwrap_or_default();
+        format!("ckpt/{id}/d-{incarnation:016x}-{seq:016x}-{p:016x}{n:x}{v}")
+    }
+
+    /// Does the checkpoint `meta` describes hold save number `version` of
+    /// `incarnation`, or a later one? Each owner numbers its own saves, so
+    /// numbers compare within one incarnation only. The save log may still
+    /// name an older save than the checkpoint has (in a pack kept for
+    /// another cell's sake), and that one must not replace it.
+    pub fn holds_save(meta: &CkptMeta, incarnation: u64, version: u64) -> bool {
+        let saved = || {
+            let name = meta.data_key.as_deref()?.rsplit('/').next()?;
+            let (i, v) = name.rsplit_once("-v")?.1.split_once('-')?;
+            let hex = |s| u64::from_str_radix(s, 16).ok();
+            Some((hex(i)?, hex(v)?))
+        };
+        saved().is_some_and(|(i, v)| i == incarnation && v >= version)
     }
 
     /// Write a checkpoint under `incarnation`. Rejects with
     /// `StaleIncarnation` if the HWM is higher. Returns the new seq.
     pub fn put(&self, id: &str, incarnation: u64, bytes: &[u8]) -> Result<u64, FenceError> {
+        self.put_version(id, incarnation, None, bytes)
+    }
+
+    /// [`CheckpointStore::put`] of a state numbered in the owner's save log.
+    pub(crate) fn put_version(
+        &self,
+        id: &str,
+        incarnation: u64,
+        version: Option<u64>,
+        bytes: &[u8],
+    ) -> Result<u64, FenceError> {
         let mut fresh = false;
         loop {
             let cur = if fresh {
@@ -622,7 +656,8 @@ impl CheckpointStore {
                     hwm,
                 });
             }
-            let data_key = Self::data_key(id, incarnation, seq + 1);
+            let data_key =
+                Self::data_key(id, incarnation, seq + 1, version.map(|v| (incarnation, v)));
             self.store.put_blob(&data_key, bytes)?;
             let m = CkptMeta {
                 incarnation,
@@ -646,8 +681,8 @@ impl CheckpointStore {
     /// The owner writes a save its session acknowledged into the ordinary
     /// checkpoint, unless the cell moved on: a newer incarnation owns it, or
     /// it was deleted. `Ok(false)`: moved on, nothing written.
-    pub fn restore(&self, id: &str, incarnation: u64, bytes: &[u8]) -> Result<bool, FenceError> {
-        self.put_unless_moved_on(id, incarnation, incarnation, bytes)
+    pub fn restore(&self, save: &Save) -> Result<bool, FenceError> {
+        self.put_unless_moved_on(save, save.incarnation)
     }
 
     /// Like [`CheckpointStore::restore`], on behalf of an owner whose session
@@ -656,33 +691,46 @@ impl CheckpointStore {
     /// older state), and makes repeating this harmless: whoever comes second
     /// finds the mark raised and leaves the cell to its next owner, which
     /// will claim it with exactly that incarnation.
-    pub fn hand_over(&self, id: &str, incarnation: u64, bytes: &[u8]) -> Result<bool, FenceError> {
-        self.put_unless_moved_on(id, incarnation, incarnation + 1, bytes)
+    pub fn hand_over(&self, save: &Save) -> Result<bool, FenceError> {
+        self.put_unless_moved_on(save, save.incarnation + 1)
     }
 
-    fn put_unless_moved_on(
-        &self,
-        id: &str,
-        incarnation: u64,
-        write_as: u64,
-        bytes: &[u8],
-    ) -> Result<bool, FenceError> {
+    fn put_unless_moved_on(&self, save: &Save, write_as: u64) -> Result<bool, FenceError> {
+        let id = save.id.as_str();
         loop {
             let cur = self.meta(id)?;
+            let etag = cur.as_ref().map(|(_, e)| e.as_str());
             let (seq, old_key) = match &cur {
-                Some((m, _)) if m.incarnation > incarnation || m.deleted => return Ok(false),
+                Some((m, _)) if m.incarnation > save.incarnation || m.deleted => return Ok(false),
+                // The checkpoint is as new as this save, or newer.
+                Some((m, _))
+                    if m.incarnation == save.incarnation
+                        && Self::holds_save(m, save.incarnation, save.version) =>
+                {
+                    let mut m = m.clone();
+                    m.incarnation = write_as;
+                    if write_as == save.incarnation || self.cas_meta(id, &m, etag)? {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 Some((m, _)) => (m.seq, m.data_key.clone()),
                 None => (0, None),
             };
-            let data_key = Self::data_key(id, write_as, seq + 1);
-            self.store.put_blob(&data_key, bytes)?;
+            let data_key = Self::data_key(
+                id,
+                write_as,
+                seq + 1,
+                Some((save.incarnation, save.version)),
+            );
+            self.store.put_blob(&data_key, &save.bytes)?;
             let m = CkptMeta {
                 incarnation: write_as,
                 seq: seq + 1,
                 data_key: Some(data_key.clone()),
                 deleted: false,
             };
-            if self.cas_meta(id, &m, cur.as_ref().map(|(_, e)| e.as_str()))? {
+            if self.cas_meta(id, &m, etag)? {
                 if let Some(k) = old_key {
                     self.drop_data(k);
                 }

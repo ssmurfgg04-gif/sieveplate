@@ -81,13 +81,19 @@ fn a_batch_is_one_write_and_survives_the_node() {
                 .collect();
             let s = a.number(&leases[0].sid, states).unwrap();
             a.commit(&leases[0].sid, &s, ReplicaChange::Keep).unwrap();
-            if round == 25 {
-                assert!(a.fold() > 0, "quiet cells leave the log");
-            }
         }
         let packs = b.list("pack/").unwrap().len();
         assert_eq!(packs == 0, len == 16, "{packs} packs");
         assert!(packs <= 18, "{packs} packs pile up");
+        // Nothing saved for a TTL: a fold empties the log.
+        if len > 16 {
+            let t = Instant::now();
+            while t.elapsed() < c.ttl {
+                a.renew().unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(a.fold(), ids.len());
+        }
         drop(a);
         let n = node(&b, "n", c);
         let ck = CheckpointStore::new(b.clone());
@@ -96,6 +102,41 @@ fn a_batch_is_one_write_and_survives_the_node() {
             assert_eq!(v, if i % 2 == 0 { 40 } else { 1 }, "{id}");
         }
         assert!(b.list("pack/").unwrap().is_empty(), "packs left behind");
+    }
+}
+
+/// A pack is kept while any save in it is current, so the log can still name
+/// an old save of a cell whose newer state is in its ordinary checkpoint
+/// already. A takeover must not put the old one back.
+#[test]
+fn an_old_save_left_in_a_pack_does_not_replace_a_newer_checkpoint() {
+    for give_up in [false, true] {
+        let b = mem();
+        let c = cfg(300, 50);
+        let a = node(&b, "a", c);
+        let l: Vec<BoundLease> = ["v/x", "v/y", "v/z"].map(|i| a.claim(i).unwrap()).into();
+        let both = l[..2]
+            .iter()
+            .map(|l| (l.id.clone(), l.incarnation, state(1, 50_000)))
+            .collect();
+        let s = a.number(&l[0].sid, both).unwrap();
+        a.commit(&l[0].sid, &s, ReplicaChange::Keep).unwrap();
+        if give_up {
+            a.final_checkpoint(&l[0], &state(2, 16)).unwrap();
+        } else {
+            save(&a, &l[0], 2, 16).unwrap();
+            a.settle(&l[0]).unwrap();
+        }
+        save(&a, &l[2], 3, 16).unwrap();
+        save(&a, &l[2], 4, 16).unwrap();
+        assert_eq!(b.list("pack/").unwrap().len(), 1, "y's save is there");
+        drop(a);
+        let n = node(&b, "n", c);
+        let ck = CheckpointStore::new(b.clone());
+        for (l, want) in l.iter().zip([2, 1, 4]) {
+            let (_, v) = take_within(&n, &ck, &l.id, Duration::from_secs(5));
+            assert_eq!(v, want, "{}", l.id);
+        }
     }
 }
 

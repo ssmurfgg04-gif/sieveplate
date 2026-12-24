@@ -54,7 +54,7 @@ run() { # label bin mode cells_per_node [NAME=value ...]
   shift 4
   echo "== $label $STORE nodes=$N cells/node=$cells mode=$mode $*"
   as_root "$@" "$PWD/bin/$bin" failover "$B" 3 $ttl $hold "$cells" $((16 * N)) 10 "$N" $port "$mode" \
-    2> >(grep -E "LOSS|DUP|STALE|rror" >&2) \
+    2> >(grep -E "LOSS|DUP|STALE|WARN|rror" >&2) \
     | sed "s/^RESULT {/RESULT {\"build\":\"$label\",/" | tee -a results.txt \
     || echo "== $label $mode: ended with an error (recorded)"
   port=$((port + 50))
@@ -71,3 +71,7 @@ for mode in pause partition bucket-partition; do
   run "second machine" validate $mode 16 $second
 done
 run "second machine" validate kill-pair 16 $second
+if [ "$N" = 3 ]; then
+  # Node 1 still runs 1.0.0; every node is killed once.
+  run "upgrading" validate kill 16 "SIEVE_OLD_NODE_EXE=$PWD/bin/validate-base"
+fi

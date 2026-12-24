@@ -112,6 +112,9 @@ struct ScanState {
     /// them itself, since no other node can know.
     loose: HashSet<String>,
     last_full: Option<Instant>,
+    /// Since when scans or takeovers have been failing, and the last warning.
+    trouble_since: Option<Instant>,
+    warned: Option<Instant>,
     /// Full scans so far: decides which cells this node re-reads.
     round: u64,
 }
@@ -725,7 +728,7 @@ impl ClusterNode {
         if self.is_dead() {
             return Vec::new();
         }
-        if let Err(FenceError::Lost { .. }) = self.session.renew() {
+        if let Err(FenceError::Lost { .. }) = self.session.keep_alive() {
             if let Err(e) = self.session.renew() {
                 tracing::warn!(node = %self.id, error = %e, "cluster: no new session yet");
             }
@@ -791,6 +794,7 @@ impl ClusterNode {
         live.dedup();
         // One node ends a session and moves its last saves into the
         // ordinary checkpoints; the others step in if that one does not.
+        let mut ended_all = true;
         for (node, s, replica) in ending {
             let key = format!("session/{node}/{s}");
             let rank = if node == self.id || replica.as_deref() == Some(self.id.as_str()) {
@@ -810,10 +814,20 @@ impl ClusterNode {
                     lock(&self.scan).free_since.remove(&key);
                     over.insert((node, s));
                 }
+                Err(FenceError::Held { .. }) => {}
+                Err(FenceError::LossHold { .. }) if replica.is_some() => self.scan_trouble(
+                    "taking over from a node whose replica is gone too",
+                    &format!("{key} still has saves only that replica holds"),
+                ),
+                Err(FenceError::LossHold { .. }) => {}
                 Err(e) => {
-                    tracing::debug!(node = %self.id, session = %key, error = %e, "cluster: session not over yet")
+                    ended_all = false;
+                    self.scan_trouble("ending a lost node's session", &e)
                 }
             }
+        }
+        if ended_all {
+            lock(&self.scan).trouble_since = None;
         }
         for w in dir.take_warnings() {
             tracing::error!(node = %self.id, "cluster: {w}");
@@ -843,9 +857,35 @@ impl ClusterNode {
             return Ok(out);
         }
         let round = st.round;
+        let mut known_free: Vec<(String, bool)> = Vec::new();
         if full {
             st.last_full = Some(now);
             st.round += 1;
+        }
+        // Cells of an ended session that earlier scans have seen can be taken
+        // right away; the listing, which finds any others, takes a while on a
+        // slow bucket and is left to the next pass.
+        if !full {
+            for (id, s) in &st.leases {
+                let bound_to_over = match s {
+                    LeaseState::Bound { node, sid } => over
+                        .iter()
+                        .find(|(n, s)| n == node && s == sid)
+                        .map(|(n, _)| *n == self.id),
+                    _ => None,
+                };
+                if let Some(was_mine) = bound_to_over.filter(|_| !owned.contains(id)) {
+                    known_free.push((id.clone(), was_mine));
+                }
+            }
+            for (id, was_mine) in known_free {
+                if self.my_turn(&mut st, &id, was_mine, &live, now) && !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
         }
         let known = st.leases.clone();
         drop(st);
@@ -944,24 +984,53 @@ impl ClusterNode {
                 }
             }
         }
-        // The preferred node goes first; the others wait their turn, so
-        // survivors do not all race for every cell.
-        let stagger = self.ttl / 2;
         for id in free {
-            let since = *st.free_since.entry(id.clone()).or_insert(now);
-            // Cells of an earlier life of this node come back to it.
             let was_mine = matches!(st.leases.get(&id), Some(LeaseState::Bound { node, .. }) if *node == self.id);
-            let rank = if was_mine {
-                0
-            } else {
-                takeover_rank(&live, &self.id, &id) as u32
-            };
-            let due = now.duration_since(since) >= stagger * rank;
-            if due && st.retry_at.get(&id).is_none_or(|t| *t <= now) && !out.contains(&id) {
+            if self.my_turn(&mut st, &id, was_mine, &live, now) && !out.contains(&id) {
                 out.push(id);
             }
         }
         Ok(out)
+    }
+
+    /// Should this node take the free cell `id` now? The preferred node goes
+    /// first and the others wait their turn, so survivors do not all race
+    /// for every cell. Cells of an earlier life of this node (`was_mine`)
+    /// come back to it.
+    fn my_turn(
+        &self,
+        st: &mut ScanState,
+        id: &str,
+        was_mine: bool,
+        live: &[String],
+        now: Instant,
+    ) -> bool {
+        let since = *st.free_since.entry(id.to_string()).or_insert(now);
+        let rank = if was_mine {
+            0
+        } else {
+            takeover_rank(live, &self.id, id) as u32
+        };
+        now.duration_since(since) >= self.ttl / 2 * rank
+            && st.retry_at.get(id).is_none_or(|t| *t <= now)
+    }
+
+    /// Something keeps this node from taking cells over. Worth a warning
+    /// when it lasts, but not one per scan.
+    fn scan_trouble(&self, what: &str, e: &dyn std::fmt::Display) {
+        let mut st = lock(&self.scan);
+        let now = Instant::now();
+        let since = *st.trouble_since.get_or_insert(now);
+        let quiet = st
+            .warned
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(10));
+        if now.duration_since(since) >= self.ttl && !quiet {
+            st.warned = Some(now);
+            drop(st);
+            tracing::warn!(node = %self.id, error = %e, "cluster: {what} keeps failing");
+        } else {
+            tracing::debug!(node = %self.id, error = %e, "cluster: {what} failed");
+        }
     }
 
     /// One failover pass: adopt the cells under `scope` that lost their
@@ -980,7 +1049,7 @@ impl ClusterNode {
         let cands = match tokio::task::spawn_blocking(move || me.orphan_candidates(&sc)).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
-                tracing::debug!(node = %self.id, error = %e, "cluster: orphan scan failed");
+                self.scan_trouble("the scan for cells without an owner", &e);
                 return Vec::new();
             }
             Err(_) => return Vec::new(),

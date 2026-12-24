@@ -256,7 +256,17 @@ pub async fn restore_host_from_bucket(
             continue;
         };
         let bytes = match logged.get(&id) {
-            Some(s) if s.incarnation >= inc => s.bytes.to_vec(),
+            Some(s) if s.incarnation >= inc => {
+                let meta = ckpts.meta(&id).map_err(fence_err)?;
+                let newer = meta.is_some_and(|(m, _)| {
+                    CheckpointStore::holds_save(&m, s.incarnation, s.version + 1)
+                });
+                if newer {
+                    bytes
+                } else {
+                    s.bytes.to_vec()
+                }
+            }
             _ => bytes,
         };
         let export = decode_export(&bytes)?;

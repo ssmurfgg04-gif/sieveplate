@@ -39,8 +39,9 @@ use crate::fencing::{
     LeaseConfig, LossWatch, WireLease, BOUND_EXPIRES_MS,
 };
 use crate::objstore::{ObjError, ObjectStore, PutCond};
+use crate::parallel;
 use crate::replica_journal::{JournalError, ReplicaJournal};
-use crate::savelog::{decode_saves, encode_saves, newest, Save, SaveLog};
+use crate::savelog::{decode_saves, encode_saves, newest, Save, SaveLog, COLD_AFTER};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -260,35 +261,6 @@ pub struct SessionDirectory {
 
 /// Most checkpoint writes a drain or fold runs at once.
 const FOLD_PARALLEL: usize = 16;
-
-/// Run `f` over `items` on up to `workers` threads; results in order.
-fn parallel<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let workers = workers.min(items.len());
-    if workers <= 1 {
-        return items.iter().map(f).collect();
-    }
-    let mut done: Vec<(usize, R)> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..workers)
-            .map(|w| {
-                let f = &f;
-                sc.spawn(move || {
-                    items
-                        .iter()
-                        .enumerate()
-                        .skip(w)
-                        .step_by(workers)
-                        .map(|(i, x)| (i, f(x)))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        hs.into_iter()
-            .flat_map(|h| h.join().expect("worker"))
-            .collect()
-    });
-    done.sort_by_key(|(i, _)| *i);
-    done.into_iter().map(|(_, r)| r).collect()
-}
 
 impl SessionDirectory {
     pub fn new(store: Arc<dyn ObjectStore>, me: &str, cfg: LeaseConfig) -> Self {
@@ -568,11 +540,9 @@ impl SessionDirectory {
     /// repeat, and to run on several nodes at once.
     fn drain(&self, key: &str, st: &Stored) -> Result<(), FenceError> {
         let saves = self.collect_saves(key, st)?;
-        parallel(&saves, FOLD_PARALLEL, |s| {
-            self.ckpts.hand_over(&s.id, s.incarnation, &s.bytes)
-        })
-        .into_iter()
-        .try_for_each(|r| r.map(|_| ()))
+        parallel(&saves, FOLD_PARALLEL, |s| self.ckpts.hand_over(s))
+            .into_iter()
+            .try_for_each(|r| r.map(|_| ()))
     }
 
     /// Bring the view up to date: list the sessions (at most every quarter
@@ -900,6 +870,19 @@ impl NodeSession {
         self.renew_locked()
     }
 
+    /// [`NodeSession::renew`], unless a commit did that a moment ago (within
+    /// a quarter TTL). For a loop that calls it every third of a TTL.
+    pub fn keep_alive(&self) -> Result<Arc<str>, FenceError> {
+        let fresh = |c: &Current| {
+            let full = self.cfg.ttl.saturating_sub(self.cfg.safety_margin);
+            c.valid_until > Instant::now() + full.saturating_sub(self.cfg.ttl / 4)
+        };
+        if let Some(c) = lock(&self.cur).as_ref().filter(|c| fresh(c)) {
+            return Ok(c.sid.clone());
+        }
+        self.renew()
+    }
+
     fn renew_locked(&self) -> Result<Arc<str>, FenceError> {
         let Some(sid) = self.sid() else {
             return self.open();
@@ -1115,16 +1098,12 @@ impl NodeSession {
         let (sid, todo) = {
             let s = lock(&self.saves);
             let idle = s.last_batch.is_none_or(|t| t.elapsed() >= self.cfg.ttl);
-            (s.sid.clone(), s.log.to_fold(idle, 256))
+            let quiet_for = if idle { Duration::ZERO } else { COLD_AFTER };
+            (s.sid.clone(), s.log.to_fold(quiet_for, 256))
         };
         let Some(sid) = sid else { return 0 };
         let done = parallel(&todo, FOLD_PARALLEL / 2, |v| {
-            self.is_valid(&sid)
-                && self
-                    .dir
-                    .ckpts
-                    .restore(&v.id, v.incarnation, &v.bytes)
-                    .is_ok()
+            self.is_valid(&sid) && self.dir.ckpts.restore(v).is_ok()
         });
         let mut s = lock(&self.saves);
         if s.sid.as_ref() != Some(&sid) {
@@ -1153,7 +1132,7 @@ impl NodeSession {
             s.log.unfolded(&lease.id, lease.incarnation)
         };
         if let Some(v) = save {
-            self.dir.ckpts.restore(&v.id, v.incarnation, &v.bytes)?;
+            self.dir.ckpts.restore(&v)?;
             let mut s = lock(&self.saves);
             if s.sid.as_ref() == Some(&lease.sid) {
                 s.log.settled(&v.id, v.version);
@@ -1167,10 +1146,18 @@ impl NodeSession {
     /// may be saved for it afterwards.
     pub fn final_checkpoint(&self, lease: &BoundLease, bytes: &[u8]) -> Result<u64, FenceError> {
         let _one = lock(&self.folding);
-        if lock(&self.saves).sid.as_ref() != Some(&lease.sid) {
-            return Err(self.over(&lease.sid));
-        }
-        let seq = self.dir.ckpts.put(&lease.id, lease.incarnation, bytes)?;
+        let version = {
+            let mut s = lock(&self.saves);
+            if s.sid.as_ref() != Some(&lease.sid) {
+                return Err(self.over(&lease.sid));
+            }
+            // Newer than any save of this cell the log may still name.
+            s.log.next_version()
+        };
+        let seq = self
+            .dir
+            .ckpts
+            .put_version(&lease.id, lease.incarnation, Some(version), bytes)?;
         self.drop_cell(lease);
         Ok(seq)
     }
@@ -1348,7 +1335,8 @@ impl NodeSession {
 
 /// Every save that is so far only in the save log of some session, live or
 /// not, newest per cell: what a restore from the bucket alone has to put on
-/// top of the ordinary checkpoints. Saves that only a replica has on its
+/// top of the ordinary checkpoints, where those are not newer (see
+/// [`CheckpointStore::holds_save`]). Saves that only a replica has on its
 /// disk are not in the bucket and not in here.
 pub fn logged_saves(store: &dyn ObjectStore) -> Result<Vec<Save>, FenceError> {
     let mut best: HashMap<String, Save> = HashMap::new();

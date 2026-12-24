@@ -21,6 +21,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -117,8 +118,11 @@ pub const INLINE_MAX: usize = 64 * 1024;
 /// With this many packs the older half is given up: what is still current in
 /// it moves into the next pack.
 const MAX_PACKS: usize = 16;
-/// A cell not saved for this many commits is folded into its checkpoint.
-const COLD_AFTER: u64 = 12;
+/// A cell not saved for this long is folded into its checkpoint. Long enough
+/// that a cell saved every second or so stays in the log (a fold costs two
+/// or three bucket operations of its own), short enough that a takeover
+/// finds few cells to fold.
+pub(crate) const COLD_AFTER: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Loc {
@@ -133,8 +137,8 @@ enum Loc {
 struct Entry {
     save: Save,
     loc: Loc,
-    /// Commit number of its last change.
-    touched: u64,
+    /// When it was last saved.
+    touched: Instant,
     /// Its ordinary checkpoint holds this version too.
     folded: bool,
 }
@@ -152,7 +156,6 @@ pub(crate) struct Plan {
     pub dropped: Vec<u64>,
     /// Folded entries that leave the log with this commit.
     forget: Vec<(String, u64)>,
-    commit: u64,
 }
 
 /// Owner-side view of what the log holds.
@@ -162,7 +165,6 @@ pub(crate) struct SaveLog {
     packs: BTreeSet<u64>,
     next_pack: u64,
     next_version: u64,
-    commits: u64,
 }
 
 impl SaveLog {
@@ -199,7 +201,7 @@ impl SaveLog {
             self.cells.insert(
                 save.id.clone(),
                 Entry {
-                    touched: self.commits,
+                    touched: Instant::now(),
                     save,
                     loc: Loc::Replica,
                     folded: false,
@@ -265,13 +267,11 @@ impl SaveLog {
                 .filter(|e| e.folded)
                 .map(|e| (e.save.id.clone(), e.save.version))
                 .collect(),
-            commit: self.commits + 1,
         }
     }
 
     /// The record of `plan` (built for `batch`) was written.
     pub fn landed(&mut self, plan: &Plan, batch: &[Save]) {
-        self.commits = plan.commit;
         for (id, version) in &plan.forget {
             if self
                 .cells
@@ -292,9 +292,6 @@ impl SaveLog {
                 // A newer save reached the replica meanwhile.
                 Some(e) if e.save.version > s.version => {}
                 Some(e) if e.save.version == s.version => {
-                    if e.loc == Loc::Replica {
-                        e.touched = plan.commit;
-                    }
                     e.loc = loc;
                 }
                 _ if new => {
@@ -303,7 +300,7 @@ impl SaveLog {
                         Entry {
                             save: s.clone(),
                             loc,
-                            touched: plan.commit,
+                            touched: Instant::now(),
                             folded: false,
                         },
                     );
@@ -315,17 +312,13 @@ impl SaveLog {
         self.packs = plan.packs.iter().copied().collect();
     }
 
-    /// Committed saves to write to their ordinary checkpoints: those of
-    /// cells that went quiet, or all of them (`everything`).
-    pub fn to_fold(&self, everything: bool, max: usize) -> Vec<Save> {
+    /// Committed saves of cells not saved again for `quiet_for`, to be written
+    /// to their ordinary checkpoints. Oldest first.
+    pub fn to_fold(&self, quiet_for: Duration, max: usize) -> Vec<Save> {
         let mut v: Vec<&Entry> = self
             .cells
             .values()
-            .filter(|e| {
-                !e.folded
-                    && e.loc != Loc::Replica
-                    && (everything || self.commits.saturating_sub(e.touched) >= COLD_AFTER)
-            })
+            .filter(|e| !e.folded && e.loc != Loc::Replica && e.touched.elapsed() >= quiet_for)
             .collect();
         v.sort_by_key(|e| e.touched);
         v.into_iter().take(max).map(|e| e.save.clone()).collect()
@@ -464,7 +457,7 @@ mod tests {
                     assert!(record.packs.len() <= MAX_PACKS + 1);
                 }
                 if roll(2) == 0 {
-                    for s in log.to_fold(roll(20) == 0, 3) {
+                    for s in log.to_fold(Duration::ZERO, 3) {
                         // A checkpoint write replaces what is there.
                         ckpt.insert(s.id.clone(), s.version);
                         if roll(4) != 0 {
@@ -480,9 +473,10 @@ mod tests {
                         .chain(record.inline.iter().cloned())
                         .chain(replica.values().cloned()),
                 );
-                // Draining overwrites the checkpoint with the logged save.
+                // The higher version wins, checkpoint or log (`hand_over`):
+                // the log may still name an older save of a folded cell.
                 for (id, v) in &acked {
-                    let got = logged.get(id).map(|s| s.version).or(ckpt.get(id).copied());
+                    let got = logged.get(id).map(|s| s.version).max(ckpt.get(id).copied());
                     assert!(
                         got >= Some(*v),
                         "seed {seed}: {id} acked {v}, recovered {got:?}"
