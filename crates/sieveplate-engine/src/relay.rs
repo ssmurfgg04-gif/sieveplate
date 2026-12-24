@@ -25,7 +25,7 @@
 //! a restart, which the receiver recognises by the message's key.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,8 @@ use sieveplate_core::{
     Unsettled,
 };
 use sieveplate_store::{ContentStore, EventLog};
+
+use crate::compaction::OUT_OF_VAT;
 
 /// Retry loop cadence. A test host can tick faster via
 /// [`RelayService::with_tick_interval`].
@@ -94,6 +96,13 @@ impl KeyWindow {
     }
 }
 
+/// Sends of one process or wasm cell's turn, about to be committed.
+pub(crate) struct StagedSends {
+    oseq: u64,
+    sends: Vec<Envelope>,
+    pub attrs: Vec<(String, String)>,
+}
+
 pub struct RelayService {
     host: String,
     store: Arc<ContentStore>,
@@ -109,6 +118,10 @@ pub struct RelayService {
     /// Whether `recovered` or `again` may hold anything: the settle path of
     /// every committed message asks this first.
     watching: AtomicBool,
+    /// The outbox that process and wasm cells here share: its last sequence
+    /// number, and what tells it from the one before the data was wiped.
+    out_seq: AtomicU64,
+    boot: u64,
     /// Keys process and wasm cells here have applied.
     out_of_vat: Mutex<KeyWindow>,
     /// Receipts owed, per host the messages came from.
@@ -147,6 +160,11 @@ impl RelayService {
             recovered: Mutex::default(),
             again: Mutex::default(),
             watching: AtomicBool::new(false),
+            out_seq: AtomicU64::new(0),
+            boot: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64)
+                ^ (u64::from(std::process::id()) << 40),
             out_of_vat: Mutex::default(),
             owed: Mutex::default(),
             owed_bell: tokio::sync::Notify::new(),
@@ -168,49 +186,33 @@ impl RelayService {
         let records = self.log.records()?;
         {
             let mut applied = lock(&self.out_of_vat);
-            for k in
-                crate::compaction::dedup_keys(&records, &self.store, crate::compaction::OUT_OF_VAT)
-            {
+            for k in crate::compaction::dedup_keys(&records, &self.store, OUT_OF_VAT) {
                 applied.insert(&k);
             }
         }
         let mut enqueued: Vec<(String, u64, String)> = Vec::new();
         let mut marked: HashSet<(String, u64, u32)> = HashSet::new();
         for r in &records {
-            match r.kind.as_str() {
-                "turn.ok" => {
-                    let mut vat = None;
-                    let mut hash = None;
-                    let mut oseq = None;
-                    for (k, v) in &r.attrs {
-                        match k.as_str() {
-                            "vat" => vat = Some(v.clone()),
-                            "outbox" => hash = Some(v.clone()),
-                            "oseq" => oseq = v.parse::<u64>().ok(),
-                            _ => {}
-                        }
-                    }
-                    if let (Some(vat), Some(hash), Some(oseq)) = (vat, hash, oseq) {
-                        enqueued.push((vat, oseq, hash));
-                    }
+            if let Some((owner, hash, oseq)) = crate::compaction::outbox_of(r) {
+                enqueued.push((owner.to_string(), oseq, hash.to_string()));
+                continue;
+            }
+            if r.kind != "outbox.del" {
+                continue;
+            }
+            let mut vat = None;
+            let mut oseq = None;
+            let mut idx = None;
+            for (k, v) in &r.attrs {
+                match k.as_str() {
+                    "vat" => vat = Some(v.clone()),
+                    "oseq" => oseq = v.parse::<u64>().ok(),
+                    "idx" => idx = v.parse::<u32>().ok(),
+                    _ => {}
                 }
-                "outbox.del" => {
-                    let mut vat = None;
-                    let mut oseq = None;
-                    let mut idx = None;
-                    for (k, v) in &r.attrs {
-                        match k.as_str() {
-                            "vat" => vat = Some(v.clone()),
-                            "oseq" => oseq = v.parse::<u64>().ok(),
-                            "idx" => idx = v.parse::<u32>().ok(),
-                            _ => {}
-                        }
-                    }
-                    if let (Some(vat), Some(oseq), Some(idx)) = (vat, oseq, idx) {
-                        marked.insert((vat, oseq, idx));
-                    }
-                }
-                _ => {}
+            }
+            if let (Some(vat), Some(oseq), Some(idx)) = (vat, oseq, idx) {
+                marked.insert((vat, oseq, idx));
             }
         }
         // Watermarks carried across compaction (`outbox.watermark`) plus
@@ -258,6 +260,9 @@ impl RelayService {
                 );
                 recovered += 1;
             }
+        }
+        if let Some(n) = max_seq.get(OUT_OF_VAT) {
+            self.out_seq.store(*n, Ordering::SeqCst);
         }
         for _ in 0..recovered {
             self.metrics.count("outbox_recovered");
@@ -315,66 +320,13 @@ impl RelayService {
                 self.metrics.count("outbox_retry");
                 continue;
             }
-            let keyed = envelope.dedup.is_some();
-            let here = envelope.to.host == self.host;
-            // (A key from 1.0 or older names no place to give a receipt for.)
-            let old_key = envelope
-                .dedup
-                .as_deref()
-                .is_some_and(|k| SendOrigin::parse(k).is_none());
-            let receipts = if here || old_key {
-                Receipts::Never
-            } else {
-                self.fabric.receipts(&envelope.to.host)
-            };
-            if keyed && !here && sent > 0 && receipts == Receipts::Never {
-                // It went out before we knew that this host gives no
-                // receipts: the link took it, that is all we will hear.
-                self.done(&place);
-                continue;
-            }
-            // A receiver here settles the message itself, maybe before
-            // `deliver` returns, and may hand it back: let go of it first.
-            let local = keyed && here;
-            if local {
-                lock(&self.pending).remove(&place);
-            }
-            let res = self.fabric.deliver(envelope.clone()).await;
-            match &res {
-                Ok(()) => {
-                    self.metrics.count("outbox_delivered");
-                    if local {
-                        continue;
-                    }
-                    if !keyed || receipts == Receipts::Never {
-                        self.done(&place);
-                    } else if let Some(p) = lock(&self.pending).get_mut(&place) {
-                        p.next =
-                            Instant::now() + doubled(RECEIPT_WAIT_MIN, p.sent, RECEIPT_WAIT_MAX);
-                        p.sent += 1;
-                    }
-                }
-                Err(e) => {
-                    self.metrics.count("outbox_retry");
-                    if let CellError::Overloaded { vat } = e {
-                        // Admission control shed it: retryable. Keep it
-                        // pending and back off from this vat for the rest
-                        // of the tick; the next tick resumes.
-                        self.metrics.count("outbox_overloaded");
-                        tracing::debug!(host = %self.host, vat = %vat, "relay backing off: target vat overloaded");
-                        backoff.insert(target);
-                    }
-                    if local {
-                        lock(&self.pending).insert(
-                            place,
-                            Pending {
-                                envelope,
-                                next: now,
-                                sent,
-                            },
-                        );
-                    }
-                }
+            if let Err(CellError::Overloaded { vat }) = self.attempt(place, envelope, sent).await {
+                // Admission control shed it: retryable. Keep it pending and
+                // back off from this vat for the rest of the tick; the next
+                // tick resumes.
+                self.metrics.count("outbox_overloaded");
+                tracing::debug!(host = %self.host, vat = %vat, "relay backing off: target vat overloaded");
+                backoff.insert(target);
             }
         }
 
@@ -397,6 +349,110 @@ impl RelayService {
                     a.next = Instant::now() + AGAIN_WAIT_MIN;
                 }
             }
+        }
+    }
+
+    /// Give one pending send to the fabric. It stays pending unless it is
+    /// done with, or its receiver, being here, has taken charge of it.
+    async fn attempt(&self, place: Place, envelope: Envelope, sent: u32) -> Result<(), CellError> {
+        let keyed = envelope.dedup.is_some();
+        let here = envelope.to.host == self.host;
+        // (A key from 1.0 or older names no place to give a receipt for.)
+        let old_key = envelope
+            .dedup
+            .as_deref()
+            .is_some_and(|k| SendOrigin::parse(k).is_none());
+        let receipts = if here || old_key {
+            Receipts::Never
+        } else {
+            self.fabric.receipts(&envelope.to.host)
+        };
+        if keyed && !here && sent > 0 && receipts == Receipts::Never {
+            // It went out before we knew that this host gives no receipts:
+            // the link took it, that is all we will hear.
+            self.done(&place);
+            return Ok(());
+        }
+        // A receiver here settles the message itself, maybe before `deliver`
+        // returns, and may hand it back: let go of it first.
+        let local = keyed && here;
+        if local {
+            lock(&self.pending).remove(&place);
+        }
+        let res = self.fabric.deliver(envelope.clone()).await;
+        if res.is_ok() {
+            self.metrics.count("outbox_delivered");
+            if local {
+                return res;
+            }
+            if !keyed || receipts == Receipts::Never {
+                self.done(&place);
+            } else if let Some(p) = lock(&self.pending).get_mut(&place) {
+                p.next = Instant::now() + doubled(RECEIPT_WAIT_MIN, p.sent, RECEIPT_WAIT_MAX);
+                p.sent += 1;
+            }
+            return res;
+        }
+        self.metrics.count("outbox_retry");
+        if let Some(p) = lock(&self.pending).get_mut(&place) {
+            p.next = Instant::now();
+        }
+        if local {
+            lock(&self.pending).insert(
+                place,
+                Pending {
+                    envelope,
+                    next: Instant::now(),
+                    sent,
+                },
+            );
+        }
+        res
+    }
+
+    /// Put what a process or wasm cell sends in the outbox: gives each send
+    /// its key, writes them to the store (not flushed) and returns the
+    /// attributes that make them part of the record that commits the turn.
+    /// Once that record is durable, [`Self::release`] them.
+    pub(crate) fn stage(&self, sends: Vec<Envelope>) -> Result<StagedSends, CellError> {
+        let oseq = self.out_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut sends = sends;
+        for (i, e) in sends.iter_mut().enumerate() {
+            let key = SendOrigin::key(&self.host, OUT_OF_VAT, self.boot, oseq, i as u32);
+            e.dedup = Some(key);
+        }
+        let bytes = bincode::serialize(&sends)
+            .map_err(|e| CellError::Store(format!("outbox encode failed: {e}")))?;
+        let attrs = vec![
+            ("outbox".into(), self.store.put_deferred(&bytes)?),
+            ("oseq".into(), oseq.to_string()),
+            ("n".into(), sends.len().to_string()),
+        ];
+        Ok(StagedSends { oseq, sends, attrs })
+    }
+
+    /// Deliver committed sends, in order. From here on they are looked
+    /// after until their receivers are done with them.
+    pub(crate) async fn release(&self, staged: StagedSends) {
+        let mut due = Vec::with_capacity(staged.sends.len());
+        {
+            let mut pending = lock(&self.pending);
+            for (i, envelope) in staged.sends.into_iter().enumerate() {
+                let place = (OUT_OF_VAT.to_string(), staged.oseq, i as u32);
+                pending.insert(
+                    place.clone(),
+                    Pending {
+                        envelope: envelope.clone(),
+                        // Not the retry loop's before we have tried.
+                        next: Instant::now() + RECEIPT_WAIT_MIN,
+                        sent: 0,
+                    },
+                );
+                due.push((place, envelope));
+            }
+        }
+        for (place, envelope) in due {
+            let _ = self.attempt(place, envelope, 0).await;
         }
     }
 

@@ -555,6 +555,9 @@ impl Replayer {
     }
 }
 
+/// Attributes of a log record.
+type Attrs = Vec<(String, String)>;
+
 /// Counters for one recovery.
 #[derive(Clone, Debug, Default)]
 pub struct RecoveryStats {
@@ -682,16 +685,19 @@ impl ReplayCell {
     /// output lines for delivery. Errored/trapped turns change nothing and
     /// log nothing.
     pub fn turn(&self, stdin: Vec<u8>) -> Result<Vec<String>, String> {
-        self.turn_keyed(stdin, None).map_err(TurnFailure::reason)
+        self.turn_keyed(stdin, None, &mut |_| Ok(Vec::new()))
+            .map_err(TurnFailure::reason)
     }
 
     /// [`Self::turn`], with the key of the message that causes it: logged
     /// with the input, so a repeat of the message is recognised after a
-    /// restart.
+    /// restart. `extra` sees the output lines before the turn is committed
+    /// and may add attributes to its record.
     pub(crate) fn turn_keyed(
         &self,
         stdin: Vec<u8>,
         key: Option<&str>,
+        extra: &mut dyn FnMut(&[String]) -> Result<Attrs, TurnFailure>,
     ) -> Result<Vec<String>, TurnFailure> {
         let mut g = self.lock();
         if let Some(q) = &g.r.quarantined {
@@ -715,6 +721,7 @@ impl ReplayCell {
             &g.r.state,
             self.cfg.test_leak_real_clock,
         )?;
+        let more = extra(&lines)?;
         if lines.iter().any(|l| is_error_line(l)) {
             return Ok(lines); // state unchanged, nothing to log
         }
@@ -735,6 +742,7 @@ impl ReplayCell {
         if let Some(k) = key {
             attrs.push(("dk".into(), k.to_string()));
         }
+        attrs.extend(more);
         self.log
             .append(REC_INPUT, attrs)
             .and_then(|_| self.log.flush())
