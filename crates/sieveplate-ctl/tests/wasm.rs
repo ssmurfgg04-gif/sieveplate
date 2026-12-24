@@ -200,3 +200,86 @@ async fn wasm_thread_and_process_cells_coexist() {
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A guest that appends one `x` to its state on every turn, then reports an
+/// error if the message kind is `bad`.
+const APPENDER: &str = r#"(module
+  (import "wasi_snapshot_preview1" "path_open"
+    (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read"
+    (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "state.bin")
+  (data (i32.const 16) "x")
+  (data (i32.const 32) "{\"op\":\"error\",\"message\":\"no\"}\n")
+  (func (export "_start") (local $i i32)
+    ;; iovecs: 64 = "x", 72 = the error line, 80 = stdin buffer
+    (i32.store (i32.const 64) (i32.const 16)) (i32.store (i32.const 68) (i32.const 1))
+    (i32.store (i32.const 72) (i32.const 32)) (i32.store (i32.const 76) (i32.const 30))
+    (i32.store (i32.const 80) (i32.const 1024)) (i32.store (i32.const 84) (i32.const 1024))
+    ;; open state.bin (create, append) in the preopened /state
+    (if (call $open (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 9)
+          (i32.const 1) (i64.const 64) (i64.const 0) (i32.const 1) (i32.const 96))
+      (then unreachable))
+    (drop (call $write (i32.load (i32.const 96)) (i32.const 64) (i32.const 1) (i32.const 100)))
+    (drop (call $read (i32.const 0) (i32.const 80) (i32.const 1) (i32.const 100)))
+    ;; look for "bad in the request
+    (block $done
+      (loop $scan
+        (br_if $done (i32.ge_u (local.get $i) (i32.const 512)))
+        (if (i32.eq (i32.load align=1 (i32.add (i32.const 1024) (local.get $i))) (i32.const 0x64616222))
+          (then
+            (drop (call $write (i32.const 1) (i32.const 72) (i32.const 1) (i32.const 100)))
+            (br $done)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))))"#;
+
+/// A turn that fails leaves no trace, also when it is the cell's first and
+/// there is no committed state to go back to yet.
+#[tokio::test]
+async fn wasm_failed_first_turn_leaves_no_state() {
+    let root = std::env::temp_dir().join(format!("sp-wasm-first-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("modules")).unwrap();
+    std::fs::write(root.join("modules/appender.wat"), APPENDER).unwrap();
+    let port = Port::new("wasm-host", "core", "app");
+    let call = |h: &Host, kind: &'static str| {
+        let (fabric, port) = (h.fabric.clone(), port.clone());
+        async move {
+            // The guest never replies: the call ends when the turn does.
+            let _ = fabric
+                .call(port, kind, vec![], Duration::from_millis(1500))
+                .await;
+        }
+    };
+    let state = |h: &Host| {
+        let hash = h.wasms.snapshot("core", "app").unwrap();
+        h.store.get(&hash).unwrap().unwrap()
+    };
+
+    let host = Host::start(host_cfg(), &root).unwrap();
+    let mut spec = wasm_spec("app", vec![]);
+    spec.template = "wasm:appender.wat".into();
+    host.create_cell(&spec).await.unwrap();
+    call(&host, "bad").await;
+    let none = host.wasms.snapshot("core", "app").is_err();
+    call(&host, "good").await;
+    let first = state(&host);
+    // Later failures were undone before too; so are they after a restart.
+    call(&host, "bad").await;
+    host.shutdown().await;
+    drop(host);
+    let host = Host::start(host_cfg(), &root).unwrap();
+    let rep = host.recover_cells().await.unwrap();
+    call(&host, "bad").await;
+    call(&host, "good").await;
+    let second = state(&host);
+    host.shutdown().await;
+    assert!(rep.is_clean(), "{rep:?}");
+    assert!(none, "a failed turn must not commit state");
+    assert_eq!(first, b"x", "the failed first turn's write was kept");
+    assert_eq!(second, b"xx");
+    let _ = std::fs::remove_dir_all(&root);
+}

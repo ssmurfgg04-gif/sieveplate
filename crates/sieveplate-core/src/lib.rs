@@ -42,8 +42,8 @@ pub use error::CellError;
 pub use metrics::{Metrics, MetricsSnapshot, Summary};
 pub use port::{parse_port, validate_name, Name, Port, MAX_NAME_LEN};
 pub use promise::{Continuation, Promises};
-pub use relay::{OutboxItem, OutboxRelay};
-pub use route::Route;
+pub use relay::{OutboxItem, OutboxRelay, SendOrigin, Unsettled};
+pub use route::{Receipts, Route};
 pub use session::{CapSession, SessionConfig, SessionError, DEFAULT_EXPORT_TTL};
 pub use timer::{now_ms, DurableTimer, TimerQueue};
 pub use transaction::{

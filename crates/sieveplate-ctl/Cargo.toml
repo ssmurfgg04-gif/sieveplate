@@ -24,6 +24,10 @@ name = "wasm"
 required-features = ["wasm"]
 
 [[test]]
+name = "wasm_run"
+required-features = ["wasm"]
+
+[[test]]
 name = "load_probes"
 required-features = ["wasm"]
 

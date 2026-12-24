@@ -30,6 +30,21 @@ use sieveplate_store::{ContentStore, EventLog, EventRecord};
 pub const KIND_OUTBOX_WATERMARK: &str = "outbox.watermark";
 pub const KIND_DEDUP_SEED: &str = "dedup.seed";
 
+/// Stands in for the vat name in the dedup memory of process and wasm
+/// cells, which the host's relay keeps for all of them together.
+pub(crate) const OUT_OF_VAT: &str = "*";
+
+/// Whose dedup memory a record adds a key (`dk`) to: every kind of record
+/// that commits a turn and may name the message that caused it.
+fn dedup_owner(r: &EventRecord) -> Option<&str> {
+    match r.kind.as_str() {
+        "turn.ok" => attr(r, "vat"),
+        "cell.pstate" => Some(OUT_OF_VAT),
+        k if k == REC_INPUT => Some(OUT_OF_VAT),
+        _ => None,
+    }
+}
+
 /// Receiver dedup memory carried per vat (matches the boot seed cap).
 pub const DEDUP_KEEP: usize = 100_000;
 
@@ -247,7 +262,7 @@ pub fn plan(
     }
 }
 
-/// Receiver dedup keys for `vat` as of `records`: the newest `dedup.seed`
+/// Receiver dedup keys for `vat` (or [`OUT_OF_VAT`]) as of `records`: the newest `dedup.seed`
 /// object (if any) followed by every later `turn.ok` `dk`, capped at
 /// [`DEDUP_KEEP`]. Shared by boot seeding and compaction.
 pub fn dedup_keys(records: &[EventRecord], store: &ContentStore, vat: &str) -> Vec<String> {
@@ -271,7 +286,7 @@ pub fn dedup_keys(records: &[EventRecord], store: &ContentStore, vat: &str) -> V
     };
     keys.extend(
         tail.iter()
-            .filter(|r| r.kind == "turn.ok" && attr(r, "vat") == Some(vat))
+            .filter(|r| dedup_owner(r) == Some(vat))
             .filter_map(|r| attr(r, "dk").map(str::to_string)),
     );
     if keys.len() > DEDUP_KEEP {
@@ -347,10 +362,12 @@ pub fn compact_safely(
     }
     let mut vats: BTreeSet<String> = BTreeSet::new();
     for r in &records {
-        if (r.kind == "turn.ok" && attr(r, "dk").is_some()) || r.kind == KIND_DEDUP_SEED {
-            if let Some(v) = attr(r, "vat") {
-                vats.insert(v.to_string());
-            }
+        let owner = match r.kind.as_str() {
+            KIND_DEDUP_SEED => attr(r, "vat"),
+            _ => dedup_owner(r).filter(|_| attr(r, "dk").is_some()),
+        };
+        if let Some(v) = owner {
+            vats.insert(v.to_string());
         }
     }
     for vat in vats {

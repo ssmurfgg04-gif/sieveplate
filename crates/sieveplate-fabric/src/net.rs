@@ -497,7 +497,8 @@ pub(crate) async fn pump<R>(
                         Ok(mut ann) => {
                             let me = fabric.host().to_string();
                             ann.entries.retain(|e| e.host != me);
-                            fabric.mesh_receive(&ann)
+                            fabric.mesh_receive(&ann);
+                            fabric.learn_receipts(&peer_name, &ann, &env.payload);
                         }
                         Err(e) => tracing::warn!(
                             error = %e,

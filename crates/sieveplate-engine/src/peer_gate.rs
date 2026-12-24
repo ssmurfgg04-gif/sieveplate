@@ -10,7 +10,8 @@
 //!   from that same peer.
 //! - `__replica_put` is accepted only from configured replication sources,
 //!   and only for bundles whose leader line names the sending peer.
-//! - `__ping` is allowed; any other reserved kind from a peer is denied.
+//! - `__ack` (receipts for our own sends) and `__ping` are allowed; any
+//!   other reserved kind from a peer is denied.
 //!
 //! [`CapImportPolicy`] re-validates capability tables that arrive with a
 //! migrated or replicated cell against the importing host's policy.
@@ -98,7 +99,12 @@ impl sieveplate_fabric::PeerGate for HostPeerGate {
             return Ok(());
         }
         match env.kind.as_str() {
-            Envelope::KIND_REPLY | Envelope::KIND_FAULT | Envelope::KIND_PING => Ok(()),
+            // A receipt settles only sends that went to the host it is from
+            // (checked against the outbox by the relay).
+            Envelope::KIND_REPLY
+            | Envelope::KIND_FAULT
+            | Envelope::KIND_PING
+            | Envelope::KIND_ACK => Ok(()),
             Envelope::KIND_TX_INQUIRE => {
                 let tx = first_line(&env.payload);
                 if self.tx_participant_hosts(&tx).iter().any(|h| h == peer) {
