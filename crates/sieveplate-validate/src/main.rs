@@ -28,6 +28,15 @@ mod vatperf;
 mod ycsb;
 
 fn main() -> anyhow::Result<()> {
+    // Warnings of the code under test, on stderr (stdout carries results).
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
     let rest = &args[2.min(args.len())..];

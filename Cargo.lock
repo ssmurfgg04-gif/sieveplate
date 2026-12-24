@@ -3081,6 +3081,7 @@ dependencies = [
  "sieveplate-fabric",
  "sieveplate-store",
  "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]
