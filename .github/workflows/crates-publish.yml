@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           got=$(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.publish == null) | .name' | sort | tr '\n' ' ')
-          want="sieveplate-cells sieveplate-core sieveplate-ctl sieveplate-engine sieveplate-fabric sieveplate-hearth sieveplate-jail sieveplate-microvm sieveplate-senses sieveplate-store sieveplate-sysdef "
+          want="sieveplate-cells sieveplate-core sieveplate-ctl sieveplate-engine sieveplate-fabric sieveplate-hearth sieveplate-jail sieveplate-senses sieveplate-store sieveplate-sysdef "
           if [ "$got" != "$want" ]; then
             echo "::error::publishable crates changed: $got"; exit 1
           fi
@@ -91,7 +91,7 @@ jobs:
           # already on crates.io, so a run that stopped part-way (crates.io
           # allows a burst of 5 new crates, then about 1 per 10 minutes)
           # can simply be run again.
-          order="sieveplate-store sieveplate-hearth sieveplate-microvm sieveplate-core sieveplate-cells sieveplate-fabric sieveplate-jail sieveplate-senses sieveplate-engine sieveplate-sysdef sieveplate-ctl"
+          order="sieveplate-store sieveplate-hearth sieveplate-core sieveplate-cells sieveplate-fabric sieveplate-jail sieveplate-senses sieveplate-engine sieveplate-sysdef sieveplate-ctl"
           ua="sieveplate-release-workflow (github.com/ssmurfgg04-gif/sieveplate)"
           for c in $order; do
             code=$(curl -s -o /dev/null -w '%{http_code}' -A "$ua" "https://crates.io/api/v1/crates/$c/$VERSION")

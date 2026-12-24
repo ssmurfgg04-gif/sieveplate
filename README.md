@@ -18,7 +18,7 @@ CPU and about 2 KB until the next message wakes it (55 µs median on a
 laptop). Cells run on **vats** (single-threaded event loops), and a
 cell can only send to cells it holds a **capability** for.
 
-It is early: version 0.2, one developer, not yet used in production. The
+It is early: version 1.0, one developer, not yet used in production. The
 numbers below and their limits are in [LIMITATIONS.md](docs/LIMITATIONS.md)
 and the linked benchmark reports.
 
@@ -204,7 +204,6 @@ Quick starts: [Python](kits/python/README.md) ·
 | `process` cells (seccomp + Landlock sandbox) and `sieve exec` | yes | no (Linux kernel features) | no |
 | TypeScript and Python kits (handlers locked down) | yes (kernel 5.13+) | yes | no |
 | inotify and eBPF event sources | yes | no | no |
-| microVM cells, bootable OS image | yes (KVM / QEMU) | no | no |
 
 ## How fast it is, and where it is slower
 
@@ -277,7 +276,7 @@ Cells come in three isolation levels, measured and reported honestly:
 |---|---|---|---|
 | `thread` (default) | actor in a host process | language capability checks | 15 µs turn |
 | `process` | a dedicated OS process per cell | **seccomp default-deny allowlist** (no `open`, no `socket`, no `exec`), Landlock FS (kernel ≥ 5.13), mediated pipe | 1.1 ms spawn, 71 µs turn |
-| `microvm` | a Firecracker / cloud-hypervisor VM | hardware virtualization | gated on KVM — refuses to run where it can't |
+| `wasm` | a `wasm32-wasip1` program, one instance per turn | WebAssembly sandbox (Wasmtime): no sockets or host files beyond one state directory | 2.1 ms turn |
 
 Host-to-host links are always encrypted and authenticated (SIEVE1:
 hybrid post-quantum, see below). There is no plaintext transport to
@@ -288,7 +287,7 @@ disable.
 │  L7  sysdef    declarative DNA — spec → closure hash → plan      │
 │  L6  fabric    nervous system — SIEVE1 secure links, pipelining  │
 │  L5  core      tissue — cells, vats, transactional turns         │
-│  L4  engine    membrane — thread/process/microvm cell lifecycle  │
+│  L4  engine    membrane — thread/process/wasm cell lifecycle     │
 │  L3  store     memory — content-addressed + Datalog + event log  │
 │  L3b hearth    versioning — snapshots, branches, diff, ddiff     │
 │  L2  (core/cap) skeleton — capability tables (seL4 mapping)      │
@@ -309,17 +308,6 @@ cargo run -p sieveplate-ctl -- run -f examples/system.toml --root ./runtime
 # benchmarks — each row states what it measures and what it does not;
 # `--suite linux` re-measures STANDARD Linux primitives in the same run
 cargo run -p sieveplate-ctl --release -- bench --suite all
-
-# boot the REAL OS in QEMU: Arch kernel, Rust PID 1, cell grid, SIEVE1 link,
-# install ripgrep from the official Arch repo, run it, clean poweroff
-# (what CI does: .github/workflows/os.yml)
-cargo build -p sieveplate-os --target x86_64-unknown-linux-musl --release
-target/x86_64-unknown-linux-musl/release/sieve-os mkimage --out ./os-image \
-  --init target/x86_64-unknown-linux-musl/release/sieve-os
-qemu-system-x86_64 -m 1024 -nographic -no-reboot \
-  -kernel ./os-image/vmlinuz -initrd ./os-image/initramfs.cpio \
-  -append "console=ttyS0 sieve-pkg=ripgrep" \
-  -netdev user,id=n0 -device virtio-net-pci,netdev=n0
 
 # three hosts, three machines, no inbound ports: the GitHub-issue bus
 # (.github/workflows/three-host-demo.yml runs alpha→beta→gamma multi-hop
@@ -384,8 +372,6 @@ CAS, so `sieve rollback` is applying the previous plan.
 | WASM cells | Any `wasm32-wasip1` program as a cell: Wasmtime + WASI p1, one turn per instance, state in one preopened dir, outgoing messages capability-rechecked; scale-to-zero is structural (ADR-0008) | `crates/sieveplate-ctl/tests/wasm.rs` |
 | Identity rotation | Key format frozen at v1; rotation = statement signed by Ed25519+ML-DSA-65 under old AND new keys; peers re-pin on the next handshake; replays/downgrades rejected | `crates/sieveplate-ctl/tests/identity_rotation.rs` |
 | Searchable by meaning | Embedded Datalog over the event log | local log |
-| Bootable OS | Real Arch kernel + our static Rust **PID 1**; mounts, DHCP, cell grid, SIEVE1 loopback link, clean poweroff — all milestone-asserted in CI | `crates/sieveplate-os`, `os.yml` |
-| Arch package installs | **`spore`**: fetches real `.pkg.tar.zst` from the official mirrors, checks each against the repo database's SHA-256 (the database's PGP signature is not verified: demo use only), resolves deps/provides/constraints, extracts with tar metadata, records a local db. Installs and RUNS `ripgrep` inside the QEMU boot demo | `crates/sieveplate-os`, `os.yml` |
 | Links with no inbound ports | **Issue-comment bus**: the full SIEVE1 + mesh stack runs over a temporary GitHub issue (sealed frames as addressed comments); 3-runner demo with multi-hop routing and signed receipts | `sieve bus`, `three-host-demo.yml` |
 | Reproducible systems | Closure hash = f(spec, template descriptors); content-addressed plans; rollback | declarative layer |
 | Restart recovery | Event log carries cell specs + snapshot pointers; `recover_cells` brings back thread, process and wasm cells; 2PC participants journal `tx.prepared` and ask a remote coordinator for the verdict (presumed abort) | `restart_recovery.rs`, `out_of_vat_recovery.rs`, `tx_participant_crash.rs`, `tx_remote_inquiry.rs` |
@@ -453,7 +439,7 @@ What that buys, structurally:
   snapshot a whole system as a set of hashes; branch live state, experiment,
   merge or discard. In-process snapshot/restore is proven (demo Phase-1);
   OS-level persistence across reboot via the virtio-blk CAS disk is asserted
-  in `os.yml` (`CELL-CREATED` → reboot → `CELL-RESTORED`).
+  by the boot test in [`platforms/`](platforms/README.md) (`CELL-CREATED` → reboot → `CELL-RESTORED`).
 - **Durable vat commits now wait for CAS and event-log flushes.** Persisted
   vat turns use `put_deferred`, `ContentStore::flush`, and `EventLog::flush`
   before reporting a successful turn; persistence failure rolls the turn back.
@@ -518,25 +504,26 @@ Additional operational primitives:
 | [`sieveplate-cells`](crates/sieveplate-cells) | — | reference cells: counter, greeter, echo, kv, sandbox-probe |
 | [`sieveplate-fabric`](crates/sieveplate-fabric) | L6 | fabric router, promise pipelining, SIEVE1 secure multi-host links, crash detection |
 | [`sieveplate-jail`](crates/sieveplate-jail) | — | process cells: seccomp + Landlock sandbox, mediated worker protocol |
-| [`sieveplate-microvm`](crates/sieveplate-microvm) | — | microVM cell kind: Firecracker/cloud-hypervisor configs, honest capability gating |
 | [`sieveplate-engine`](crates/sieveplate-engine) | L4 | host, cell lifecycle (create/snapshot/restore/scale-to-zero) |
 | [`sieveplate-senses`](crates/sieveplate-senses) | L1 | timer/TCP/inotify sources, real eBPF socket-filter loader |
 | [`sieveplate-sysdef`](crates/sieveplate-sysdef) | L7 | TOML spec, closure hash, plan diff, content-addressed rollback |
-| [`sieveplate-os`](crates/sieveplate-os) | L0-ish | bootable OS: static Rust PID 1, `spore` package manager (real Arch `.pkg.tar.zst`), initramfs builder, QEMU-asserted boot |
 | [`sieveplate-ctl`](crates/sieveplate-ctl) | — | `sieve` CLI: demo / run / top (Catppuccin Mocha live dashboard) / apply / plan / rollback / bench / store / hearth / identity (show · rotate) / **exec** (sandboxed one-off commands) / **bus** (3-host demo) |
 | [`sieveplate-testkit`](crates/sieveplate-testkit) | — | rehearsal: seeded, virtual-time, in-process multi-host fault tests |
 | [`sieveplate-validate`](crates/sieveplate-validate) | — | validation harness: durability matrix, SIGKILL recovery, million-cell and wake-storm probes |
 
-14 crates. `cargo build` and main CI cover the runtime (workspace
-`default-members`); `sieveplate-os`, `sieveplate-microvm` and
-`sieveplate-validate` are peripheral and are built and tested by
-`peripheral.yml` when their files change. See ARCHITECTURE.md for how the
-crates map onto the 7 spec layers.
+12 crates. `cargo build` and main CI cover the runtime (workspace
+`default-members`); `sieveplate-validate` is peripheral and is built and
+tested by `peripheral.yml` when its files change. See ARCHITECTURE.md for
+how the crates map onto the 7 spec layers.
+
+A bootable OS image, a microVM launcher and the seL4 port target live in
+[`platforms/`](platforms/README.md), a separate workspace with its own
+checks. You don't need any of it to use the runtime.
 
 Documentation: [ARCHITECTURE.md](ARCHITECTURE.md) ·
 [PHASES.md](PHASES.md) · [BENCHMARKS.md](BENCHMARKS.md) ·
 [SECURITY.md](SECURITY.md) · [ADRs](docs/adr/) ·
-[seL4 port target](platforms/sel4/README.md) · [eBPF bridge](ebpf/README.md)
+[Platforms (OS image, microVM, seL4)](platforms/README.md) · [eBPF bridge](ebpf/README.md)
 
 ## Why "sieveplate"
 

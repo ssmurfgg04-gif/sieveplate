@@ -349,7 +349,8 @@ gates the turn-path allocation count per message hop.
 
 ## Update, Dec 24, 2026: language kits
 
-Two new `unsafe` sites (budget 29 → 31), both in
+Two new `unsafe` sites (budget 22 → 24, after the
+OS crate and its 7 sites moved to `platforms/`), both in
 `crates/sieveplate-ctl/src/kit/worker.rs`: the `pre_exec` hook that hands a
 worker its socket on descriptor 3 (`prctl`, `fcntl` and `dup2`, all
 async-signal-safe and integer-only), and `kill` of the worker's own process

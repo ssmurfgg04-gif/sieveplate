@@ -22,9 +22,9 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
-      # The runtime crates (workspace default-members). The OS image,
-      # microVM launcher and validation harness are gated by
-      # peripheral.yml when their files change (review I10).
+      # The runtime crates (workspace default-members). The validation
+      # harness is gated by peripheral.yml when its files change (review
+      # I10), and the platforms/ workspace by platforms.yml.
       - name: Clippy (deny warnings)
         run: cargo clippy --all-targets -- -D warnings
 

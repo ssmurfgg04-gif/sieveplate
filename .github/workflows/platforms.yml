@@ -1,0 +1,187 @@
+name: platforms
+
+# Everything under platforms/: the bootable OS image, the microVM launcher
+# and the seL4 build. They are a separate workspace that uses the runtime
+# as published on crates.io, so a runtime change does not run this, and a
+# change here does not run the runtime's own checks for these parts.
+#
+# The boot job runs twice: with the published runtime, and with this
+# checkout's crates in its place. The second one says early (weekly, and
+# when a release bumps the root Cargo.toml) that the next runtime release
+# would break the OS.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "platforms/**"
+      - "Cargo.toml"
+      - ".github/workflows/platforms.yml"
+  pull_request:
+    paths:
+      - "platforms/**"
+      - ".github/workflows/platforms.yml"
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  crates:
+    name: os, microvm (fmt, clippy, tests, deny)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: platforms
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/rust-setup
+        with:
+          workspaces: platforms -> target
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Same deny-level lints as security.yml runs on the runtime.
+      - name: Clippy security lints (non-test code)
+        run: |
+          cargo clippy --workspace --lib --bins --locked -- -D warnings \
+            -D clippy::undocumented_unsafe_blocks \
+            -D clippy::mem_forget \
+            -D clippy::transmute_ptr_to_ptr \
+            -D clippy::cast_ptr_alignment
+      - name: Tests
+        run: cargo test --workspace --locked
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-deny
+      # Same policy file as the runtime; this workspace has its own lock file.
+      - name: cargo deny
+        run: cargo deny --all-features --config ../deny.toml check advisories bans licenses sources
+      - name: Unsafe budget
+        run: |
+          set -euo pipefail
+          # 7: PID 1 work in os/src/init.rs that has no safe API (waitpid,
+          # mount, reboot, sync and friends).
+          budget=7
+          n=$(grep -rnE '\bunsafe\b' --include='*.rs' os microvm | grep -vE '^[^:]+:[0-9]+:\s*//' | grep -vE '"[^"]*\bunsafe\b[^"]*"' | wc -l || true)
+          echo "unsafe sites in platforms/: $n (budget $budget)" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$n" -gt "$budget" ]; then
+            echo "::error::unsafe sites grew from $budget to $n: review them and raise the budget"
+            exit 1
+          fi
+
+  # Boot the actual sieveplate OS in QEMU:
+  # real Arch kernel → our static Rust PID 1 → cell grid → SIEVE1 secure
+  # link on loopback → `spore` installs REAL Arch Linux packages (ripgrep)
+  # from the official mirror → runs the installed binary → clean poweroff.
+  boot:
+    name: boot the OS (${{ matrix.runtime }} runtime)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [published, this-checkout]
+    defaults:
+      run:
+        working-directory: platforms
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: ./.github/actions/rust-setup
+        with:
+          targets: x86_64-unknown-linux-musl
+          workspaces: platforms -> target
+
+      - name: Install musl toolchain + QEMU
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y musl-tools qemu-system-x86
+
+      - name: Use this checkout's runtime crates
+        if: matrix.runtime == 'this-checkout'
+        run: ./use-local-runtime.sh
+
+      - name: Build static sieve-os (PID 1 + spore + mkimage)
+        run: |
+          cargo build --release --locked -p sieveplate-os --target x86_64-unknown-linux-musl
+          strip target/x86_64-unknown-linux-musl/release/sieve-os
+
+      - name: Assemble the bootable image (kernel + modules from real Arch packages)
+        run: |
+          ./target/x86_64-unknown-linux-musl/release/sieve-os mkimage \
+            --out ./os-image \
+            --init ./target/x86_64-unknown-linux-musl/release/sieve-os
+
+      - name: Boot in QEMU, install ripgrep from the Arch repo, assert milestones
+        run: |
+          set -o pipefail
+          timeout 900 qemu-system-x86_64 \
+            -m 1024 -smp 2 -nographic -cpu max \
+            -kernel ./os-image/vmlinuz \
+            -initrd ./os-image/initramfs.cpio \
+            -append "console=ttyS0 panic=-1 nokaslr sieve-pkg=ripgrep sieve-demo=1" \
+            -drive file=./os-image/cas.img,if=virtio,format=raw \
+            -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+            2>&1 | tee boot.log
+
+          echo "--- milestone assertions ---"
+          grep -q "OS-UP"              boot.log || { echo "FAIL: OS-UP";              exit 1; }
+          grep -q "CELL-OK"            boot.log || { echo "FAIL: CELL-OK";            exit 1; }
+          grep -q "CELL-CREATED"          boot.log || { echo "FAIL: CELL-CREATED";          exit 1; }
+          grep -q "CELL-RESTORED"         boot.log || { echo "FAIL: CELL-RESTORED";         exit 1; }
+          grep -q "SIEVE1-LINK-OK"     boot.log || { echo "FAIL: SIEVE1-LINK-OK";     exit 1; }
+          grep -q "NET-UP"             boot.log || { echo "FAIL: NET-UP";             exit 1; }
+          grep -q "PKG-OK ripgrep"     boot.log || { echo "FAIL: PKG-OK ripgrep";     exit 1; }
+          grep -q "APP-RUN pkg=ripgrep" boot.log || { echo "FAIL: APP-RUN ripgrep";   exit 1; }
+          grep -q "MILESTONE-ALL-COMPLETE" boot.log || { echo "FAIL: milestones";     exit 1; }
+          grep -q "SHUTDOWN-CLEAN"     boot.log || { echo "FAIL: SHUTDOWN-CLEAN";     exit 1; }
+          echo "BOOT + PACKAGE INSTALL: ALL MILESTONES PASS"
+
+      - name: Upload image + boot log
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: os-image-${{ matrix.runtime }}
+          path: |
+            platforms/os-image/vmlinuz
+            platforms/os-image/initramfs.cpio
+            platforms/os-image/cas.img
+            platforms/boot.log
+
+  sel4:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Actually BUILD a seL4 (Microkit) system and BOOT it under QEMU.
+      - name: Install QEMU + LLVM toolchain (aarch64)
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y qemu-system-arm clang lld
+
+      - name: Install Microkit SDK
+        run: |
+          wget -q https://github.com/seL4/microkit/releases/download/2.3.1/microkit-sdk-2.3.1-linux-x86-64.tar.gz
+          tar xf microkit-sdk-2.3.1-linux-x86-64.tar.gz
+          echo "MICROKIT_SDK=$PWD/microkit-sdk-2.3.1" >> $GITHUB_ENV
+
+      # debug config: the release build silences the debug console, and
+      # the smoke test greps the console for the boot banner.
+      - name: Build seL4 system (qemu_virt_aarch64, debug)
+        working-directory: platforms/sel4
+        run: |
+          chmod +x build.sh
+          CONFIG=debug ./build.sh "$MICROKIT_SDK" qemu_virt_aarch64
+
+      - name: Boot seL4 under QEMU (smoke)
+        working-directory: platforms/sel4
+        run: |
+          chmod +x boot-smoke.sh
+          ./boot-smoke.sh
