@@ -128,8 +128,16 @@ fn landlock_abi_version() -> i32 {
 }
 
 /// The seccomp filter for the command (built before fork).
-fn build_seccomp(allow_net: bool) -> anyhow::Result<seccompiler::BpfProgram> {
-    use seccompiler::{SeccompAction, SeccompFilter, TargetArch};
+///
+/// `only_signal`: signals may go to this process only.
+fn build_seccomp(
+    allow_net: bool,
+    only_signal: Option<u32>,
+) -> anyhow::Result<seccompiler::BpfProgram> {
+    use seccompiler::{
+        SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+        SeccompRule, TargetArch,
+    };
     let mut deny: Vec<i64> = vec![
         libc::SYS_ptrace,
         libc::SYS_process_vm_readv,
@@ -143,7 +151,25 @@ fn build_seccomp(allow_net: bool) -> anyhow::Result<seccompiler::BpfProgram> {
             libc::SYS_io_uring_register,
         ]);
     }
-    let rules = deny.into_iter().map(|nr| (nr, Vec::new())).collect();
+    if only_signal.is_some() {
+        deny.extend([
+            libc::SYS_tkill,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
+            libc::SYS_pidfd_send_signal,
+        ]);
+    }
+    let mut rules: std::collections::BTreeMap<i64, Vec<SeccompRule>> =
+        deny.into_iter().map(|nr| (nr, Vec::new())).collect();
+    if let Some(pid) = only_signal {
+        for nr in [libc::SYS_kill, libc::SYS_tgkill] {
+            let other =
+                SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, u64::from(pid))
+                    .and_then(|c| SeccompRule::new(vec![c]))
+                    .map_err(|e| anyhow::anyhow!("seccomp rule: {e}"))?;
+            rules.insert(nr, vec![other]);
+        }
+    }
     let arch = if cfg!(target_arch = "x86_64") {
         TargetArch::x86_64
     } else if cfg!(target_arch = "aarch64") {
@@ -194,7 +220,7 @@ pub fn execute(opts: ExecOpts) -> anyhow::Result<ExecResult> {
         .collect();
     all_ro.extend(opts.ro_paths.iter().cloned());
     let rw_paths = opts.rw_paths.clone();
-    let seccomp = build_seccomp(opts.allow_net)?;
+    let seccomp = build_seccomp(opts.allow_net, None)?;
     let mem_mb = opts.mem_mb;
     let max_procs = opts.max_procs;
     let allow_net = opts.allow_net;
@@ -393,6 +419,25 @@ fn kill_tree(pgid: i32, child: &mut Child, kill_main: bool) -> usize {
         }
     }
     killed.len()
+}
+
+/// Lock the calling process down for good: read-only access to `ro`,
+/// read-write to `rw`, no network, no `ptrace`, no signals to others. Survives `execve`. Used by
+/// the language kits' worker (`sieve __kit-jail`), which is single-threaded.
+/// Fails if the kernel cannot enforce it.
+pub fn lock_down_self(ro: &[PathBuf], rw: &[PathBuf]) -> anyhow::Result<()> {
+    let abi = landlock_abi_version();
+    if abi < 1 {
+        bail!("this Linux kernel does not offer Landlock (needs 5.13 or newer), so cell code cannot be locked down");
+    }
+    let seccomp = build_seccomp(false, Some(std::process::id()))?;
+    // (restrict_self sets no_new_privs, which the seccomp filter needs too.)
+    match apply_landlock(ro, rw, abi, false) {
+        Ok(RulesetStatus::NotEnforced) => bail!("Landlock rules were not enforced"),
+        Ok(_) => {}
+        Err(e) => bail!(e),
+    }
+    seccompiler::apply_filter(&seccomp).map_err(|e| anyhow::anyhow!("seccomp: {e}"))
 }
 
 fn apply_landlock(
