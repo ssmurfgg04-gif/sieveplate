@@ -23,10 +23,11 @@ were not done.
 
 Workflow: [`.github/workflows/cluster-scale.yml`](../.github/workflows/cluster-scale.yml)
 (`scripts/cluster-scale.sh`, table and gate: `scripts/cluster-scale-check.py`).
-Run [51570103809](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51570103809)
-at commit dccf3f9. Two small changes came after it: writers of the same key in
-one process take turns on a quorum, and renewals are spaced from start to
-start, so a slow bucket does not delay them.
+Run [51603723238](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51603723238)
+at commit c19f818. Runners differ from run to run, so compare within a row,
+not between rows; two more complete runs of nearly the same code:
+[51597620538](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51597620538),
+[51570103809](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51570103809).
 
 Three builds in the same job on the same runner, one after the other, each on
 an empty bucket:
@@ -52,48 +53,55 @@ Columns with slashes: 1.0.0 / one claim, batches / second machine.
 
 | nodes | store | saves/s: 1.0.0 | one claim, batches | second machine | save p50 ms | all cells back s | idle store ops/s per node |
 |---|---|---|---|---|---|---|---|
-| 3 | 1 bucket | 468 | 4,854 | 17,957 | 96.5 / 8.5 / 2.6 | 2.5 / 2.5 / 2.3 | 59.9 / 15.0 / 15.0 |
-| 5 | 1 bucket | 476 | 7,464 | 23,809 | 168.1 / 10.4 / 3.2 | 3.0 / 2.6 / 2.3 | 73.8 / 23.4 / 23.5 |
-| 8 | 1 bucket | 527 | 10,241 | 37,990 | 225.7 / 11.4 / 3.2 | 3.5 / 2.6 / 2.2 | 89.2 / 36.2 / 36.1 |
-| 3 | 3 buckets | 88 | 1,679 | 16,650 | 520.4 / 27.9 / 2.6 | 8.3 / 8.3 / 6.7 | 25.9 / 12.2 / 12.2 |
-| 5 | 3 buckets | 159 | 2,739 | 37,110 | 486.1 / 28.7 / 1.9 | 9.3 / 8.5 / 6.9 | 33.9 / 21.0 / 21.0 |
-| 8 | 3 buckets | 25 | 2,055 | 26,120 | 838.8 / 55.7 / 3.8 | 51.6 / 9.9 / 7.2 | 36.6 / 34.2 / 34.2 |
+| 3 | 1 bucket | 519 | 6,110 | 17,605 | 90.4 / 7.6 / 2.6 | 2.7 / 2.5 / 2.2 | 63.0 / 15.0 / 15.0 |
+| 5 | 1 bucket | 229 | 4,078 | 11,917 | 226.4 / 10.7 / 2.9 | 4.5 / 3.0 / 2.6 | 62.4 / 23.8 / 24.0 |
+| 8 | 1 bucket | 549 | 9,802 | 36,383 | 219.0 / 11.7 / 3.1 | 3.9 / 3.0 / 2.2 | 90.8 / 36.1 / 36.6 |
+| 3 | 3 buckets | 193 | 2,782 | 26,835 | 235.9 / 16.7 / 1.7 | 8.7 / 7.3 / 6.8 | 26.2 / 12.2 / 12.2 |
+| 5 | 3 buckets | 78 | 1,858 | 27,998 | 728.9 / 38.8 / 2.4 | 12.9 / 9.6 / 6.8 | 30.8 / 21.0 / 21.0 |
+| 8 | 3 buckets | 0 | 1,347 | 18,320 | 945.2 / 84.8 / 5.4 | 59.3 (11 never) / 10.3 / 7.7 | 32.3 / 34.2 / 34.2 |
 
 ### 64 cells per node
 
 | nodes | store | saves/s: 1.0.0 | one claim, batches | second machine | save p50 ms | all cells back s | idle store ops/s per node |
 |---|---|---|---|---|---|---|---|
-| 3 | 1 bucket | 380 | 5,676 | 18,198 | 105.4 / 8.5 / 2.5 | 3.4 / 2.8 / 2.5 | 168.7 / 34.8 / 34.2 |
-| 5 | 1 bucket | 316 | 8,253 | 23,120 | 164.6 / 9.2 / 3.3 | 8.3 / 2.9 / 2.6 | 192.8 / 61.7 / 62.4 |
-| 8 | 1 bucket | 337 | 10,713 | 34,066 | 197.4 / 11.1 / 3.5 | 13.1 / 3.0 / 2.6 | 240.3 / 103.2 / 104.3 |
-| 3 | 3 buckets | 37 | 1,588 | 14,931 | 691.6 / 27.0 / 3.0 | 61.7 (2 never) / 10.0 / 9.6 | 58.8 / 31.4 / 31.4 |
-| 5 | 3 buckets | 96 | 2,154 | 33,671 | 507.3 / 31.8 / 2.2 | 46.2 (4 never) / 10.2 / 8.3 | 81.9 / 59.3 / 59.2 |
-| 8 | 3 buckets | 9 | 1,059 | 23,064 | 755.6 / 64.2 / 3.9 | 68.1 (13 never) / 11.5 / 9.0 | 23.4 / 99.9 / 99.5 |
+| 3 | 1 bucket | 399 | 6,233 | 17,921 | 105.4 / 7.5 / 2.6 | 3.7 / 2.8 / 2.5 | 175.0 / 34.2 / 34.8 |
+| 5 | 1 bucket | 145 | 7,023 | 19,050 | 290.5 / 8.7 / 3.0 | 13.2 / 2.9 / 2.7 | 176.0 / 62.0 / 61.7 |
+| 8 | 1 bucket | 368 | 9,149 | 32,322 | 202.1 / 10.7 / 3.7 | 7.7 / 3.3 / 2.7 | 242.2 / 103.0 / 103.2 |
+| 3 | 3 buckets | 133 | 2,106 | 24,000 | 302.5 / 21.9 / 1.9 | 17.0 / 8.6 / 8.1 | 76.2 / 31.4 / 31.4 |
+| 5 | 3 buckets | 26 | 1,225 | 25,229 | 800.9 / 45.5 / 2.8 | 63.3 (9 never) / 12.0 / 8.7 | 72.8 / 59.4 / 59.4 |
+| 8 | 3 buckets | no result | 63 | 10,563 | no result / 722.5 / 6.9 | no result / 10.8 / 11.3 | no result / 98.2 / 97.7 |
 
 ### What it says
 
 - **Nothing lost, nothing applied twice.** 204 trials of the new build,
-  74 million acknowledged writes, through kills, freezes, partitions, bucket
+  65 million acknowledged writes, through kills, freezes, partitions, bucket
   loss and both machines of a pair dying at once: 0 lost, 0 duplicated,
-  0 stale answers, and every cell back every time.
-- **Saves.** 10 to 19 times 1.0.0's rate on one bucket at 16 cells per node,
+  0 stale answers, and every cell back every time. The two other runs above
+  add 408 trials and 145 million writes with the same result.
+- **Saves.** 12 to 18 times 1.0.0's rate on one bucket at 16 cells per node,
   and still growing at 8 nodes, where 1.0.0 stood still. On three buckets
-  1.0.0 broke down with more nodes (25 writes/s at 8 nodes, 9 with 64 cells
-  each); batches keep 1,000 to 2,700. Second machine first adds another
-  factor of 3 to 22, most on the slow store, because a write no longer waits
-  for it.
-- **Takeover.** On one bucket close to the 2 s that claim and hold add up to,
-  at every size; 1.0.0 was as fast at 3 nodes and fell behind with more cells
-  (13.1 s at 8 nodes with 64 cells each). On three buckets every cell comes
-  back, in 8 to 12 s; 1.0.0 left cells unowned past the 60 s limit at 64 cells
-  per node.
-- **Not better:** at 3 nodes with 16 cells takeover is no faster than 1.0.0
-  (2.5 s against 2.5 s, 8.3 s against 8.3 s), because waiting out the claim
-  and the hold is nearly all of it. At 8 nodes with 64 cells on three buckets
-  the idle traffic is higher than 1.0.0's (100 against 23 store operations a
-  second per node): 1.0.0 was too overloaded to renew its leases there, and
-  these five seconds include the first read of every lease, which happens
-  once.
+  1.0.0 broke down with more nodes (0 writes/s at 8 nodes in this run, 25 in
+  the two others); batches keep 1,200 to 2,800, but for the slow row
+  below. Second machine first adds another factor of 3 to 21, most on the
+  slow store, because a write no longer waits for it.
+- **The slow row.** At 8 nodes with 64 cells on three buckets
+  the median is 63 writes/s: only the first trial of a case waits 5 s before
+  it writes (1,681/s), the other two write into the start of 512 cells, which
+  swamps this one runner (63 and 13 a second; 1,711 to 1,805 once that is
+  over). 1.0.0 gave no result there at all.
+- **Takeover.** On one bucket 2.5 to 3.3 s at every size, close to the 2 s
+  that claim and hold add up to; 1.0.0 took 2.7 to 13.2 s. On three buckets
+  every cell comes back, in 7 to 12 s; 1.0.0 left cells unowned past the 60 s
+  limit in two of the setups.
+- **Upgrading.** With every second node still on 1.0.0, a dead node's cells
+  come back as fast as without: 2.1 to 2.6 s on one bucket, 6 to 8 s on three.
+- **Not better:** at 3 nodes with 16 cells takeover gains little (2.7 s to
+  2.5 s, 8.7 s to 7.3 s; no difference in an earlier run), because waiting out
+  the claim and the hold is nearly all of it. At 8 nodes with 64 cells on
+  three buckets the idle traffic is 98 store operations a second per node,
+  more than the 23 of 1.0.0 in an earlier run: 1.0.0 was too overloaded to
+  renew its leases there, and these five seconds include the first read of
+  every lease, which happens once.
 - **A lone writer gains little.** The rates come from many writers sharing
   one bucket write (16 clients per node here). One client writing alone still
   waits for one bucket round trip per write.
@@ -122,86 +130,85 @@ how many of the next dead node's cells the healed node took, per trial.
 
 | nodes | store | build | cells/node | mode | saves/s | save p50 ms | save p99 ms | all cells back ms | takeover p50 ms | idle store ops/s per node | store ops per save | cells not back in 60 s | healed node adopted | acked | lost | dup | stale |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 3 | 1 bucket | 1.0.0 | 16 | kill | 468 | 96.5 | 205.7 | 2,530 | 2,322 | 59.9 | 2.45 | 0 | - | 19,658 | 0 | 0 | 0 |
-| 3 | 1 bucket | bucket ack | 16 | kill | 4,854 | 8.5 | 31.8 | 2,490 | 2,440 | 15.0 | 0.13 | 0 | - | 204,462 | 0 | 0 | 0 |
-| 3 | 1 bucket | second machine | 16 | kill | 17,957 | 2.6 | 3.8 | 2,342 | 2,268 | 15.0 | 0.00 | 0 | - | 663,234 | 0 | 0 | 0 |
-| 3 | 1 bucket | 1.0.0 | 64 | kill | 380 | 105.4 | 258.9 | 3,411 | 2,932 | 168.7 | 3.69 | 0 | - | 17,170 | 0 | 0 | 0 |
-| 3 | 1 bucket | bucket ack | 64 | kill | 5,676 | 8.5 | 16.1 | 2,767 | 2,702 | 34.8 | 0.11 | 0 | - | 229,270 | 0 | 0 | 0 |
-| 3 | 1 bucket | second machine | 64 | kill | 18,198 | 2.5 | 3.9 | 2,541 | 2,510 | 34.2 | 0.00 | 0 | - | 686,602 | 0 | 0 | 0 |
-| 3 | 1 bucket | bucket ack | 16 | pause | 5,071 | 8.6 | 15.6 | 3,241 | 3,233 | 14.9 | 0.13 | 0 | - | 271,602 | 0 | 0 | 0 |
-| 3 | 1 bucket | second machine | 16 | pause | 16,910 | 2.7 | 5.3 | 3,240 | 3,232 | 15.0 | 0.00 | 0 | - | 787,534 | 0 | 0 | 0 |
-| 3 | 1 bucket | bucket ack | 16 | partition | 5,231 | 8.6 | 16.1 | 2,275 | 2,243 | 14.8 | 0.13 | 0 | 8/6/8 | 458,108 | 0 | 0 | 0 |
-| 3 | 1 bucket | second machine | 16 | partition | 17,217 | 2.7 | 5.2 | 2,285 | 2,236 | 14.8 | 0.00 | 0 | 8/10/8 | 1,260,984 | 0 | 0 | 0 |
-| 3 | 1 bucket | bucket ack | 16 | bucket-partition | 5,357 | 8.5 | 15.8 | 3,255 | 3,245 | 14.8 | 0.13 | 0 | 8/8/8 | 748,167 | 0 | 0 | 0 |
-| 3 | 1 bucket | second machine | 16 | bucket-partition | 16,992 | 2.7 | 5.1 | 2,955 | 2,952 | 14.8 | 0.00 | 0 | 11/11/6 | 2,083,235 | 0 | 0 | 0 |
-| 3 | 1 bucket | second machine | 16 | kill-pair | 17,463 | 2.6 | 5.0 | 5,538 | 5,506 | 15.6 | 0.00 | 0 | - | 633,354 | 0 | 0 | 0 |
-| 3 | 1 bucket | upgrading | 16 | kill | 1,350 | 34.1 | 77.8 | 2,716 | 2,689 | 77.8 | 0.89 | 0 | - | 144,526 | 0 | 0 | 0 |
-| 5 | 1 bucket | 1.0.0 | 16 | kill | 476 | 168.1 | 276.8 | 3,031 | 2,900 | 73.8 | 2.64 | 0 | - | 21,647 | 0 | 0 | 0 |
-| 5 | 1 bucket | bucket ack | 16 | kill | 7,464 | 10.4 | 17.2 | 2,604 | 2,540 | 23.4 | 0.13 | 0 | - | 319,684 | 0 | 0 | 0 |
-| 5 | 1 bucket | second machine | 16 | kill | 23,809 | 3.2 | 5.8 | 2,279 | 2,249 | 23.5 | 0.00 | 0 | - | 942,807 | 0 | 0 | 0 |
-| 5 | 1 bucket | 1.0.0 | 64 | kill | 316 | 164.6 | 367.8 | 8,296 | 4,208 | 192.8 | 4.69 | 0 | - | 18,858 | 0 | 0 | 0 |
-| 5 | 1 bucket | bucket ack | 64 | kill | 8,253 | 9.2 | 25.0 | 2,877 | 2,763 | 61.7 | 0.11 | 0 | - | 334,052 | 0 | 0 | 0 |
-| 5 | 1 bucket | second machine | 64 | kill | 23,120 | 3.3 | 6.3 | 2,648 | 2,576 | 62.4 | 0.00 | 0 | - | 905,216 | 0 | 0 | 0 |
-| 5 | 1 bucket | bucket ack | 16 | pause | 7,149 | 10.8 | 19.1 | 3,421 | 3,409 | 23.4 | 0.13 | 0 | - | 402,383 | 0 | 0 | 0 |
-| 5 | 1 bucket | second machine | 16 | pause | 22,283 | 3.4 | 7.1 | 2,223 | 2,218 | 23.6 | 0.00 | 0 | - | 1,092,574 | 0 | 0 | 0 |
-| 5 | 1 bucket | bucket ack | 16 | partition | 7,145 | 10.9 | 18.5 | 3,042 | 2,406 | 23.4 | 0.13 | 0 | 3/4/2 | 654,497 | 0 | 0 | 0 |
-| 5 | 1 bucket | second machine | 16 | partition | 22,970 | 3.4 | 6.3 | 2,384 | 2,372 | 23.5 | 0.00 | 0 | 2/0/7 | 1,861,123 | 0 | 0 | 0 |
-| 5 | 1 bucket | bucket ack | 16 | bucket-partition | 7,192 | 10.8 | 18.5 | 3,458 | 3,403 | 23.5 | 0.13 | 0 | 6/3/4 | 1,057,616 | 0 | 0 | 0 |
-| 5 | 1 bucket | second machine | 16 | bucket-partition | 22,044 | 3.4 | 6.7 | 2,993 | 2,985 | 23.6 | 0.00 | 0 | 3/3/2 | 2,982,491 | 0 | 0 | 0 |
-| 5 | 1 bucket | second machine | 16 | kill-pair | 22,382 | 3.4 | 7.1 | 5,566 | 5,443 | 23.6 | 0.00 | 0 | - | 1,041,056 | 0 | 0 | 0 |
-| 8 | 1 bucket | 1.0.0 | 16 | kill | 527 | 225.7 | 456.7 | 3,530 | 3,454 | 89.2 | 3.16 | 0 | - | 25,819 | 0 | 0 | 0 |
-| 8 | 1 bucket | bucket ack | 16 | kill | 10,241 | 11.4 | 45.3 | 2,576 | 2,475 | 36.2 | 0.13 | 0 | - | 437,226 | 0 | 0 | 0 |
-| 8 | 1 bucket | second machine | 16 | kill | 37,990 | 3.2 | 6.8 | 2,226 | 2,165 | 36.1 | 0.01 | 0 | - | 1,518,986 | 0 | 0 | 0 |
-| 8 | 1 bucket | 1.0.0 | 64 | kill | 337 | 197.4 | 469.8 | 13,054 | 4,845 | 240.3 | 6.87 | 0 | - | 23,937 | 0 | 0 | 0 |
-| 8 | 1 bucket | bucket ack | 64 | kill | 10,713 | 11.1 | 42.1 | 2,987 | 2,811 | 103.2 | 0.11 | 0 | - | 448,405 | 0 | 0 | 0 |
-| 8 | 1 bucket | second machine | 64 | kill | 34,066 | 3.5 | 8.7 | 2,578 | 2,506 | 104.3 | 0.01 | 0 | - | 1,317,316 | 0 | 0 | 0 |
-| 8 | 1 bucket | bucket ack | 16 | pause | 9,872 | 11.8 | 44.0 | 3,630 | 2,435 | 36.0 | 0.13 | 0 | - | 549,597 | 0 | 0 | 0 |
-| 8 | 1 bucket | second machine | 16 | pause | 37,753 | 3.2 | 7.6 | 2,356 | 2,354 | 36.8 | 0.01 | 0 | - | 1,902,954 | 0 | 0 | 0 |
-| 8 | 1 bucket | bucket ack | 16 | partition | 9,915 | 12.0 | 38.9 | 2,646 | 2,602 | 36.0 | 0.13 | 0 | 1/4/1 | 906,451 | 0 | 0 | 0 |
-| 8 | 1 bucket | second machine | 16 | partition | 37,653 | 3.2 | 7.1 | 2,584 | 2,577 | 36.1 | 0.01 | 0 | 1/0/4 | 3,011,864 | 0 | 0 | 0 |
-| 8 | 1 bucket | bucket ack | 16 | bucket-partition | 9,654 | 12.2 | 38.6 | 3,640 | 3,611 | 36.3 | 0.13 | 0 | 3/2/3 | 1,458,426 | 0 | 0 | 0 |
-| 8 | 1 bucket | second machine | 16 | bucket-partition | 36,693 | 3.2 | 7.2 | 3,166 | 3,160 | 37.7 | 0.01 | 0 | 2/0/1 | 5,136,743 | 0 | 0 | 0 |
-| 8 | 1 bucket | second machine | 16 | kill-pair | 36,644 | 3.2 | 7.3 | 5,545 | 5,463 | 36.2 | 0.01 | 0 | - | 1,758,893 | 0 | 0 | 0 |
-| 3 | 3 buckets | 1.0.0 | 16 | kill | 88 | 520.4 | 900.2 | 8,269 | 7,614 | 25.9 | 2.83 | 0 | - | 5,083 | 0 | 0 | 0 |
-| 3 | 3 buckets | bucket ack | 16 | kill | 1,679 | 27.9 | 61.6 | 8,344 | 7,779 | 12.2 | 0.13 | 0 | - | 89,153 | 0 | 0 | 0 |
-| 3 | 3 buckets | second machine | 16 | kill | 16,650 | 2.6 | 7.2 | 6,718 | 6,684 | 12.2 | 0.00 | 0 | - | 702,642 | 0 | 0 | 0 |
-| 3 | 3 buckets | 1.0.0 | 64 | kill | 37 | 691.6 | 981.5 | 61,686 | 12,493 | 58.8 | 10.11 | 2 | - | 3,490 | 0 | 0 | 0 |
-| 3 | 3 buckets | bucket ack | 64 | kill | 1,588 | 27.0 | 186.1 | 10,009 | 8,890 | 31.4 | 0.16 | 0 | - | 94,926 | 0 | 0 | 0 |
-| 3 | 3 buckets | second machine | 64 | kill | 14,931 | 3.0 | 7.9 | 9,591 | 9,325 | 31.4 | 0.00 | 0 | - | 562,326 | 0 | 0 | 0 |
-| 3 | 3 buckets | bucket ack | 16 | pause | 1,580 | 29.2 | 59.6 | 8,681 | 8,635 | 12.2 | 0.13 | 0 | - | 109,388 | 0 | 0 | 0 |
-| 3 | 3 buckets | second machine | 16 | pause | 15,074 | 2.9 | 7.6 | 7,674 | 7,560 | 12.2 | 0.00 | 0 | - | 836,095 | 0 | 0 | 0 |
-| 3 | 3 buckets | bucket ack | 16 | partition | 1,566 | 30.0 | 52.6 | 9,217 | 8,660 | 12.2 | 0.13 | 0 | 7/11/0 | 182,654 | 0 | 0 | 0 |
-| 3 | 3 buckets | second machine | 16 | partition | 16,380 | 2.6 | 7.6 | 6,927 | 6,891 | 12.2 | 0.00 | 0 | 9/9/11 | 1,390,336 | 0 | 0 | 0 |
-| 3 | 3 buckets | bucket ack | 16 | bucket-partition | 1,590 | 29.1 | 56.7 | 7,815 | 7,533 | 12.2 | 0.14 | 0 | 9/0/8 | 297,053 | 0 | 0 | 0 |
-| 3 | 3 buckets | second machine | 16 | bucket-partition | 14,507 | 3.0 | 8.6 | 7,073 | 7,003 | 12.2 | 0.00 | 0 | 7/9/9 | 2,164,846 | 0 | 0 | 0 |
-| 3 | 3 buckets | second machine | 16 | kill-pair | 14,863 | 2.9 | 8.1 | 8,572 | 8,539 | 12.2 | 0.00 | 0 | - | 507,447 | 0 | 0 | 0 |
-| 3 | 3 buckets | upgrading | 16 | kill | 203 | 229.8 | 472.3 | 9,284 | 8,857 | 29.2 | 1.30 | 0 | - | 70,544 | 0 | 0 | 0 |
-| 5 | 3 buckets | 1.0.0 | 16 | kill | 159 | 486.1 | 858.5 | 9,302 | 8,332 | 33.9 | 2.81 | 0 | - | 9,523 | 0 | 0 | 0 |
-| 5 | 3 buckets | bucket ack | 16 | kill | 2,739 | 28.7 | 55.6 | 8,548 | 7,640 | 21.0 | 0.14 | 0 | - | 165,634 | 0 | 0 | 0 |
-| 5 | 3 buckets | second machine | 16 | kill | 37,110 | 1.9 | 4.9 | 6,873 | 6,822 | 21.0 | 0.00 | 0 | - | 1,705,323 | 0 | 0 | 0 |
-| 5 | 3 buckets | 1.0.0 | 64 | kill | 96 | 507.3 | 960.9 | 46,243 | 19,395 | 81.9 | 6.15 | 4 | - | 10,338 | 0 | 0 | 0 |
-| 5 | 3 buckets | bucket ack | 64 | kill | 2,154 | 31.8 | 258.8 | 10,170 | 8,831 | 59.3 | 0.20 | 0 | - | 156,609 | 0 | 0 | 0 |
-| 5 | 3 buckets | second machine | 64 | kill | 33,671 | 2.2 | 6.4 | 8,284 | 8,100 | 59.2 | 0.00 | 0 | - | 1,300,964 | 0 | 0 | 0 |
-| 5 | 3 buckets | bucket ack | 16 | pause | 2,114 | 37.1 | 77.6 | 10,226 | 10,146 | 21.0 | 0.15 | 0 | - | 168,533 | 0 | 0 | 0 |
-| 5 | 3 buckets | second machine | 16 | pause | 33,841 | 2.2 | 6.0 | 7,793 | 6,676 | 21.0 | 0.00 | 0 | - | 1,957,733 | 0 | 0 | 0 |
-| 5 | 3 buckets | bucket ack | 16 | partition | 2,363 | 33.7 | 61.4 | 9,431 | 8,713 | 21.0 | 0.14 | 0 | 3/3/0 | 353,667 | 0 | 0 | 0 |
-| 5 | 3 buckets | second machine | 16 | partition | 36,826 | 2.0 | 5.5 | 7,258 | 6,641 | 21.0 | 0.00 | 0 | 4/5/4 | 3,520,462 | 0 | 0 | 0 |
-| 5 | 3 buckets | bucket ack | 16 | bucket-partition | 2,105 | 36.5 | 74.0 | 10,132 | 8,996 | 21.0 | 0.15 | 0 | 4/7/5 | 448,336 | 0 | 0 | 0 |
-| 5 | 3 buckets | second machine | 16 | bucket-partition | 32,725 | 2.2 | 6.8 | 7,272 | 7,255 | 21.0 | 0.00 | 0 | 3/4/5 | 4,991,174 | 0 | 0 | 0 |
-| 5 | 3 buckets | second machine | 16 | kill-pair | 33,752 | 2.2 | 5.6 | 7,630 | 7,604 | 21.0 | 0.00 | 0 | - | 1,426,879 | 0 | 0 | 0 |
-| 8 | 3 buckets | 1.0.0 | 16 | kill | 25 | 838.8 | 999.3 | 51,611 | 24,466 | 36.6 | 21.99 | 0 | - | 5,154 | 0 | 0 | 0 |
-| 8 | 3 buckets | bucket ack | 16 | kill | 2,055 | 55.7 | 222.5 | 9,914 | 9,010 | 34.2 | 0.21 | 0 | - | 123,426 | 0 | 0 | 0 |
-| 8 | 3 buckets | second machine | 16 | kill | 26,120 | 3.8 | 21.1 | 7,232 | 7,033 | 34.2 | 0.01 | 0 | - | 1,196,146 | 0 | 0 | 0 |
-| 8 | 3 buckets | 1.0.0 | 64 | kill | 9 | 755.6 | 1,000.6 | 68,079 | 53,638 | 23.4 | 76.20 | 13 | - | 1,086 | 0 | 0 | 0 |
-| 8 | 3 buckets | bucket ack | 64 | kill | 1,059 | 64.2 | 716.4 | 11,538 | 9,669 | 99.9 | 0.73 | 0 | - | 121,149 | 0 | 0 | 0 |
-| 8 | 3 buckets | second machine | 64 | kill | 23,064 | 3.9 | 28.2 | 8,953 | 8,855 | 99.5 | 0.02 | 0 | - | 985,800 | 0 | 0 | 0 |
-| 8 | 3 buckets | bucket ack | 16 | pause | 1,938 | 58.3 | 244.7 | 11,054 | 9,727 | 34.0 | 0.24 | 0 | - | 164,558 | 0 | 0 | 0 |
-| 8 | 3 buckets | second machine | 16 | pause | 27,654 | 3.5 | 24.2 | 7,046 | 7,020 | 34.0 | 0.01 | 0 | - | 1,615,688 | 0 | 0 | 0 |
-| 8 | 3 buckets | bucket ack | 16 | partition | 1,946 | 58.8 | 206.4 | 11,041 | 10,222 | 34.0 | 0.22 | 0 | 2/1/1 | 274,200 | 0 | 0 | 0 |
-| 8 | 3 buckets | second machine | 16 | partition | 28,222 | 3.5 | 16.4 | 7,926 | 7,311 | 34.2 | 0.01 | 0 | 2/1/5 | 2,918,559 | 0 | 0 | 0 |
-| 8 | 3 buckets | bucket ack | 16 | bucket-partition | 1,836 | 60.6 | 288.8 | 9,664 | 8,489 | 34.1 | 0.24 | 0 | 2/1/1 | 390,374 | 0 | 0 | 0 |
-| 8 | 3 buckets | second machine | 16 | bucket-partition | 23,729 | 3.8 | 21.3 | 7,600 | 7,557 | 34.2 | 0.01 | 0 | 6/3/3 | 4,131,497 | 0 | 0 | 0 |
-| 8 | 3 buckets | second machine | 16 | kill-pair | 26,433 | 3.8 | 21.8 | 7,793 | 7,592 | 34.0 | 0.01 | 0 | - | 1,139,637 | 0 | 0 | 0 |
+| 3 | 1 bucket | 1.0.0 | 16 | kill | 519 | 90.4 | 175.4 | 2,708 | 2,606 | 63.0 | 2.44 | 0 | - | 22,011 | 0 | 0 | 0 |
+| 3 | 1 bucket | bucket ack | 16 | kill | 6,110 | 7.6 | 12.5 | 2,481 | 2,306 | 15.0 | 0.13 | 0 | - | 254,657 | 0 | 0 | 0 |
+| 3 | 1 bucket | second machine | 16 | kill | 17,605 | 2.6 | 5.1 | 2,212 | 2,149 | 15.0 | 0.00 | 0 | - | 663,203 | 0 | 0 | 0 |
+| 3 | 1 bucket | 1.0.0 | 64 | kill | 399 | 105.4 | 232.8 | 3,722 | 3,167 | 175.0 | 3.40 | 0 | - | 18,525 | 0 | 0 | 0 |
+| 3 | 1 bucket | bucket ack | 64 | kill | 6,233 | 7.5 | 21.2 | 2,804 | 2,729 | 34.2 | 0.11 | 0 | - | 264,756 | 0 | 0 | 0 |
+| 3 | 1 bucket | second machine | 64 | kill | 17,921 | 2.6 | 5.0 | 2,500 | 2,455 | 34.8 | 0.00 | 0 | - | 685,427 | 0 | 0 | 0 |
+| 3 | 1 bucket | bucket ack | 16 | pause | 5,926 | 7.8 | 13.1 | 3,246 | 3,235 | 15.3 | 0.13 | 0 | - | 319,975 | 0 | 0 | 0 |
+| 3 | 1 bucket | second machine | 16 | pause | 17,182 | 2.7 | 5.3 | 3,238 | 2,182 | 15.0 | 0.00 | 0 | - | 835,136 | 0 | 0 | 0 |
+| 3 | 1 bucket | bucket ack | 16 | partition | 5,777 | 7.9 | 16.2 | 2,836 | 2,825 | 15.0 | 0.13 | 0 | 6/9/8 | 512,764 | 0 | 0 | 0 |
+| 3 | 1 bucket | second machine | 16 | partition | 17,029 | 2.7 | 5.2 | 2,242 | 2,229 | 15.1 | 0.00 | 0 | 8/6/8 | 1,291,423 | 0 | 0 | 0 |
+| 3 | 1 bucket | bucket ack | 16 | bucket-partition | 5,864 | 7.9 | 12.9 | 3,253 | 3,244 | 15.1 | 0.13 | 0 | 9/8/14 | 846,559 | 0 | 0 | 0 |
+| 3 | 1 bucket | second machine | 16 | bucket-partition | 17,030 | 2.7 | 5.2 | 2,959 | 2,952 | 15.0 | 0.00 | 0 | 10/8/9 | 2,196,253 | 0 | 0 | 0 |
+| 3 | 1 bucket | second machine | 16 | kill-pair | 17,029 | 2.7 | 5.3 | 5,577 | 5,548 | 15.0 | 0.00 | 0 | - | 630,529 | 0 | 0 | 0 |
+| 3 | 1 bucket | upgrading | 16 | kill | 1,490 | 31.1 | 67.3 | 2,424 | 2,377 | 87.5 | 0.89 | 0 | - | 79,978 | 0 | 0 | 0 |
+| 5 | 1 bucket | 1.0.0 | 16 | kill | 229 | 226.4 | 891.9 | 4,502 | 3,914 | 62.4 | 4.70 | 0 | - | 10,107 | 0 | 0 | 0 |
+| 5 | 1 bucket | bucket ack | 16 | kill | 4,078 | 10.7 | 177.6 | 3,011 | 2,965 | 23.8 | 0.13 | 0 | - | 167,000 | 0 | 0 | 0 |
+| 5 | 1 bucket | second machine | 16 | kill | 11,917 | 2.9 | 85.9 | 2,575 | 2,393 | 24.0 | 0.01 | 0 | - | 496,833 | 0 | 0 | 0 |
+| 5 | 1 bucket | 1.0.0 | 64 | kill | 145 | 290.5 | 778.9 | 13,192 | 3,831 | 176.0 | 12.62 | 0 | - | 11,709 | 0 | 0 | 0 |
+| 5 | 1 bucket | bucket ack | 64 | kill | 7,023 | 8.7 | 65.7 | 2,867 | 2,739 | 62.0 | 0.11 | 0 | - | 281,546 | 0 | 0 | 0 |
+| 5 | 1 bucket | second machine | 64 | kill | 19,050 | 3.0 | 23.2 | 2,720 | 2,592 | 61.7 | 0.01 | 0 | - | 775,109 | 0 | 0 | 0 |
+| 5 | 1 bucket | bucket ack | 16 | pause | 4,975 | 10.0 | 105.6 | 3,409 | 3,408 | 23.7 | 0.13 | 0 | - | 265,427 | 0 | 0 | 0 |
+| 5 | 1 bucket | second machine | 16 | pause | 17,156 | 2.8 | 66.0 | 3,378 | 2,325 | 23.8 | 0.01 | 0 | - | 832,745 | 0 | 0 | 0 |
+| 5 | 1 bucket | bucket ack | 16 | partition | 5,835 | 9.9 | 111.2 | 3,340 | 2,445 | 23.4 | 0.13 | 0 | 2/4/2 | 452,103 | 0 | 0 | 0 |
+| 5 | 1 bucket | second machine | 16 | partition | 11,958 | 2.8 | 104.0 | 3,037 | 2,540 | 23.1 | 0.01 | 0 | 5/1/6 | 1,167,164 | 0 | 0 | 0 |
+| 5 | 1 bucket | bucket ack | 16 | bucket-partition | 3,574 | 10.0 | 203.1 | 3,478 | 3,376 | 23.4 | 0.13 | 0 | 4/4/16 | 677,690 | 0 | 0 | 0 |
+| 5 | 1 bucket | second machine | 16 | bucket-partition | 12,417 | 2.9 | 77.5 | 3,106 | 3,101 | 23.5 | 0.01 | 0 | 5/2/7 | 1,744,108 | 0 | 0 | 0 |
+| 5 | 1 bucket | second machine | 16 | kill-pair | 13,072 | 2.8 | 97.7 | 5,586 | 5,514 | 23.6 | 0.01 | 0 | - | 641,513 | 0 | 0 | 0 |
+| 8 | 1 bucket | 1.0.0 | 16 | kill | 549 | 219.0 | 501.2 | 3,924 | 3,843 | 90.8 | 2.96 | 0 | - | 26,676 | 0 | 0 | 0 |
+| 8 | 1 bucket | bucket ack | 16 | kill | 9,802 | 11.7 | 52.4 | 2,975 | 2,801 | 36.1 | 0.13 | 0 | - | 446,356 | 0 | 0 | 0 |
+| 8 | 1 bucket | second machine | 16 | kill | 36,383 | 3.1 | 14.5 | 2,208 | 2,123 | 36.6 | 0.01 | 0 | - | 1,445,496 | 0 | 0 | 0 |
+| 8 | 1 bucket | 1.0.0 | 64 | kill | 368 | 202.1 | 481.0 | 7,693 | 4,025 | 242.2 | 6.31 | 0 | - | 19,028 | 0 | 0 | 0 |
+| 8 | 1 bucket | bucket ack | 64 | kill | 9,149 | 10.7 | 63.3 | 3,338 | 3,052 | 103.0 | 0.11 | 0 | - | 387,476 | 0 | 0 | 0 |
+| 8 | 1 bucket | second machine | 64 | kill | 32,322 | 3.7 | 10.5 | 2,680 | 2,626 | 103.2 | 0.01 | 0 | - | 1,234,503 | 0 | 0 | 0 |
+| 8 | 1 bucket | bucket ack | 16 | pause | 9,522 | 12.5 | 37.3 | 3,627 | 2,539 | 36.2 | 0.13 | 0 | - | 528,114 | 0 | 0 | 0 |
+| 8 | 1 bucket | second machine | 16 | pause | 34,525 | 3.4 | 8.1 | 2,354 | 2,316 | 36.6 | 0.01 | 0 | - | 1,754,713 | 0 | 0 | 0 |
+| 8 | 1 bucket | bucket ack | 16 | partition | 9,778 | 12.1 | 51.3 | 3,322 | 2,674 | 36.0 | 0.13 | 0 | 3/1/3 | 889,542 | 0 | 0 | 0 |
+| 8 | 1 bucket | second machine | 16 | partition | 35,857 | 3.3 | 9.4 | 2,571 | 2,561 | 36.5 | 0.01 | 0 | 3/2/1 | 3,027,275 | 0 | 0 | 0 |
+| 8 | 1 bucket | bucket ack | 16 | bucket-partition | 9,538 | 12.0 | 54.7 | 3,618 | 3,576 | 36.6 | 0.13 | 0 | 2/2/2 | 1,412,272 | 0 | 0 | 0 |
+| 8 | 1 bucket | second machine | 16 | bucket-partition | 35,789 | 3.1 | 13.5 | 3,201 | 3,188 | 36.4 | 0.01 | 0 | 2/1/2 | 4,883,850 | 0 | 0 | 0 |
+| 8 | 1 bucket | second machine | 16 | kill-pair | 38,759 | 3.1 | 6.8 | 5,635 | 5,424 | 36.3 | 0.01 | 0 | - | 1,813,948 | 0 | 0 | 0 |
+| 3 | 3 buckets | 1.0.0 | 16 | kill | 193 | 235.9 | 462.9 | 8,699 | 8,000 | 26.2 | 2.38 | 0 | - | 11,215 | 0 | 0 | 0 |
+| 3 | 3 buckets | bucket ack | 16 | kill | 2,782 | 16.7 | 42.1 | 7,323 | 7,309 | 12.2 | 0.13 | 0 | - | 155,858 | 0 | 0 | 0 |
+| 3 | 3 buckets | second machine | 16 | kill | 26,835 | 1.7 | 3.2 | 6,755 | 6,726 | 12.2 | 0.00 | 0 | - | 1,185,360 | 0 | 0 | 0 |
+| 3 | 3 buckets | 1.0.0 | 64 | kill | 133 | 302.5 | 662.1 | 16,993 | 9,186 | 76.2 | 4.13 | 0 | - | 11,624 | 0 | 0 | 0 |
+| 3 | 3 buckets | bucket ack | 64 | kill | 2,106 | 21.9 | 62.1 | 8,576 | 8,328 | 31.4 | 0.12 | 0 | - | 131,533 | 0 | 0 | 0 |
+| 3 | 3 buckets | second machine | 64 | kill | 24,000 | 1.9 | 4.3 | 8,095 | 7,845 | 31.4 | 0.00 | 0 | - | 945,138 | 0 | 0 | 0 |
+| 3 | 3 buckets | bucket ack | 16 | pause | 1,919 | 24.1 | 56.3 | 9,798 | 9,746 | 12.2 | 0.14 | 0 | - | 155,232 | 0 | 0 | 0 |
+| 3 | 3 buckets | second machine | 16 | pause | 26,246 | 1.8 | 3.7 | 7,598 | 7,543 | 12.2 | 0.00 | 0 | - | 1,387,837 | 0 | 0 | 0 |
+| 3 | 3 buckets | bucket ack | 16 | partition | 2,310 | 20.1 | 48.4 | 7,415 | 7,380 | 12.2 | 0.13 | 0 | 7/7/9 | 306,491 | 0 | 0 | 0 |
+| 3 | 3 buckets | second machine | 16 | partition | 26,623 | 1.7 | 3.2 | 7,397 | 7,363 | 12.2 | 0.00 | 0 | 3/3/7 | 2,256,422 | 0 | 0 | 0 |
+| 3 | 3 buckets | bucket ack | 16 | bucket-partition | 2,025 | 23.1 | 49.6 | 8,605 | 8,588 | 12.2 | 0.13 | 0 | 8/10/5 | 407,946 | 0 | 0 | 0 |
+| 3 | 3 buckets | second machine | 16 | bucket-partition | 23,934 | 1.9 | 3.7 | 6,962 | 6,948 | 12.2 | 0.00 | 0 | 9/10/9 | 3,497,148 | 0 | 0 | 0 |
+| 3 | 3 buckets | second machine | 16 | kill-pair | 26,611 | 1.7 | 3.3 | 7,626 | 7,609 | 12.2 | 0.00 | 0 | - | 944,945 | 0 | 0 | 0 |
+| 3 | 3 buckets | upgrading | 16 | kill | 429 | 108.7 | 203.3 | 7,416 | 7,340 | 33.7 | 1.16 | 0 | - | 37,817 | 0 | 0 | 0 |
+| 5 | 3 buckets | 1.0.0 | 16 | kill | 78 | 728.9 | 994.9 | 12,861 | 11,045 | 30.8 | 5.48 | 0 | - | 5,821 | 0 | 0 | 0 |
+| 5 | 3 buckets | bucket ack | 16 | kill | 1,858 | 38.8 | 133.8 | 9,607 | 8,840 | 21.0 | 0.15 | 0 | - | 110,995 | 0 | 0 | 0 |
+| 5 | 3 buckets | second machine | 16 | kill | 27,998 | 2.4 | 9.0 | 6,797 | 6,417 | 21.0 | 0.00 | 0 | - | 1,255,183 | 0 | 0 | 0 |
+| 5 | 3 buckets | 1.0.0 | 64 | kill | 26 | 800.9 | 998.5 | 63,261 | 26,536 | 72.8 | 22.23 | 9 | - | 2,528 | 0 | 0 | 0 |
+| 5 | 3 buckets | bucket ack | 64 | kill | 1,225 | 45.5 | 368.1 | 12,049 | 10,628 | 59.4 | 0.32 | 0 | - | 116,915 | 0 | 0 | 0 |
+| 5 | 3 buckets | second machine | 64 | kill | 25,229 | 2.8 | 9.5 | 8,654 | 8,486 | 59.4 | 0.00 | 0 | - | 940,182 | 0 | 0 | 0 |
+| 5 | 3 buckets | bucket ack | 16 | pause | 1,639 | 45.1 | 148.9 | 9,104 | 9,089 | 21.0 | 0.17 | 0 | - | 131,665 | 0 | 0 | 0 |
+| 5 | 3 buckets | second machine | 16 | pause | 24,128 | 2.7 | 10.2 | 7,818 | 7,803 | 21.0 | 0.01 | 0 | - | 1,377,276 | 0 | 0 | 0 |
+| 5 | 3 buckets | bucket ack | 16 | partition | 1,623 | 46.4 | 166.2 | 11,182 | 9,291 | 21.0 | 0.17 | 0 | 0/3/7 | 247,310 | 0 | 0 | 0 |
+| 5 | 3 buckets | second machine | 16 | partition | 24,178 | 2.7 | 10.8 | 7,375 | 7,256 | 21.0 | 0.00 | 0 | 5/7/5 | 2,281,124 | 0 | 0 | 0 |
+| 5 | 3 buckets | bucket ack | 16 | bucket-partition | 1,646 | 45.5 | 183.1 | 12,544 | 10,246 | 21.0 | 0.19 | 0 | 5/3/5 | 364,245 | 0 | 0 | 0 |
+| 5 | 3 buckets | second machine | 16 | bucket-partition | 24,663 | 2.7 | 10.4 | 7,240 | 7,216 | 21.0 | 0.00 | 0 | 2/4/2 | 3,892,011 | 0 | 0 | 0 |
+| 5 | 3 buckets | second machine | 16 | kill-pair | 24,616 | 2.7 | 9.8 | 7,273 | 7,234 | 21.0 | 0.00 | 0 | - | 1,032,545 | 0 | 0 | 0 |
+| 8 | 3 buckets | 1.0.0 | 16 | kill | 0 | 945.2 | 988.5 | 59,315 | 42,912 | 32.3 | 992.25 | 11 | - | 193 | 0 | 0 | 0 |
+| 8 | 3 buckets | bucket ack | 16 | kill | 1,347 | 84.8 | 417.8 | 10,284 | 8,830 | 34.2 | 0.26 | 0 | - | 81,364 | 0 | 0 | 0 |
+| 8 | 3 buckets | second machine | 16 | kill | 18,320 | 5.4 | 25.7 | 7,673 | 7,451 | 34.2 | 0.01 | 0 | - | 822,936 | 0 | 0 | 0 |
+| 8 | 3 buckets | bucket ack | 64 | kill | 63 | 722.5 | 938.3 | 10,820 | 10,056 | 98.2 | 9.89 | 0 | - | 59,795 | 0 | 0 | 0 |
+| 8 | 3 buckets | second machine | 64 | kill | 10,563 | 6.9 | 57.3 | 11,263 | 10,443 | 97.7 | 0.05 | 0 | - | 569,070 | 0 | 0 | 0 |
+| 8 | 3 buckets | bucket ack | 16 | pause | 1,161 | 88.4 | 520.0 | 10,025 | 8,755 | 34.2 | 0.31 | 0 | - | 100,816 | 0 | 0 | 0 |
+| 8 | 3 buckets | second machine | 16 | pause | 15,892 | 6.2 | 29.2 | 7,488 | 7,355 | 34.2 | 0.02 | 0 | - | 982,888 | 0 | 0 | 0 |
+| 8 | 3 buckets | bucket ack | 16 | partition | 1,160 | 92.9 | 461.9 | 10,866 | 9,574 | 34.2 | 0.31 | 0 | 2/3/4 | 171,752 | 0 | 0 | 0 |
+| 8 | 3 buckets | second machine | 16 | partition | 15,900 | 6.2 | 31.7 | 7,674 | 7,586 | 34.2 | 0.02 | 0 | 2/2/0 | 1,645,465 | 0 | 0 | 0 |
+| 8 | 3 buckets | bucket ack | 16 | bucket-partition | 1,132 | 89.6 | 588.2 | 10,100 | 9,818 | 34.2 | 0.31 | 0 | 6/2/1 | 255,142 | 0 | 0 | 0 |
+| 8 | 3 buckets | second machine | 16 | bucket-partition | 16,510 | 6.1 | 26.9 | 7,874 | 7,811 | 34.2 | 0.01 | 0 | 1/1/1 | 2,685,381 | 0 | 0 | 0 |
+| 8 | 3 buckets | second machine | 16 | kill-pair | 15,802 | 5.9 | 30.9 | 10,334 | 10,231 | 34.2 | 0.02 | 0 | - | 687,872 | 0 | 0 | 0 |
 
 ## Dec 22: links and failover
 

@@ -38,7 +38,7 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
 | Datalog policy/query in the runtime | ● | ○ | ○ | ○ | ○ | ○ | ○ |
 | Reboot persistence of live objects | ● (sprint-verified @100k) | ● (managed) | ◐ (opt-in persistence) | ◐ (Mnesia disc_copies, opt-in) | ● (kernel) | ● (bucket replication) | ● (bucket LTX) |
 | Self-hostable on one cheap box | ● | ○ (Cloudflare only) | ● | ● | ● | ● | ● |
-| Multi-node failover, measured | ● (3–8 nodes, kill under durable load: 2.5–2.6 s with 1 s claims, zero acked loss) | ● (managed) | ● | ● (clusters) | ◐ (blockchain consensus above) | ● (measured 9–16s takeover) | ● (measured 9–10s) |
+| Multi-node failover, measured | ● (3–8 nodes, kill under durable load: 2.5–3.0 s with 1 s claims, zero acked loss) | ● (managed) | ● | ● (clusters) | ◐ (blockchain consensus above) | ● (measured 9–16s takeover) | ● (measured 9–10s) |
 
 ## Where each one is better than Sieveplate today
 
@@ -58,8 +58,8 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
   nodes, dead-node takeover 15–16s. Sieveplate's three-node rig (nodes,
   clients and one MinIO bucket on one 4 vCPU GitHub runner) brings a killed
   node's cells back in 2.5 s with 1 s claims and a 1 s confirmed-loss hold;
-  the defaults (5 s claim, 5 to 10 s hold) add 8 to 13 s to that. Durable writes: 4,854/s
-  acknowledged by the bucket at 8.5 ms p50, or 17,957/s at 2.6 ms with the
+  the defaults (5 s claim, 5 to 10 s hold) add 8 to 13 s to that. Durable writes: 6,110/s
+  acknowledged by the bucket at 7.6 ms p50, or 17,605/s at 2.6 ms with the
   second-machine option, which promises less. Zero acknowledged writes lost
   or duplicated. The rate comes from saving many cells in one bucket write:
   under many concurrent writers it is higher than WasmKeep's ~1,710/s, but a

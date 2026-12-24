@@ -235,12 +235,12 @@ Measured numbers, with what each one does and does not cover:
 
   | nodes, store | durable writes/s: 1.0.0 | now | now, second machine first | a dead node's cells are back in: 1.0.0 | now | now, second machine first |
   |---|---|---|---|---|---|---|
-  | 3, 1 bucket | 468 | 4,854 | 17,957 | 2.5 s | 2.5 s | 2.3 s |
-  | 5, 1 bucket | 476 | 7,464 | 23,809 | 3.0 s | 2.6 s | 2.3 s |
-  | 8, 1 bucket | 527 | 10,241 | 37,990 | 3.5 s | 2.6 s | 2.2 s |
-  | 3, 3 buckets | 88 | 1,679 | 16,650 | 8.3 s | 8.3 s | 6.7 s |
-  | 5, 3 buckets | 159 | 2,739 | 37,110 | 9.3 s | 8.5 s | 6.9 s |
-  | 8, 3 buckets | 25 | 2,055 | 26,120 | 51.6 s | 9.9 s | 7.2 s |
+  | 3, 1 bucket | 519 | 6,110 | 17,605 | 2.7 s | 2.5 s | 2.2 s |
+  | 5, 1 bucket | 229 | 4,078 | 11,917 | 4.5 s | 3.0 s | 2.6 s |
+  | 8, 1 bucket | 549 | 9,802 | 36,383 | 3.9 s | 3.0 s | 2.2 s |
+  | 3, 3 buckets | 193 | 2,782 | 26,835 | 8.7 s | 7.3 s | 6.8 s |
+  | 5, 3 buckets | 78 | 1,858 | 27,998 | 12.9 s | 9.6 s | 6.8 s |
+  | 8, 3 buckets | 0 | 1,347 | 18,320 | 59.3 s (11 never) | 10.3 s | 7.7 s |
 
   A node renews one claim for all of its cells, and one bucket write saves
   many cells. "Second machine first" (`SIEVE_SAVE_ACK=second-machine`, off by
