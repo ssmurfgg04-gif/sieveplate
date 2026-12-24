@@ -178,6 +178,10 @@ class Agent(Cell):
         return self.cell(Agent, "helper").ask(text).and_then(self.third)
 
     @message
+    def delegate_note(self, path: str, pause: float):
+        return self.cell(Agent, "helper").note(path, "tried", pause).and_then(self.third)
+
+    @message
     def many(self, n: int) -> None:
         for i in range(n):
             self.cell(Account, "ordered").deposit(i)

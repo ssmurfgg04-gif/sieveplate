@@ -45,7 +45,10 @@ cannot be undone in any sandbox.
    function, run by a second, normal process after the turn is saved. Its
    result comes back as a new message. So a failed message never leaves a
    trace outside, and a slow model holds up nobody.
-4. Wishes are part of the asking cell's state until they are done. An index of
+4. Wishes are part of the asking cell's state until they are done, and a cell
+   that got a message remembers its id for as long (the runner tells it when it
+   can forget it), so a crash repeats no message. A turn is saved as its list
+   of changes, not as the whole cell. An index of
    cells that may have some is written before the first one is saved, so that
    a restart finds them without waking every cell.
 5. The kits ship the `sieve` program in their packages, so nobody needs Rust.

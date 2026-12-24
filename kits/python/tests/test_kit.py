@@ -24,12 +24,16 @@ def run():
 
 
 def until(f, ok, limit=15.0):
-    end = time.monotonic() + limit
+    """Wait for it, as long as there is progress: `limit` seconds without
+    any is a failure, a slow machine is not."""
+    last, end = None, 0.0
     while True:
         v = f()
         if ok(v):
             return v
-        assert time.monotonic() < end, f"still {v!r}"
+        if v != last:
+            last, end = v, time.monotonic() + limit
+        assert time.monotonic() < end, f"still {str(v)[:300]}"
         time.sleep(0.02)
 
 
@@ -251,6 +255,26 @@ def test_an_outside_call_cut_off_by_a_crash_runs_again(tmp_path):
     assert f.read_text() == "tried\ntried\n"
 
 
+def test_a_message_that_waits_long_is_not_repeated_by_a_crash(tmp_path):
+    """Its answer is out for minutes, a hundred others come by, the host dies:
+    the cell must still know that it has the message."""
+    data, f = str(tmp_path / "data"), tmp_path / "n"
+    with app.running(data=data) as c:
+        t = threading.Thread(target=lambda: _quiet(lambda: c.cell(Agent, "boss").delegate_note(str(f), 2)))
+        t.start()
+        until(f.exists, bool)
+        with ThreadPoolExecutor(20) as ex:
+            list(ex.map(lambda i: c.cell(Agent, f"b{i}").delegate("hi"), range(100)))
+        c.process.kill()
+        t.join()
+    with app.running(data=data) as c:
+        until(c.cell(Agent, "boss").read, bool)
+        time.sleep(0.3)
+        assert c.cell(Agent, "helper").read().count("noted") == 1
+    # The outside call itself was cut off, so that one runs again.
+    assert f.read_text() == "tried\ntried\n"
+
+
 def _quiet(f):
     try:
         return f()
@@ -269,15 +293,18 @@ def test_killing_the_host_at_any_moment_loses_and_repeats_nothing(tmp_path):
             def load():
                 while _quiet(lambda: c.cell(Batches, "b").ten()) is not None:
                     answered[0] += 1
+                    time.sleep(0.005)
 
             t = threading.Thread(target=load)
+            before = answered[0]
             t.start()
-            time.sleep(rng.uniform(0.15, 0.6))
+            until(lambda: answered[0], lambda n: n >= before + 5)
+            time.sleep(rng.uniform(0, 0.4))
             c.process.send_signal(signal.SIGKILL)
             t.join()
     with app.running(data=data) as c:
         saved = c.cell(Batches, "b").sent()
-        assert saved >= answered[0] > 20
+        assert saved >= answered[0] >= 25
         got = until(c.cell(Account, "sink").read, lambda r: len(r["log"]) >= saved)["log"]
     assert got == list(range(saved))
 

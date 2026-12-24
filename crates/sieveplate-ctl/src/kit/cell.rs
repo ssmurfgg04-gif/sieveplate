@@ -26,7 +26,7 @@ use sieveplate_core::{
 use sieveplate_fabric::Fabric;
 
 use super::proto::{
-    null, Answer, CellType, Code, Effect, FromWorker, KitError, Msg, Op, ToWorker, Wish,
+    null, Answer, CellType, Code, Effect, FromWorker, KitError, Msg, News, Op, ToWorker, Wish,
 };
 use super::worker::{lock, CellPool};
 
@@ -37,16 +37,11 @@ pub const VATS: usize = 8;
 pub const INDEX_VATS: usize = 4;
 pub const INDEX: &str = "index";
 /// Verbs of a kit cell besides its handlers (whose names have no dots):
-/// list its open effects, tick one off.
+/// list its open effects, tick a list of them off.
 pub const VERB_OPEN: &str = "kit.open";
 pub const VERB_DONE: &str = "kit.done";
 pub const RUNNER_VAT: &str = "kitrun";
 pub const RUNNER: &str = "runner";
-/// Answers remembered per cell, so a message redelivered after a crash is
-/// answered again instead of run again.
-const REMEMBER: usize = 64;
-/// ... and fewer, but not under 8, once they take more room than this.
-const REMEMBER_BYTES: usize = 1 << 20;
 /// Largest state a cell may hold, as JSON.
 pub const MAX_STATE: usize = 8 << 20;
 /// Most effects one turn may ask for.
@@ -109,12 +104,230 @@ pub fn index_vat_of(name: &str) -> String {
 struct Saved {
     #[serde(default)]
     state: Option<Box<RawValue>>,
-    /// Newest last.
+    /// Deliveries applied that could come again, with their answers. An
+    /// entry stays until the runner says that its sender has saved that it
+    /// is done ([`News`]), so nothing is applied twice, however long that
+    /// takes and whatever comes in between.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     seen: Vec<(String, Answer)>,
     /// Asked for and not done yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     open: Vec<Effect>,
+}
+
+/// One exact change to a [`Saved`]. A turn is saved as its list of changes,
+/// not as the whole cell: a long state, or a long list of open effects,
+/// would otherwise be written again with every message.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+enum Change {
+    /// Replace `1` bytes of the state's JSON at `0` with `2` (no state = "").
+    State(usize, usize, String),
+    SeenAdd(usize, String, Answer),
+    SeenDel(usize),
+    SeenSet(usize, Answer),
+    OpenAdd(usize, Box<Effect>),
+    OpenDel(usize),
+}
+
+impl Saved {
+    fn json(&self) -> &str {
+        self.state.as_deref().map_or("", RawValue::get)
+    }
+
+    /// Make the change and return the one that undoes it.
+    fn apply(&mut self, c: Change) -> Result<Change, CellError> {
+        let bad = || CellError::Store("kit cell change does not fit its state".into());
+        Ok(match c {
+            Change::State(at, del, ins) => {
+                let old = self.json();
+                let end = at.checked_add(del).ok_or_else(bad)?;
+                let (head, cut, tail) = match (old.get(..at), old.get(at..end), old.get(end..)) {
+                    (Some(h), Some(c), Some(t)) => (h, c.to_string(), t),
+                    _ => return Err(bad()),
+                };
+                let new = [head, &ins, tail].concat();
+                self.state = if new.is_empty() {
+                    None
+                } else {
+                    Some(RawValue::from_string(new).map_err(|_| bad())?)
+                };
+                Change::State(at, ins.len(), cut)
+            }
+            Change::SeenAdd(i, eid, a) if i <= self.seen.len() => {
+                self.seen.insert(i, (eid, a));
+                Change::SeenDel(i)
+            }
+            Change::SeenDel(i) if i < self.seen.len() => {
+                let (eid, a) = self.seen.remove(i);
+                Change::SeenAdd(i, eid, a)
+            }
+            Change::SeenSet(i, a) => {
+                let s = self.seen.get_mut(i).ok_or_else(bad)?;
+                Change::SeenSet(i, std::mem::replace(&mut s.1, a))
+            }
+            Change::OpenAdd(i, e) if i <= self.open.len() => {
+                self.open.insert(i, *e);
+                Change::OpenDel(i)
+            }
+            Change::OpenDel(i) if i < self.open.len() => {
+                Change::OpenAdd(i, Box::new(self.open.remove(i)))
+            }
+            _ => return Err(bad()),
+        })
+    }
+}
+
+/// A [`Saved`] and what happened to it since the last commit.
+#[derive(Default)]
+struct Book {
+    saved: Saved,
+    /// Each change with the one that undoes it.
+    track: Option<Vec<(Change, Change)>>,
+}
+
+impl Book {
+    fn change(&mut self, c: Change) -> Result<(), CellError> {
+        let redo = self.track.is_some().then(|| c.clone());
+        let undo = self.saved.apply(c)?;
+        if let (Some(t), Some(redo)) = (&mut self.track, redo) {
+            t.push((redo, undo));
+        }
+        Ok(())
+    }
+
+    fn set_state(&mut self, new: Box<RawValue>) {
+        if let Some(t) = &mut self.track {
+            let old = self.saved.json();
+            for (at, del, ins) in splices(old, new.get()) {
+                let redo = Change::State(at, del, ins.to_string());
+                let undo = Change::State(at, ins.len(), old[at..at + del].to_string());
+                t.push((redo, undo));
+            }
+        }
+        self.saved.state = Some(new);
+    }
+
+    /// Forget the deliveries that cannot come again.
+    fn forget(&mut self, news: &News) -> Result<(), CellError> {
+        let old = |eid: &str| match &news.left {
+            Some((boot, left)) => !eid.starts_with(boot) && !left.iter().any(|l| l == eid),
+            None => false,
+        };
+        let mut i = 0;
+        while let Some((eid, _)) = self.saved.seen.get(i) {
+            if old(eid) || news.settled.contains(eid) {
+                self.change(Change::SeenDel(i))?;
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tick an effect off.
+    fn close(&mut self, eid: &str) -> Result<(), CellError> {
+        match self.saved.open.iter().position(|e| e.eid == eid) {
+            Some(i) => self.change(Change::OpenDel(i)),
+            None => Ok(()),
+        }
+    }
+
+    fn take_delta(&mut self) -> Option<Result<CellDelta, CellError>> {
+        let l = self.track.replace(Vec::new())?;
+        if l.is_empty() {
+            return Some(Ok(CellDelta::default()));
+        }
+        let (redo, mut undo): (Vec<_>, Vec<_>) = l.into_iter().unzip();
+        undo.reverse();
+        let enc = |l: &[Change]| {
+            serde_json::to_vec(l).map_err(|e| CellError::Store(format!("kit cell change: {e}")))
+        };
+        Some(enc(&redo).and_then(|redo| {
+            Ok(CellDelta {
+                redo,
+                undo: enc(&undo)?,
+            })
+        }))
+    }
+
+    fn apply_delta(&mut self, delta: &[u8]) -> Result<(), CellError> {
+        let l: Vec<Change> = serde_json::from_slice(delta)
+            .map_err(|e| CellError::Store(format!("kit cell change: {e}")))?;
+        for c in l {
+            self.saved.apply(c)?;
+        }
+        Ok(())
+    }
+}
+
+/// What turns `old` into `new`, to be applied in this order. One slice per
+/// field that changed: a counter at the front and a list that grows at the
+/// back must not drag along everything between them.
+fn splices<'a>(old: &'a str, new: &'a str) -> Vec<(usize, usize, &'a str)> {
+    let fields = |s| serde_json::from_str::<Fields>(s).map(|f| f.0);
+    let mut l = match (fields(old), fields(new)) {
+        (Ok(a), Ok(b)) if a.iter().map(|f| &f.0).eq(b.iter().map(|f| &f.0)) => a
+            .iter()
+            .zip(&b)
+            .map(|((_, x), (_, y))| {
+                let (at, del, ins) = splice(x.get(), y.get());
+                (at + offset(old, x.get()), del, ins)
+            })
+            .collect(),
+        _ => vec![splice(old, new)],
+    };
+    l.retain(|(_, del, ins)| *del > 0 || !ins.is_empty());
+    // From the back, so that places further on have not moved yet.
+    l.reverse();
+    l
+}
+
+/// Where `part`, a slice of `whole`, starts.
+fn offset(whole: &str, part: &str) -> usize {
+    part.as_ptr() as usize - whole.as_ptr() as usize
+}
+
+/// A JSON object as it is written: names in order, values as slices of it.
+struct Fields<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Fields<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Vec<(String, &'de RawValue)>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut l = Vec::new();
+                while let Some(e) = m.next_entry()? {
+                    l.push(e);
+                }
+                Ok(l)
+            }
+        }
+        d.deserialize_map(V).map(Fields)
+    }
+}
+
+/// The one slice in which `new` differs from `old`: `(at, length in old,
+/// text in new)`.
+fn splice<'a>(old: &str, new: &'a str) -> (usize, usize, &'a str) {
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let mut at = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    while !(old.is_char_boundary(at) && new.is_char_boundary(at)) {
+        at -= 1;
+    }
+    let (ta, tb) = (a[at..].iter().rev(), b[at..].iter().rev());
+    let mut end = ta.zip(tb).take_while(|(x, y)| x == y).count();
+    // The common tail is the same bytes in both, so one check serves both.
+    while !old.is_char_boundary(old.len() - end) {
+        end -= 1;
+    }
+    (at, old.len() - end - at, &new[at..new.len() - end])
 }
 
 /// What every kit cell of a host shares.
@@ -153,15 +366,18 @@ impl Shared {
 
 pub struct KitCell {
     host: Arc<Shared>,
-    saved: Saved,
+    book: Book,
 }
 
 impl KitCell {
     async fn message(&mut self, env: &Envelope, ctx: &mut TurnCtx<'_>) -> Result<Answer, KitError> {
         let msg: Msg = serde_json::from_slice(&env.payload)
             .map_err(|e| KitError::new(Code::Invalid, format!("bad message: {e}")))?;
+        self.book
+            .forget(&msg.news)
+            .map_err(KitError::from_cell_error)?;
         if let Some(eid) = &msg.eid {
-            if let Some((_, a)) = self.saved.seen.iter().find(|(e, _)| e == eid) {
+            if let Some((_, a)) = self.book.saved.seen.iter().find(|(e, _)| e == eid) {
                 return Ok(a.clone());
             }
         }
@@ -220,7 +436,7 @@ impl KitCell {
                 kind,
                 args: &msg.args,
                 kwargs: msg.kwargs.as_deref(),
-                state: self.saved.state.as_deref(),
+                state: self.book.saved.state.as_deref(),
                 caller: &msg.caller,
             })
             .await?;
@@ -269,21 +485,26 @@ impl KitCell {
             None => Answer::Final(result.unwrap_or_else(null)),
         };
         // Everything is in order: take the new state (absent = unchanged).
-        if state.is_some() {
-            self.saved.state = state;
+        if let Some(new) = state {
+            self.book.set_state(new);
         }
+        let keep = KitError::from_cell_error;
         if let Some(eid) = &msg.closes {
-            self.saved.open.retain(|e| e.eid != *eid);
+            self.book.close(eid).map_err(keep)?;
         }
         if let Some(eid) = msg.eid {
-            self.saved.seen.push((eid, answer.clone()));
-            trim(&mut self.saved.seen);
+            let end = self.book.saved.seen.len();
+            self.book
+                .change(Change::SeenAdd(end, eid, answer.clone()))
+                .map_err(keep)?;
         }
         // This message finished what an earlier one promised: from now on a
         // redelivery of that one gets the real answer.
         if let (Some(rid), Answer::Final(_)) = (&msg.rid, &answer) {
-            if let Some(s) = self.saved.seen.iter_mut().find(|(e, _)| e == rid) {
-                s.1 = answer.clone();
+            if let Some(i) = self.book.saved.seen.iter().position(|(e, _)| e == rid) {
+                self.book
+                    .change(Change::SeenSet(i, answer.clone()))
+                    .map_err(keep)?;
             }
         }
         Ok(answer)
@@ -302,25 +523,14 @@ impl KitCell {
             serde_json::to_vec(&effects).map_err(|e| KitError::new(Code::Failed, e.to_string()))?;
         ctx.send(&format!("{RUNNER_VAT}/{RUNNER}"), "go", payload)
             .map_err(KitError::from_cell_error)?;
-        self.saved.open.extend(effects);
+        for e in effects {
+            let end = self.book.saved.open.len();
+            self.book
+                .change(Change::OpenAdd(end, Box::new(e)))
+                .map_err(KitError::from_cell_error)?;
+        }
         Ok(())
     }
-}
-
-/// Forget the oldest answers beyond what is worth its space.
-fn trim(seen: &mut Vec<(String, Answer)>) {
-    let size = |a: &Answer| match a {
-        Answer::Final(v) => v.get().len(),
-        Answer::Later => 0,
-    };
-    let mut bytes: usize = seen.iter().map(|(_, a)| size(a)).sum();
-    let mut drop = seen.len().saturating_sub(REMEMBER);
-    bytes -= seen[..drop].iter().map(|(_, a)| size(a)).sum::<usize>();
-    while bytes > REMEMBER_BYTES && seen.len() - drop > 8 {
-        bytes -= size(&seen[drop].1);
-        drop += 1;
-    }
-    seen.drain(..drop);
 }
 
 /// May this cell do what its handler asked for? Nothing it was not given.
@@ -385,14 +595,15 @@ impl Cell for KitCell {
         match env.kind.as_str() {
             VERB_OPEN => {
                 ctx.set_reply(
-                    serde_json::to_vec(&self.saved.open)
+                    serde_json::to_vec(&self.book.saved.open)
                         .map_err(|e| CellError::Other(e.to_string()))?,
                 );
                 return Ok(());
             }
             VERB_DONE => {
-                self.saved.open.retain(|e| e.eid.as_bytes() != env.payload);
-                return Ok(());
+                let l: Vec<String> = serde_json::from_slice(&env.payload)
+                    .map_err(|e| CellError::Other(format!("bad list: {e}")))?;
+                return l.iter().try_for_each(|eid| self.book.close(eid));
             }
             _ => {}
         }
@@ -405,13 +616,31 @@ impl Cell for KitCell {
     }
 
     fn snapshot(&self) -> Result<Vec<u8>, CellError> {
-        serde_json::to_vec(&self.saved).map_err(|e| CellError::Store(e.to_string()))
+        serde_json::to_vec(&self.book.saved).map_err(|e| CellError::Store(e.to_string()))
     }
 
     fn restore(&mut self, data: &[u8]) -> Result<(), CellError> {
-        self.saved = serde_json::from_slice(data)
+        let saved = serde_json::from_slice(data)
             .map_err(|e| CellError::Store(format!("kit cell state: {e}")))?;
+        self.book = Book { saved, track: None };
         Ok(())
+    }
+
+    fn supports_delta(&self) -> bool {
+        true
+    }
+
+    fn delta_begin(&mut self) -> bool {
+        self.book.track = Some(Vec::new());
+        true
+    }
+
+    fn take_delta(&mut self) -> Option<Result<CellDelta, CellError>> {
+        self.book.take_delta()
+    }
+
+    fn apply_delta(&mut self, delta: &[u8]) -> Result<(), CellError> {
+        self.book.apply_delta(delta)
     }
 }
 
@@ -421,7 +650,7 @@ impl CellFactory for KitCellFactory {
     fn build(&self) -> Result<BoxedCell, CellError> {
         Ok(Box::new(KitCell {
             host: self.0.clone(),
-            saved: Saved::default(),
+            book: Book::default(),
         }))
     }
     fn descriptor(&self) -> String {
@@ -552,22 +781,147 @@ mod tests {
     }
 
     #[test]
-    fn old_answers_are_forgotten_by_number_and_by_size() {
-        let mk = |n: usize, len: usize| -> Vec<(String, Answer)> {
-            (0..n)
-                .map(|i| (i.to_string(), Answer::Final(raw(&"x".repeat(len)))))
-                .collect()
-        };
-        for (n, len, left) in [
-            (3, 10, 3),
-            (70, 10, 64),
-            (20, 100_000, 10),
-            (20, 1 << 20, 8),
+    fn deliveries_are_remembered_until_they_cannot_come_again() {
+        let mut b = Book::default();
+        for (i, eid) in ["1-a", "1-b", "1-b:r", "2-c", "2-d"].iter().enumerate() {
+            b.change(Change::SeenAdd(i, eid.to_string(), Answer::Later))
+                .unwrap();
+        }
+        let left = |b: &Book| -> Vec<String> { b.saved.seen.iter().map(|s| s.0.clone()).collect() };
+        b.forget(&News::default()).unwrap();
+        assert_eq!(left(&b).len(), 5);
+        b.forget(&News {
+            settled: vec!["2-c".into(), "9-z".into()],
+            left: Some(("2-".into(), vec!["1-b".into()])),
+        })
+        .unwrap();
+        assert_eq!(left(&b), ["1-b", "2-d"]);
+    }
+
+    #[test]
+    fn a_splice_is_small_and_fits() {
+        for (old, new, want) in [
+            ("", "[1]", (0, 0, "[1]")),
+            ("[1,2]", "[1,2,3]", (4, 0, ",3")),
+            ("[1,2]", "[1,2]", (5, 0, "")),
+            ("[1,1]", "[1]", (2, 2, "")),
+            // One byte of two differs: whole letters are swapped.
+            ("\"é\"", "\"è\"", (1, 2, "è")),
+            ("\"ũ\"", "\"é\"", (1, 2, "é")),
         ] {
-            let mut s = mk(n, len);
-            trim(&mut s);
-            assert_eq!(s.len(), left, "{n} of {len}");
-            assert_eq!(s.last().unwrap().0, (n - 1).to_string());
+            let (at, del, ins) = splice(old, new);
+            assert_eq!((at, del, ins), want, "{old} to {new}");
+            assert_eq!([&old[..at], ins, &old[at + del..]].concat(), new);
+        }
+    }
+
+    #[test]
+    fn only_the_fields_that_changed_are_written() {
+        fn whole<'a>(old: &'a str, new: &'a str) -> Vec<(usize, usize, &'a str)> {
+            let mut s = old.to_string();
+            for (at, del, ins) in splices(old, new) {
+                s.replace_range(at..at + del, ins);
+            }
+            assert_eq!(s, new);
+            splices(old, new)
+        }
+        let old = r#"{"n":9,"é":"same","log":[1, 2],"m":{"a":1}}"#;
+        let new = r#"{"n":10,"é":"same","log":[1, 2,3],"m":{"a":1}}"#;
+        assert_eq!(whole(old, new), [(30, 0, ",3"), (5, 1, "10")]);
+        assert!(whole(old, old).is_empty());
+        // Other fields, or no object at all: one slice.
+        for (old, new) in [
+            (old, r#"{"n":9}"#),
+            (old, r#"{"é":1,"n":9,"log":[],"m":{}}"#),
+            ("", old),
+            ("[1]", "[2]"),
+            ("{}", "[]"),
+        ] {
+            assert_eq!(whole(old, new).len(), 1);
+        }
+    }
+
+    /// Any run of changes, written down and read back, can be replayed on
+    /// the old state and undone on the new one.
+    #[test]
+    fn cell_changes_can_be_replayed_and_undone() {
+        let bytes = |b: &Book| serde_json::to_vec(&b.saved).unwrap();
+        let effect = |i: u64| Effect {
+            eid: format!("e{i}"),
+            src: "A/a".into(),
+            caller: "A/a".into(),
+            rid: None,
+            due_ms: i,
+            wish: wish(Op::Message, "B/b", "go"),
+        };
+        let mut x = 7u64; // xorshift: the same run every time
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut c = Book::default();
+        for turn in 0..500u64 {
+            let before = bytes(&c);
+            c.track = Some(Vec::new());
+            for i in 0..rnd(5) {
+                match rnd(5) {
+                    0 => c.set_state(raw(&serde_json::json!({
+                        "a": rnd(30),
+                        "b": vec!["é".repeat(rnd(4) as usize); rnd(6) as usize],
+                        "c": rnd(3),
+                    }))),
+                    1 => {
+                        let end = c.saved.open.len();
+                        let e = effect(turn * 10 + i);
+                        c.change(Change::OpenAdd(end, Box::new(e))).unwrap();
+                    }
+                    2 if !c.saved.open.is_empty() => {
+                        let k = rnd(c.saved.open.len() as u64) as usize;
+                        let eid = c.saved.open[k].eid.clone();
+                        c.close(&eid).unwrap();
+                    }
+                    3 => {
+                        let end = c.saved.seen.len();
+                        c.change(Change::SeenAdd(end, format!("s{turn}"), Answer::Later))
+                            .unwrap();
+                        let k = rnd(c.saved.seen.len() as u64) as usize;
+                        c.change(Change::SeenDel(k)).unwrap();
+                    }
+                    4 if !c.saved.seen.is_empty() => {
+                        let k = rnd(c.saved.seen.len() as u64) as usize;
+                        let a = Answer::Final(raw(&turn));
+                        c.change(Change::SeenSet(k, a)).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            let d = c.take_delta().unwrap().unwrap();
+            let after = bytes(&c);
+            let mut other = Book {
+                saved: serde_json::from_slice(&before).unwrap(),
+                track: None,
+            };
+            if !d.redo.is_empty() {
+                other.apply_delta(&d.redo).unwrap();
+            }
+            assert_eq!(bytes(&other), after, "turn {turn}");
+            if !d.undo.is_empty() {
+                other.apply_delta(&d.undo).unwrap();
+            }
+            assert_eq!(bytes(&other), before, "turn {turn}");
+            if rnd(4) == 0 && !d.undo.is_empty() {
+                c.apply_delta(&d.undo).unwrap();
+            }
+        }
+        // A change that does not fit is refused, not half made.
+        for c in [
+            Change::State(1 << 30, usize::MAX, String::new()),
+            Change::SeenDel(usize::MAX),
+            Change::OpenDel(usize::MAX),
+        ] {
+            assert!(Saved::default().apply(c).is_err());
         }
     }
 

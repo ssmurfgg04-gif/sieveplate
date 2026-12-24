@@ -9,9 +9,11 @@
 //! - A wish of a saved turn is carried out even if the host dies first: it
 //!   stays in the cell that asked until it is done, and [`Runner::recover`]
 //!   takes up what is left at the next start.
-//! - A message is applied once: the receiving cell remembers effect ids. An
-//!   outside call has no such memory, so after a crash it can run twice;
-//!   it gets the same `call_id` both times.
+//! - A message is applied once: the receiving cell remembers its id until
+//!   the runner tells it that the sender has saved that it is done
+//!   ([`News`]); from then on nobody can send it again. An outside call has
+//!   no such memory, so after a crash it can run twice; it gets the same
+//!   `call_id` both times.
 //! - Messages from one cell to another arrive in the order they were sent.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -28,10 +30,11 @@ use super::cell::{
     cell_name, vat_of, Shared, INDEX, INDEX_VATS, KIT_CELL, KIT_INDEX, RUNNER, RUNNER_VAT,
     VERB_DONE, VERB_OPEN,
 };
-use super::proto::{raw, Answer, Code, Effect, KitError, Msg, Op};
+use super::proto::{raw, Answer, Code, Effect, KitError, Msg, News, Op};
 use super::worker::{lock, Outside};
 
 type Outcome = Result<Box<RawValue>, KitError>;
+type Tick = (String, oneshot::Sender<bool>);
 
 /// How long a cell waits for another cell's promised answer.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -51,6 +54,15 @@ pub struct Runner {
     active: Mutex<HashSet<String>>,
     /// Undelivered messages per (from, to).
     lanes: Mutex<HashMap<(String, String), VecDeque<Effect>>>,
+    /// Effects to tick off, per cell that asked. An entry exists while
+    /// someone is at it, so what comes in meanwhile is one more write.
+    ticks: Mutex<HashMap<String, Vec<Tick>>>,
+    /// Per `Type/key`: deliveries an earlier run may have made and this one
+    /// may make again.
+    left: Mutex<HashMap<String, Vec<String>>>,
+    /// Per `Type/key` that got a delivery in this run: deliveries it can
+    /// forget, to be told with the next one.
+    settled: Mutex<HashMap<String, Vec<String>>>,
     tasks: Mutex<tokio::task::JoinSet<()>>,
     closed: AtomicBool,
     /// Outside calls under way (until their outcome is saved).
@@ -67,6 +79,9 @@ impl Runner {
             waiters: Default::default(),
             active: Default::default(),
             lanes: Default::default(),
+            ticks: Default::default(),
+            left: Default::default(),
+            settled: Default::default(),
             tasks: Default::default(),
             closed: AtomicBool::new(false),
             running: AtomicUsize::new(0),
@@ -131,6 +146,9 @@ impl Runner {
         }
         *self.known.lock().await = known;
         let n = left.len();
+        for (to, eid) in left.iter().flat_map(Effect::deliveries) {
+            lock(&self.left).entry(to).or_default().push(eid);
+        }
         // All at once: one may be waiting for the outcome of another.
         self.begin(left);
         let me = self.clone();
@@ -263,7 +281,10 @@ impl Runner {
                 } else {
                     let out = me.deliver(&e, &e.wish.to, &e.wish.kind, None).await;
                     me.report(&e, &e.wish.to, &e.wish.kind, &out);
-                    me.done(&e, out.is_ok() && e.wish.to == e.src).await;
+                    let closed = out.is_ok() && e.wish.to == e.src;
+                    // The next one need not wait for this.
+                    let me2 = me.clone();
+                    me.spawn(async move { me2.done(&e, closed).await });
                 }
             }
         });
@@ -298,6 +319,7 @@ impl Runner {
             closes: (to == e.src).then(|| e.eid.clone()),
             internal: to == e.caller,
             oneway: false,
+            news: News::default(),
         };
         self.insist(to, kind, &m).await
     }
@@ -355,18 +377,51 @@ impl Runner {
                 known.insert(id);
             }
         }
-        let payload =
-            serde_json::to_vec(m).map_err(|e| KitError::new(Code::Invalid, e.to_string()))?;
+        let bad = |e: serde_json::Error| KitError::new(Code::Invalid, e.to_string());
+        let mut news = News::default();
+        let payload = if m.eid.is_some() {
+            news = self.news_for(to);
+            let news = news.clone();
+            serde_json::to_vec(&Msg { news, ..m.clone() })
+        } else {
+            serde_json::to_vec(m)
+        }
+        .map_err(bad)?;
         // The turn has its own limit; the rest is time in the queue.
         let limit = self.shared.pool.turn_timeout() + Duration::from_secs(60);
         let r = self
             .host
             .fabric
             .call(self.port(&vat, &name), kind, payload, limit)
-            .await
-            .map_err(KitError::from_cell_error)?;
+            .await;
+        if m.eid.is_some() {
+            // Only a message that was saved has taught the cell anything.
+            let mut s = lock(&self.settled);
+            if r.is_ok() {
+                s.entry(to.to_string()).or_default();
+            } else if let Some(l) = s.get_mut(to) {
+                l.append(&mut news.settled);
+            }
+        }
+        let r = r.map_err(KitError::from_cell_error)?;
         serde_json::from_slice(&r)
             .map_err(|e| KitError::new(Code::Failed, format!("cell answer: {e}")))
+    }
+
+    fn news_for(&self, to: &str) -> News {
+        match lock(&self.settled).get_mut(to) {
+            Some(l) => News {
+                settled: std::mem::take(l),
+                left: None,
+            },
+            None => News {
+                settled: Vec::new(),
+                left: Some((
+                    format!("{}-", self.shared.boot),
+                    lock(&self.left).get(to).cloned().unwrap_or_default(),
+                )),
+            },
+        }
     }
 
     /// An outside call or a call to another cell ended: tell the cell that
@@ -394,6 +449,7 @@ impl Runner {
                     closes: Some(e.eid.clone()),
                     internal: true,
                     oneway: false,
+                    news: News::default(),
                 };
                 let r = self.insist(&e.src, h, &m).await;
                 self.report(&e, &e.src, h, &r);
@@ -415,25 +471,64 @@ impl Runner {
     /// The effect is done. `closed`: its cell has saved that already, with
     /// the message that brought the outcome.
     async fn done(&self, e: &Effect, closed: bool) {
-        if !closed {
-            let name = e
-                .src
-                .split_once('/')
-                .and_then(|(t, k)| cell_name(t, k).ok());
-            let Some(name) = name else { return };
-            let r = self.host.fabric.call(
-                self.port(&vat_of(&name), &name),
-                VERB_DONE,
-                e.eid.clone().into_bytes(),
-                SOON,
-            );
-            if let Err(err) = r.await {
-                // Harmless: it is looked at again after a restart.
-                tracing::warn!(error = %err, "could not tick off {}", e.eid);
-                return;
+        if !closed && !self.tick(e).await {
+            return;
+        }
+        {
+            let mut s = lock(&self.settled);
+            for (to, eid) in e.deliveries() {
+                if let Some(l) = s.get_mut(&to) {
+                    l.push(eid);
+                }
             }
         }
         lock(&self.active).remove(&e.eid);
+    }
+
+    /// Have `e` ticked off by the cell that asked. Whoever finds nobody at
+    /// it does it for all who come meanwhile, a list at a time.
+    async fn tick(&self, e: &Effect) -> bool {
+        let name = e
+            .src
+            .split_once('/')
+            .and_then(|(t, k)| cell_name(t, k).ok());
+        let Some(name) = name else { return false };
+        let (tx, rx) = oneshot::channel();
+        let mine = {
+            let mut t = lock(&self.ticks);
+            let first = !t.contains_key(&name);
+            t.entry(name.clone()).or_default().push((e.eid.clone(), tx));
+            first
+        };
+        if mine {
+            self.tick_off(&name).await;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    async fn tick_off(&self, name: &str) {
+        loop {
+            let batch = {
+                let mut t = lock(&self.ticks);
+                let l = t.get_mut(name).map(std::mem::take).unwrap_or_default();
+                if l.is_empty() {
+                    t.remove(name);
+                    return;
+                }
+                l
+            };
+            let (eids, waiting): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+            let list = serde_json::to_vec(&eids).unwrap_or_default();
+            let cell = self.port(&vat_of(name), name);
+            let r = self.host.fabric.call(cell, VERB_DONE, list, SOON).await;
+            if let Err(err) = &r {
+                // Harmless: they are looked at again after a restart.
+                tracing::warn!(error = %err, "{name}: could not tick off {eids:?}");
+            }
+            for tx in waiting {
+                let _ = tx.send(r.is_ok());
+            }
+        }
     }
 
     pub async fn stop(&self) {
@@ -453,6 +548,19 @@ impl Runner {
 }
 
 impl Effect {
+    /// The messages this effect can lead to: `(Type/key, id)`.
+    fn deliveries(&self) -> Vec<(String, String)> {
+        let mut l = match self.wish.op {
+            Op::Message => vec![(self.wish.to.clone(), self.eid.clone())],
+            Op::After => vec![(self.src.clone(), self.eid.clone())],
+            Op::Run => vec![],
+        };
+        if self.wish.then.is_some() || self.wish.failed.is_some() {
+            l.push((self.src.clone(), format!("{}:r", self.eid)));
+        }
+        l
+    }
+
     fn wants_answer(&self) -> bool {
         self.wish.op == Op::Message
             && (self.wish.then.is_some() || self.wish.failed.is_some() || self.rid.is_some())

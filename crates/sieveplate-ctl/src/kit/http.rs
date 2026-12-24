@@ -215,6 +215,7 @@ impl Server {
                 closes: None,
                 internal: false,
                 oneway: true,
+                news: Default::default(),
             };
             return match self.runner.send(&to, kind, &m).await {
                 Ok(_) => reply(StatusCode::ACCEPTED, "{}", "application/json"),
@@ -259,6 +260,7 @@ impl Server {
             closes: None,
             internal: false,
             oneway: false,
+            news: Default::default(),
         };
         match self.runner.send(to, kind, &m).await? {
             Answer::Final(v) => Ok(v),

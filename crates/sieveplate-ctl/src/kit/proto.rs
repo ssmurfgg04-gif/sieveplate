@@ -277,7 +277,7 @@ pub struct Effect {
 
 /// A message as a kit cell receives it (envelope payload; the envelope kind
 /// is the handler name).
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Msg {
     pub args: Box<RawValue>,
     #[serde(default)]
@@ -298,6 +298,20 @@ pub struct Msg {
     /// Only store it; it runs as a message of its own.
     #[serde(default)]
     pub oneway: bool,
+    #[serde(default)]
+    pub news: News,
+}
+
+/// What the runner tells a cell about deliveries it remembers.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct News {
+    /// These are done for good and will not come again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<String>,
+    /// First contact in the host's run `.0`: of all deliveries of earlier
+    /// runs, only `.1` can still come again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<(String, Vec<String>)>,
 }
 
 /// A kit cell's answer.
