@@ -377,7 +377,10 @@ async fn renewal_cost_is_per_node_and_takeover_is_shared() {
         l0,
         "a lease was rewritten"
     );
-    assert_eq!(pc.other.load(Ordering::Relaxed), o0, "idle writes");
+    // The one saved cell went quiet and moved to its ordinary checkpoint
+    // (data + record); nothing else is written on an idle cluster.
+    let idle = pc.other.load(Ordering::Relaxed) - o0;
+    assert!(idle <= 2, "{idle} idle writes");
     // 3 nodes x 4 s / 0.5 s.
     assert!((6..=26).contains(&renewals), "{renewals} renewals in 4 s");
 

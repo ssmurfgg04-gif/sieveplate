@@ -957,7 +957,7 @@ impl Host {
     }
 
     /// Runtime root (parent of the object store directory).
-    fn runtime_root(&self) -> PathBuf {
+    pub(crate) fn runtime_root(&self) -> PathBuf {
         self.store
             .root_dir()
             .parent()
@@ -1570,6 +1570,29 @@ impl Host {
             cell,
             bytes,
         })
+    }
+
+    /// Export several cells of one vat in one step, without writing their
+    /// snapshots to this host's content store: for a caller that makes them
+    /// durable elsewhere. One result per name, in order.
+    pub async fn export_states(
+        &self,
+        vat: &str,
+        names: Vec<String>,
+    ) -> Result<Vec<Result<CellExport, CellError>>, CellError> {
+        Ok(self
+            .vat_handle(vat)?
+            .export_states(names)
+            .await?
+            .into_iter()
+            .map(|r| {
+                r.map(|(cell, bytes)| CellExport {
+                    vat: vat.to_string(),
+                    cell,
+                    bytes,
+                })
+            })
+            .collect())
     }
 
     /// Migration import: store the transferred bytes (hash must match —

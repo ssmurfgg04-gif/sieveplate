@@ -24,7 +24,9 @@ pub mod fencing;
 pub mod gcroots;
 pub mod objstore;
 pub mod quorum;
+pub mod replica_journal;
 pub mod replog;
+pub mod savelog;
 pub mod scrub;
 pub mod session;
 
@@ -32,8 +34,8 @@ pub use bucket_spec::open_bucket_spec;
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
 pub use chunkdedup::{
     chunk_hashes, get_manifest, get_snapshot, materialize, put_chunks, put_manifest, put_snapshot,
-    put_snapshot_deferred, put_snapshot_deferred_with_base, snapshot_closure, ChunkManifest,
-    DEFAULT_CHUNK_SIZE, SNAPSHOT_CHUNK_THRESHOLD,
+    put_snapshot_deferred, put_snapshot_deferred_with_base, snapshot_closure, snapshot_hash,
+    ChunkManifest, DEFAULT_CHUNK_SIZE, SNAPSHOT_CHUNK_THRESHOLD,
 };
 pub use compress::{compress, decompress, DEFAULT_LEVEL};
 pub use datalog::{parse_program, query as datalog_query, Fact, Rule, Term};

@@ -24,7 +24,8 @@
 //!   writer cannot resurrect a deleted checkpoint.
 
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -580,6 +581,21 @@ impl CheckpointStore {
         }
     }
 
+    /// Every write gets its own key: two writers that work from the same
+    /// record (a slow owner and the node draining its session) must not
+    /// overwrite each other's data behind a record already written.
+    fn data_key(id: &str, incarnation: u64, seq: u64) -> String {
+        static N: AtomicU64 = AtomicU64::new(0);
+        static PROCESS: OnceLock<u64> = OnceLock::new();
+        let p = PROCESS.get_or_init(|| {
+            let mut r = [0u8; 8];
+            let _ = getrandom::fill(&mut r);
+            u64::from_le_bytes(r) ^ wall_ms().rotate_left(20) ^ u64::from(std::process::id())
+        });
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        format!("ckpt/{id}/d-{incarnation:016x}-{seq:016x}-{p:016x}{n:x}")
+    }
+
     /// Write a checkpoint under `incarnation`. Rejects with
     /// `StaleIncarnation` if the HWM is higher. Returns the new seq.
     pub fn put(&self, id: &str, incarnation: u64, bytes: &[u8]) -> Result<u64, FenceError> {
@@ -606,7 +622,7 @@ impl CheckpointStore {
                     hwm,
                 });
             }
-            let data_key = format!("ckpt/{id}/d-{incarnation:016x}-{:016x}", seq + 1);
+            let data_key = Self::data_key(id, incarnation, seq + 1);
             self.store.put_blob(&data_key, bytes)?;
             let m = CkptMeta {
                 incarnation,
@@ -623,6 +639,55 @@ impl CheckpointStore {
                 return Ok(seq + 1);
             }
             // Lost the race: drop our orphan and re-evaluate.
+            let _ = self.store.delete_blob(&data_key);
+        }
+    }
+
+    /// The owner writes a save its session acknowledged into the ordinary
+    /// checkpoint, unless the cell moved on: a newer incarnation owns it, or
+    /// it was deleted. `Ok(false)`: moved on, nothing written.
+    pub fn restore(&self, id: &str, incarnation: u64, bytes: &[u8]) -> Result<bool, FenceError> {
+        self.put_unless_moved_on(id, incarnation, incarnation, bytes)
+    }
+
+    /// Like [`CheckpointStore::restore`], on behalf of an owner whose session
+    /// is over: also raises the high-water mark to the *next* incarnation.
+    /// That shuts out the old owner (which may be half way through writing an
+    /// older state), and makes repeating this harmless: whoever comes second
+    /// finds the mark raised and leaves the cell to its next owner, which
+    /// will claim it with exactly that incarnation.
+    pub fn hand_over(&self, id: &str, incarnation: u64, bytes: &[u8]) -> Result<bool, FenceError> {
+        self.put_unless_moved_on(id, incarnation, incarnation + 1, bytes)
+    }
+
+    fn put_unless_moved_on(
+        &self,
+        id: &str,
+        incarnation: u64,
+        write_as: u64,
+        bytes: &[u8],
+    ) -> Result<bool, FenceError> {
+        loop {
+            let cur = self.meta(id)?;
+            let (seq, old_key) = match &cur {
+                Some((m, _)) if m.incarnation > incarnation || m.deleted => return Ok(false),
+                Some((m, _)) => (m.seq, m.data_key.clone()),
+                None => (0, None),
+            };
+            let data_key = Self::data_key(id, write_as, seq + 1);
+            self.store.put_blob(&data_key, bytes)?;
+            let m = CkptMeta {
+                incarnation: write_as,
+                seq: seq + 1,
+                data_key: Some(data_key.clone()),
+                deleted: false,
+            };
+            if self.cas_meta(id, &m, cur.as_ref().map(|(_, e)| e.as_str()))? {
+                if let Some(k) = old_key {
+                    self.drop_data(k);
+                }
+                return Ok(true);
+            }
             let _ = self.store.delete_blob(&data_key);
         }
     }

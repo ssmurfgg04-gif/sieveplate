@@ -318,6 +318,10 @@ impl Vat {
                 let _ = reply.send(res);
                 false
             }
+            VatCtrl::ExportStates { names, reply } => {
+                let _ = reply.send(names.iter().map(|n| self.export_with_state(n)).collect());
+                false
+            }
             VatCtrl::ExportSubtree { root, reply } => {
                 let _ = reply.send(self.export_subtree(&root));
                 false

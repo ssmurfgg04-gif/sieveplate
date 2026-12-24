@@ -496,6 +496,14 @@ pub enum VatCtrl {
         name: String,
         reply: oneshot::Sender<Result<VatCellExport, CellError>>,
     },
+    /// Export several cells with their state in ONE vat step, without
+    /// touching the local content store: for a caller that makes the state
+    /// durable elsewhere ([`VatHandle::export_states`]).
+    #[doc(hidden)]
+    ExportStates {
+        names: Vec<String>,
+        reply: oneshot::Sender<Vec<Result<(VatCellExport, Vec<u8>), CellError>>>,
+    },
     /// Facets: export `root` plus every cell of this vat reachable from it
     /// through capability targets, in ONE vat step (a consistent cut: no
     /// turn runs between the member snapshots). All-or-nothing.
@@ -588,6 +596,19 @@ impl VatHandle {
         self.tx
             .send(VatInput::Ctrl(c))
             .await
+            .map_err(|_| CellError::VatClosed(self.name.clone()))
+    }
+
+    /// The current state of several cells, taken in one vat step (no turn
+    /// runs in between) and handed over in memory: nothing is written to
+    /// the local content store. One result per name, in order.
+    pub async fn export_states(
+        &self,
+        names: Vec<String>,
+    ) -> Result<Vec<Result<(VatCellExport, Vec<u8>), CellError>>, CellError> {
+        let (reply, rx) = oneshot::channel();
+        self.ctrl(VatCtrl::ExportStates { names, reply }).await?;
+        rx.await
             .map_err(|_| CellError::VatClosed(self.name.clone()))
     }
 }

@@ -17,22 +17,30 @@
 //!   makes a new, unique `sid`. A lease bound to a session whose record is
 //!   gone is free: the record is written before the first lease is bound to
 //!   it, and removed only after the session has ended.
+//! * **Saves travel with the claim.** The write that renews the session also
+//!   commits the node's saves ([`crate::savelog`]), so they commit exactly
+//!   if the node still owned its cells. A session that ends with saves in it
+//!   is first **fenced** (no more writes), then drained into the ordinary
+//!   checkpoints, and only then **ended**: its cells cannot be claimed in
+//!   between, so a new owner never starts from an older state.
 //! * **Restart.** A node may end earlier sessions of its own name at once
 //!   (the operator guarantees node names are unique, as for timed leases).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fencing::{
-    claim_check, lease_key, read_wire, wall_ms, Claimable, FenceError, Held, LeaseConfig,
-    LossWatch, WireLease, BOUND_EXPIRES_MS,
+    claim_check, lease_key, read_wire, wall_ms, CheckpointStore, Claimable, FenceError, Held,
+    LeaseConfig, LossWatch, WireLease, BOUND_EXPIRES_MS,
 };
 use crate::objstore::{ObjError, ObjectStore, PutCond};
+use crate::replica_journal::{JournalError, ReplicaJournal};
+use crate::savelog::{decode_saves, encode_saves, newest, Save, SaveLog};
 
 /// An ended session's record is removed this long after its last expiry.
 const KEEP_ENDED_MS: u64 = 10 * 60 * 1000;
@@ -48,7 +56,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub enum SessionState {
     /// The node renews it.
     Live,
-    /// Over: it can never be renewed, and its cells may be claimed.
+    /// Over: it can never be renewed. It still holds saves that have to go
+    /// to the ordinary checkpoints before its cells may be claimed.
+    Fenced,
+    /// Over, and its cells may be claimed.
     Ended,
 }
 
@@ -63,6 +74,58 @@ pub struct SessionRecord {
     pub rev: u64,
     pub expires_wall_ms: u64,
     pub state: SessionState,
+    /// Identifies one logical write across its retries.
+    #[serde(default)]
+    pub op: String,
+    /// Save packs this record builds on ([`crate::savelog`]). Small saves
+    /// follow the record itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<u64>,
+    /// The node that keeps this node's newest saves on its disk until the
+    /// bucket has them. While one is named, only its journal can complete
+    /// this session's saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica: Option<Replica>,
+    /// Where this node takes other nodes' saves, and the key that proves a
+    /// caller can read the bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_listener: Option<ReplicaListener>,
+}
+
+/// A replica: a node, and which journal on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replica {
+    pub node: String,
+    pub journal: String,
+    /// The bucket had every save up to this version when the replica was
+    /// named: what its journal still has from before then is outdated.
+    pub since: u64,
+}
+
+/// How to reach a node's replica journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaListener {
+    pub addr: String,
+    pub key: String,
+}
+
+/// A live node that takes other nodes' saves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReplicaPeer {
+    pub node: String,
+    pub sid: String,
+    pub listener: ReplicaListener,
+}
+
+impl ReplicaPeer {
+    pub fn new(node: &str, sid: &str, listener: ReplicaListener) -> Self {
+        Self {
+            node: node.to_string(),
+            sid: sid.to_string(),
+            listener,
+        }
+    }
 }
 
 /// `session/<node>/<sid>`.
@@ -75,58 +138,101 @@ fn parse_key(key: &str) -> Option<(&str, &str)> {
     key.strip_prefix("session/")?.rsplit_once('/')
 }
 
-fn read_session(
-    store: &dyn ObjectStore,
-    key: &str,
-) -> Result<Option<(SessionRecord, String)>, FenceError> {
-    match store.get(key)? {
-        None => Ok(None),
-        Some((b, etag)) => Ok(Some((
-            serde_json::from_slice(&b).map_err(|e| FenceError::Codec(e.to_string()))?,
-            etag,
-        ))),
+fn pack_prefix(node: &str, sid: &str) -> String {
+    format!("pack/{node}/{sid}/")
+}
+
+fn pack_key(node: &str, sid: &str, n: u64) -> String {
+    format!("{}{n:012}", pack_prefix(node, sid))
+}
+
+/// A session record as stored: one line of JSON, then (if there are any) the
+/// encoded inline saves.
+#[derive(Clone)]
+struct Stored {
+    rec: SessionRecord,
+    inline: Vec<u8>,
+    etag: String,
+}
+
+impl Stored {
+    fn has_saves(&self) -> bool {
+        !self.rec.packs.is_empty() || !self.inline.is_empty() || self.rec.replica.is_some()
     }
 }
 
-fn encode(rec: &SessionRecord) -> Result<Vec<u8>, FenceError> {
-    serde_json::to_vec(rec).map_err(|e| FenceError::Codec(e.to_string()))
+fn read_session(store: &dyn ObjectStore, key: &str) -> Result<Option<Stored>, FenceError> {
+    let Some((mut b, etag)) = store.get(key)? else {
+        return Ok(None);
+    };
+    let inline = match b.iter().position(|c| *c == b'\n') {
+        Some(i) => {
+            let rest = b.split_off(i + 1);
+            b.pop();
+            rest
+        }
+        None => Vec::new(),
+    };
+    let rec = serde_json::from_slice(&b).map_err(|e| FenceError::Codec(e.to_string()))?;
+    Ok(Some(Stored { rec, inline, etag }))
+}
+
+fn encode(rec: &SessionRecord, inline: &[u8]) -> Result<Vec<u8>, FenceError> {
+    let mut b = serde_json::to_vec(rec).map_err(|e| FenceError::Codec(e.to_string()))?;
+    if !inline.is_empty() {
+        b.push(b'\n');
+        b.extend_from_slice(inline);
+    }
+    Ok(b)
+}
+
+/// 128 random bits, hex.
+pub fn random_id() -> String {
+    let mut r = [0u8; 16];
+    if getrandom::fill(&mut r).is_err() {
+        // No system randomness: unique per process, time and call.
+        static N: AtomicU64 = AtomicU64::new(0);
+        let d = Sha256::new()
+            .chain_update(std::process::id().to_le_bytes())
+            .chain_update(wall_ms().to_le_bytes())
+            .chain_update(N.fetch_add(1, Ordering::Relaxed).to_le_bytes())
+            .finalize();
+        r.copy_from_slice(&d[..16]);
+    }
+    hex::encode(r)
 }
 
 /// Unique session id: start time (so ids sort by age) plus a random part.
-fn new_sid(node: &str) -> String {
-    static N: AtomicU64 = AtomicU64::new(0);
-    use std::hash::{BuildHasher, Hasher};
-    let os_random = std::collections::hash_map::RandomState::new()
-        .build_hasher()
-        .finish();
-    let d = Sha256::new()
-        .chain_update(node.as_bytes())
-        .chain_update(std::process::id().to_le_bytes())
-        .chain_update(N.fetch_add(1, Ordering::Relaxed).to_le_bytes())
-        .chain_update(os_random.to_le_bytes())
-        .finalize();
-    format!("{:012x}-{}", wall_ms(), hex::encode(&d[..8]))
+fn new_sid() -> String {
+    format!("{:012x}-{}", wall_ms(), &random_id()[..16])
 }
 
 // ---------------------------------------------------------------- directory
 
 /// What one node knows about a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionPhase {
     /// Renewed recently.
     Live,
     /// Expired; the confirmed-loss hold has this much left.
-    Lapsed { hold_left: Duration },
+    Lapsed {
+        hold_left: Duration,
+        replica: Option<String>,
+    },
+    /// Fenced: its last saves are on their way to the checkpoints (or wait
+    /// for the replica named here, the only node that has them all).
+    Fenced { replica: Option<String> },
     /// Ended or removed: its cells may be claimed.
     Gone,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Seen {
     gone: bool,
     /// Expiry last read. A live session is not read again before then.
     until_ms: u64,
+    listener: Option<ReplicaListener>,
 }
 
 /// Every node's sessions, as seen from one process (cached).
@@ -143,11 +249,56 @@ pub struct SessionDirectory {
     /// One session is ended at a time: the many claims that follow a node's
     /// death wait for the first instead of all doing the same.
     ending: Mutex<()>,
+    /// Where the saves of an ended session go.
+    ckpts: CheckpointStore,
+    /// The journal this node keeps for others.
+    journal: OnceLock<Arc<ReplicaJournal>>,
+    /// Give a dead node's replica up after this long (`None`: never).
+    replica_lost_after: Mutex<Option<Duration>>,
+    replica_wait: LossWatch,
+    warnings: Mutex<Vec<String>>,
+}
+
+/// Most checkpoint writes a drain or fold runs at once.
+const FOLD_PARALLEL: usize = 16;
+
+/// Run `f` over `items` on up to `workers` threads; results in order.
+fn parallel<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = workers.min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let mut done: Vec<(usize, R)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..workers)
+            .map(|w| {
+                let f = &f;
+                sc.spawn(move || {
+                    items
+                        .iter()
+                        .enumerate()
+                        .skip(w)
+                        .step_by(workers)
+                        .map(|(i, x)| (i, f(x)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .flat_map(|h| h.join().expect("worker"))
+            .collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
 impl SessionDirectory {
     pub fn new(store: Arc<dyn ObjectStore>, me: &str, cfg: LeaseConfig) -> Self {
         Self {
+            ckpts: CheckpointStore::new(store.clone()),
+            journal: OnceLock::new(),
+            replica_lost_after: Mutex::new(None),
+            replica_wait: LossWatch::default(),
+            warnings: Mutex::new(Vec::new()),
             store,
             me: me.to_string(),
             cfg,
@@ -159,32 +310,93 @@ impl SessionDirectory {
         }
     }
 
+    /// This node keeps other nodes' saves in `journal`.
+    pub fn set_journal(&self, journal: Arc<ReplicaJournal>) {
+        let _ = self.journal.set(journal);
+    }
+
+    /// When a node and its replica are both gone, take the node's cells over
+    /// from the bucket alone after this long, giving up the saves only those
+    /// two had. `None` (the default) waits for either of them to return.
+    pub fn set_replica_lost_after(&self, after: Option<Duration>) {
+        *lock(&self.replica_lost_after) = after;
+    }
+
+    /// Things an operator has to know, since the last call.
+    pub fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.warnings))
+    }
+
     fn note(&self, key: &str, gone: bool, until_ms: u64) {
+        self.note_full(key, gone, until_ms, None)
+    }
+
+    fn note_full(&self, key: &str, gone: bool, until_ms: u64, listener: Option<ReplicaListener>) {
         let mut s = lock(&self.seen);
         if s.len() > 10_000 {
             s.retain(|_, v| !v.gone);
         }
-        s.insert(key.to_string(), Seen { gone, until_ms });
+        s.insert(
+            key.to_string(),
+            Seen {
+                gone,
+                until_ms,
+                listener,
+            },
+        );
         drop(s);
         if gone {
             self.watch.forget(key);
+            self.replica_wait.forget(key);
         }
     }
 
     fn cached(&self, key: &str) -> Option<Seen> {
-        lock(&self.seen).get(key).copied()
+        lock(&self.seen).get(key).cloned()
     }
 
-    /// Read one session record and remember what it says.
-    fn look(&self, key: &str) -> Result<Option<(SessionRecord, String)>, FenceError> {
+    /// Read one session record and remember what it says. `None`: gone.
+    fn look(&self, key: &str) -> Result<Option<Stored>, FenceError> {
         let r = read_session(self.store.as_ref(), key)?;
-        match &r {
-            Some((rec, _)) if rec.state == SessionState::Live => {
-                self.note(key, false, rec.expires_wall_ms)
+        match r {
+            Some(st) if st.rec.state == SessionState::Live => {
+                self.note_full(
+                    key,
+                    false,
+                    st.rec.expires_wall_ms,
+                    st.rec.replica_listener.clone(),
+                );
+                Ok(Some(st))
             }
-            _ => self.note(key, true, 0),
+            Some(st) if st.rec.state == SessionState::Fenced => {
+                self.note(key, false, 0);
+                Ok(Some(st))
+            }
+            _ => {
+                self.note(key, true, 0);
+                Ok(None)
+            }
         }
-        Ok(r.filter(|(rec, _)| rec.state == SessionState::Live))
+    }
+
+    /// Other live nodes that take saves, as last seen.
+    pub fn replica_peers(&self) -> Vec<ReplicaPeer> {
+        let now = wall_ms();
+        let mut v: Vec<ReplicaPeer> = lock(&self.seen)
+            .iter()
+            .filter(|(_, s)| !s.gone && s.until_ms > now)
+            .filter_map(|(k, s)| {
+                let (node, sid) = parse_key(k)?;
+                let listener = s.listener.clone()?;
+                (node != self.me).then(|| ReplicaPeer {
+                    node: node.to_string(),
+                    sid: sid.to_string(),
+                    listener,
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| (&a.node, &a.sid).cmp(&(&b.node, &b.sid)));
+        v
     }
 
     /// Wall-clock expiry of a session; 0 once it has ended.
@@ -200,8 +412,8 @@ impl SessionDirectory {
         }
         Ok(self
             .look(&key)?
-            .map(|(r, _)| r.expires_wall_ms)
-            .unwrap_or(0))
+            .filter(|s| s.rec.state == SessionState::Live)
+            .map_or(0, |s| s.rec.expires_wall_ms))
     }
 
     /// Make sure a session is over, so the leases bound to it can be taken.
@@ -228,31 +440,134 @@ impl SessionDirectory {
         if self.cached(&key).is_some_and(|s| s.gone) {
             return Ok(());
         }
-        let Some((mut rec, etag)) = self.look(&key)? else {
+        let Some(mut st) = self.look(&key)? else {
             return Ok(());
         };
-        if !own_past {
-            if rec.expires_wall_ms > wall_ms() {
-                self.watch.forget(&key);
-                return Err(refuse_live(rec.expires_wall_ms));
+        if st.rec.state == SessionState::Live {
+            if !own_past {
+                if st.rec.expires_wall_ms > wall_ms() {
+                    self.watch.forget(&key);
+                    return Err(refuse_live(st.rec.expires_wall_ms));
+                }
+                let left = self.watch.watch(&key, &st.etag, self.cfg.loss_hold);
+                if !left.is_zero() {
+                    return Err(FenceError::LossHold {
+                        id: key,
+                        remaining_ms: (left.as_millis() as u64).max(1),
+                    });
+                }
             }
-            let left = self.watch.watch(&key, &etag, self.cfg.loss_hold);
-            if !left.is_zero() {
-                return Err(FenceError::LossHold {
-                    id: key,
-                    remaining_ms: (left.as_millis() as u64).max(1),
-                });
-            }
-        }
-        rec.state = SessionState::Ended;
-        match self.store.put(&key, &encode(&rec)?, PutCond::IfMatch(etag)) {
-            Ok(_) => {
+            st.rec.state = if st.has_saves() {
+                SessionState::Fenced
+            } else {
+                SessionState::Ended
+            };
+            st.etag = self.replace(&key, &st)?;
+            if st.rec.state == SessionState::Ended {
                 self.note(&key, true, 0);
-                Ok(())
+                return Ok(());
             }
-            Err(ObjError::PreconditionFailed) => Err(FenceError::Contended { id: key }),
+            self.note(&key, false, 0);
+        }
+        self.drain(&key, &st)?;
+        let (node, sid) = (st.rec.node.clone(), st.rec.sid.clone());
+        st.rec.state = SessionState::Ended;
+        st.rec.packs.clear();
+        st.rec.replica = None;
+        st.inline.clear();
+        match self.replace(&key, &st) {
+            Ok(_) => {}
+            // Another node drained it as well and was faster.
+            Err(FenceError::Contended { .. }) if self.look(&key)?.is_none() => {}
+            Err(e) => return Err(e),
+        }
+        self.note(&key, true, 0);
+        for k in self
+            .store
+            .list(&pack_prefix(&node, &sid))
+            .unwrap_or_default()
+        {
+            let _ = self.store.delete_blob(&k);
+        }
+        Ok(())
+    }
+
+    fn replace(&self, key: &str, st: &Stored) -> Result<String, FenceError> {
+        match self.store.put(
+            key,
+            &encode(&st.rec, &st.inline)?,
+            PutCond::IfMatch(st.etag.clone()),
+        ) {
+            Ok(etag) => Ok(etag),
+            Err(ObjError::PreconditionFailed) => Err(FenceError::Contended { id: key.into() }),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Every save a fenced session holds, newest per cell.
+    fn collect_saves(&self, key: &str, st: &Stored) -> Result<Vec<Save>, FenceError> {
+        let mut all = if st.inline.is_empty() {
+            Vec::new()
+        } else {
+            decode_saves(&st.inline)?
+        };
+        let packs = parallel(&st.rec.packs, 8, |n| {
+            let k = pack_key(&st.rec.node, &st.rec.sid, *n);
+            match self.store.get_blob(&k)? {
+                Some(b) => decode_saves(&b),
+                None => Err(FenceError::Codec(format!("{key}: pack {n} is missing"))),
+            }
+        });
+        for p in packs {
+            all.extend(p?);
+        }
+        let Some(r) = &st.rec.replica else {
+            return Ok(newest(all).into_values().collect());
+        };
+        // The replica may have acknowledged saves the bucket never got: only
+        // its own journal, the very one the record names, can tell.
+        let mine = self
+            .journal
+            .get()
+            .filter(|j| {
+                r.node == self.me && self.is_node.load(Ordering::Relaxed) && j.id() == r.journal
+            })
+            .map(|j| j.seal_and_read(&st.rec.node, &st.rec.sid));
+        match mine {
+            Some(Ok(v)) => {
+                all.extend(v.into_iter().filter(|s| s.version > r.since));
+                return Ok(newest(all).into_values().collect());
+            }
+            Some(Err(JournalError::Unknown)) | None => {}
+            Some(Err(e)) => return Err(FenceError::Codec(e.to_string())),
+        }
+        let give_up = *lock(&self.replica_lost_after);
+        let left = self
+            .replica_wait
+            .watch(key, &st.etag, give_up.unwrap_or(Duration::MAX));
+        if give_up.is_none() || !left.is_zero() {
+            return Err(FenceError::LossHold {
+                id: key.into(),
+                remaining_ms: left.as_millis().clamp(1, u64::MAX as u128) as u64,
+            });
+        }
+        lock(&self.warnings).push(format!(
+            "node {} and its replica {} are both gone: taking its cells over from the bucket \
+             alone. Saves acknowledged after the last upload are lost.",
+            st.rec.node, r.node
+        ));
+        Ok(newest(all).into_values().collect())
+    }
+
+    /// Move a fenced session's saves into the ordinary checkpoints. Safe to
+    /// repeat, and to run on several nodes at once.
+    fn drain(&self, key: &str, st: &Stored) -> Result<(), FenceError> {
+        let saves = self.collect_saves(key, st)?;
+        parallel(&saves, FOLD_PARALLEL, |s| {
+            self.ckpts.hand_over(&s.id, s.incarnation, &s.bytes)
+        })
+        .into_iter()
+        .try_for_each(|r| r.map(|_| ()))
     }
 
     /// Bring the view up to date: list the sessions (at most every quarter
@@ -281,6 +596,7 @@ impl SessionDirectory {
                 s.entry(k.clone()).or_insert(Seen {
                     gone: false,
                     until_ms: 0,
+                    listener: None,
                 });
             }
             // Not listed: removed, or created after the listing was taken.
@@ -293,7 +609,7 @@ impl SessionDirectory {
         }
         let known: Vec<(String, Seen)> = lock(&self.seen)
             .iter()
-            .map(|(k, v)| (k.clone(), *v))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let now = wall_ms();
         let mut out = Vec::with_capacity(known.len());
@@ -308,12 +624,16 @@ impl SessionDirectory {
             } else {
                 match self.look(&key) {
                     Ok(None) => SessionPhase::Gone,
-                    Ok(Some((r, _))) if r.expires_wall_ms > now => {
+                    Ok(Some(s)) if s.rec.state == SessionState::Fenced => SessionPhase::Fenced {
+                        replica: s.rec.replica.map(|r| r.node),
+                    },
+                    Ok(Some(s)) if s.rec.expires_wall_ms > now => {
                         self.watch.forget(&key);
                         SessionPhase::Live
                     }
-                    Ok(Some((_, etag))) => SessionPhase::Lapsed {
-                        hold_left: self.watch.watch(&key, &etag, self.cfg.loss_hold),
+                    Ok(Some(s)) => SessionPhase::Lapsed {
+                        hold_left: self.watch.watch(&key, &s.etag, self.cfg.loss_hold),
+                        replica: s.rec.replica.map(|r| r.node),
                     },
                     Err(_) => continue,
                 }
@@ -323,8 +643,18 @@ impl SessionDirectory {
         Ok(out)
     }
 
-    /// Remove records of sessions that ended long ago.
+    /// Remove records of sessions that ended long ago, and the journals kept
+    /// here for sessions that are over.
     pub fn sweep_ended(&self) {
+        if let Some(j) = self.journal.get() {
+            for (node, sid) in j.sessions() {
+                // `look` says gone only after reading the record (or its
+                // absence) from the bucket.
+                if matches!(self.look(&session_key(&node, &sid)), Ok(None)) {
+                    j.discard(&node, &sid);
+                }
+            }
+        }
         let gone: Vec<String> = lock(&self.seen)
             .iter()
             .filter(|(_, v)| v.gone)
@@ -332,9 +662,9 @@ impl SessionDirectory {
             .collect();
         for key in gone {
             match read_session(self.store.as_ref(), &key) {
-                Ok(Some((r, _)))
-                    if r.state == SessionState::Ended
-                        && r.expires_wall_ms + KEEP_ENDED_MS < wall_ms() =>
+                Ok(Some(s))
+                    if s.rec.state == SessionState::Ended
+                        && s.rec.expires_wall_ms + KEEP_ENDED_MS < wall_ms() =>
                 {
                     let _ = self.store.delete(&key);
                 }
@@ -362,9 +692,32 @@ pub struct BoundLease {
 #[derive(Clone)]
 struct Current {
     sid: Arc<str>,
-    rec: SessionRecord,
+    rev: u64,
     etag: String,
     valid_until: Instant,
+}
+
+/// The current session's saves.
+#[derive(Default)]
+struct Saves {
+    sid: Option<Arc<str>>,
+    log: SaveLog,
+    replica: Option<Replica>,
+    last_batch: Option<Instant>,
+}
+
+/// What a commit does about the replica.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplicaChange {
+    Keep,
+    /// From now on this journal on this node has to be asked at takeover.
+    /// It must already have begun one for the session.
+    Set {
+        node: String,
+        journal: String,
+    },
+    /// The bucket has everything; no replica counts any more.
+    Clear,
 }
 
 /// This node's own session, and the cell leases bound to it.
@@ -378,6 +731,9 @@ pub struct NodeSession {
     io: Mutex<()>,
     /// Loss holds of timed leases met while claiming.
     watch: LossWatch,
+    saves: Mutex<Saves>,
+    listener: OnceLock<ReplicaListener>,
+    folding: Mutex<()>,
 }
 
 /// Run a bucket call, giving up on *waiting* for it after `limit`. A request
@@ -415,7 +771,22 @@ impl NodeSession {
             cur: Mutex::new(None),
             io: Mutex::new(()),
             watch: LossWatch::default(),
+            saves: Mutex::new(Saves::default()),
+            listener: OnceLock::new(),
+            folding: Mutex::new(()),
         }
+    }
+
+    /// Advertise that this node takes other nodes' saves at `addr`. Returns
+    /// the key callers have to prove they know. Before the first claim.
+    pub fn advertise_replica(&self, addr: &str) -> String {
+        self.listener
+            .get_or_init(|| ReplicaListener {
+                addr: addr.to_string(),
+                key: format!("{}{}", random_id(), random_id()),
+            })
+            .key
+            .clone()
     }
 
     pub fn directory(&self) -> &Arc<SessionDirectory> {
@@ -451,53 +822,61 @@ impl NodeSession {
         self.cfg.ttl.max(Duration::from_secs(2))
     }
 
-    fn install(&self, rec: SessionRecord, etag: String, sent: Instant) {
+    /// Trust the session until `expires_wall_ms`, seen from a write sent at
+    /// `sent`.
+    fn install(&self, sid: &Arc<str>, rev: u64, etag: String, expires_wall_ms: u64, sent: Instant) {
         // A record found by re-reading may come from an earlier attempt:
         // never trust it past the expiry it carries.
         let by_wall =
-            Instant::now() + Duration::from_millis(rec.expires_wall_ms.saturating_sub(wall_ms()));
+            Instant::now() + Duration::from_millis(expires_wall_ms.saturating_sub(wall_ms()));
         let valid_until = (sent + self.cfg.ttl)
             .min(by_wall)
             .checked_sub(self.cfg.safety_margin)
             .unwrap_or(sent);
-        let mut cur = lock(&self.cur);
-        let sid = match cur.as_ref() {
-            Some(c) if *c.sid == *rec.sid => c.sid.clone(),
-            _ => Arc::from(rec.sid.as_str()),
-        };
-        *cur = Some(Current {
-            sid,
-            rec,
+        *lock(&self.cur) = Some(Current {
+            sid: sid.clone(),
+            rev,
             etag,
             valid_until,
         });
     }
 
-    fn put(&self, rec: &SessionRecord, cond: PutCond) -> Result<String, FenceError> {
-        let (store, key, body) = (
-            self.store.clone(),
-            session_key(&rec.node, &rec.sid),
-            encode(rec)?,
-        );
-        Ok(bounded(self.io_limit(), move || {
-            store.put(&key, &body, cond)
-        })?)
+    fn put(&self, key: &str, body: Vec<u8>, cond: PutCond) -> Result<String, ObjError> {
+        let (store, key) = (self.store.clone(), key.to_string());
+        bounded(self.io_limit(), move || store.put(&key, &body, cond))
+    }
+
+    fn record(&self, sid: &str, rev: u64) -> SessionRecord {
+        SessionRecord {
+            node: self.node.clone(),
+            sid: sid.to_string(),
+            rev,
+            expires_wall_ms: wall_ms() + self.cfg.ttl.as_millis() as u64,
+            state: SessionState::Live,
+            op: random_id(),
+            packs: Vec::new(),
+            replica: None,
+            replica_listener: self.listener.get().cloned(),
+        }
     }
 
     fn open(&self) -> Result<Arc<str>, FenceError> {
         let sent = Instant::now();
-        let rec = SessionRecord {
-            node: self.node.clone(),
-            sid: new_sid(&self.node),
-            rev: 1,
-            expires_wall_ms: wall_ms() + self.cfg.ttl.as_millis() as u64,
-            state: SessionState::Live,
-        };
+        let sid: Arc<str> = Arc::from(new_sid());
+        let rec = self.record(&sid, 1);
         // Unique id: if the outcome is unknown the next try uses a new one,
         // and a record that did land simply expires unused.
-        let etag = self.put(&rec, PutCond::IfAbsent)?;
-        self.install(rec, etag, sent);
-        Ok(self.sid().expect("just installed"))
+        let etag = self.put(
+            &session_key(&self.node, &sid),
+            encode(&rec, &[])?,
+            PutCond::IfAbsent,
+        )?;
+        *lock(&self.saves) = Saves {
+            sid: Some(sid.clone()),
+            ..Default::default()
+        };
+        self.install(&sid, 1, etag, rec.expires_wall_ms, sent);
+        Ok(sid)
     }
 
     /// Renew the session (or open the first one). `Lost`: somebody ended it;
@@ -509,48 +888,290 @@ impl NodeSession {
     }
 
     fn renew_locked(&self) -> Result<Arc<str>, FenceError> {
-        let Some(c) = lock(&self.cur).clone() else {
+        let Some(sid) = self.sid() else {
             return self.open();
         };
-        let mut tries = 0;
-        loop {
-            let sent = Instant::now();
-            let mut rec = c.rec.clone();
-            rec.rev += 1;
-            rec.expires_wall_ms = wall_ms() + self.cfg.ttl.as_millis() as u64;
-            match self.put(&rec, PutCond::IfMatch(c.etag.clone())) {
-                Ok(etag) => {
-                    self.install(rec, etag, sent);
-                    return Ok(c.sid);
+        self.write_record(&sid, &[], ReplicaChange::Keep, false)?;
+        Ok(sid)
+    }
+
+    fn lost(&self, sid: &str) -> FenceError {
+        let key = session_key(&self.node, sid);
+        let mut cur = lock(&self.cur);
+        if cur.as_ref().is_some_and(|c| *c.sid == *sid) {
+            *cur = None;
+        }
+        FenceError::Lost { id: key }
+    }
+
+    /// Write the session record: renews the session and commits `batch`
+    /// plus whatever the replica has and the bucket does not. With `insist`
+    /// a failing bucket is retried until the session's deadline.
+    fn write_record(
+        &self,
+        sid: &Arc<str>,
+        batch: &[Save],
+        change: ReplicaChange,
+        insist: bool,
+    ) -> Result<(), FenceError> {
+        let key = session_key(&self.node, sid);
+        let Some(mut base) = lock(&self.cur).clone().filter(|c| c.sid == *sid) else {
+            return Err(FenceError::Lost { id: key });
+        };
+        let may_retry = || insist && Instant::now() < base.valid_until;
+        let (plan, replica) = {
+            let mut s = lock(&self.saves);
+            let replica = match change {
+                ReplicaChange::Keep => s.replica.clone(),
+                ReplicaChange::Set { node, journal } => Some(Replica {
+                    node,
+                    journal,
+                    // This record takes everything numbered so far along
+                    // (saves are numbered and committed under one lock).
+                    since: s.log.last_version(),
+                }),
+                ReplicaChange::Clear => None,
+            };
+            (s.log.plan(batch), replica)
+        };
+        if let Some((n, saves)) = &plan.pack {
+            let (k, body) = (
+                pack_key(&self.node, sid, *n),
+                Arc::<[u8]>::from(encode_saves(saves.iter())),
+            );
+            loop {
+                let (store, k, body) = (self.store.clone(), k.clone(), body.clone());
+                match bounded(self.io_limit(), move || store.put_blob(&k, &body)) {
+                    Ok(()) => break,
+                    Err(_) if may_retry() => std::thread::sleep(Duration::from_millis(20)),
+                    Err(e) => return Err(e.into()),
                 }
-                Err(FenceError::Obj(ObjError::PreconditionFailed)) => {
-                    // Ended by somebody, or an earlier attempt of ours
-                    // landed without an answer.
-                    let key = session_key(&self.node, &c.sid);
+            }
+        }
+        let inline = if plan.inline.is_empty() {
+            Vec::new()
+        } else {
+            encode_saves(plan.inline.iter())
+        };
+        let mut rec = self.record(sid, 0);
+        rec.packs = plan.packs.clone();
+        rec.replica = replica.clone();
+        let mut conflicts = 0u32;
+        let (rev, etag, expires, sent) = loop {
+            let sent = Instant::now();
+            rec.rev = base.rev + 1;
+            rec.expires_wall_ms = wall_ms() + self.cfg.ttl.as_millis() as u64;
+            let body = encode(&rec, &inline)?;
+            match self.put(&key, body, PutCond::IfMatch(base.etag.clone())) {
+                Ok(etag) => break (rec.rev, etag, rec.expires_wall_ms, sent),
+                Err(ObjError::PreconditionFailed) => {
+                    // Ended by somebody, or an attempt of ours landed
+                    // without an answer.
                     let (store, k) = (self.store.clone(), key.clone());
-                    let now = bounded(self.io_limit(), move || Ok(read_session(&*store, &k)))??;
+                    let now = bounded(self.io_limit(), move || Ok(read_session(&*store, &k)));
                     match now {
-                        Some((r, etag)) if r.state == SessionState::Live => {
-                            if r.rev > c.rec.rev {
-                                self.install(r, etag, sent);
-                                return Ok(c.sid);
+                        Ok(Ok(Some(r))) if r.rec.state == SessionState::Live => {
+                            if r.rec.op == rec.op {
+                                break (r.rec.rev, r.etag, r.rec.expires_wall_ms, sent);
+                            }
+                            if r.rec.rev > base.rev {
+                                // An earlier write we had given up on. This
+                                // record replaces all of it.
+                                base.rev = r.rec.rev;
+                                base.etag = r.etag;
+                                continue;
                             }
                             // Unchanged: a transient conflict (S3 409).
-                            tries += 1;
-                            if tries >= 5 {
+                            conflicts += 1;
+                            if conflicts > 5 && !may_retry() {
                                 return Err(FenceError::Contended { id: key });
                             }
-                            std::thread::sleep(Duration::from_millis(5 * tries));
+                            std::thread::sleep(Duration::from_millis(5 * conflicts.min(10) as u64));
                         }
-                        _ => {
-                            self.dir.note(&key, true, 0);
-                            *lock(&self.cur) = None;
-                            return Err(FenceError::Lost { id: key });
+                        Ok(Ok(_)) => {
+                            self.dir.note(&key, false, 0);
+                            return Err(self.lost(sid));
                         }
+                        Ok(Err(e)) if !may_retry() => return Err(e),
+                        Err(e) if !may_retry() => return Err(e.into()),
+                        _ => std::thread::sleep(Duration::from_millis(20)),
                     }
                 }
-                Err(e) => return Err(e),
+                Err(_) if may_retry() => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(e.into()),
             }
+        };
+        self.install(sid, rev, etag, expires, sent);
+        {
+            let mut s = lock(&self.saves);
+            s.log.landed(&plan, batch);
+            s.replica = replica;
+            if !batch.is_empty() {
+                s.last_batch = Some(Instant::now());
+            }
+        }
+        if !plan.dropped.is_empty() {
+            let (store, node, sid) = (self.store.clone(), self.node.clone(), sid.clone());
+            // Best effort, off this path; the end of the session sweeps up.
+            let _ = std::thread::Builder::new()
+                .name("sieve-pack-gc".into())
+                .spawn(move || {
+                    for n in plan.dropped {
+                        let _ = store.delete_blob(&pack_key(&node, &sid, n));
+                    }
+                });
+        }
+        Ok(())
+    }
+
+    /// Number the current states of some cells for saving under `sid`.
+    /// `Lost` if that session is over.
+    pub fn number(
+        &self,
+        sid: &str,
+        states: Vec<(String, u64, Vec<u8>)>,
+    ) -> Result<Vec<Save>, FenceError> {
+        let mut s = lock(&self.saves);
+        if s.sid.as_deref() != Some(sid) || self.sid().as_deref() != Some(sid) {
+            return Err(self.over(sid));
+        }
+        Ok(states
+            .into_iter()
+            .map(|(id, incarnation, bytes)| Save {
+                id,
+                incarnation,
+                version: s.log.next_version(),
+                bytes: bytes.into(),
+            })
+            .collect())
+    }
+
+    /// Commit saves to the bucket: durable there when this returns `Ok`.
+    ///
+    /// A failing bucket is retried until the session's own deadline. If the
+    /// outcome is still unknown then, the session is given up as a whole
+    /// (`Lost`): every cell goes back to its last acknowledged save, on this
+    /// node or another, so a save reported as failed is not kept by accident
+    /// in memory here.
+    pub fn commit(
+        &self,
+        sid: &Arc<str>,
+        batch: &[Save],
+        change: ReplicaChange,
+    ) -> Result<(), FenceError> {
+        let _io = lock(&self.io);
+        match self.write_record(sid, batch, change, true) {
+            Ok(()) => Ok(()),
+            Err(e @ FenceError::Lost { .. }) => Err(e),
+            Err(_) => Err(self.lost(sid)),
+        }
+    }
+
+    /// The replica confirmed these saves on its disk: they count as saved.
+    /// The next commit or renewal takes them to the bucket.
+    pub fn replicated(&self, sid: &str, batch: Vec<Save>) {
+        let mut s = lock(&self.saves);
+        if s.sid.as_deref() == Some(sid) {
+            s.log.replicated(batch);
+            s.last_batch = Some(Instant::now());
+        }
+    }
+
+    /// Saves up to this version need no replica any more.
+    pub fn sent_through(&self) -> u64 {
+        lock(&self.saves).log.sent_through()
+    }
+
+    /// Does the replica have saves the bucket does not?
+    pub fn has_unsent(&self) -> bool {
+        lock(&self.saves).log.has_unsent()
+    }
+
+    /// The replica the bucket record names now.
+    pub fn replica(&self) -> Option<Replica> {
+        lock(&self.saves).replica.clone()
+    }
+
+    /// Move committed saves of quiet cells into their ordinary checkpoints
+    /// (all of them once no save has arrived for a whole TTL). Returns how
+    /// many. One run at a time; a second caller returns at once.
+    pub fn fold(&self) -> usize {
+        let Ok(_one) = self.folding.try_lock() else {
+            return 0;
+        };
+        let (sid, todo) = {
+            let s = lock(&self.saves);
+            let idle = s.last_batch.is_none_or(|t| t.elapsed() >= self.cfg.ttl);
+            (s.sid.clone(), s.log.to_fold(idle, 256))
+        };
+        let Some(sid) = sid else { return 0 };
+        let done = parallel(&todo, FOLD_PARALLEL / 2, |v| {
+            self.is_valid(&sid)
+                && self
+                    .dir
+                    .ckpts
+                    .restore(&v.id, v.incarnation, &v.bytes)
+                    .is_ok()
+        });
+        let mut s = lock(&self.saves);
+        if s.sid.as_ref() != Some(&sid) {
+            return 0;
+        }
+        let mut n = 0;
+        for (v, ok) in todo.iter().zip(done) {
+            if ok {
+                s.log.folded(&v.id, v.version);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Before one cell is released: bring its ordinary checkpoint up to its
+    /// last acknowledged save.
+    pub fn settle(&self, lease: &BoundLease) -> Result<(), FenceError> {
+        // After any fold under way: that may be writing an older save.
+        let _one = lock(&self.folding);
+        let save = {
+            let s = lock(&self.saves);
+            if s.sid.as_ref() != Some(&lease.sid) {
+                return Err(self.over(&lease.sid));
+            }
+            s.log.unfolded(&lease.id, lease.incarnation)
+        };
+        if let Some(v) = save {
+            self.dir.ckpts.restore(&v.id, v.incarnation, &v.bytes)?;
+            let mut s = lock(&self.saves);
+            if s.sid.as_ref() == Some(&lease.sid) {
+                s.log.settled(&v.id, v.version);
+            }
+        }
+        Ok(())
+    }
+
+    /// Write a cell's ordinary checkpoint directly, before giving the cell
+    /// up: `bytes` must include everything acknowledged for it, and nothing
+    /// may be saved for it afterwards.
+    pub fn final_checkpoint(&self, lease: &BoundLease, bytes: &[u8]) -> Result<u64, FenceError> {
+        let _one = lock(&self.folding);
+        if lock(&self.saves).sid.as_ref() != Some(&lease.sid) {
+            return Err(self.over(&lease.sid));
+        }
+        let seq = self.dir.ckpts.put(&lease.id, lease.incarnation, bytes)?;
+        self.drop_cell(lease);
+        Ok(seq)
+    }
+
+    fn over(&self, sid: &str) -> FenceError {
+        FenceError::Lost {
+            id: session_key(&self.node, sid),
+        }
+    }
+
+    fn drop_cell(&self, lease: &BoundLease) {
+        let mut s = lock(&self.saves);
+        if s.sid.as_ref() == Some(&lease.sid) {
+            s.log.drop_cell(&lease.id);
         }
     }
 
@@ -572,18 +1193,23 @@ impl NodeSession {
 
     /// Claim a cell for this node's session. Never blocks on another holder:
     /// `Held` / `LossHold` / `Contended` are for the caller to retry.
-    /// Claiming a cell this session already holds returns the same lease.
+    /// Claiming a cell this session already holds returns the same lease,
+    /// with the cell's checkpoint brought up to its last save.
     pub fn claim(&self, id: &str) -> Result<BoundLease, FenceError> {
         let sid = self.ensure()?;
         let cur = read_wire(self.store.as_ref(), id)?;
         let (incarnation, cond) = match &cur {
             Some((r, etag)) if r.bound() == Some((self.node.as_str(), &*sid)) => {
-                return Ok(BoundLease {
+                let l = BoundLease {
                     id: id.to_string(),
                     incarnation: r.incarnation,
                     etag: etag.clone(),
                     sid,
-                });
+                };
+                // The caller starts from the ordinary checkpoint, so that
+                // must hold whatever this session acknowledged before.
+                self.settle(&l)?;
+                return Ok(l);
             }
             // Bound to a session of ours that another thread just opened.
             Some((r, _))
@@ -649,8 +1275,15 @@ impl NodeSession {
         }
     }
 
-    /// Give one cell up: the next claimer takes it at once.
+    /// Give one cell up: the next claimer takes it at once, starting from its
+    /// ordinary checkpoint, so [`NodeSession::settle`] it (or write its
+    /// [`NodeSession::final_checkpoint`]) first. `Lost` if the lease belongs
+    /// to a session that is over: its cells are freed by ending it, which
+    /// takes care of its saves.
     pub fn release(&self, lease: &BoundLease) -> Result<(), FenceError> {
+        if self.sid().as_ref() != Some(&lease.sid) {
+            return Err(self.over(&lease.sid));
+        }
         let rec = WireLease {
             holder: self.node.clone(),
             incarnation: lease.incarnation,
@@ -666,17 +1299,30 @@ impl NodeSession {
         }
     }
 
-    /// Leave for good: remove the session record. Cells still bound to it
-    /// can be claimed by others at once, so stop serving them first.
+    /// Leave for good. Cells still bound to the session can be claimed by
+    /// others at once, so stop serving them first. If some of its saves are
+    /// not in ordinary checkpoints yet, others drain them first.
     pub fn close(&self) -> Result<(), FenceError> {
         let _io = lock(&self.io);
+        let Some(sid) = self.sid() else {
+            return Ok(());
+        };
+        if self.replica().is_some() {
+            // Without this the cells would have to wait for the replica.
+            let _ = self.write_record(&sid, &[], ReplicaChange::Clear, true);
+        }
         let Some(c) = lock(&self.cur).take() else {
             return Ok(());
         };
         let key = session_key(&self.node, &c.sid);
-        self.store.delete(&key)?;
-        self.dir.note(&key, true, 0);
-        Ok(())
+        // `end` treats it as a past session of this node.
+        match self.dir.end(&self.node, &c.sid) {
+            Ok(()) => {
+                self.store.delete(&key)?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Restate a bound lease as a [`Held`] with the session's deadline.
@@ -692,6 +1338,40 @@ impl NodeSession {
                 .unwrap_or_else(Instant::now),
         }
     }
+}
+
+/// Every save that is so far only in the save log of some session, live or
+/// not, newest per cell: what a restore from the bucket alone has to put on
+/// top of the ordinary checkpoints. Saves that only a replica has on its
+/// disk are not in the bucket and not in here.
+pub fn logged_saves(store: &dyn ObjectStore) -> Result<Vec<Save>, FenceError> {
+    let mut best: HashMap<String, Save> = HashMap::new();
+    for key in store.list("session/")? {
+        let Some(st) = read_session(store, &key)? else {
+            continue;
+        };
+        let mut all = if st.inline.is_empty() {
+            Vec::new()
+        } else {
+            decode_saves(&st.inline)?
+        };
+        for n in &st.rec.packs {
+            let k = pack_key(&st.rec.node, &st.rec.sid, *n);
+            match store.get_blob(&k)? {
+                Some(b) => all.extend(decode_saves(&b)?),
+                None => return Err(FenceError::Codec(format!("{key}: pack {n} is missing"))),
+            }
+        }
+        for (id, s) in newest(all) {
+            if best
+                .get(&id)
+                .is_none_or(|have| have.incarnation < s.incarnation)
+            {
+                best.insert(id, s);
+            }
+        }
+    }
+    Ok(best.into_values().collect())
 }
 
 /// Which session a stored lease is bound to, for an orphan scan.
