@@ -33,6 +33,14 @@ before the upgrade. The data was not changed.
 Directories from before the marker (v0.1.0, v0.1.1) are format 2 or older
 and are read as usual.
 
+## Linked hosts of different versions
+
+Hosts linked with `[network]` can be upgraded one by one. After 1.0.0, a
+saved message to a cell on another host counts as delivered when that host
+says its cell has it. A 1.0.0 host never says so, so messages to it count
+as delivered once the link has taken them, as before: if it crashes at
+that moment, they are lost. Upgrade both ends to close that gap.
+
 ## Going back (downgrade)
 
 Older builds are not guaranteed to read newer data (v0.1.1 cannot read

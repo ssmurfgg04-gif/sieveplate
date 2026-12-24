@@ -9,6 +9,20 @@ existing fields. Guests written against v1 keep working forever.
 Reference guest: `examples/wasm-cells/counter` (Rust → `wasm32-wasip1`),
 committed module: `examples/cells/counter.wasm`.
 
+## In a system spec
+
+```toml
+[[cell]]
+name = "counter"
+template = "wasm:counter.wasm"   # or "cas:<sha256>" for a stored module
+```
+
+`isolation = "wasm"` is implied. `sieve run`, `apply` and `plan` look the
+file up in `<root>/modules` and the directories in
+`SIEVE_WASM_MODULE_DIRS`, and record its hash in the plan, so a changed
+module shows up as a changed system. Full example:
+`examples/system-wasm.toml`.
+
 ## Isolation model
 
 A guest receives, per turn:
@@ -31,12 +45,14 @@ A wasm cell has no resident instance. For every envelope the fabric
 delivers, the host:
 
 1. materializes `/state/state.bin` from the cell's persisted snapshot
-   (content-addressed, verify-on-read) if one exists;
+   (content-addressed, verify-on-read); before the first committed turn
+   there is none, and the file does not exist;
 2. instantiates a fresh module instance with the WASI context above;
 3. calls `_start`;
 4. reads stdout messages, re-checks capabilities, routes them;
 5. unless the guest reported `{"op":"error"}`, reads `/state/state.bin`
-   and persists it to the content store (the cell's new snapshot).
+   and persists it to the content store (the cell's new snapshot). After
+   an error or a trap, whatever the guest wrote there is discarded.
 
 Consequences: state lives ONLY in `/state/state.bin` (guests may use any
 byte format they like; the host is content-agnostic). Between turns the
