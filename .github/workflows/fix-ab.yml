@@ -72,6 +72,52 @@ jobs:
           name: fix-ab-durable-turns
           path: out/
 
+  saved-sends:
+    name: committed cell-to-cell sends (7 interleaved runs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build both trees (same bench file)
+        run: |
+          B="-p sieveplate-engine --no-default-features --example saved_send_bench"
+          cargo build --release $B && cp target/release/examples/saved_send_bench /tmp/after
+          git worktree add /tmp/before-src "$BASE"
+          cp crates/sieveplate-engine/examples/saved_send_bench.rs /tmp/before-src/crates/sieveplate-engine/examples/
+          cd /tmp/before-src && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release $B
+          cp $GITHUB_WORKSPACE/target-before/release/examples/saved_send_bench /tmp/before
+      - name: run
+        run: |
+          mkdir -p out; nproc | tee out/nproc.txt; df -T /tmp | tee out/fs.txt
+          for i in 1 2 3 4 5 6 7; do
+            for v in before after; do
+              /tmp/$v /tmp/ss-$v 20000 2>>out/$v.err | sed "s/^RESULT /$v /" | tee -a out/ab.log
+            done
+          done
+      - name: summary (median of 7)
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, statistics, collections
+          rows = collections.defaultdict(list)
+          for line in open("out/ab.log"):
+              who, js = line.split(" ", 1)
+              j = json.loads(js)
+              rows[j["case"], who].append(j["msgs_s"])
+          print("| case | before msgs/s | after msgs/s | change |")
+          print("|---|---|---|---|")
+          for c in ("same-vat", "cross-vat", "two-hosts"):
+              b, a = (statistics.median(rows[c, w]) for w in ("before", "after"))
+              print(f"| {c} | {b:,.0f} | {a:,.0f} | {100*(a/b-1):+.0f}% |")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: fix-ab-saved-sends
+          path: out/
+
   storage:
     name: event log and storage bench (5 interleaved runs)
     runs-on: ubuntu-latest
