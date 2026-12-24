@@ -1003,8 +1003,9 @@ fn legacy_single_file_log_migrates_in_place() {
 fn concurrent_vat_flushes_share_fsync_rounds() {
     let dir = tdir("group");
     let log = EventLog::open(dir.join("events.jsonl")).unwrap();
-    // a slow "device": each round waits 3 ms before draining requests
-    log.set_fsync_round_delay(std::time::Duration::from_millis(3));
+    // a slow "device": each round waits 30 ms before draining requests (on
+    // GitHub's Intel Mac eight threads do not always get there within 3 ms)
+    log.set_fsync_round_delay(std::time::Duration::from_millis(30));
     const VATS: usize = 8;
     const TURNS: usize = 25;
     let handles: Vec<EventLog> = (0..VATS)
