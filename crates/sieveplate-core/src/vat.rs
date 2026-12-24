@@ -496,14 +496,6 @@ pub enum VatCtrl {
         name: String,
         reply: oneshot::Sender<Result<VatCellExport, CellError>>,
     },
-    /// Export several cells with their state in ONE vat step, without
-    /// touching the local content store: for a caller that makes the state
-    /// durable elsewhere ([`VatHandle::export_states`]).
-    #[doc(hidden)]
-    ExportStates {
-        names: Vec<String>,
-        reply: oneshot::Sender<Vec<CellState>>,
-    },
     /// Facets: export `root` plus every cell of this vat reachable from it
     /// through capability targets, in ONE vat step (a consistent cut: no
     /// turn runs between the member snapshots). All-or-nothing.
@@ -558,11 +550,21 @@ pub struct VatStatus {
     pub sleeping: Vec<String>,
 }
 
+/// Requests of [`VatHandle::export_states`]. They travel beside the mailbox
+/// because [`VatCtrl`] is an exhaustive public enum: another variant would
+/// break code that matches on it.
+struct ExportRequest {
+    names: Vec<String>,
+    reply: oneshot::Sender<Vec<CellState>>,
+}
+type ExportQueue = Arc<std::sync::Mutex<Vec<ExportRequest>>>;
+
 /// Handle to a running vat.
 #[derive(Clone)]
 pub struct VatHandle {
     pub name: String,
     tx: mpsc::Sender<VatInput>,
+    exports: ExportQueue,
     task: std::sync::Arc<tokio::task::JoinHandle<()>>,
 }
 
@@ -606,10 +608,22 @@ impl VatHandle {
     /// runs in between) and handed over in memory: nothing is written to
     /// the local content store. One result per name, in order.
     pub async fn export_states(&self, names: Vec<String>) -> Result<Vec<CellState>, CellError> {
-        let (reply, rx) = oneshot::channel();
-        self.ctrl(VatCtrl::ExportStates { names, reply }).await?;
-        rx.await
-            .map_err(|_| CellError::VatClosed(self.name.clone()))
+        let closed = || CellError::VatClosed(self.name.clone());
+        let (reply, mut rx) = oneshot::channel();
+        self.exports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(ExportRequest { names, reply });
+        // Any control step serves the queue first; waking nobody does
+        // nothing else. Its answer also tells whether the vat is alive.
+        let (bell, rung) = oneshot::channel();
+        self.ctrl(VatCtrl::WakeMany {
+            names: Vec::new(),
+            reply: bell,
+        })
+        .await?;
+        rung.await.map_err(|_| closed())?;
+        rx.try_recv().map_err(|_| closed())
     }
 }
 
@@ -647,6 +661,7 @@ pub struct VatDeps {
 struct Vat {
     host: String,
     name: String,
+    exports: ExportQueue,
     entries: FastMap<String, VatEntry>,
     store: Arc<ContentStore>,
     log: Arc<EventLog>,
@@ -711,7 +726,9 @@ struct Vat {
 /// Spawn a vat as a tokio task; returns its handle.
 pub fn spawn(deps: VatDeps) -> VatHandle {
     let (tx, rx) = mpsc::channel(deps.mailbox_capacity);
+    let exports = ExportQueue::default();
     let vat = Vat {
+        exports: exports.clone(),
         host: deps.host,
         name: deps.name.clone(),
         entries: FastMap::default(),
@@ -751,6 +768,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
     VatHandle {
         name: deps.name,
         tx,
+        exports,
         task,
     }
 }

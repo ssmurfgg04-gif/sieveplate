@@ -291,9 +291,7 @@ impl Vat {
         }
     }
 
-    /// One cell's portable export (live: fresh durable snapshot; asleep:
-    /// the stub's snapshot).
-    /// Like [`VatCell::export_one`], but the state is handed over instead of
+    /// Like [`Vat::export_one`], but the state is handed over instead of
     /// being written (and fsynced) to the local content store.
     pub(super) fn export_with_state(
         &self,
@@ -320,6 +318,8 @@ impl Vat {
         Ok((x, bytes))
     }
 
+    /// One cell's portable export (live: fresh durable snapshot; asleep:
+    /// the stub's snapshot).
     pub(super) fn export_one(&self, name: &str) -> Result<VatCellExport, CellError> {
         match self.entries.get(name) {
             Some(VatEntry::Live(e)) => e.cell.snapshot().and_then(|bytes| {

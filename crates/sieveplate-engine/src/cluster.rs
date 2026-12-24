@@ -119,8 +119,8 @@ struct ScanState {
     round: u64,
 }
 
-/// Node liveness record of builds before node sessions.
-#[deprecated(note = "replaced by sieveplate_store::session::SessionRecord")]
+/// Node liveness record of builds before node sessions. Nothing writes it any
+/// more: see [`sieveplate_store::session::SessionRecord`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AliveRecord {
     pub node: String,
