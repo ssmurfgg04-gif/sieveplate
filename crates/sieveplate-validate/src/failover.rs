@@ -96,6 +96,13 @@ impl sieveplate_store::ObjectStore for Counted {
         self.ops.list.fetch_add(1, Ordering::Relaxed);
         self.inner.list(prefix)
     }
+    fn list_candidates(
+        &self,
+        prefix: &str,
+    ) -> Result<(Vec<String>, bool), sieveplate_store::ObjError> {
+        self.ops.list.fetch_add(1, Ordering::Relaxed);
+        self.inner.list_candidates(prefix)
+    }
     fn kind(&self) -> &'static str {
         self.inner.kind()
     }

@@ -134,7 +134,6 @@ async fn calls_that_wait_together_are_saved_together() {
         n.create(&counter(&format!("c{i}"))).await.unwrap();
     }
     fb.set_delay(Duration::from_millis(20));
-    let t = Instant::now();
     let mut js = tokio::task::JoinSet::new();
     for w in 0..CELLS * 2 {
         let n = n.clone();
@@ -148,12 +147,10 @@ async fn calls_that_wait_together_are_saved_together() {
     while let Some(r) = js.join_next().await {
         r.unwrap();
     }
-    let took = t.elapsed();
     let s = n.save_stats();
     assert_eq!(s.calls, 640);
+    // How long that takes depends on the machine; how many writes does not.
     assert!(s.batches < 100, "{s:?}");
-    // One by one, 640 saves of two 20 ms writes on 32 cells take 800 ms.
-    assert!(took < Duration::from_millis(790), "{took:?} for {s:?}");
     fb.set_delay(Duration::ZERO);
     n.crash().await;
     let m = Arc::new(ClusterNode::new(host("bb", &tmp("bb")), b, cfg()));

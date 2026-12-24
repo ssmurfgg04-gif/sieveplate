@@ -290,3 +290,93 @@ fn never_two_owners_under_faults_freezes_and_cuts() {
     );
     assert!(n > 50 && served > 0);
 }
+
+/// Counts reads of keys under `session/`.
+struct SessionReads(Arc<dyn ObjectStore>, AtomicU64);
+impl ObjectStore for SessionReads {
+    fn put(
+        &self,
+        k: &str,
+        b: &[u8],
+        c: sieveplate_store::PutCond,
+    ) -> Result<String, sieveplate_store::ObjError> {
+        self.0.put(k, b, c)
+    }
+    fn get(&self, k: &str) -> Result<Option<(Vec<u8>, String)>, sieveplate_store::ObjError> {
+        if k.starts_with("session/") {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+        self.0.get(k)
+    }
+    fn delete(&self, k: &str) -> Result<(), sieveplate_store::ObjError> {
+        self.0.delete(k)
+    }
+    fn list(&self, p: &str) -> Result<Vec<String>, sieveplate_store::ObjError> {
+        self.0.list(p)
+    }
+    fn list_candidates(&self, p: &str) -> Result<(Vec<String>, bool), sieveplate_store::ObjError> {
+        self.0.list_candidates(p)
+    }
+    fn kind(&self) -> &'static str {
+        self.0.kind()
+    }
+    fn durability_boundary(&self) -> &'static str {
+        self.0.durability_boundary()
+    }
+}
+
+/// A quorum never forgets a deleted key. Sessions that ended long ago must
+/// not cost every node a read of each, and must not be taken for sessions;
+/// a new session and the end of one are still noticed at once.
+#[test]
+fn ended_sessions_on_a_quorum_cost_nothing() {
+    let backends = (0..3).map(|_| Arc::new(MemBucket::new()) as Arc<dyn ObjectStore>);
+    let q: Arc<dyn ObjectStore> = Arc::new(
+        sieveplate_store::QuorumStore::with_config(
+            backends.collect(),
+            sieveplate_store::QuorumConfig {
+                fast_reads: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let c = cfg(200, 50);
+    const PAST: usize = 60;
+    for i in 0..PAST {
+        let n = node(&q, &format!("p{}", i % 3), c);
+        n.claim("v/x").and_then(|l| n.release(&l)).unwrap();
+        n.close().unwrap();
+    }
+    assert_eq!(q.list("session/").unwrap(), Vec::<String>::new());
+    assert!(q.list_candidates("session/").unwrap().0.len() >= PAST);
+
+    let counted = Arc::new(SessionReads(q.clone(), AtomicU64::new(0)));
+    let dir = SessionDirectory::new(counted.clone(), "o", c);
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(600) {
+        assert_eq!(dir.refresh().unwrap(), vec![]);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let reads = counted.1.load(Ordering::Relaxed);
+    // At first soon again, then after twice as long each time.
+    assert!(reads as usize <= PAST * 6, "{reads} reads");
+
+    let a = node(&q, "a", c);
+    let l = a.claim("v/x").unwrap();
+    let phase_is = |want: SessionPhase| {
+        let t = Instant::now();
+        loop {
+            let seen = dir.refresh().unwrap();
+            if seen == vec![("a".to_string(), l.sid.to_string(), want.clone())] {
+                return;
+            }
+            assert!(t.elapsed() < Duration::from_millis(150), "{seen:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    phase_is(SessionPhase::Live);
+    a.release(&l).unwrap();
+    a.close().unwrap();
+    phase_is(SessionPhase::Gone);
+}

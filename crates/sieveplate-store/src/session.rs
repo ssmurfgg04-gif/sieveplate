@@ -228,17 +228,43 @@ pub enum SessionPhase {
 #[derive(Clone)]
 struct Seen {
     gone: bool,
+    /// Gone, and what it left in the bucket was cleaned up.
+    swept: bool,
     /// Expiry last read. A live session is not read again before then.
     until_ms: u64,
     listener: Option<ReplicaListener>,
 }
 
-/// A fenced session whose last saves only its (absent) replica has.
+/// Something looked at in vain: looked at again less and less often.
+#[derive(Clone, Copy)]
+struct Backoff {
+    since: Instant,
+    next: Instant,
+}
+
+impl Backoff {
+    fn start() -> Self {
+        let now = Instant::now();
+        Self {
+            since: now,
+            next: now,
+        }
+    }
+    fn due(&self) -> bool {
+        self.next <= Instant::now()
+    }
+    /// In vain again: pause for `share` of the time so far, up to `most`.
+    fn again(&mut self, share: f64, most: Duration) {
+        let now = Instant::now();
+        self.next = now + now.duration_since(self.since).mul_f64(share).min(most);
+    }
+}
+
+/// A fenced session whose last saves only its (absent) replica has. Not
+/// looked at again before `look`, unless its record goes away.
 struct Waiting {
     replica: Option<String>,
-    since: Instant,
-    /// Not looked at again before then, unless its record goes away.
-    next: Instant,
+    look: Backoff,
 }
 
 /// Every node's sessions, as seen from one process (cached).
@@ -265,6 +291,9 @@ pub struct SessionDirectory {
     replica_lost_after: Mutex<Option<Duration>>,
     replica_wait: LossWatch,
     waiting: Mutex<HashMap<String, Waiting>>,
+    /// Listed keys without a record that this process never saw one under:
+    /// deleted long ago, or about to be created.
+    absent: Mutex<HashMap<String, Backoff>>,
     warnings: Mutex<Vec<String>>,
 }
 
@@ -279,6 +308,7 @@ impl SessionDirectory {
             replica_lost_after: Mutex::new(None),
             replica_wait: LossWatch::default(),
             waiting: Mutex::new(HashMap::new()),
+            absent: Mutex::new(HashMap::new()),
             warnings: Mutex::new(Vec::new()),
             store,
             me: me.to_string(),
@@ -322,6 +352,7 @@ impl SessionDirectory {
             key.to_string(),
             Seen {
                 gone,
+                swept: false,
                 until_ms,
                 listener,
             },
@@ -339,7 +370,7 @@ impl SessionDirectory {
     /// every node reading the same record.
     fn still_waiting(&self, key: &str) -> Option<SessionPhase> {
         let w = lock(&self.waiting);
-        let w = w.get(key).filter(|w| w.next > Instant::now())?;
+        let w = w.get(key).filter(|w| !w.look.due())?;
         lock(&self.listed)
             .contains(key)
             .then(|| SessionPhase::Fenced {
@@ -348,16 +379,14 @@ impl SessionDirectory {
     }
 
     fn wait_for_replica(&self, key: &str, replica: Option<String>, left_ms: u64) {
-        let now = Instant::now();
         let mut w = lock(&self.waiting);
-        let e = w.entry(key.to_string()).or_insert(Waiting {
+        let w = w.entry(key.to_string()).or_insert(Waiting {
             replica: None,
-            since: now,
-            next: now,
+            look: Backoff::start(),
         });
-        let pause = (now.duration_since(e.since) / 4).min(self.cfg.ttl * 5);
-        e.replica = replica;
-        e.next = now + pause.min(Duration::from_millis(left_ms));
+        w.replica = replica;
+        w.look
+            .again(0.25, (self.cfg.ttl * 5).min(Duration::from_millis(left_ms)));
     }
 
     fn cached(&self, key: &str) -> Option<Seen> {
@@ -513,12 +542,14 @@ impl SessionDirectory {
 
     /// Remove what an ended session leaves in the bucket. A missing record
     /// means the same as an ended one. Best effort: a later sweep finds what
-    /// is left.
-    fn remove_ended(&self, key: &str, node: &str, sid: &str) {
-        for k in self.store.list(&pack_prefix(node, sid)).unwrap_or_default() {
-            let _ = self.store.delete_blob(&k);
+    /// is left. `true`: nothing is.
+    fn remove_ended(&self, key: &str, node: &str, sid: &str) -> bool {
+        let packs = self.store.list(&pack_prefix(node, sid));
+        let mut all = packs.is_ok();
+        for k in packs.unwrap_or_default() {
+            all &= self.store.delete_blob(&k).is_ok();
         }
-        let _ = self.store.delete(key);
+        self.store.delete(key).is_ok() && all
     }
 
     fn replace(&self, key: &str, st: &Stored) -> Result<String, FenceError> {
@@ -597,6 +628,49 @@ impl SessionDirectory {
             .try_for_each(|r| r.map(|_| ()))
     }
 
+    /// Keys of sessions, and whether each of them has a record for sure. Of
+    /// the others, those this process never saw a record of are read here: no
+    /// record is no proof that a session is over (its first write may be
+    /// under way), so such a key is left out for now, not marked gone.
+    fn list_sessions(&self) -> Result<(HashSet<String>, bool), FenceError> {
+        let (keys, exact) = self.store.list_candidates("session/")?;
+        let mut present: HashSet<String> = keys.into_iter().collect();
+        if exact {
+            return Ok((present, true));
+        }
+        let new: Vec<String> = {
+            let seen = lock(&self.seen);
+            let mut absent = lock(&self.absent);
+            absent.retain(|k, _| present.contains(k));
+            let new = present.iter().filter(|k| !seen.contains_key(*k));
+            new.cloned().collect()
+        };
+        let due: Vec<String> = {
+            let absent = lock(&self.absent);
+            let due = |k: &&String| absent.get(*k).is_none_or(Backoff::due);
+            new.iter().filter(due).cloned().collect()
+        };
+        let read = parallel(&due, 8, |k| read_session(self.store.as_ref(), k));
+        let mut absent = lock(&self.absent);
+        for (k, r) in due.iter().zip(read) {
+            let b = absent.entry(k.clone()).or_insert_with(Backoff::start);
+            match r {
+                Ok(Some(_)) => {
+                    absent.remove(k);
+                }
+                Ok(None) => b.again(1.0, self.cfg.ttl * 100),
+                // Left out this time, tried again next time.
+                Err(_) => {}
+            }
+        }
+        for k in &new {
+            if absent.contains_key(k) {
+                present.remove(k);
+            }
+        }
+        Ok((present, false))
+    }
+
     /// Bring the view up to date: list the sessions (at most every quarter
     /// TTL), and read those whose last known expiry has passed. A cluster of
     /// N nodes costs each node about N reads per TTL, however many cells it
@@ -611,17 +685,18 @@ impl SessionDirectory {
             due
         };
         if list_now {
-            let present: HashSet<String> = match self.store.list("session/") {
-                Ok(k) => k.into_iter().collect(),
+            let (present, exact) = match self.list_sessions() {
+                Ok(x) => x,
                 Err(e) => {
                     *lock(&self.last_list) = None;
-                    return Err(e.into());
+                    return Err(e);
                 }
             };
             let mut s = lock(&self.seen);
             for k in &present {
                 s.entry(k.clone()).or_insert(Seen {
                     gone: false,
+                    swept: false,
                     until_ms: 0,
                     listener: None,
                 });
@@ -629,7 +704,7 @@ impl SessionDirectory {
             // Not listed: removed, or created after the listing was taken.
             // Only a read of the record itself decides.
             for (k, v) in s.iter_mut() {
-                if !v.gone && !present.contains(k) {
+                if !v.gone && !(exact && present.contains(k)) {
                     v.until_ms = 0;
                 }
             }
@@ -693,14 +768,18 @@ impl SessionDirectory {
             // Neither recorded nor asked about any more.
             seen.retain(|k, v| !v.gone || listed.contains(k));
             seen.iter()
-                .filter(|(_, v)| v.gone)
+                .filter(|(_, v)| v.gone && !v.swept)
                 .map(|(k, _)| k.clone())
                 .collect()
         };
         // Known to have ended: an ended session never changes again.
         parallel(&left, 8, |k| {
             if let Some((node, sid)) = parse_key(k) {
-                self.remove_ended(k, node, sid);
+                if self.remove_ended(k, node, sid) {
+                    if let Some(v) = lock(&self.seen).get_mut(k) {
+                        v.swept = true;
+                    }
+                }
             }
         });
         if let Some(j) = self.journal.get() {

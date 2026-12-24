@@ -812,11 +812,32 @@ impl QuorumStore {
         }
     }
 
-    /// Linearizable read (fast path, or a repairing round).
+    /// Linearizable read: one read of a majority that agrees, or a repairing
+    /// round.
+    ///
+    /// A record that is being rewritten all the time (a node's session) can
+    /// be caught with no two backends alike. A full round then would compete
+    /// with the writer and hold up both, so the read is repeated for as long
+    /// as it keeps seeing newer writes.
     fn read(&self, key: &str) -> Result<Option<QVal>, ObjError> {
         if !self.cfg.fast_reads {
             return self.decide(key, Change::Identity);
         }
+        let mut newest = None;
+        for _ in 0..READ_AGAIN {
+            match self.read_once(key)? {
+                Ok(v) => return Ok(v),
+                Err(seen) if newest.is_some_and(|n| seen <= n) => break,
+                Err(seen) => newest = Some(seen),
+            }
+        }
+        // Nobody is finishing this: decide (and write back) here.
+        self.decide(key, Change::Identity)
+    }
+
+    /// One read of all backends: the value a majority agrees on, or the
+    /// highest ballot seen where they disagree.
+    fn read_once(&self, key: &str) -> Result<Result<Option<QVal>, Ballot>, ObjError> {
         let need = self.majority();
         let (tx, rx) = mpsc::channel();
         for (i, b) in self.backends.iter().enumerate() {
@@ -828,20 +849,19 @@ impl QuorumStore {
         drop(tx);
         let n = self.backends.len();
         let mut groups: HashMap<Ballot, (usize, Option<QVal>)> = HashMap::new();
-        let (mut done, mut answered, mut laggard) = (0, 0, false);
+        let (mut done, mut answered) = (0, 0);
         while let Ok((_, r)) = rx.recv() {
             done += 1;
             if let Ok((a, _)) = r {
                 answered += 1;
-                let g = groups.entry(a.accepted).or_insert((0, a.value.clone()));
+                let g = groups.entry(a.accepted).or_insert((0, a.value));
                 g.0 += 1;
-                if groups.len() > 1 {
-                    laggard = true;
-                }
-                if !laggard && self.mutation != QuorumMutation::IgnoreAccepted {
-                    if let Some((_, (c, v))) = groups.iter().find(|(_, (c, _))| *c >= need) {
-                        let _ = c;
-                        return Ok(v.clone());
+                // Decided, whatever the others say: had a newer write been
+                // decided before this read began, one of these backends
+                // would have shown it.
+                if self.mutation != QuorumMutation::IgnoreAccepted {
+                    if let Some((_, v)) = groups.values().find(|(c, _)| *c >= need) {
+                        return Ok(Ok(v.clone()));
                     }
                 }
             }
@@ -849,61 +869,18 @@ impl QuorumStore {
                 break;
             }
         }
-        if answered < need && !laggard {
+        if answered < need && groups.len() <= 1 {
             return Err(ObjError::Io(format!(
                 "quorum: read {key}: fewer than {need} of {n} backends answered"
             )));
         }
-        // Disagreement: decide (and write back) through a full round.
-        self.decide(key, Change::Identity)
+        Ok(Err(groups.into_keys().max().unwrap_or_default()))
     }
 
-    /// Number of backends currently answering a trivial list (diagnostics).
-    pub fn reachable(&self) -> usize {
-        self.backends
-            .iter()
-            .filter(|b| b.store.list("~probe/").is_ok())
-            .count()
-    }
-}
-
-/// Backend namespace for blobs (see [`ObjectStore::put_blob`]).
-const BLOB_PREFIX: &str = "qblob/";
-
-fn blob_key(key: &str) -> String {
-    format!("{BLOB_PREFIX}{key}")
-}
-
-fn blob_key_prefix(prefix: &str) -> String {
-    format!("{BLOB_PREFIX}{prefix}")
-}
-
-/// Most reads one listing runs at once.
-const LIST_READERS: usize = 16;
-
-impl ObjectStore for QuorumStore {
-    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
-        validate_key(key)?;
-        match self.decide(key, Change::Put(cond, bytes.to_vec()))? {
-            Some(v) => Ok(v.op),
-            None => Err(ObjError::Io("quorum: put decided absent".into())),
-        }
-    }
-
-    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
-        validate_key(key)?;
-        Ok(self.read(key)?.map(|v| (v.bytes, v.op)))
-    }
-
-    fn delete(&self, key: &str) -> Result<(), ObjError> {
-        validate_key(key)?;
-        self.decide(key, Change::Delete).map(|_| ())
-    }
-
-    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
+    /// Record keys (deleted ones included) and blobs under `prefix`.
+    fn union(&self, prefix: &str) -> Result<(Vec<String>, BTreeSet<String>), ObjError> {
         // Union of keys from a majority of backends (any decided key was
-        // accepted by a majority, so it appears), then drop tombstones by a
-        // linearizable read of each candidate.
+        // accepted by a majority, so it appears).
         let need = self.majority();
         let p = prefix.to_string();
         let Round { oks, errs, .. } = self.fanout(need, move |be| match be.store.list(&p) {
@@ -958,10 +935,60 @@ impl ObjectStore for QuorumStore {
                 blobs.insert(b.to_string());
             }
         }
-        let keys: Vec<String> = keys
+        let keys = keys
             .into_iter()
             .filter(|k| validate_key(k).is_ok())
             .collect();
+        Ok((keys, blobs))
+    }
+
+    /// Number of backends currently answering a trivial list (diagnostics).
+    pub fn reachable(&self) -> usize {
+        self.backends
+            .iter()
+            .filter(|b| b.store.list("~probe/").is_ok())
+            .count()
+    }
+}
+
+/// Backend namespace for blobs (see [`ObjectStore::put_blob`]).
+const BLOB_PREFIX: &str = "qblob/";
+
+fn blob_key(key: &str) -> String {
+    format!("{BLOB_PREFIX}{key}")
+}
+
+fn blob_key_prefix(prefix: &str) -> String {
+    format!("{BLOB_PREFIX}{prefix}")
+}
+
+/// Most reads one listing runs at once.
+const LIST_READERS: usize = 16;
+/// Most plain reads of a record that keeps changing before a full round.
+const READ_AGAIN: usize = 6;
+
+impl ObjectStore for QuorumStore {
+    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
+        validate_key(key)?;
+        match self.decide(key, Change::Put(cond, bytes.to_vec()))? {
+            Some(v) => Ok(v.op),
+            None => Err(ObjError::Io("quorum: put decided absent".into())),
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
+        validate_key(key)?;
+        Ok(self.read(key)?.map(|v| (v.bytes, v.op)))
+    }
+
+    fn delete(&self, key: &str) -> Result<(), ObjError> {
+        validate_key(key)?;
+        self.decide(key, Change::Delete).map(|_| ())
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
+        let (keys, blobs) = self.union(prefix)?;
+        // Drop tombstones by a linearizable read of each key.
         let present = crate::parallel(&keys, LIST_READERS, |k| self.read(k));
         let mut out = Vec::new();
         for (k, p) in keys.into_iter().zip(present) {
@@ -973,6 +1000,14 @@ impl ObjectStore for QuorumStore {
         out.sort();
         out.dedup();
         Ok(out)
+    }
+
+    fn list_candidates(&self, prefix: &str) -> Result<(Vec<String>, bool), ObjError> {
+        let (mut keys, blobs) = self.union(prefix)?;
+        keys.extend(blobs);
+        keys.sort();
+        keys.dedup();
+        Ok((keys, false))
     }
 
     /// Blobs skip consensus: a write-once key needs no ordering, only

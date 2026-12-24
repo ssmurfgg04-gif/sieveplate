@@ -67,6 +67,12 @@ pub trait ObjectStore: Send + Sync {
     fn delete(&self, key: &str) -> Result<(), ObjError>;
     /// Keys starting with `prefix`, sorted.
     fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError>;
+    /// Every key [`ObjectStore::list`] would return, for a caller that reads
+    /// them anyway. `false`: some may be deleted, or not written yet (a
+    /// quorum lists keys far more cheaply than it tells which still exist).
+    fn list_candidates(&self, prefix: &str) -> Result<(Vec<String>, bool), ObjError> {
+        Ok((self.list(prefix)?, true))
+    }
     /// Backend name (`mem`, `fs`, `s3`).
     fn kind(&self) -> &'static str;
     /// When a successful `put` is durable, in one sentence.
