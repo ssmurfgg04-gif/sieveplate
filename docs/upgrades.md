@@ -25,7 +25,7 @@ written on start. A build that finds a **newer** format than it reads
 refuses to start, says which version wrote the data, and changes nothing:
 
 ```text
-./runtime holds data format 3 (written by sieveplate 0.3.0); this build (0.2.0)
+./runtime holds data format 3 (written by sieveplate 1.1.0); this build (1.0.0)
 reads up to format 2. Run a newer sieveplate, or restore a backup taken
 before the upgrade. The data was not changed.
 ```
