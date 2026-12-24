@@ -2,30 +2,97 @@
 //!
 //! Vats commit every turn's outgoing messages as a CAS object pinned by the
 //! `turn.ok` audit record (`outbox`/`oseq`/`n` attrs) and deliver them
-//! through the fabric right after the commit. Anything the fabric rejects —
-//! dead peer, host down — is handed here; the relay retries until the
-//! fabric accepts, then appends an `outbox.del` mark (best-effort, no
-//! flush: losing a mark costs one redelivery after restart, never a loss).
+//! through the fabric right after the commit. A send is done when its
+//! receiver has committed (or refused) it; whoever knows that writes the
+//! `outbox.del` mark (see `sieveplate_core::relay` for the contract). The
+//! relay looks after every send that takes longer than that:
+//!
+//! - what the fabric rejects (dead peer, host down) is retried until it is
+//!   accepted;
+//! - what went to another host is kept until that host's receipt (`__ack`)
+//!   arrives, and sent again when it does not;
+//! - what a receiver here could not make durable is delivered to it again.
+//!
+//! It also gives the receipts for messages that came from other hosts, in
+//! batches, and keeps the keys that process and wasm cells have applied
+//! (vats keep their own).
 //!
 //! On boot, [`RelayService::recover`] scans the event log for committed
 //! but unmarked outboxes, re-queues their envelopes and reports each vat's
 //! durable outbox sequence watermark so new commits never reuse an `oseq`.
 //!
-//! Guarantee: **at least once**. Consumers must tolerate redelivery of an
-//! envelope id (idempotent verbs, promise resolution). Within one process
-//! the mark is appended before the item leaves the pending set, so the
-//! relay itself never duplicates a delivery.
+//! Marks are best effort (no flush): losing one costs one redelivery after
+//! a restart, which the receiver recognises by the message's key.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use sieveplate_core::{CellError, Envelope, Metrics, OutboxItem, OutboxRelay, Route};
+use sieveplate_core::{
+    CellError, Envelope, Metrics, OutboxItem, OutboxRelay, Port, Receipts, Route, SendOrigin,
+    Unsettled,
+};
 use sieveplate_store::{ContentStore, EventLog};
 
 /// Retry loop cadence. A test host can tick faster via
 /// [`RelayService::with_tick_interval`].
 const DEFAULT_TICK: Duration = Duration::from_millis(200);
+/// How long a receipt may take before the message is sent again: this at
+/// first, doubling up to the maximum.
+const RECEIPT_WAIT_MIN: Duration = Duration::from_secs(2);
+const RECEIPT_WAIT_MAX: Duration = Duration::from_secs(15);
+/// The same for a message that a receiver here could not settle.
+const AGAIN_WAIT_MIN: Duration = Duration::from_millis(200);
+const AGAIN_WAIT_MAX: Duration = Duration::from_secs(10);
+/// After a restart, a message for a cell that is not here yet waits this
+/// long for it to be brought back.
+const CELL_GRACE: Duration = Duration::from_secs(60);
+/// A message that ended its cell's process this often is given up.
+const MAX_DEATHS: u32 = 5;
+/// Keys in one receipt.
+const RECEIPT_KEYS: usize = 1024;
+
+/// (vat, oseq, idx): one place in this host's outbox.
+type Place = (String, u64, u32);
+
+/// A send of this host that is not done yet.
+struct Pending {
+    envelope: Envelope,
+    /// Not before then.
+    next: Instant,
+    /// Times it left for the other host (0 = the fabric has not taken it).
+    sent: u32,
+}
+
+/// A keyed message for a cell here that the cell could not settle.
+struct Again {
+    envelope: Envelope,
+    next: Instant,
+    tries: u32,
+    /// Delivered again and not heard of since.
+    out: bool,
+}
+
+/// Keys of applied messages, oldest forgotten first.
+#[derive(Default)]
+struct KeyWindow {
+    keys: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl KeyWindow {
+    fn insert(&mut self, key: &str) {
+        if self.keys.insert(key.to_string()) {
+            self.order.push_back(key.to_string());
+            if self.order.len() > crate::compaction::DEDUP_KEEP {
+                if let Some(old) = self.order.pop_front() {
+                    self.keys.remove(&old);
+                }
+            }
+        }
+    }
+}
 
 pub struct RelayService {
     host: String,
@@ -34,10 +101,30 @@ pub struct RelayService {
     fabric: Arc<dyn Route>,
     metrics: Arc<Metrics>,
     tick_interval: Duration,
-    pending: Mutex<HashMap<(String, u64, u32), Envelope>>,
-    /// Handle of the spawned retry loop, so shutdown can stop it and
-    /// release the event log (the task holds `Arc`s that pin the flock).
-    handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    started: Instant,
+    pending: Mutex<HashMap<Place, Pending>>,
+    /// Keys re-queued at boot whose receiver has not settled them yet.
+    recovered: Mutex<HashMap<String, Place>>,
+    again: Mutex<HashMap<String, Again>>,
+    /// Whether `recovered` or `again` may hold anything: the settle path of
+    /// every committed message asks this first.
+    watching: AtomicBool,
+    /// Keys process and wasm cells here have applied.
+    out_of_vat: Mutex<KeyWindow>,
+    /// Receipts owed, per host the messages came from.
+    owed: Mutex<HashMap<String, Vec<String>>>,
+    owed_bell: tokio::sync::Notify,
+    /// Handles of the spawned loops, so shutdown can stop them and release
+    /// the event log (the tasks hold `Arc`s that pin the flock).
+    handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn doubled(min: Duration, times: u32, max: Duration) -> Duration {
+    min.saturating_mul(1 << times.min(16)).min(max)
 }
 
 impl RelayService {
@@ -55,8 +142,15 @@ impl RelayService {
             fabric,
             metrics,
             tick_interval: DEFAULT_TICK,
-            pending: Mutex::new(HashMap::new()),
-            handle: Mutex::new(None),
+            started: Instant::now(),
+            pending: Mutex::default(),
+            recovered: Mutex::default(),
+            again: Mutex::default(),
+            watching: AtomicBool::new(false),
+            out_of_vat: Mutex::default(),
+            owed: Mutex::default(),
+            owed_bell: tokio::sync::Notify::new(),
+            handles: Mutex::default(),
         })
     }
 
@@ -72,6 +166,14 @@ impl RelayService {
     /// highest committed `oseq` (the watermark vats resume from).
     pub fn recover(&self) -> Result<HashMap<String, u64>, CellError> {
         let records = self.log.records()?;
+        {
+            let mut applied = lock(&self.out_of_vat);
+            for k in
+                crate::compaction::dedup_keys(&records, &self.store, crate::compaction::OUT_OF_VAT)
+            {
+                applied.insert(&k);
+            }
+        }
         let mut enqueued: Vec<(String, u64, String)> = Vec::new();
         let mut marked: HashSet<(String, u64, u32)> = HashSet::new();
         for r in &records {
@@ -138,14 +240,22 @@ impl RelayService {
                 CellError::Store(format!("outbox object {hash} decode failed: {e}"))
             })?;
             for (idx, envelope) in envelopes.into_iter().enumerate() {
-                let key = (vat.clone(), oseq, idx as u32);
-                if marked.contains(&key) {
+                let place = (vat.clone(), oseq, idx as u32);
+                if marked.contains(&place) {
                     continue;
                 }
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .insert(key, envelope);
+                if let Some(key) = &envelope.dedup {
+                    lock(&self.recovered).insert(key.clone(), place.clone());
+                    self.watching.store(true, Ordering::Release);
+                }
+                lock(&self.pending).insert(
+                    place,
+                    Pending {
+                        envelope,
+                        next: Instant::now(),
+                        sent: 0,
+                    },
+                );
                 recovered += 1;
             }
         }
@@ -158,25 +268,30 @@ impl RelayService {
         Ok(max_seq)
     }
 
-    /// Spawn the retry loop, remembering its handle for [`RelayService::shutdown`].
+    /// Spawn the loops, remembering their handles for
+    /// [`RelayService::shutdown`].
     pub fn go(self: &Arc<Self>) {
-        let this = Arc::clone(self);
-        let joined = tokio::spawn(async move { this.run().await });
-        *self.handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(joined);
+        let retry = Arc::clone(self);
+        let receipts = Arc::clone(self);
+        lock(&self.handles).extend([
+            tokio::spawn(async move { retry.run().await }),
+            tokio::spawn(async move { receipts.give_receipts().await }),
+        ]);
     }
 
-    /// Stop the retry loop and wait for it to finish. Aborting mid-tick is
-    /// safe: delivery is at-least-once, and the boot scan re-queues
-    /// anything delivered-but-unmarked.
+    /// Stop the loops and wait for them to finish. Aborting mid-tick is
+    /// safe: the boot scan re-queues anything not marked delivered.
     pub async fn shutdown(&self) {
-        let handle = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(handle) = handle {
-            handle.abort();
-            let _ = handle.await;
+        let handles = std::mem::take(&mut *lock(&self.handles));
+        for h in &handles {
+            h.abort();
+        }
+        for h in handles {
+            let _ = h.await;
         }
     }
 
-    /// Retry loop: deliver pending envelopes until the fabric accepts them.
+    /// Retry loop: deliver pending envelopes until they are done with.
     pub async fn run(self: Arc<Self>) {
         loop {
             tokio::time::sleep(self.tick_interval).await;
@@ -185,66 +300,192 @@ impl RelayService {
     }
 
     async fn tick(&self) {
-        let snapshot: Vec<OutboxItem> = {
-            let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            pending
-                .iter()
-                .map(|((vat, oseq, idx), envelope)| OutboxItem {
-                    vat: vat.clone(),
-                    oseq: *oseq,
-                    idx: *idx,
-                    envelope: envelope.clone(),
-                })
-                .collect()
-        };
+        let now = Instant::now();
+        let due: Vec<(Place, Envelope, u32)> = lock(&self.pending)
+            .iter()
+            .filter(|(_, p)| p.next <= now)
+            .map(|(place, p)| (place.clone(), p.envelope.clone(), p.sent))
+            .collect();
         // Targets that shed with `Overloaded` this tick: their remaining
         // items wait for the next tick (back off, never drop).
         let mut backoff: HashSet<(sieveplate_core::Name, sieveplate_core::Name)> = HashSet::new();
-        for item in snapshot {
-            let target = (item.envelope.to.host.clone(), item.envelope.to.vat.clone());
+        for (place, envelope, sent) in due {
+            let target = (envelope.to.host.clone(), envelope.to.vat.clone());
             if backoff.contains(&target) {
                 self.metrics.count("outbox_retry");
                 continue;
             }
-            match self.fabric.deliver(item.envelope.clone()).await {
+            let keyed = envelope.dedup.is_some();
+            let here = envelope.to.host == self.host;
+            // (A key from 1.0 or older names no place to give a receipt for.)
+            let old_key = envelope
+                .dedup
+                .as_deref()
+                .is_some_and(|k| SendOrigin::parse(k).is_none());
+            let receipts = if here || old_key {
+                Receipts::Never
+            } else {
+                self.fabric.receipts(&envelope.to.host)
+            };
+            if keyed && !here && sent > 0 && receipts == Receipts::Never {
+                // It went out before we knew that this host gives no
+                // receipts: the link took it, that is all we will hear.
+                self.done(&place);
+                continue;
+            }
+            // A receiver here settles the message itself, maybe before
+            // `deliver` returns, and may hand it back: let go of it first.
+            let local = keyed && here;
+            if local {
+                lock(&self.pending).remove(&place);
+            }
+            let res = self.fabric.deliver(envelope.clone()).await;
+            match &res {
                 Ok(()) => {
-                    let _ = self.log.append(
-                        "outbox.del",
-                        vec![
-                            ("vat".into(), item.vat.clone()),
-                            ("oseq".into(), item.oseq.to_string()),
-                            ("idx".into(), item.idx.to_string()),
-                        ],
-                    );
-                    self.pending
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&(item.vat, item.oseq, item.idx));
                     self.metrics.count("outbox_delivered");
+                    if local {
+                        continue;
+                    }
+                    if !keyed || receipts == Receipts::Never {
+                        self.done(&place);
+                    } else if let Some(p) = lock(&self.pending).get_mut(&place) {
+                        p.next =
+                            Instant::now() + doubled(RECEIPT_WAIT_MIN, p.sent, RECEIPT_WAIT_MAX);
+                        p.sent += 1;
+                    }
                 }
-                Err(CellError::Overloaded { vat }) => {
-                    // Admission control shed it: retryable. Keep it
-                    // pending and back off from this vat for the rest of
-                    // the tick; the next tick resumes.
+                Err(e) => {
                     self.metrics.count("outbox_retry");
-                    self.metrics.count("outbox_overloaded");
-                    tracing::debug!(host = %self.host, vat = %vat, "relay backing off: target vat overloaded");
-                    backoff.insert(target);
+                    if let CellError::Overloaded { vat } = e {
+                        // Admission control shed it: retryable. Keep it
+                        // pending and back off from this vat for the rest
+                        // of the tick; the next tick resumes.
+                        self.metrics.count("outbox_overloaded");
+                        tracing::debug!(host = %self.host, vat = %vat, "relay backing off: target vat overloaded");
+                        backoff.insert(target);
+                    }
+                    if local {
+                        lock(&self.pending).insert(
+                            place,
+                            Pending {
+                                envelope,
+                                next: now,
+                                sent,
+                            },
+                        );
+                    }
                 }
-                Err(_) => {
-                    // Keep for the next tick; the envelope stays pending.
-                    self.metrics.count("outbox_retry");
+            }
+        }
+
+        let due: Vec<Envelope> = lock(&self.again)
+            .values_mut()
+            .filter(|a| !a.out && a.next <= now)
+            .map(|a| {
+                a.out = true;
+                a.envelope.clone()
+            })
+            .collect();
+        for envelope in due {
+            let Some(key) = envelope.dedup.clone() else {
+                continue;
+            };
+            self.metrics.count("outbox_retry");
+            if self.fabric.deliver(envelope).await.is_err() {
+                if let Some(a) = lock(&self.again).get_mut(&key) {
+                    a.out = false;
+                    a.next = Instant::now() + AGAIN_WAIT_MIN;
                 }
             }
         }
     }
 
+    /// Mark one place of the outbox delivered and forget it.
+    fn done(&self, place: &Place) {
+        self.mark(&place.0, place.1, place.2);
+        lock(&self.pending).remove(place);
+    }
+
+    fn mark(&self, vat: &str, oseq: u64, idx: u32) {
+        let _ = self.log.append(
+            "outbox.del",
+            vec![
+                ("vat".into(), vat.to_string()),
+                ("oseq".into(), oseq.to_string()),
+                ("idx".into(), idx.to_string()),
+            ],
+        );
+    }
+
+    /// Receipts from host `from`: its receivers are done with the messages
+    /// of these keys. A host can only settle what was sent to it.
+    pub fn receipts_arrived(&self, from: &str, keys: &[String]) {
+        for key in keys {
+            let Some(o) = SendOrigin::parse(key).filter(|o| o.host == self.host) else {
+                continue;
+            };
+            let place = (o.vat.to_string(), o.oseq, o.idx);
+            let ours = lock(&self.pending).get(&place).is_some_and(|p| {
+                p.envelope.to.host == from && p.envelope.dedup.as_ref() == Some(key)
+            });
+            if ours {
+                self.done(&place);
+            }
+        }
+    }
+
+    /// Send the receipts owed to other hosts, all that gathered at a time.
+    async fn give_receipts(self: Arc<Self>) {
+        loop {
+            self.owed_bell.notified().await;
+            let owed = std::mem::take(&mut *lock(&self.owed));
+            for (host, keys) in owed {
+                for keys in keys.chunks(RECEIPT_KEYS) {
+                    let Ok(payload) = bincode::serialize(keys) else {
+                        continue;
+                    };
+                    let env = Envelope::new(
+                        Port::new(host.as_str(), "", ""),
+                        Envelope::KIND_ACK,
+                        payload,
+                    )
+                    .with_from(Port::new(self.host.as_str(), "", ""));
+                    // A receipt that gets lost is given again when the
+                    // message is sent again.
+                    if let Err(e) = self.fabric.deliver(env).await {
+                        tracing::debug!(host = %host, error = %e, "receipt not sent");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Has a process or wasm cell here already applied this message? Then
+    /// it is settled (again) and must not be delivered.
+    pub(crate) fn is_repeat(&self, env: &Envelope) -> bool {
+        let Some(key) = &env.dedup else { return false };
+        if !lock(&self.out_of_vat).keys.contains(key) {
+            return false;
+        }
+        self.metrics
+            .inc(sieveplate_core::metrics::Ctr::DuplicateDeliveryDropped, 1);
+        self.settle_out_of_vat(env);
+        true
+    }
+
+    /// A process or wasm cell here is done with this message.
+    pub(crate) fn settle_out_of_vat(&self, env: &Envelope) {
+        let Some(key) = &env.dedup else { return };
+        lock(&self.out_of_vat).insert(key);
+        if let Some(o) = SendOrigin::parse(key).filter(|o| o.host == self.host) {
+            self.mark(o.vat, o.oseq, o.idx);
+        }
+        self.settled(env);
+    }
+
     /// Distinct (vat, oseq) outboxes with at least one envelope still held.
     pub fn pending_outboxes(&self) -> Vec<(String, u64)> {
-        let mut v: Vec<(String, u64)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        let mut v: Vec<(String, u64)> = lock(&self.pending)
             .keys()
             .map(|(vat, oseq, _)| (vat.clone(), *oseq))
             .collect();
@@ -254,18 +495,83 @@ impl RelayService {
     }
 
     pub fn pending_len(&self) -> usize {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).len()
+        lock(&self.pending).len()
     }
 }
 
 #[async_trait::async_trait]
 impl OutboxRelay for RelayService {
     async fn submit(&self, item: OutboxItem) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert((item.vat, item.oseq, item.idx), item.envelope);
+        lock(&self.pending).insert(
+            (item.vat, item.oseq, item.idx),
+            Pending {
+                envelope: item.envelope,
+                next: Instant::now(),
+                sent: 0,
+            },
+        );
         self.metrics.count("outbox_relayed");
+    }
+
+    fn await_receipt(&self, item: OutboxItem) {
+        lock(&self.pending).insert(
+            (item.vat, item.oseq, item.idx),
+            Pending {
+                envelope: item.envelope,
+                next: Instant::now() + RECEIPT_WAIT_MIN,
+                sent: 1,
+            },
+        );
+    }
+
+    fn settled(&self, env: &Envelope) {
+        let Some(key) = &env.dedup else { return };
+        if self.watching.load(Ordering::Acquire) {
+            lock(&self.again).remove(key);
+            let place = lock(&self.recovered).remove(key);
+            // A send of ours whose key does not name its place (committed
+            // by 1.0 or older): only we know which one it was.
+            if let (Some(p), None) = (place, SendOrigin::parse(key)) {
+                self.mark(&p.0, p.1, p.2);
+            }
+        }
+        if let Some(o) = SendOrigin::parse(key).filter(|o| o.host != self.host) {
+            lock(&self.owed)
+                .entry(o.host.to_string())
+                .or_default()
+                .push(key.clone());
+            self.owed_bell.notify_one();
+        }
+    }
+
+    fn try_again(&self, env: &Envelope, why: Unsettled) -> bool {
+        let Some(key) = &env.dedup else { return false };
+        let mut again = lock(&self.again);
+        let tries = again.get(key).map_or(0, |a| a.tries);
+        let keep = match why {
+            Unsettled::NotSaved => true,
+            // Only what a restart brought back may be early.
+            Unsettled::NoCell => {
+                self.started.elapsed() < CELL_GRACE && lock(&self.recovered).contains_key(key)
+            }
+            _ => tries + 1 < MAX_DEATHS,
+        };
+        if !keep {
+            self.metrics.count("outbox_undeliverable");
+            tracing::warn!(host = %self.host, to = %env.to.to_path(), key = %key, ?why, "saved message given up");
+            return false;
+        }
+        again.insert(
+            key.clone(),
+            Again {
+                envelope: env.clone(),
+                next: Instant::now() + doubled(AGAIN_WAIT_MIN, tries, AGAIN_WAIT_MAX),
+                tries: tries + 1,
+                out: false,
+            },
+        );
+        self.watching.store(true, Ordering::Release);
+        true
     }
 }
 
@@ -340,5 +646,96 @@ mod tests {
             "the storm must actually have been shed"
         );
         assert!(fabric.overloaded_total() > 0);
+    }
+
+    /// Sends that 1.0 committed and never delivered: their keys name no
+    /// outbox place, yet they are kept until the receiver has them, and
+    /// marked then.
+    #[tokio::test]
+    async fn a_send_committed_by_an_older_version_is_settled() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-relay-old-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        let store = Arc::new(ContentStore::open(dir.join("objects")).unwrap());
+        let log = Arc::new(EventLog::open(dir.join("events.jsonl")).unwrap());
+        let mut env = Envelope::new(Port::new("h", "core", "c"), "k", vec![1]);
+        env.dedup = Some("h/core/18a3f00d/77".into());
+        let outbox = store
+            .put(&bincode::serialize(&vec![env.clone()]).unwrap())
+            .unwrap();
+        log.append(
+            "turn.ok",
+            vec![
+                ("vat".into(), "core".into()),
+                ("cell".into(), "s".into()),
+                ("outbox".into(), outbox),
+                ("oseq".into(), "9".into()),
+                ("n".into(), "1".into()),
+            ],
+        )
+        .unwrap();
+        let fabric = Fabric::new("h", Promises::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VatInput>(8);
+        fabric.attach_local_vat("core", tx);
+        let relay = RelayService::new(
+            "h",
+            store,
+            Arc::clone(&log),
+            Arc::new(fabric),
+            Arc::new(Metrics::new()),
+        );
+        assert_eq!(relay.recover().unwrap()["core"], 9);
+        let unacked = || crate::compaction::unacked_outboxes(&log.records().unwrap()).len();
+        relay.tick().await;
+        let Some(VatInput::Env(got)) = rx.recv().await else {
+            panic!("not delivered");
+        };
+        assert_eq!(got.dedup, env.dedup);
+        assert_eq!(unacked(), 1, "taken by a mailbox is not delivered");
+        // The cell is not back yet: it is delivered again, a little later.
+        assert!(relay.try_again(&got, Unsettled::NoCell));
+        tokio::time::sleep(AGAIN_WAIT_MIN).await;
+        relay.tick().await;
+        assert!(matches!(rx.recv().await, Some(VatInput::Env(_))));
+        relay.settled(&got);
+        assert_eq!(unacked(), 0);
+        relay.tick().await;
+        assert!(rx.try_recv().is_err(), "settled, yet delivered again");
+        // Not one of ours to wait for: no cell means refused.
+        env.dedup = Some(SendOrigin::key("h", "core", 1, 10, 0));
+        assert!(!relay.try_again(&env, Unsettled::NoCell));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the host a message went to can settle it.
+    #[tokio::test]
+    async fn a_receipt_from_another_host_settles_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-relay-forged-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        let store = Arc::new(ContentStore::open(dir.join("objects")).unwrap());
+        let log = Arc::new(EventLog::open(dir.join("events.jsonl")).unwrap());
+        let fabric = Arc::new(Fabric::new("a", Promises::new()));
+        let relay = RelayService::new("a", store, log, fabric, Arc::new(Metrics::new()));
+        let key = SendOrigin::key("a", "core", 1, 3, 1);
+        let mut envelope = Envelope::new(Port::new("b", "core", "c"), "k", vec![]);
+        envelope.dedup = Some(key.clone());
+        relay.await_receipt(OutboxItem {
+            vat: "core".into(),
+            oseq: 3,
+            idx: 1,
+            envelope,
+        });
+        relay.receipts_arrived("mallory", std::slice::from_ref(&key));
+        // The right host, about another boot's message in the same place.
+        relay.receipts_arrived("b", &[SendOrigin::key("a", "core", 2, 3, 1)]);
+        assert_eq!(relay.pending_len(), 1);
+        relay.receipts_arrived("b", &[key]);
+        assert_eq!(relay.pending_len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

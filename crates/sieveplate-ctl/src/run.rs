@@ -16,16 +16,47 @@ fn read_spec(file: &str) -> Result<SystemSpec> {
     SystemSpec::from_toml(&src).map_err(|e| anyhow!("spec error: {e}"))
 }
 
-fn registry() -> sieveplate_core::TemplateRegistry {
-    sieveplate_cells::builtin_registry()
+/// Materialize the plan of a spec. Built-in templates are identified by
+/// their descriptor, WebAssembly modules by the hash of the module file.
+fn make_plan(spec: &SystemSpec, root: &str) -> Result<Plan> {
+    let reg = sieveplate_cells::builtin_registry();
+    let mut modules = std::collections::HashMap::new();
+    for c in spec.cells.iter().filter(|c| c.is_module()) {
+        if !modules.contains_key(&c.template) {
+            let id = module_descriptor(root, &c.template)
+                .with_context(|| format!("cell {}/{}", c.vat, c.name))?;
+            modules.insert(c.template.clone(), id);
+        }
+    }
+    Plan::from_spec(spec, |t| {
+        modules.get(t).cloned().or_else(|| reg.descriptor(t))
+    })
+    .map_err(|e| anyhow!("plan error: {e}"))
+}
+
+#[cfg(feature = "wasm")]
+fn module_descriptor(root: &str, template: &str) -> Result<String> {
+    let store = Arc::new(sieveplate_store::ContentStore::open(
+        std::path::Path::new(root).join("objects"),
+    )?);
+    let modules = sieveplate_engine::wasm_cell::WasmCellManager::new(store, root, Arc::default());
+    Ok(format!(
+        "wasm-module/sha256:{}",
+        modules.module_hash(template)?
+    ))
+}
+
+#[cfg(not(feature = "wasm"))]
+fn module_descriptor(_root: &str, template: &str) -> Result<String> {
+    Err(anyhow!(
+        "template '{template}' is a WebAssembly module, and this sieve was built without the `wasm` feature"
+    ))
 }
 
 /// Validate + materialize + record the plan. Prints the closure hash.
 pub fn apply(file: &str, root: &str) -> Result<()> {
     let spec = read_spec(file)?;
-    let reg = registry();
-    let plan =
-        Plan::from_spec(&spec, |t| reg.descriptor(t)).map_err(|e| anyhow!("plan error: {e}"))?;
+    let plan = make_plan(&spec, root)?;
     let store = PlanStore::open(root)?;
     let h = store.record(&plan)?;
     println!("✓ spec valid");
@@ -40,9 +71,7 @@ pub fn apply(file: &str, root: &str) -> Result<()> {
 /// Dry-run: closure hash + diff against the applied plan.
 pub fn plan(file: &str, root: &str) -> Result<()> {
     let spec = read_spec(file)?;
-    let reg = registry();
-    let next =
-        Plan::from_spec(&spec, |t| reg.descriptor(t)).map_err(|e| anyhow!("plan error: {e}"))?;
+    let next = make_plan(&spec, root)?;
     let store = PlanStore::open(root)?;
     let prev = store.head()?.map(|(_, p)| p);
     let diff = Plan::diff(prev.as_ref(), &next);
@@ -168,11 +197,7 @@ fn cell_spec(c: &sieveplate_sysdef::CellCfg) -> Result<sieveplate_engine::CellSp
             None => c.persist_on_turn,
         },
         max_restarts: c.max_restarts,
-        isolation: match c.isolation.as_deref() {
-            Some("process") => sieveplate_engine::Isolation::Process,
-            Some("wasm") => sieveplate_engine::Isolation::Wasm,
-            _ => sieveplate_engine::Isolation::Thread,
-        },
+        isolation: c.effective_isolation(),
         sandbox: c.sandbox.clone().unwrap_or_default(),
         audit: Default::default(),
     })
@@ -315,6 +340,17 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
     let mut cluster = None;
     let mut cluster_tasks = Vec::new();
     if let Some(cc) = &spec.cluster {
+        // A cluster cell's state is saved from, and handed to, a vat.
+        if let Some(c) = specs
+            .iter()
+            .find(|c| c.isolation != sieveplate_engine::Isolation::Thread)
+        {
+            return Err(anyhow!(
+                "cell {}/{}: process and WebAssembly cells cannot run in cluster mode yet",
+                c.vat,
+                c.name
+            ));
+        }
         // Cluster mode: cells live in the shared store, not this host's
         // log. Local recovery is skipped: resurrecting a cell another node
         // now owns would serve stale state.
@@ -580,9 +616,7 @@ pub async fn run_file(file: &str, root: &str) -> Result<()> {
 
     // Record the plan first (apply semantics).
     {
-        let reg = registry();
-        let plan = Plan::from_spec(&spec, |t| reg.descriptor(t))
-            .map_err(|e| anyhow!("plan error: {e}"))?;
+        let plan = make_plan(&spec, root)?;
         let store = PlanStore::open(root)?;
         let h = store.record(&plan)?;
         println!("\u{2713} applied closure {} (plan {h})", plan.closure);

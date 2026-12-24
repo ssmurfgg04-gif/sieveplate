@@ -32,13 +32,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use sieveplate_core::{Cap, CapTable, CellError, Envelope, Metrics, Port, Rights};
+use sieveplate_core::{
+    Cap, CapTable, CellError, Envelope, Metrics, OutboxRelay, Port, Rights, Unsettled,
+};
 use sieveplate_store::{ContentStore, Hash};
 use tokio::sync::mpsc;
 use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::WasiCtxBuilder;
+
+use crate::relay::RelayService;
+use crate::wasm_replay::TurnFailure;
 
 /// Everything known about one wasm-backed cell.
 pub struct WasmCell {
@@ -87,13 +92,21 @@ impl WasmCell {
         self.state_dir.join("state.bin")
     }
 
-    fn current_state(&self) -> Option<Vec<u8>> {
-        let h = self
+    /// The state of the last committed turn; `None` = none committed yet.
+    fn current_state(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(h) = self
             .state_hash
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()?;
-        self.store.get(&h).ok().flatten()
+            .clone()
+        else {
+            return Ok(None);
+        };
+        match self.store.get(&h) {
+            Ok(Some(state)) => Ok(Some(state)),
+            Ok(None) => Err(format!("committed state {h} is missing from the store")),
+            Err(e) => Err(format!("committed state {h}: {e}")),
+        }
     }
 }
 
@@ -102,6 +115,8 @@ pub struct WasmCellManager {
     pub store: Arc<ContentStore>,
     /// Where state-pointer records (`cell.pstate`) go, for restart recovery.
     log: std::sync::OnceLock<std::sync::Weak<sieveplate_store::EventLog>>,
+    /// Told when a saved message is done with here.
+    relay: std::sync::OnceLock<std::sync::Weak<RelayService>>,
     /// Runtime root: per-cell state dirs live under `wasm-state/`.
     root: PathBuf,
     /// Shared metrics (turn latencies/counters land in the same series as
@@ -190,6 +205,7 @@ impl WasmCellManager {
         let m = WasmCellManager {
             store,
             log: std::sync::OnceLock::new(),
+            relay: std::sync::OnceLock::new(),
             root,
             metrics,
             cells: Mutex::new(HashMap::new()),
@@ -203,6 +219,17 @@ impl WasmCellManager {
     /// Attach the event log (once, at host start).
     pub fn set_log(&self, log: Arc<sieveplate_store::EventLog>) {
         let _ = self.log.set(Arc::downgrade(&log));
+    }
+
+    /// Attach the outbox relay (once, at host start).
+    pub(crate) fn set_relay(&self, relay: &Arc<RelayService>) {
+        let _ = self.relay.set(Arc::downgrade(relay));
+    }
+
+    /// The relay, for a message that is a committed send.
+    fn relay_for(&self, env: &Envelope) -> Option<Arc<RelayService>> {
+        env.dedup.as_ref()?;
+        self.relay.get()?.upgrade()
     }
 
     pub fn get(&self, vat: &str, name: &str) -> Option<Arc<WasmCell>> {
@@ -264,6 +291,15 @@ impl WasmCellManager {
         )))
     }
 
+    /// The content hash of the module a `wasm:`/`cas:` template names: what
+    /// a system plan records, so that a changed module is a changed plan.
+    pub fn module_hash(&self, template: &str) -> Result<Hash, CellError> {
+        let (template, _) = crate::wasm_replay::split_template(template);
+        Ok(sieveplate_store::content_hash(
+            &self.module_bytes(template)?,
+        ))
+    }
+
     /// Instantiate a wasm cell: compile the module, wire the fabric proxy,
     /// start the pump.
     pub async fn create(
@@ -312,7 +348,6 @@ impl WasmCellManager {
         std::fs::create_dir_all(&state_dir)
             .map_err(|e| CellError::Other(format!("state dir: {e}")))?;
 
-        // Restore path: seed the state file from the persisted blob.
         let cell = Arc::new(WasmCell {
             name: name.clone(),
             vat: vat.clone(),
@@ -325,8 +360,10 @@ impl WasmCellManager {
             replay,
         });
         if let Some(state) = restore_state {
-            std::fs::write(cell.state_file(), &state)
-                .map_err(|e| CellError::Other(format!("state seed: {e}")))?;
+            // The committed state every turn starts from; set before the
+            // first message can arrive.
+            let h = cell.store.put(&state)?;
+            *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
         }
 
         // Replay cells compiled their own deterministic runtime.
@@ -369,7 +406,21 @@ impl WasmCellManager {
                     }
                     continue;
                 }
-                match manager.run_turn(&fabric2, &cell2, &env) {
+                if manager.relay_for(&env).is_some_and(|r| r.is_repeat(&env)) {
+                    continue;
+                }
+                let res = manager.run_turn(&cell2, &env);
+                if let Some(relay) = manager.relay_for(&env) {
+                    // A caller is told that its call failed; a plain send
+                    // that could not be saved is still owed to the cell.
+                    let again = matches!(res, Err(TurnFailure::NotSaved(_)))
+                        && env.reply_to.is_none()
+                        && relay.try_again(&env, Unsettled::NotSaved);
+                    if !again {
+                        relay.settle_out_of_vat(&env);
+                    }
+                }
+                match res.map_err(TurnFailure::reason) {
                     Ok(messages) => {
                         // SA-11: a guest may answer only the promise of the
                         // envelope it is handling, and only once.
@@ -423,16 +474,15 @@ impl WasmCellManager {
     /// below); otherwise `Err` and the pump fails the caller's promise.
     fn run_turn(
         &self,
-        fabric: &sieveplate_fabric::Fabric,
         cell: &Arc<WasmCell>,
         env: &Envelope,
-    ) -> Result<Vec<GuestMessage>, String> {
+    ) -> Result<Vec<GuestMessage>, TurnFailure> {
         let turn_started = std::time::Instant::now();
         self.metrics
             .inc(sieveplate_core::metrics::Ctr::MessagesIn, 1);
         if let Some(rc) = &cell.replay {
             // Log-first: input appended + flushed before outputs escape.
-            let lines = rc.turn(turn_json(env)?)?;
+            let lines = rc.turn_keyed(turn_json(env)?, env.dedup.as_deref())?;
             self.metrics
                 .record_us("turn_us", turn_started.elapsed().as_micros() as u64);
             let mut messages = Vec::new();
@@ -453,11 +503,17 @@ impl WasmCellManager {
             .clone()
             .ok_or_else(|| "cell not compiled".to_string())?;
 
-        // Materialize persisted state for the guest to read.
-        if let Some(state) = cell.current_state() {
-            std::fs::write(cell.state_file(), &state)
-                .map_err(|e| format!("state materialize: {e}"))?;
+        // Materialize the last committed state for the guest to read. With
+        // none yet, the file must not exist: a turn that failed (or was cut
+        // off by a crash) before the first commit leaves its writes in it.
+        match cell.current_state().map_err(TurnFailure::NotSaved)? {
+            Some(state) => std::fs::write(cell.state_file(), &state),
+            None => match std::fs::remove_file(cell.state_file()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
         }
+        .map_err(|e| TurnFailure::NotSaved(format!("state materialize: {e}")))?;
 
         let stdin_line = turn_json(env)?;
         let stdin = MemoryInputPipe::new(stdin_line);
@@ -531,24 +587,31 @@ impl WasmCellManager {
                 Ok(h) => {
                     // Pointer for restart recovery; flushed before any guest
                     // message is delivered (same boundary as the snapshot).
+                    // It names the message the turn applied (`dk`), so a
+                    // repeat of it is recognised after a restart.
                     if let Some(l) = cell.log.as_ref().and_then(|w| w.upgrade()) {
-                        let _ = l
-                            .append(
-                                "cell.pstate",
-                                vec![
-                                    ("vat".into(), cell.vat.clone()),
-                                    ("cell".into(), cell.name.clone()),
-                                    ("snap".into(), h.clone()),
-                                ],
-                            )
-                            .and_then(|_| l.flush());
+                        let mut attrs = vec![
+                            ("vat".into(), cell.vat.clone()),
+                            ("cell".into(), cell.name.clone()),
+                            ("snap".into(), h.clone()),
+                        ];
+                        if let Some(k) = &env.dedup {
+                            attrs.push(("dk".into(), k.clone()));
+                        }
+                        l.append("cell.pstate", attrs)
+                            .and_then(|_| l.flush())
+                            .map_err(|e| {
+                                TurnFailure::NotSaved(format!(
+                                    "turn not committed (state pointer): {e}"
+                                ))
+                            })?;
                     }
                     *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
                 }
                 Err(reason) => {
-                    return Err(format!(
+                    return Err(TurnFailure::NotSaved(format!(
                         "turn not committed (durable persist failed): {reason}"
-                    ));
+                    )));
                 }
             }
         }
@@ -556,7 +619,6 @@ impl WasmCellManager {
         // Every envelope the guest emitted flows back through the pump's
         // caller with the parent cap check (apply_messages). Replies that
         // reference the incoming envelope's promise are addressed by id.
-        let _ = fabric; // (used by apply_messages; kept for symmetry)
         Ok(messages)
     }
 

@@ -13,7 +13,7 @@ use crate::read_mostly::ReadMostly;
 /// it uses foldhash rather than the default SipHash.
 type LocalVats = HashMap<String, mpsc::Sender<VatInput>, foldhash::fast::RandomState>;
 use sieveplate_core::{
-    CellError, Continuation, Envelope, Port, PromiseId, Promises, Route, VatInput,
+    CellError, Continuation, Envelope, Port, PromiseId, Promises, Receipts, Route, VatInput,
 };
 
 /// Raw frame sender to a remote peer (net.rs fills this).
@@ -105,6 +105,31 @@ struct Inner {
     /// Engine-installed admission policy for envelopes from peers
     /// (SA-09). The always-on base checks live in `peer_gate::base_admit`.
     peer_gate: RwLock<Option<Arc<dyn crate::peer_gate::PeerGate>>>,
+    /// Where receipts for this host's committed sends go. With one
+    /// installed, this host answers its peers' sends with receipts too,
+    /// and says so in its route announcements.
+    receipt_sink: std::sync::OnceLock<ReceiptSink>,
+    /// Other hosts, by whether they give receipts (from announcements).
+    gives_receipts: RwLock<HashMap<String, bool>>,
+}
+
+/// Takes the name of the host a `__ack` came from and the keys in it.
+pub type ReceiptSink = Box<dyn Fn(&str, Vec<String>) + Send + Sync>;
+
+/// The `__routes` payload: the announcement, plus which of its hosts give
+/// receipts. An extra JSON field, so hosts that do not know it (1.0 and
+/// older) ignore it and its absence means "none".
+#[derive(serde::Serialize)]
+struct RoutesOut<'a> {
+    #[serde(flatten)]
+    ann: &'a RouteAnnounce,
+    receipts: Vec<&'a str>,
+}
+
+#[derive(serde::Deserialize)]
+struct RoutesReceipts {
+    #[serde(default)]
+    receipts: Vec<String>,
 }
 
 /// Default per-vat limit on senders blocked waiting for mailbox space.
@@ -162,6 +187,8 @@ impl Fabric {
                 overloaded: std::sync::atomic::AtomicU64::new(0),
                 metrics: std::sync::OnceLock::new(),
                 peer_gate: RwLock::new(None),
+                receipt_sink: std::sync::OnceLock::new(),
+                gives_receipts: RwLock::new(HashMap::new()),
             }),
         }
     }
@@ -340,6 +367,39 @@ impl Fabric {
             .peer_gate
             .write()
             .unwrap_or_else(|p| p.into_inner()) = Some(gate);
+    }
+
+    /// Install the consumer of receipts (once, before the first link): from
+    /// then on this host announces that it gives receipts itself.
+    pub fn set_receipt_sink(&self, sink: ReceiptSink) {
+        let _ = self.inner.receipt_sink.set(sink);
+    }
+
+    /// Note which hosts of an announcement that `peer` sent us (raw
+    /// `__routes` payload) give receipts. Only for hosts we reach through
+    /// that peer, so the word of the path in use counts.
+    pub(crate) fn learn_receipts(&self, peer: &str, ann: &RouteAnnounce, payload: &[u8]) {
+        let listed = serde_json::from_slice::<RoutesReceipts>(payload)
+            .map(|r| r.receipts)
+            .unwrap_or_default();
+        let mut changed = false;
+        {
+            let mut known = self
+                .inner
+                .gives_receipts
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            for e in &ann.entries {
+                if e.hops >= POISON || self.inner.mesh.next_hop(&e.host).as_deref() != Some(peer) {
+                    continue;
+                }
+                let gives = listed.contains(&e.host);
+                changed |= known.insert(e.host.clone(), gives) != Some(gives);
+            }
+        }
+        if changed {
+            self.spawn_announce(None);
+        }
     }
 
     /// Admission for an envelope that arrived on the link to `peer`:
@@ -544,7 +604,28 @@ impl Fabric {
                         });
                     }
                 }
-                let payload = serde_json::to_vec(&ann).unwrap_or_default();
+                let payload = {
+                    let known = this
+                        .inner
+                        .gives_receipts
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let gives = |h: &str| match h == this.inner.host {
+                        true => this.inner.receipt_sink.get().is_some(),
+                        false => known.get(h).copied().unwrap_or(false),
+                    };
+                    let receipts = ann
+                        .entries
+                        .iter()
+                        .map(|e| e.host.as_str())
+                        .filter(|h| gives(h))
+                        .collect();
+                    serde_json::to_vec(&RoutesOut {
+                        ann: &ann,
+                        receipts,
+                    })
+                    .unwrap_or_default()
+                };
                 this.send_control(&peer, KIND_ROUTES, payload);
             }
         });
@@ -903,6 +984,17 @@ impl Fabric {
 #[async_trait]
 impl Route for Fabric {
     async fn deliver(&self, mut env: Envelope) -> Result<(), CellError> {
+        // Receipts for sends of this host: straight to the outbox relay.
+        if env.kind == Envelope::KIND_ACK && env.to.host == self.inner.host {
+            let from = env.from.as_ref().map(|p| p.host.as_str()).unwrap_or("");
+            if let (Some(sink), Ok(keys)) = (
+                self.inner.receipt_sink.get(),
+                bincode::deserialize::<Vec<String>>(&env.payload),
+            ) {
+                sink(from, keys);
+            }
+            return Ok(());
+        }
         // In-process cell runtimes (Wasm cells) settle a promise with a
         // reply addressed to no host at all: that means this host.
         if env.to.host.is_empty()
@@ -1014,6 +1106,19 @@ impl Route for Fabric {
                 | mpsc::error::TrySendError::Closed(VatInput::Env(env)),
             ) => Some(env),
             Err(_) => unreachable!("only an envelope was sent"),
+        }
+    }
+
+    fn receipts(&self, host: &str) -> Receipts {
+        let known = self
+            .inner
+            .gives_receipts
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        match known.get(host) {
+            Some(true) => Receipts::Sent,
+            Some(false) => Receipts::Never,
+            None => Receipts::Unknown,
         }
     }
 

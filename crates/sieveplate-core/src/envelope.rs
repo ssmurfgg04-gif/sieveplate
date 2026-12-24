@@ -36,8 +36,10 @@ pub struct Envelope {
     pub ttl: u8,
     /// Idempotency key minted when a turn commits an outgoing send (before
     /// the outbox object is written, so every redelivery of the same item
-    /// carries the same key). Receivers drop a second delivery of a key
-    /// they already applied. `None` for calls, replies and control kinds.
+    /// carries the same key). It names the send's place in the sender's
+    /// outbox ([`crate::relay::SendOrigin`]), so the receiver can mark it
+    /// delivered. Receivers drop a second delivery of a key they already
+    /// applied. `None` for calls, replies and control kinds.
     /// Wire note: like `ttl`, a trailing field — mixed-version hosts must
     /// be upgraded together.
     #[serde(default)]
@@ -93,6 +95,11 @@ impl Envelope {
     /// snapshot bundle and acks with the bundle's content hash. Payload is
     /// `leader\ncell\nsnapshot_hash\n` followed by the bundle bytes.
     pub const KIND_REPLICA_PUT: &'static str = "__replica_put";
+    /// Receipts for committed sends, from the receiving host to the sending
+    /// one: the receivers are done with the messages of these keys. Payload:
+    /// bincode `Vec<String>`. Sent only to hosts whose keys name an outbox
+    /// place ([`crate::relay::SendOrigin`]).
+    pub const KIND_ACK: &'static str = "__ack";
     /// True for any runtime-reserved kind (`__` prefix). Cells (in-vat,
     /// wasm or jailed process) may never emit these: they drive kernel
     /// paths — promise resolution, 2PC rollback, replica storage — that
@@ -106,6 +113,7 @@ impl Envelope {
             || self.kind == Self::KIND_FAULT
             || self.kind == Self::KIND_PING
             || self.kind == Self::KIND_REPLICA_PUT
+            || self.kind == Self::KIND_ACK
             || self.kind.starts_with(Self::KIND_TX_PREFIX)
     }
 }

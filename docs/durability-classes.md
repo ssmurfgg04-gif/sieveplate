@@ -11,6 +11,42 @@ or `durability: fast|durable` in a system spec; it maps onto
 
 Per-send durability is not offered: the class is a property of the cell.
 
+## Messages between cells
+
+What a `durable` cell sends (`ctx.send`) is committed together with its
+state, in an outbox. A message leaves the outbox when its **receiver** is
+done with it: when the receiver's own turn is committed, or its handler
+refused the message (failed). Until then a crash of either side leads to a
+redelivery, and a message that had been applied after all is recognised by
+its key and dropped. So a message is neither lost nor applied twice:
+
+| Receiver | Done when | Repeats recognised after a restart |
+|---|---|---|
+| durable thread cell | its `turn.ok` is fsynced | yes, the key is in that record (`dk`) |
+| process or wasm cell | its state and state pointer are fsynced | yes, the key is in the pointer record; a turn that changed no state may run again |
+| `fast` cell | the turn has run | no: its state is not saved per turn either |
+| any cell on another host | that host says so (`__ack`, batched) | as above |
+
+Details worth knowing:
+
+- A message that cannot be committed (full disk) is delivered again, with
+  growing pauses, for as long as it takes.
+- A handler that fails refuses the message for good, and so does the lack
+  of a cell of that name. After a restart, a message waits up to a minute
+  for its cell to be brought back.
+- A message that ends the process of a process cell five times is given up.
+- A vat remembers the last 100,000 keys. A message from another host that
+  is sent again only after its receiver's vat has applied 100,000 others
+  would be applied again.
+- Order is kept per sender in normal running, not across a redelivery.
+- Not covered: messages sent *by* `fast`, process and wasm cells (they have
+  no outbox; a crash right after the turn can lose them), replies and
+  piped calls (they live in memory, like the caller waiting for them), and
+  a cell that moves to another node in [cluster mode](cluster-mode.md).
+
+Tested with `kill -9`, cut links and failing disks:
+`crates/sieveplate-ctl/tests/saved_sends.rs`.
+
 ## Measured tradeoff
 
 GitHub `ubuntu-latest` runner, ext4 root disk, `sieveplate-validate vat-perf`
