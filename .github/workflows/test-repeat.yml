@@ -17,8 +17,11 @@ on:
         description: cargo package
         default: sieveplate-store
       test:
-        description: integration test target (tests/<name>.rs)
+        description: integration test target (tests/<name>.rs), or "lib" for the crate's unit tests
         default: objstore_contract
+      filter:
+        description: only tests whose name contains this (empty = all)
+        default: ""
       runs:
         description: runs per runner, per commit, per load level
         default: "100"
@@ -33,6 +36,7 @@ env:
   CARGO_TERM_COLOR: always
   PKG: ${{ github.event.inputs.package || 'sieveplate-store' }}
   TEST: ${{ github.event.inputs.test || 'objstore_contract' }}
+  FILTER: ${{ github.event.inputs.filter || '' }}
   RUNS: ${{ github.event.inputs.runs || '100' }}
   BASE: ${{ github.event.inputs.baseline_ref || '7ba4a83633f1ee90aafdc16be0c7b914eb7d9b79' }}
   # Seeded rehearsal runs per binary run (the default is 200; the
@@ -61,8 +65,10 @@ jobs:
           getconf _NPROCESSORS_ONLN
           grep -m1 'model name' /proc/cpuinfo 2>/dev/null || sysctl -n machdep.cpu.brand_string
           build() {
-            cargo test --release -p "$PKG" --test "$TEST" --no-run --message-format=json 2>/dev/null \
-              | jq -r 'select(.profile.test == true and .target.name == env.TEST) | .executable' | tail -1
+            local target=(--test "$TEST")
+            [ "$TEST" = lib ] && target=(--lib)
+            cargo test --release -p "$PKG" "${target[@]}" --no-run --message-format=json 2>/dev/null \
+              | jq -r 'select(.profile.test == true) | .executable // empty' | tail -1
           }
           cp "$(build)" /tmp/head-bin
           if [ -n "$BASE" ]; then
@@ -81,7 +87,7 @@ jobs:
             for par in 1 "$P2"; do
               rm -rf /tmp/out && mkdir -p /tmp/out
               start=$(date +%s)
-              seq 1 "$RUNS" | xargs -P "$par" -I{} sh -c "/tmp/$bin-bin -q > /tmp/out/{}.log 2>&1 || touch /tmp/out/{}.fail"
+              seq 1 "$RUNS" | xargs -P "$par" -I{} sh -c "/tmp/$bin-bin -q $FILTER > /tmp/out/{}.log 2>&1 || touch /tmp/out/{}.fail"
               failed=$(ls /tmp/out/*.fail 2>/dev/null | wc -l)
               bytest=$(grep -h "panicked at" /tmp/out/*.log 2>/dev/null \
                 | sed -E "s/^thread '([^']+)'.*/\1/" | sort | uniq -c \

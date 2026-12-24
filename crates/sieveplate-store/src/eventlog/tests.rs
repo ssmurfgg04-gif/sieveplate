@@ -1367,42 +1367,35 @@ fn push_turn_batch_entry_matches_packed_format() {
 }
 
 /// The append coalescing window never delays a barrier (the step every
-/// flush and sync waits on): the barrier unparks the writer. 200 rounds of
-/// append + barrier would take at least 200 x APPEND_COALESCE (40 ms) on
-/// top of the writer round-trip itself if each barrier waited out the
-/// window. The round-trip (channel, unpark, write) is measured first with
-/// barrier-only rounds, because it differs a lot between machines: about
-/// 20 µs on the Linux runners, about 120 µs on GitHub's Intel macOS runner,
-/// where an append's own write adds another ~150 µs.
+/// flush and sync waits on): the barrier unparks the writer. The window is
+/// stretched from 200 us to a minute here, so a barrier that waited it out
+/// cannot be mistaken for a slow machine: comparing against the real window
+/// failed at random on GitHub's Intel macOS runner, where one write takes
+/// about as long as the window.
 #[test]
 fn barrier_is_not_delayed_by_append_coalescing() {
+    let window = std::time::Duration::from_secs(60);
     let dir = std::env::temp_dir().join(format!("sp-coalesce-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    let log = EventLog::open(dir.join("events.jsonl")).unwrap();
-    // warm up the writer thread
-    log.append("w", vec![]).unwrap();
-    log.shard.barrier().unwrap();
-    let rounds = 200u32;
-    // Baseline: the writer round-trip with nothing to coalesce.
-    let t0 = std::time::Instant::now();
-    for _ in 0..rounds {
-        log.shard.barrier().unwrap();
-    }
-    let baseline = t0.elapsed();
-    let t0 = std::time::Instant::now();
+    let log = EventLog::open_with(dir.join("events.jsonl"), SEGMENT_ROTATE_BYTES, window).unwrap();
+    let rounds = 20u32;
     for i in 0..rounds {
         log.append("x", vec![("i".into(), i.to_string())]).unwrap();
+        // Every other round, let the writer wake up for the append and
+        // start its wait first; in the rest the barrier races it.
+        if i % 2 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let t = std::time::Instant::now();
         log.shard.barrier().unwrap();
+        let took = t.elapsed();
+        assert!(
+            took < window / 2,
+            "round {i}: the barrier took {took:?}, so it waited for the window"
+        );
     }
-    let took = t0.elapsed();
-    // Waiting out the window would add at least rounds x APPEND_COALESCE
-    // (plus the appends' own writes) to the baseline.
-    assert!(
-        took < baseline + APPEND_COALESCE * rounds,
-        "{rounds} append+barrier rounds took {took:?} (barrier-only baseline {baseline:?})"
-    );
     // and every append is written by then
-    assert_eq!(log.records().unwrap().len(), rounds as usize + 1);
+    assert_eq!(log.records().unwrap().len(), rounds as usize);
     drop(log);
     let _ = fs::remove_dir_all(&dir);
 }
