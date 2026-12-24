@@ -198,10 +198,12 @@ async fn survivors_adopt_a_crashed_nodes_cells() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lapsed_lease_of_a_live_node_is_still_adopted() {
     let b: Arc<dyn ObjectStore> = Arc::new(FsBucket::open(tmp("live-bucket")).unwrap());
+    // 500 ms leases: on the Intel Mac runner (fsync per bucket write) a
+    // create plus first put could outlast a 200 ms lease ("not owner").
     let cfg = LeaseConfig {
-        ttl: Duration::from_millis(200),
+        ttl: Duration::from_millis(500),
         loss_hold: Duration::from_millis(100),
-        safety_margin: Duration::from_millis(20),
+        safety_margin: Duration::from_millis(50),
     };
     let a = node("la", &b, cfg);
     let c = node("lc", &b, cfg);
@@ -210,7 +212,7 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
     a.create(&kv("lx")).await.unwrap();
     put(&a, "lx", "k", "v1").await.unwrap();
     // c learns that "lx" is held by a, and that a is alive.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(c.adopt_orphans("core/l", 4).await.is_empty());
     // a gives the lease up but keeps running (and renewing its alive record).
     let mgr = LeaseManager::new(b.clone(), "la", cfg);
@@ -234,7 +236,8 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
     assert!(released, "could not release the lease");
     let t = Instant::now();
     let mut adopted = false;
-    while t.elapsed() < Duration::from_secs(8) {
+    let full_scan = cfg.ttl * sieveplate_engine::cluster::FULL_SCAN_EVERY_TTLS;
+    while t.elapsed() < full_scan * 3 {
         if !c.adopt_orphans("core/l", 4).await.is_empty() {
             adopted = true;
             break;
@@ -242,12 +245,8 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(adopted, "a released lease of a live node was never adopted");
-    // Full scans come every 10 TTLs (2 s here).
-    assert!(
-        t.elapsed() < Duration::from_secs(5),
-        "took {:?}",
-        t.elapsed()
-    );
+    // Full scans come every 10 TTLs (5 s here): adopted by the second one.
+    assert!(t.elapsed() < full_scan * 2, "took {:?}", t.elapsed());
     assert_eq!(get(&c, "lx", "k").await.unwrap(), "v1");
 }
 

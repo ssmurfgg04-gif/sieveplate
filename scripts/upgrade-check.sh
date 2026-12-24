@@ -12,7 +12,9 @@ set -euo pipefail
 OLD=$(readlink -f "$1"); NEW=$(readlink -f "$2")
 W=$(mktemp -d); trap 'pkill -INT -f "$W/" 2>/dev/null || true; rm -rf "$W"' EXIT
 cd "$W"
-P=$((20000 + RANDOM % 20000))
+# Ports below Linux's ephemeral range (32768+), so an outgoing connection
+# on the runner cannot already hold one of P..P+2.
+P=$((20000 + RANDOM % 12000))
 cat > old.toml <<SPEC
 [system]
 name = "upgrade"

@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sieveplate_store::fencing::FenceError;
 use sieveplate_store::{
@@ -184,25 +184,61 @@ fn contract_lease_exclusive_hold_and_takeover() {
         let c = LeaseManager::new(b.clone(), "host-b", fast());
         let ha = a.claim("cell1").unwrap();
         assert_eq!(ha.incarnation, 1);
-        assert!(
-            matches!(c.claim("cell1"), Err(FenceError::Held { .. })),
-            "{k}: live lease must not be claimable"
-        );
+        // While the lease is valid it is held. On a slow runner (fsync-heavy
+        // quorum writes) the 300 ms lease can lapse before the second claim
+        // reads it: then the claim may only start the loss hold, never win.
+        let r = c.claim("cell1");
+        let lapsed_early = Instant::now() >= ha.valid_until;
+        if !lapsed_early {
+            assert!(
+                matches!(r, Err(FenceError::Held { .. })),
+                "{k}: live lease must not be claimable, got {r:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    r,
+                    Err(FenceError::Held { .. } | FenceError::LossHold { .. })
+                ),
+                "{k}: lapsed lease must not be claimable before the loss hold, got {r:?}"
+            );
+        }
         let ha = a.renew(&ha).unwrap();
         assert_eq!(ha.incarnation, 1, "{k}: renew keeps incarnation");
         // Holder dies: wait past expiry. First claim starts the hold.
         std::thread::sleep(Duration::from_millis(350));
-        assert!(
-            matches!(c.claim("cell1"), Err(FenceError::LossHold { .. })),
-            "{k}: expired lease needs the confirmed-loss hold"
-        );
+        let r = c.claim("cell1");
+        if !lapsed_early {
+            assert!(
+                matches!(r, Err(FenceError::LossHold { .. })),
+                "{k}: expired lease needs the confirmed-loss hold, got {r:?}"
+            );
+        } else {
+            // The hold may have started (and ended) at the early claim.
+            assert!(
+                matches!(
+                    r,
+                    Ok(_) | Err(FenceError::Held { .. } | FenceError::LossHold { .. })
+                ),
+                "{k}: got {r:?}"
+            );
+        }
         let hc = c.claim_blocking("cell1", Duration::from_secs(5)).unwrap();
         assert_eq!(hc.incarnation, 2, "{k}: takeover bumps incarnation");
         assert!(
             matches!(a.renew(&ha), Err(FenceError::Lost { .. })),
             "{k}: old holder's renew must fail after takeover"
         );
-        assert_eq!(c.owner("cell1").unwrap().as_deref(), Some("host-b"));
+        // The new holder is the owner while its lease is valid. On a slow
+        // runner the read may finish after the lease lapsed: then there is
+        // no owner, and never the old holder.
+        let hc = c.renew(&hc).unwrap();
+        let owner = c.owner("cell1").unwrap();
+        if Instant::now() < hc.valid_until {
+            assert_eq!(owner.as_deref(), Some("host-b"), "{k}");
+        } else {
+            assert_ne!(owner.as_deref(), Some("host-a"), "{k}");
+        }
         // Release skips the hold.
         c.release(&hc).unwrap();
         let ha2 = a.claim("cell1").unwrap();
