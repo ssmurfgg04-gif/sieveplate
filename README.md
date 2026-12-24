@@ -188,12 +188,21 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 Add `features = ["wasm"]` to `sieveplate-engine` for WebAssembly cells.
 The `sieve` command line tool installs with `cargo install sieveplate-ctl`.
 
+## Write cells in TypeScript or Python
+
+No Rust needed: the kits bring the `sieve` program along. A failed message is
+undone, permissions are strict, idle cells sleep.
+Quick starts: [Python](kits/python/README.md) ·
+[TypeScript](kits/typescript/README.md). What is promised and where it ends:
+[docs/kits.md](docs/kits.md).
+
 ## Platforms
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | Cells, vats, sleep/wake, durable store, multi-host links, `sieve` CLI and demo | yes | yes (tested in CI) | no |
 | `process` cells (seccomp + Landlock sandbox) and `sieve exec` | yes | no (Linux kernel features) | no |
+| TypeScript and Python kits (handlers locked down) | yes (kernel 5.13+) | yes | no |
 | inotify and eBPF event sources | yes | no | no |
 
 ## How fast it is, and where it is slower
