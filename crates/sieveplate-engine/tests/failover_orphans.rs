@@ -432,3 +432,57 @@ async fn renewal_cost_is_per_node_and_takeover_is_shared() {
         t.abort();
     }
 }
+
+/// In the middle of an upgrade from 1.0.0 the old nodes hold leases that
+/// carry their own expiry. When such a node dies its cells come back after
+/// the lease and the hold, not at the next full scan (ten leases later), and
+/// so does a cell it made since the last one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_1_0_0_nodes_cells_come_back_without_a_full_scan() {
+    let b: Arc<dyn ObjectStore> = Arc::new(sieveplate_store::MemBucket::new());
+    let cfg = LeaseConfig {
+        ttl: Duration::from_millis(2000),
+        loss_hold: Duration::from_millis(1000),
+        safety_margin: Duration::from_millis(200),
+    };
+    // Cells with a saved state, released by the node that made them.
+    let maker = node("mk", &b, cfg);
+    for c in ["u-seen", "u-late"] {
+        maker.create(&kv(c)).await.unwrap();
+        put(&maker, c, "k", c).await.unwrap();
+    }
+    maker.leave().await;
+    b.delete("lease/core/u-late").unwrap(); // not made yet, as far as scans go
+
+    // The 1.0.0 node: timed leases, renewed every third of a TTL.
+    let old = LeaseManager::new(b.clone(), "old", cfg);
+    let mut held = vec![old.claim("core/u-seen").unwrap()];
+    let up = node("up", &b, cfg);
+    let _r = up.start_renewal();
+    let _f = up.start_failover("core/u-", Duration::from_millis(100), 16);
+    for i in 0..6 {
+        tokio::time::sleep(cfg.ttl / 3).await;
+        for h in &mut held {
+            *h = old.renew(h).unwrap();
+        }
+        if i == 2 {
+            // The first full scan is over: only the next one lists this.
+            held.push(old.claim("core/u-late").unwrap());
+        }
+        assert_eq!(up.owned_count(), 0, "took a live node's cell");
+    }
+    let died = Instant::now();
+    while up.owned_count() < 2 {
+        assert!(
+            died.elapsed() < cfg.ttl * 4,
+            "only {} of 2 back after {:?}",
+            up.owned_count(),
+            died.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(died.elapsed() >= cfg.loss_hold, "taken from a live node");
+    for c in ["u-seen", "u-late"] {
+        assert_eq!(get(&up, c, "k").await.unwrap(), c);
+    }
+}

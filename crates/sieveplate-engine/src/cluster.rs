@@ -858,7 +858,21 @@ impl ClusterNode {
             .filter(|id| st.retry_at.get(*id).is_none_or(|t| *t <= now))
             .cloned()
             .collect();
-        if !list {
+        let wall = sieveplate_store::fencing::wall_ms();
+        // Leases of a build before node sessions say themselves when they
+        // lapse, so no ended session points at them.
+        let lapsed: Vec<String> = st
+            .leases
+            .iter()
+            .filter(|(_, s)| {
+                matches!(s, LeaseState::Timed { expires_wall_ms } if *expires_wall_ms <= wall)
+            })
+            .map(|(id, _)| id)
+            .filter(|id| !owned.contains(*id))
+            .filter(|id| st.retry_at.get(*id).is_none_or(|t| *t <= now))
+            .cloned()
+            .collect();
+        if !list && lapsed.is_empty() {
             return Ok(out);
         }
         let round = st.round;
@@ -899,17 +913,19 @@ impl ClusterNode {
         }
 
         // Bucket reads without the scan state locked.
-        let ids: Vec<String> = self
-            .bucket
-            // Leases this node knows are not read again just to list them.
-            .list_candidates(&format!("lease/{scope}"))
-            .map_err(|e| CellError::Store(e.to_string()))?
-            .0
-            .into_iter()
-            .filter_map(|k| k.strip_prefix("lease/").map(str::to_string))
-            .filter(|id| !owned.contains(id))
-            .collect();
-        let wall = sieveplate_store::fencing::wall_ms();
+        let ids: Vec<String> = if list {
+            self.bucket
+                // Leases this node knows are not read again just to list them.
+                .list_candidates(&format!("lease/{scope}"))
+                .map_err(|e| CellError::Store(e.to_string()))?
+                .0
+                .into_iter()
+                .filter_map(|k| k.strip_prefix("lease/").map(str::to_string))
+                .filter(|id| !owned.contains(id))
+                .collect()
+        } else {
+            lapsed
+        };
         let is_over = |n: &String, s: &String| over.contains(&(n.clone(), s.clone()));
         let to_read: Vec<&String> = ids
             .iter()
@@ -962,7 +978,15 @@ impl ClusterNode {
         for id in ids {
             let is_free = match st.leases.get(&id) {
                 Some(LeaseState::Released) => true,
-                Some(LeaseState::Timed { expires_wall_ms }) => *expires_wall_ms <= wall,
+                Some(LeaseState::Timed { expires_wall_ms }) => {
+                    let lapsed = *expires_wall_ms <= wall;
+                    // Its node is gone: look for cells of it that no full
+                    // scan has listed yet.
+                    if lapsed && !list && !st.free_since.contains_key(&id) {
+                        st.last_full = None;
+                    }
+                    lapsed
+                }
                 Some(LeaseState::Bound { node, sid: s }) => {
                     // Bound to the current session but not served here: being
                     // created or adopted right now, or in `loose`.
