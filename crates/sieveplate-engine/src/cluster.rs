@@ -699,8 +699,13 @@ impl ClusterNode {
         let me = Arc::downgrade(self);
         let every = self.renew_every;
         tokio::spawn(async move {
+            // From start to start: a claim counts from when its renewal was
+            // sent, so the time a slow bucket takes to answer must not be
+            // added to the pause.
+            let mut next = tokio::time::Instant::now() + every;
             loop {
-                tokio::time::sleep(every).await;
+                tokio::time::sleep_until(next).await;
+                next = tokio::time::Instant::now() + every;
                 let Some(node) = me.upgrade() else { break };
                 if node.is_dead() {
                     break;
