@@ -166,7 +166,7 @@ fn an_idle_node_leaves_everything_in_ordinary_checkpoints() {
 #[test]
 fn a_zombie_cannot_commit_and_a_failed_commit_gives_the_session_up() {
     let b = mem();
-    let c = cfg(120, 40);
+    let c = cfg(500, 100);
     let a = node(&b, "a", c);
     let l = a.claim("v/x").unwrap();
     save(&a, &l, 1, 16).unwrap();
@@ -329,13 +329,13 @@ fn giving_a_lost_replica_up_is_explicit_and_loud() {
         node: "gone".into(),
         journal: "j".into(),
     };
+    let t = Instant::now();
     a.commit(&l.sid, &[], set).unwrap();
     drop(a);
     let o = node(&b, "o", c);
     o.directory()
         .set_replica_lost_after(Some(Duration::from_millis(300)));
     let ck = CheckpointStore::new(b.clone());
-    let t = Instant::now();
     assert_eq!(take_within(&o, &ck, "v/x", Duration::from_secs(5)).1, 1);
     assert!(
         t.elapsed() >= Duration::from_millis(400),

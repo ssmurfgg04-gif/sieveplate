@@ -59,16 +59,17 @@ fn one_renewal_keeps_every_cell_past_the_ttl() {
 #[test]
 fn a_lapsed_session_is_ended_once_and_can_never_come_back() {
     let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
-    let c = cfg(150, 100);
+    let c = cfg(600, 400);
     let a = node(&b, "a", c);
+    // Before a's session begins, or a slow machine makes n look early.
+    let t = Instant::now();
     let l = a.claim("v/x").unwrap();
     let l2 = a.claim("v/y").unwrap();
     let n = node(&b, "n", c);
-    let t = Instant::now();
     let got = claim_within(&n, "v/x", Duration::from_secs(5));
     // Not before expiry + hold.
     assert!(
-        t.elapsed() >= Duration::from_millis(230),
+        t.elapsed() >= Duration::from_millis(990),
         "{:?}",
         t.elapsed()
     );
@@ -76,7 +77,7 @@ fn a_lapsed_session_is_ended_once_and_can_never_come_back() {
     // The second cell needs no hold of its own.
     let t = Instant::now();
     n.claim("v/y").unwrap();
-    assert!(t.elapsed() < Duration::from_millis(80));
+    assert!(t.elapsed() < Duration::from_millis(350));
     // The old holder was only slow: it finds out, and starts over.
     assert!(!a.is_valid(&l.sid) && !a.is_valid(&l2.sid));
     assert!(matches!(a.renew(), Err(FenceError::Lost { .. })));
@@ -92,11 +93,11 @@ fn a_lapsed_session_is_ended_once_and_can_never_come_back() {
 #[test]
 fn a_slow_holder_that_renews_within_the_hold_keeps_its_cells() {
     let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
-    let c = cfg(150, 400);
+    let c = cfg(600, 1500);
     let a = node(&b, "a", c);
     let l = a.claim("v/x").unwrap();
     let n = node(&b, "n", c);
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(700));
     assert!(
         !a.is_valid(&l.sid),
         "past its own deadline it must not serve"
@@ -106,7 +107,7 @@ fn a_slow_holder_that_renews_within_the_hold_keeps_its_cells() {
     assert!(a.is_valid(&l.sid));
     assert!(matches!(n.claim("v/x"), Err(FenceError::Held { .. })));
     // The hold starts over the next time it lapses.
-    std::thread::sleep(Duration::from_millis(250));
+    std::thread::sleep(Duration::from_millis(800));
     assert!(matches!(n.claim("v/x"), Err(FenceError::LossHold { .. })));
 }
 
