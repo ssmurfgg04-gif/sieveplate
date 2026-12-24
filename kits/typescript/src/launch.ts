@@ -53,6 +53,9 @@ export function readable(file: string): string[] {
   return [...out];
 }
 
+/** Not the app's business: TypeScript support, and a missing "type" in package.json. */
+const QUIET = ["--disable-warning=ExperimentalWarning", "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON"];
+
 export function command(app: string, options: string[]): [string, string[]] {
   const path = resolve(app);
   if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`there is no file ${app}`);
@@ -62,7 +65,7 @@ export function command(app: string, options: string[]): [string, string[]] {
   const ro = readable(file).flatMap((d) => ["--ro", d]);
   return [
     sievePath(),
-    ["kit", "run", ...options, ...ro, "--", process.execPath, "--disable-warning=ExperimentalWarning", worker, file],
+    ["kit", "run", ...options, ...ro, "--", process.execPath, ...QUIET, worker, file],
   ];
 }
 

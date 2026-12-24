@@ -27,9 +27,9 @@ function arg(s: string): unknown {
 /** Become `cmd`, as far as Node can: same terminal, signals passed on, same exit code. */
 function become(cmd: string, args: string[]): void {
   const child = spawn(cmd, args, { stdio: "inherit" });
-  // Ctrl-C reaches both of us; the child decides when we are done.
-  process.on("SIGINT", () => {});
-  process.on("SIGTERM", () => child.kill("SIGTERM"));
+  // The child decides when we are done. (After Ctrl-C in a terminal it gets
+  // the signal twice, which it does not mind.)
+  for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, () => child.kill(s));
   child.on("error", (e) => {
     console.error(`sieveplate: ${e.message}`);
     process.exit(1);

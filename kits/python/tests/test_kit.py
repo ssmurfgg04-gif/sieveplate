@@ -260,7 +260,7 @@ def test_killing_the_host_at_any_moment_loses_and_repeats_nothing(tmp_path):
     """Batches of ten messages from one cell to another, with the host killed
     (SIGKILL) under load. Every batch the sender saved must arrive whole,
     once and in order, and every batch a caller got an answer for is saved."""
-    data, rng, answered = str(tmp_path / "data"), random.Random(7), [0]
+    data, rng, answered = str(tmp_path / "data"), random.Random(int(os.environ.get("KIT_SEED", 0))), [0]
     for _ in range(5):
         with app.running(data=data) as c:
 

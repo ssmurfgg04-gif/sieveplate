@@ -18,6 +18,7 @@ Dependabot keeps the pins current (`.github/dependabot.yml`).
 | `validation-benches` | Push to main, durability-hardening, validation-*, security-*, PRs, manual | Crash harness on the runner's default filesystem, million-cells probe (100k and 1M), storage bench, economics bench. Results as artifacts. |
 | `peripheral` | PRs and pushes to main that touch os, microvm, validate, platforms or the nix flake; weekly Mondays; manual | Clippy and tests for the three crates outside the default members (os, microvm, validate), the seL4 build and the nix flake check. |
 | `fuzz-smoke` | PRs that touch a fuzzed parser, weekly Sundays, manual | Seven cargo-fuzz targets (event log segment, snapshot manifest, compressed framing, network handshake, sealed frame, bus batch, Modbus response), each for a fixed time on its seed corpus. A crash fails the job and uploads the input. |
+| `kits` | PRs and pushes to main that touch the kits, core, engine or ctl; manual | Builds a static `sieve` for Linux and macOS on x86-64 and ARM, packs the real wheels and npm packages, and on every platform follows both quick starts from a clean install, runs both test suites, and kills the host at random moments ten times over. Publishes nothing. |
 
 ## Release and demos
 
