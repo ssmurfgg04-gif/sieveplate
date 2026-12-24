@@ -395,6 +395,28 @@ fn kill_tree(pgid: i32, child: &mut Child, kill_main: bool) -> usize {
     killed.len()
 }
 
+/// Lock the calling process down for good: read-only access to `ro`,
+/// read-write to `rw`, no network, no `ptrace`. Survives `execve`. Used by
+/// the language kits' worker (`sieve __kit-jail`), which is single-threaded.
+/// Fails if the kernel cannot enforce it.
+pub fn lock_down_self(ro: &[PathBuf], rw: &[PathBuf]) -> anyhow::Result<()> {
+    let abi = landlock_abi_version();
+    if abi < 1 {
+        bail!("this Linux kernel does not offer Landlock (needs 5.13 or newer), so cell code cannot be locked down");
+    }
+    let seccomp = build_seccomp(false)?;
+    // SAFETY: prctl with integer arguments only.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    match apply_landlock(ro, rw, abi, false) {
+        Ok(RulesetStatus::NotEnforced) => bail!("Landlock rules were not enforced"),
+        Ok(_) => {}
+        Err(e) => bail!(e),
+    }
+    seccompiler::apply_filter(&seccomp).map_err(|e| anyhow::anyhow!("seccomp: {e}"))
+}
+
 fn apply_landlock(
     ro_paths: &[PathBuf],
     rw_paths: &[PathBuf],

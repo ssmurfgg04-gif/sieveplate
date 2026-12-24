@@ -144,7 +144,11 @@ pub async fn serve(
     })
 }
 
-fn reply(code: StatusCode, body: impl Into<Bytes>, ctype: &str) -> Response<Full<Bytes>> {
+pub(crate) fn reply(
+    code: StatusCode,
+    body: impl Into<Bytes>,
+    ctype: &str,
+) -> Response<Full<Bytes>> {
     Response::builder()
         .status(code)
         .header("content-type", ctype)
@@ -159,7 +163,7 @@ fn error(code: StatusCode, msg: impl std::fmt::Display) -> Response<Full<Bytes>>
 }
 
 /// Constant-time comparison (no early exit on the first differing byte).
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
