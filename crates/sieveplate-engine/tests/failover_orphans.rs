@@ -192,9 +192,9 @@ async fn survivors_adopt_a_crashed_nodes_cells() {
     c.host.shutdown().await;
 }
 
-/// Orphan scans skip leases whose holder's `alive/` record is fresh, so a
-/// lease that lapses while its holder stays alive (here: released with no
-/// claimant) must still be adopted by the periodic full scan.
+/// Orphan scans do not re-read the leases of nodes whose session is live, so
+/// a lease released without a claimant while its holder stays alive must
+/// still be adopted by the periodic full scan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lapsed_lease_of_a_live_node_is_still_adopted() {
     let b: Arc<dyn ObjectStore> = Arc::new(FsBucket::open(tmp("live-bucket")).unwrap());
@@ -214,7 +214,7 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
     // c learns that "lx" is held by a, and that a is alive.
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(c.adopt_orphans("core/l", 4).await.is_empty());
-    // a gives the lease up but keeps running (and renewing its alive record).
+    // a gives the lease up but keeps running (and renewing its session).
     let mgr = LeaseManager::new(b.clone(), "la", cfg);
     // a's own renewal can rewrite the lease between our read and release
     // (a new etag): read again and retry.
@@ -237,7 +237,7 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
     let t = Instant::now();
     let mut adopted = false;
     let full_scan = cfg.ttl * sieveplate_engine::cluster::FULL_SCAN_EVERY_TTLS;
-    while t.elapsed() < full_scan * 3 {
+    while t.elapsed() < full_scan * 4 {
         if !c.adopt_orphans("core/l", 4).await.is_empty() {
             adopted = true;
             break;
@@ -245,8 +245,9 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(adopted, "a released lease of a live node was never adopted");
-    // Full scans come every 10 TTLs (5 s here): adopted by the second one.
-    assert!(t.elapsed() < full_scan * 2, "took {:?}", t.elapsed());
+    // Full scans come every 10 TTLs (5 s here), and the two nodes take turns
+    // re-reading each lease: c reads this one in every second scan.
+    assert!(t.elapsed() < full_scan * 3, "took {:?}", t.elapsed());
     assert_eq!(get(&c, "lx", "k").await.unwrap(), "v1");
 }
 
@@ -289,4 +290,142 @@ async fn unacked_write_is_not_kept() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_eq!(v, "v1", "a write reported as failed was kept");
+}
+
+/// Counts the writes to each kind of key.
+struct PutCounter {
+    inner: Arc<dyn ObjectStore>,
+    lease: AtomicUsize,
+    session: AtomicUsize,
+    other: AtomicUsize,
+}
+
+impl ObjectStore for PutCounter {
+    fn put(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        cond: sieveplate_store::PutCond,
+    ) -> Result<String, sieveplate_store::ObjError> {
+        let c = match key.split('/').next() {
+            Some("lease") => &self.lease,
+            Some("session") => &self.session,
+            _ => &self.other,
+        };
+        c.fetch_add(1, Ordering::Relaxed);
+        self.inner.put(key, bytes, cond)
+    }
+    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, sieveplate_store::ObjError> {
+        self.inner.get(key)
+    }
+    fn delete(&self, key: &str) -> Result<(), sieveplate_store::ObjError> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, sieveplate_store::ObjError> {
+        self.inner.list(prefix)
+    }
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+    fn durability_boundary(&self) -> &'static str {
+        self.inner.durability_boundary()
+    }
+}
+
+/// Keeping cells costs one write per renewal, not one per cell; a dead
+/// node's cells are shared out between the survivors; and a node that comes
+/// back takes its share of the next dead node's cells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewal_cost_is_per_node_and_takeover_is_shared() {
+    const CELLS: usize = 24;
+    let pc = Arc::new(PutCounter {
+        inner: Arc::new(sieveplate_store::MemBucket::new()),
+        lease: AtomicUsize::new(0),
+        session: AtomicUsize::new(0),
+        other: AtomicUsize::new(0),
+    });
+    let b: Arc<dyn ObjectStore> = pc.clone();
+    let cfg = LeaseConfig {
+        ttl: Duration::from_millis(1500),
+        loss_hold: Duration::from_millis(500),
+        safety_margin: Duration::from_millis(150),
+    };
+    let nodes: Vec<_> = ["sa", "sb", "sc"]
+        .iter()
+        .map(|n| node(n, &b, cfg))
+        .collect();
+    let mut tasks = Vec::new();
+    for n in &nodes {
+        tasks.push(n.start_renewal());
+        tasks.push(n.start_failover("core/s-", Duration::from_millis(100), 16));
+    }
+    for i in 0..CELLS {
+        nodes[0].create(&kv(&format!("s-a{i}"))).await.unwrap();
+        nodes[1].create(&kv(&format!("s-b{i}"))).await.unwrap();
+    }
+    put(&nodes[0], "s-a0", "k", "v").await.unwrap();
+
+    let (l0, s0, o0) = (
+        pc.lease.load(Ordering::Relaxed),
+        pc.session.load(Ordering::Relaxed),
+        pc.other.load(Ordering::Relaxed),
+    );
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let renewals = pc.session.load(Ordering::Relaxed) - s0;
+    assert_eq!(
+        pc.lease.load(Ordering::Relaxed),
+        l0,
+        "a lease was rewritten"
+    );
+    assert_eq!(pc.other.load(Ordering::Relaxed), o0, "idle writes");
+    // 3 nodes x 4 s / 0.5 s.
+    assert!((6..=26).contains(&renewals), "{renewals} renewals in 4 s");
+
+    async fn wait_shared(prefix: &str, n: usize, takers: &[&Arc<ClusterNode>]) -> Vec<usize> {
+        let t = Instant::now();
+        loop {
+            let per: Vec<usize> = takers
+                .iter()
+                .map(|x| {
+                    (0..n)
+                        .filter(|i| x.serves("core", &format!("{prefix}{i}")))
+                        .count()
+                })
+                .collect();
+            if per.iter().sum::<usize>() == n {
+                return per;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "only {per:?} of {n} back"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    nodes[0].crash().await;
+    let per = wait_shared("s-a", CELLS, &[&nodes[1], &nodes[2]]).await;
+    assert!(
+        per.iter().all(|p| *p >= CELLS / 6),
+        "uneven takeover: {per:?}"
+    );
+    let owner = nodes[1..]
+        .iter()
+        .find(|n| n.serves("core", "s-a0"))
+        .unwrap();
+    assert_eq!(get(owner, "s-a0", "k").await.unwrap(), "v");
+
+    // The dead node's name comes back as a fresh process, then sb dies.
+    let back = node("sa", &b, cfg);
+    tasks.push(back.start_renewal());
+    tasks.push(back.start_failover("core/s-", Duration::from_millis(100), 16));
+    tokio::time::sleep(cfg.ttl).await;
+    nodes[1].crash().await;
+    let per = wait_shared("s-b", CELLS, &[&nodes[2], &back]).await;
+    assert!(
+        per.iter().all(|p| *p >= CELLS / 6),
+        "the returned node must take its share: {per:?}"
+    );
+    for t in tasks {
+        t.abort();
+    }
 }

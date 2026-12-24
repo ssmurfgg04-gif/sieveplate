@@ -1,9 +1,18 @@
 //! Lease-fenced cell ownership across hosts, handoff, and placement at wake.
 //!
-//! A [`ClusterNode`] wraps one [`Host`] plus a bucket. A node serves a cell
-//! only while it holds the cell's lease (monotonic view) and is not in the
-//! middle of handing it off; every other node answers
-//! [`Route::Redirect`] to the lease holder. Durable state for ownership
+//! A [`ClusterNode`] wraps one [`Host`] plus a bucket. The node keeps one
+//! claim alive in the bucket, its **session** ([`sieveplate_store::session`]),
+//! and every cell lease it takes is bound to that session: renewing costs one
+//! write per interval, however many cells it owns. A node serves a cell only
+//! while it holds the cell's lease, its session is valid (monotonic view) and
+//! it is not in the middle of handing the cell off; every other node answers
+//! [`Route::Redirect`] to the lease holder.
+//!
+//! When a node dies its session lapses; after the confirmed-loss hold one
+//! survivor ends it (a conditional write the old node cannot undo), and the
+//! survivors share its cells out by rendezvous hashing: each cell has one
+//! preferred next owner, the others step in only if that one does not.
+//! Durable state for ownership
 //! changes travels through the bucket's incarnation-fenced checkpoint
 //! store, never host-to-host directly, so a crash at any step leaves either
 //! the old owner or the bucket holding the latest acknowledged state.
@@ -18,12 +27,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sieveplate_core::{CellError, Port};
 use sieveplate_store::failpoint;
-use sieveplate_store::{CheckpointStore, Held, LeaseConfig, LeaseManager, ObjectStore, PutCond};
+use sieveplate_store::session::{
+    lease_state, BoundLease, LeaseState, NodeSession, SessionDirectory, SessionPhase,
+};
+use sieveplate_store::{
+    CheckpointStore, FenceError, LeaseConfig, LeaseManager, ObjectStore, PutCond,
+};
 
 use crate::host::{CellSpec, Host};
 use crate::objtier::{cell_id, decode_export, encode_export, fence_err};
@@ -53,51 +67,78 @@ pub struct ClusterNode {
     pub id: String,
     pub host: Arc<Host>,
     bucket: Arc<dyn ObjectStore>,
-    leases: LeaseManager,
+    /// This node's claim: every owned cell's lease is bound to it.
+    session: Arc<NodeSession>,
+    /// Reads any lease, bound or timed.
+    leases: Arc<LeaseManager>,
     ckpts: Arc<CheckpointStore>,
-    owned: Mutex<HashMap<String, Held>>,
+    owned: Mutex<HashMap<String, BoundLease>>,
     handing_off: Mutex<HashSet<String>>,
     stale: Mutex<HashSet<(String, String)>>,
     dead: std::sync::atomic::AtomicBool,
-    /// Per-cell serialization of [`ClusterNode::call_durable`] (two
-    /// concurrent checkpoints of one cell could land out of order).
+    /// Per-cell serialization of durable calls and of taking a cell on (two
+    /// concurrent checkpoints of one cell could land out of order, and two
+    /// concurrent adoptions would import it twice).
     cell_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Orphan scan cache: lease id -> wall ms until which its holder's
-    /// record was seen valid (not re-read before then).
-    seen_valid: Mutex<HashMap<String, u64>>,
     /// Renewal cadence for [`ClusterNode::start_renewal`] (ttl / 3).
     renew_every: Duration,
-    /// Lease TTL (also the lifetime of this node's `alive/` record).
     ttl: Duration,
-    /// Orphan scan cache: lease id -> holder last seen in its record.
-    holders: Mutex<HashMap<String, String>>,
-    /// Orphan scan cache: node -> wall ms until which its `alive/` record
-    /// was seen valid.
-    alive_until: Mutex<HashMap<String, u64>>,
-    /// Wall ms of the last orphan scan that read every foreign lease.
-    last_full_scan: std::sync::atomic::AtomicU64,
+    scan: Mutex<ScanState>,
 }
 
-/// Node liveness record (`alive/<node>`), refreshed with every renewal
-/// pass. Orphan scans skip the leases of nodes whose record is fresh, so a
-/// scan costs O(nodes) bucket reads instead of O(cells in the cluster).
+/// What the orphan scan remembers between passes.
+#[derive(Default)]
+struct ScanState {
+    scope: String,
+    /// Lease state last read, per lease id.
+    leases: HashMap<String, LeaseState>,
+    /// Ended sessions that a complete listing found no lease bound to.
+    cleared: HashSet<(String, String)>,
+    /// When a cell was first seen free (the stagger counts from here).
+    free_since: HashMap<String, Instant>,
+    /// Not tried again before then (its adoption failed).
+    retry_at: HashMap<String, Instant>,
+    /// Cells this node claimed or gave up and nobody serves: it looks after
+    /// them itself, since no other node can know.
+    loose: HashSet<String>,
+    last_full: Option<Instant>,
+    /// Full scans so far: decides which cells this node re-reads.
+    round: u64,
+}
+
+/// Node liveness record of builds before node sessions.
+#[deprecated(note = "replaced by sieveplate_store::session::SessionRecord")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AliveRecord {
     pub node: String,
     pub expires_wall_ms: u64,
 }
 
-/// A scan reads EVERY foreign lease at least this many TTLs apart, so a
-/// lease that lapsed while its holder stayed alive (a renewal that failed
-/// for one cell, a release without a claimant) is still adopted.
+/// At least this many TTLs apart, a scan lists every lease and re-reads a
+/// share of the foreign ones (each node a different share), so a lease that
+/// was released without a claimant is still adopted.
 pub const FULL_SCAN_EVERY_TTLS: u32 = 10;
 
-/// Upper bound on concurrent lease renewals in [`ClusterNode::renew_all`].
+/// Most lease or checkpoint writes [`ClusterNode::leave`] runs at once.
 pub const RENEW_PARALLEL: usize = 16;
-/// Back-off before an orphan whose adoption failed is tried again.
 /// Most lease reads one orphan scan runs at once.
 const SCAN_READERS: usize = 32;
-const ORPHAN_RETRY_MS: u64 = 5_000;
+/// Back-off before an orphan whose adoption failed is tried again.
+const ORPHAN_RETRY: Duration = Duration::from_secs(5);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Position of `me` in the order in which the live nodes should take `cell`
+/// (rendezvous hashing: 0 = preferred). Every node computes the same order,
+/// a dead node's cells spread evenly, and a membership change moves only
+/// the cells it has to.
+fn takeover_rank(nodes: &[String], me: &str, cell: &str) -> usize {
+    let score = |n: &str| sieveplate_store::content_hash(format!("{n}\n{cell}").as_bytes());
+    let mine = score(me);
+    nodes.iter().filter(|n| *n != me && score(n) > mine).count()
+}
 
 fn fp(name: &str) -> Result<(), CellError> {
     failpoint::check(name).map_err(CellError::Other)
@@ -107,13 +148,12 @@ impl ClusterNode {
     pub fn new(host: Arc<Host>, bucket: Arc<dyn ObjectStore>, cfg: LeaseConfig) -> Self {
         let id = host.host.clone();
         let renew_every = (cfg.ttl / 3).max(Duration::from_millis(5));
+        let dir = Arc::new(SessionDirectory::new(bucket.clone(), &id, cfg));
         Self {
             renew_every,
             ttl: cfg.ttl,
-            holders: Mutex::new(HashMap::new()),
-            alive_until: Mutex::new(HashMap::new()),
-            last_full_scan: std::sync::atomic::AtomicU64::new(0),
-            leases: LeaseManager::new(bucket.clone(), &id, cfg),
+            session: Arc::new(NodeSession::new(bucket.clone(), &id, cfg, dir.clone())),
+            leases: Arc::new(LeaseManager::with_sessions(bucket.clone(), &id, cfg, dir)),
             ckpts: Arc::new(CheckpointStore::with_background_deletes(bucket.clone())),
             id,
             host,
@@ -123,21 +163,35 @@ impl ClusterNode {
             stale: Mutex::new(HashSet::new()),
             dead: std::sync::atomic::AtomicBool::new(false),
             cell_locks: Mutex::new(HashMap::new()),
-            seen_valid: Mutex::new(HashMap::new()),
+            scan: Mutex::new(ScanState::default()),
         }
     }
 
     /// Cells this node owns right now.
     pub fn owned_count(&self) -> usize {
-        self.owned.lock().unwrap().len()
+        lock(&self.owned).len()
     }
 
+    /// Reads any cell's lease. This node's own claims go through its
+    /// [`ClusterNode::session`].
     pub fn leases(&self) -> &LeaseManager {
         &self.leases
     }
 
+    /// This node's session: the one claim behind all of its cells.
+    pub fn session(&self) -> &NodeSession {
+        &self.session
+    }
+
     pub fn checkpoints(&self) -> &CheckpointStore {
         &self.ckpts
+    }
+
+    fn cell_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.cell_locks)
+            .entry(id.to_string())
+            .or_default()
+            .clone()
     }
 
     fn is_dead(&self) -> bool {
@@ -156,36 +210,48 @@ impl ClusterNode {
     /// its lease and stop serving, so other nodes can claim the cells at
     /// once instead of waiting out the lease and the loss hold. Returns how
     /// many leases were released. A cell whose last checkpoint fails keeps
-    /// its lease (it lapses as after a crash: the bucket still holds the
-    /// last acknowledged state).
+    /// its lease until the node's session is closed a moment later (the
+    /// bucket still holds its last acknowledged state).
     pub async fn leave(&self) -> usize {
-        let held: Vec<Held> = self.owned.lock().unwrap().values().cloned().collect();
-        let mut released = 0;
-        for h in held {
-            let Some((vat, name)) = h.id.split_once('/') else {
+        let held: Vec<BoundLease> = lock(&self.owned).values().cloned().collect();
+        let sem = Arc::new(tokio::sync::Semaphore::new(RENEW_PARALLEL));
+        let mut js = tokio::task::JoinSet::new();
+        for l in held {
+            let Some((vat, name)) = l.id.split_once('/') else {
                 continue;
             };
-            let (vat, name) = (vat.to_string(), name.to_string());
-            if self.checkpoint(&vat, &name).await.is_err() {
+            if !self.session.is_valid(&l.sid) {
                 continue;
             }
-            self.owned.lock().unwrap().remove(&h.id);
-            if self.leases.release(&h).is_ok() {
+            let Ok(bytes) = async { encode_export(&self.host.export_cell(vat, name).await?) }.await
+            else {
+                continue;
+            };
+            let (ckpts, session, sem) = (self.ckpts.clone(), self.session.clone(), sem.clone());
+            js.spawn(async move {
+                let _p = sem.acquire_owned().await.ok()?;
+                tokio::task::spawn_blocking(move || {
+                    ckpts.put(&l.id, l.incarnation, &bytes).ok()?;
+                    session.release(&l).ok()?;
+                    Some(l.id)
+                })
+                .await
+                .ok()?
+            });
+        }
+        let mut released = 0;
+        while let Some(r) = js.join_next().await {
+            if let Ok(Some(id)) = r {
+                lock(&self.owned).remove(&id);
                 released += 1;
             }
         }
         self.dead.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Mark this node gone, so orphan scans read its (released) leases
-        // now instead of skipping them while its liveness record is fresh.
-        let gone = AliveRecord {
-            node: self.id.clone(),
-            expires_wall_ms: 0,
-        };
-        if let Ok(b) = serde_json::to_vec(&gone) {
-            let _ = self
-                .bucket
-                .put(&format!("alive/{}", self.id), &b, PutCond::None);
-        }
+        // The session goes last: peers notice within a quarter TTL and take
+        // the cells, a cell whose last checkpoint failed included (the
+        // bucket still holds its last acknowledged state).
+        let session = self.session.clone();
+        let _ = tokio::task::spawn_blocking(move || session.close()).await;
         released
     }
 
@@ -198,8 +264,8 @@ impl ClusterNode {
             .lock()
             .unwrap()
             .get(&cell_id(vat, name))
-            .filter(|h| h.is_valid())
-            .map(|h| h.incarnation)
+            .filter(|l| self.session.is_valid(&l.sid))
+            .map(|l| l.incarnation)
     }
 
     /// Routing decision for a cell.
@@ -207,20 +273,40 @@ impl ClusterNode {
         if self.is_dead() {
             return Route::Unowned;
         }
-        let id = cell_id(vat, name);
-        let handing = self.handing_off.lock().unwrap().contains(&id);
-        if !handing && self.incarnation(vat, name).is_some() {
+        if self.serves(vat, name) {
             return Route::Local;
         }
-        match self.leases.owner(&id) {
-            Ok(Some(h)) if h != self.id => Route::Redirect(h),
+        Self::route_away(&self.leases, &self.id, &cell_id(vat, name))
+    }
+
+    /// Where a cell this node does not serve is (reads the lease).
+    fn route_away(leases: &LeaseManager, me: &str, id: &str) -> Route {
+        match leases.owner(id) {
+            Ok(Some(h)) if h != me => Route::Redirect(h),
             _ => Route::Unowned,
         }
     }
 
+    /// Like [`ClusterNode::route`], with the lease read off the async
+    /// workers: a node cut off from the bucket would otherwise block all of
+    /// them on requests for cells it no longer has.
+    async fn route_async(&self, vat: &str, name: &str) -> Route {
+        if self.is_dead() {
+            return Route::Unowned;
+        }
+        if self.serves(vat, name) {
+            return Route::Local;
+        }
+        let (leases, me, id) = (self.leases.clone(), self.id.clone(), cell_id(vat, name));
+        tokio::task::spawn_blocking(move || Self::route_away(&leases, &me, &id))
+            .await
+            .unwrap_or(Route::Unowned)
+    }
+
     /// True iff this node would serve the cell now.
     pub fn serves(&self, vat: &str, name: &str) -> bool {
-        self.route(vat, name) == Route::Local
+        !lock(&self.handing_off).contains(&cell_id(vat, name))
+            && self.incarnation(vat, name).is_some()
     }
 
     /// Call a cell through the ownership check: refuses with a redirect
@@ -232,7 +318,7 @@ impl ClusterNode {
         kind: &str,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, CellError> {
-        match self.route(vat, name) {
+        match self.route_async(vat, name).await {
             Route::Local => {
                 self.host
                     .fabric
@@ -267,14 +353,8 @@ impl ClusterNode {
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, CellError> {
         let id = cell_id(vat, name);
-        let lock = self
-            .cell_locks
-            .lock()
-            .unwrap()
-            .entry(id.clone())
-            .or_default()
-            .clone();
-        let _g = lock.lock().await;
+        let one = self.cell_lock(&id);
+        let _g = one.lock().await;
         let reply = self.call(vat, name, kind, payload).await?;
         match self.ack_checkpoint(vat, name, &id).await {
             Ok(()) => Ok(reply),
@@ -307,8 +387,9 @@ impl ClusterNode {
 
     /// Stop owning and serving a cell whose in-memory state may be ahead of
     /// its last acknowledged checkpoint: drop the local copy and release
-    /// the lease (best effort; if the store is unreachable the lease simply
-    /// lapses).
+    /// the lease (best effort). This node's next scans take it up again from
+    /// that checkpoint; if the store stays unreachable the session lapses and
+    /// another node does.
     async fn abandon(&self, vat: &str, name: &str, id: &str) {
         let held = self.owned.lock().unwrap().remove(id);
         if self.host.destroy_cell(vat, name).await.is_err() {
@@ -317,28 +398,55 @@ impl ClusterNode {
                 .unwrap()
                 .insert((vat.to_string(), name.to_string()));
         }
-        if let Some(h) = held {
-            let _ = self.leases.release(&h);
+        if let Some(l) = held {
+            let session = self.session.clone();
+            let _ = tokio::task::spawn_blocking(move || session.release(&l)).await;
         }
+        lock(&self.scan).loose.insert(id.to_string());
         tracing::warn!(cell = %id, "cluster: write not made durable; cell given up for re-adoption from its last checkpoint");
     }
 
-    fn claim_and_fence(&self, id: &str, timeout: Option<Duration>) -> Result<Held, CellError> {
-        let held = match timeout {
-            Some(t) => self.leases.claim_blocking(id, t),
-            None => self.leases.claim(id),
-        }
-        .map_err(fence_err)?;
-        // Claim-time guard: raise the HWM before reading state.
-        self.ckpts.fence(id, held.incarnation).map_err(fence_err)?;
-        Ok(held)
+    /// Claim a cell, then raise its checkpoint high-water mark before any
+    /// state is read (claim-time guard). Returns the checkpoint, if any.
+    /// Blocking bucket I/O.
+    fn claim_and_fence(
+        session: &NodeSession,
+        ckpts: &CheckpointStore,
+        id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<(BoundLease, Option<Vec<u8>>), FenceError> {
+        let l = match timeout {
+            Some(t) => session.claim_blocking(id, t),
+            None => session.claim(id),
+        }?;
+        let bytes = ckpts.fence_and_get(id, l.incarnation)?;
+        Ok((l, bytes))
+    }
+
+    /// [`ClusterNode::claim_and_fence`] off the async workers.
+    async fn claim_async(
+        &self,
+        id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<(BoundLease, Option<Vec<u8>>), FenceError> {
+        let (session, ckpts, id) = (self.session.clone(), self.ckpts.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || Self::claim_and_fence(&session, &ckpts, &id, timeout))
+            .await
+            .unwrap_or_else(|e| Err(FenceError::Codec(format!("claim task: {e}"))))
+    }
+
+    async fn release_async(&self, l: BoundLease) {
+        let session = self.session.clone();
+        let _ = tokio::task::spawn_blocking(move || session.release(&l)).await;
     }
 
     /// Create a new cell owned by this node and checkpoint it durably.
     pub async fn create(&self, spec: &CellSpec) -> Result<(), CellError> {
         let id = cell_id(&spec.vat, &spec.name);
-        let held = self.claim_and_fence(&id, None)?;
-        self.owned.lock().unwrap().insert(id, held);
+        let one = self.cell_lock(&id);
+        let _g = one.lock().await;
+        let (lease, _) = self.claim_async(&id, None).await.map_err(fence_err)?;
+        lock(&self.owned).insert(id, lease);
         self.host.create_cell(spec).await?;
         self.checkpoint(&spec.vat, &spec.name).await?;
         Ok(())
@@ -350,9 +458,11 @@ impl ClusterNode {
         let inc = self
             .incarnation(vat, name)
             .ok_or_else(|| CellError::Other(format!("not owner of {vat}/{name}")))?;
-        let e = self.host.export_cell(vat, name).await?;
-        self.ckpts
-            .put(&cell_id(vat, name), inc, &encode_export(&e)?)
+        let bytes = encode_export(&self.host.export_cell(vat, name).await?)?;
+        let (ckpts, id) = (self.ckpts.clone(), cell_id(vat, name));
+        tokio::task::spawn_blocking(move || ckpts.put(&id, inc, &bytes))
+            .await
+            .map_err(|e| CellError::Other(format!("checkpoint task: {e}")))?
             .map_err(fence_err)
     }
 
@@ -365,47 +475,63 @@ impl ClusterNode {
         timeout: Option<Duration>,
     ) -> Result<u64, CellError> {
         let id = cell_id(vat, name);
-        let held = self.claim_and_fence(&id, timeout)?;
-        self.finish_adopt(vat, name, held).await
+        let one = self.cell_lock(&id);
+        let _g = one.lock().await;
+        if let Some(inc) = self.incarnation(vat, name) {
+            return Ok(inc);
+        }
+        let (lease, bytes) = self.claim_async(&id, timeout).await.map_err(fence_err)?;
+        self.finish_adopt(lease, bytes).await
     }
 
     /// Second half of [`ClusterNode::adopt`]: the lease is claimed and the
-    /// HWM fenced; import the latest checkpoint and start serving.
-    async fn finish_adopt(&self, vat: &str, name: &str, held: Held) -> Result<u64, CellError> {
-        let id = cell_id(vat, name);
-        let inc = held.incarnation;
-        let res = self.import_from_bucket(&id).await;
+    /// HWM fenced; import the checkpoint and start serving.
+    async fn finish_adopt(
+        &self,
+        lease: BoundLease,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<u64, CellError> {
+        let inc = lease.incarnation;
+        let res = match bytes {
+            Some(b) => self.import_bytes(&b).await,
+            None => Err(CellError::Store(format!("no checkpoint for {}", lease.id))),
+        };
         match res {
-            Ok(()) => {
-                // The import can outlast a short lease: renew before
-                // claiming ownership, so `adopt` never returns success with
-                // a lease that already lapsed. If renewal fails the lease
-                // is gone (fenced or taken): drop the imported copy.
-                match self.leases.renew(&held) {
-                    Ok(fresh) => {
-                        self.owned.lock().unwrap().insert(id, fresh);
-                        Ok(inc)
-                    }
-                    Err(e) => {
+            // The import can outlast a short session. That is safe (the cell
+            // is served only while the session is valid), but success here
+            // means "serving", so check.
+            Ok(()) if self.session.is_valid(&lease.sid) => {
+                lock(&self.scan).loose.remove(&lease.id);
+                lock(&self.owned).insert(lease.id.clone(), lease);
+                Ok(inc)
+            }
+            r => {
+                if r.is_ok() {
+                    if let Some((vat, name)) = lease.id.split_once('/') {
                         let _ = self.host.destroy_cell(vat, name).await;
-                        Err(fence_err(e))
                     }
                 }
-            }
-            Err(e) => {
-                let _ = self.leases.release(&held);
-                Err(e)
+                let id = lease.id.clone();
+                self.release_async(lease).await;
+                Err(r
+                    .err()
+                    .unwrap_or_else(|| CellError::Other(format!("lost ownership of {id}"))))
             }
         }
     }
 
     async fn import_from_bucket(&self, id: &str) -> Result<(), CellError> {
-        let (_, _, bytes) = self
-            .ckpts
-            .get(id)
+        let (ckpts, i) = (self.ckpts.clone(), id.to_string());
+        let (_, _, bytes) = tokio::task::spawn_blocking(move || ckpts.get(&i))
+            .await
+            .map_err(|e| CellError::Other(format!("checkpoint task: {e}")))?
             .map_err(fence_err)?
             .ok_or_else(|| CellError::Store(format!("no checkpoint for {id}")))?;
-        let export = decode_export(&bytes)?;
+        self.import_bytes(&bytes).await
+    }
+
+    async fn import_bytes(&self, bytes: &[u8]) -> Result<(), CellError> {
+        let export = decode_export(bytes)?;
         let (vat, name) = (export.vat.clone(), export.cell.name.clone());
         // A leftover local copy (e.g. failed destroy earlier) is replaced.
         if self
@@ -425,15 +551,18 @@ impl ClusterNode {
     /// Re-claim a cell whose live copy is still here (handoff rollback
     /// after this node released). State is NOT re-imported: the local
     /// copy equals the uploaded checkpoint.
-    fn reclaim_local(&self, id: &str) -> Result<(), CellError> {
-        let held = self.claim_and_fence(id, Some(Duration::from_secs(30)))?;
-        self.owned.lock().unwrap().insert(id.to_string(), held);
+    async fn reclaim_local(&self, id: &str) -> Result<(), CellError> {
+        let (lease, _) = self
+            .claim_async(id, Some(Duration::from_secs(30)))
+            .await
+            .map_err(fence_err)?;
+        lock(&self.owned).insert(id.to_string(), lease);
         Ok(())
     }
 
-    /// Renew every held lease in the background, every ttl/3, until the
+    /// Renew this node's session in the background, every ttl/3, until the
     /// node crashes or is dropped. Without this (or a caller-driven
-    /// [`ClusterNode::renew_all`] loop) a node loses its leases after one
+    /// [`ClusterNode::renew_all`] loop) a node loses its cells after one
     /// TTL and, correctly, stops serving.
     pub fn start_renewal(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let me = Arc::downgrade(self);
@@ -446,231 +575,222 @@ impl ClusterNode {
                     break;
                 }
                 // Bucket I/O: off the async workers.
-                let _ = tokio::task::spawn_blocking(move || node.renew_all()).await;
+                let n = node.clone();
+                let _ = tokio::task::spawn_blocking(move || n.renew_all()).await;
+                if !lock(&node.stale).is_empty() {
+                    node.gc_stale().await;
+                }
             }
         })
     }
 
-    /// Renew every held lease; drop (and stop serving) any that were lost.
-    /// Renewals run in parallel (up to [`RENEW_PARALLEL`] threads): with
-    /// hundreds of cells a sequential pass of bucket round trips can take
-    /// longer than the lease TTL, and every lease would lapse.
+    /// Renew this node's session: one bucket write, whatever the number of
+    /// cells. Returns the cells lost with a session that somebody ended (a
+    /// new session is opened at once, so the node keeps taking part). If the
+    /// bucket cannot be reached nothing is dropped yet: the node stops
+    /// serving at its deadline, and serves again if the session turns out
+    /// not to have been ended.
     pub fn renew_all(&self) -> Vec<String> {
-        // Liveness record first: peers skip this node's leases while it is
-        // fresh. It never grants anything (every claim is still a
-        // conditional write on the lease itself); it only saves reads.
-        self.publish_alive();
-        let held: Vec<Held> = self.owned.lock().unwrap().values().cloned().collect();
-        if held.is_empty() {
+        if self.is_dead() {
             return Vec::new();
         }
-        let n = held.len().div_ceil(RENEW_PARALLEL).max(1);
-        let results: Vec<(String, Result<Held, sieveplate_store::FenceError>)> =
-            std::thread::scope(|sc| {
-                let hs: Vec<_> = held
-                    .chunks(n)
-                    .map(|chunk| {
-                        sc.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|h| (h.id.clone(), self.leases.renew(h)))
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                hs.into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
+        if let Err(FenceError::Lost { .. }) = self.session.renew() {
+            if let Err(e) = self.session.renew() {
+                tracing::warn!(node = %self.id, error = %e, "cluster: no new session yet");
+            }
+        }
+        // Whatever is bound to another session than the current one is gone.
+        let sid = self.session.sid();
         let mut lost = Vec::new();
-        let mut owned = self.owned.lock().unwrap();
-        for (id, r) in results {
-            match r {
-                Ok(fresh) => {
-                    // Only if nobody replaced/removed the entry meanwhile.
-                    if let Some(cur) = owned.get(&id) {
-                        if cur.incarnation == fresh.incarnation {
-                            owned.insert(id, fresh);
-                        }
-                    }
-                }
-                Err(_) => {
-                    // Lost, unless the entry was replaced meanwhile.
-                    let replaced = owned
-                        .get(&id)
-                        .zip(held.iter().find(|h| h.id == id))
-                        .is_some_and(|(cur, old)| cur.incarnation != old.incarnation);
-                    if !replaced {
-                        owned.remove(&id);
-                        lost.push(id);
-                    }
+        lock(&self.owned).retain(|id, l| {
+            let keep = sid.as_deref() == Some(&*l.sid);
+            if !keep {
+                lost.push(id.clone());
+            }
+            keep
+        });
+        if !lost.is_empty() {
+            let mut stale = lock(&self.stale);
+            for id in &lost {
+                if let Some((v, n)) = id.split_once('/') {
+                    stale.insert((v.to_string(), n.to_string()));
                 }
             }
+            tracing::warn!(node = %self.id, cells = lost.len(), "cluster: session was ended by another node; its cells are gone");
         }
         lost
     }
 
-    /// Write this node's `alive/` record (expires one TTL from now).
-    fn publish_alive(&self) {
-        if self.is_dead() {
-            return;
-        }
-        let r = AliveRecord {
-            node: self.id.clone(),
-            expires_wall_ms: sieveplate_store::fencing::wall_ms() + self.ttl.as_millis() as u64,
-        };
-        if let Ok(b) = serde_json::to_vec(&r) {
-            let _ = self
-                .bucket
-                .put(&format!("alive/{}", self.id), &b, PutCond::None);
-        }
-    }
-
-    /// Wall ms until which `node`'s liveness record is valid (0: unknown
-    /// or lapsed). Records are cached until their expiry.
-    fn alive_until(&self, node: &str, now: u64) -> u64 {
-        if let Some(u) = self.alive_until.lock().unwrap().get(node) {
-            if *u > now {
-                return *u;
+    /// Lease ids under `lease/<scope>` that are free and that this node
+    /// should take now. A pass costs a listing of the sessions every quarter
+    /// TTL plus one read per node whose last known expiry has passed. The
+    /// leases themselves are listed only when a session has ended, and every
+    /// [`FULL_SCAN_EVERY_TTLS`] TTLs.
+    fn orphan_candidates(&self, scope: &str) -> Result<Vec<String>, CellError> {
+        let dir = self.session.directory();
+        let phases = dir.refresh().map_err(fence_err)?;
+        let now = Instant::now();
+        let mut live: Vec<String> = vec![self.id.clone()];
+        let mut over: HashSet<(String, String)> = HashSet::new();
+        for (node, sid, phase) in phases {
+            match phase {
+                SessionPhase::Live => live.push(node),
+                SessionPhase::Lapsed { hold_left } if !hold_left.is_zero() => {}
+                _ => {
+                    over.insert((node, sid));
+                }
             }
         }
-        let until = match self.bucket.get(&format!("alive/{node}")) {
-            Ok(Some((b, _))) => serde_json::from_slice::<AliveRecord>(&b)
-                .map(|r| r.expires_wall_ms)
-                .unwrap_or(0),
-            _ => 0,
-        };
-        // Re-read at least every TTL/4 even while valid: a node that left
-        // gracefully marks its record expired, and peers should notice
-        // that well before the old expiry.
-        let recheck = now + (self.ttl.as_millis() as u64 / 4).max(1);
-        self.alive_until
-            .lock()
-            .unwrap()
-            .insert(node.to_string(), until.min(recheck));
-        until
-    }
+        live.sort();
+        live.dedup();
+        let sid = self.session.sid();
+        let mut st = lock(&self.scan);
+        if st.scope != scope {
+            *st = ScanState {
+                scope: scope.to_string(),
+                loose: std::mem::take(&mut st.loose),
+                ..Default::default()
+            };
+        }
+        st.cleared.retain(|k| over.contains(k));
+        let full = st
+            .last_full
+            .is_none_or(|t| now.duration_since(t) >= self.ttl * FULL_SCAN_EVERY_TTLS);
+        let list = full || over.iter().any(|k| !st.cleared.contains(k));
+        let owned: HashSet<String> = lock(&self.owned).keys().cloned().collect();
+        let mut out: Vec<String> = st
+            .loose
+            .iter()
+            .filter(|id| id.starts_with(scope) && !owned.contains(*id))
+            .filter(|id| st.retry_at.get(*id).is_none_or(|t| *t <= now))
+            .cloned()
+            .collect();
+        if !list {
+            return Ok(out);
+        }
+        let round = st.round;
+        if full {
+            st.last_full = Some(now);
+            st.round += 1;
+        }
+        let known = st.leases.clone();
+        drop(st);
+        if full {
+            dir.sweep_ended();
+        }
 
-    /// Lease ids under `lease/<scope>` that look free or lapsed and that
-    /// this node does not own. Records seen valid are cached until their
-    /// expiry, and leases whose last-seen holder has a fresh `alive/`
-    /// record are skipped, so a scan costs one LIST, one GET per node whose
-    /// liveness record expired, and one GET per lease of a node that may be
-    /// dead. Every [`FULL_SCAN_EVERY_TTLS`] TTLs a scan reads every foreign
-    /// lease anyway.
-    fn orphan_candidates(&self, scope: &str) -> Result<Vec<String>, CellError> {
-        let keys = self
+        // Bucket reads without the scan state locked.
+        let ids: Vec<String> = self
             .bucket
             .list(&format!("lease/{scope}"))
-            .map_err(|e| CellError::Store(e.to_string()))?;
-        let now = sieveplate_store::fencing::wall_ms();
-        let full_every = self.ttl.as_millis() as u64 * FULL_SCAN_EVERY_TTLS as u64;
-        let last_full = self
-            .last_full_scan
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let full = now.saturating_sub(last_full) >= full_every;
-        if full {
-            self.last_full_scan
-                .store(now, std::sync::atomic::Ordering::Relaxed);
-        }
-        let holders: HashMap<String, String> = if full {
-            HashMap::new()
-        } else {
-            self.holders.lock().unwrap().clone()
-        };
-        let mut live_nodes: HashMap<String, bool> = HashMap::new();
-        let owned: HashSet<String> = self.owned.lock().unwrap().keys().cloned().collect();
-        let mut todo = Vec::new();
-        for k in keys {
-            let Some(id) = k.strip_prefix("lease/") else {
-                continue;
+            .map_err(|e| CellError::Store(e.to_string()))?
+            .into_iter()
+            .filter_map(|k| k.strip_prefix("lease/").map(str::to_string))
+            .filter(|id| !owned.contains(id))
+            .collect();
+        let wall = sieveplate_store::fencing::wall_ms();
+        let is_over = |n: &String, s: &String| over.contains(&(n.clone(), s.clone()));
+        let to_read: Vec<&String> = ids
+            .iter()
+            .filter(|id| match known.get(*id) {
+                None => true,
+                Some(LeaseState::Timed { expires_wall_ms }) => *expires_wall_ms <= wall,
+                Some(LeaseState::Bound { node, sid }) if is_over(node, sid) => false,
+                // Every lease is re-read now and then by one node, a
+                // different one each round.
+                Some(LeaseState::Bound { .. }) => {
+                    full && takeover_rank(&live, &self.id, id) as u64 == round % live.len() as u64
+                }
+                Some(_) => false,
+            })
+            .collect();
+        let workers = to_read.len().div_ceil(8).clamp(1, SCAN_READERS);
+        let read_ok = std::sync::atomic::AtomicBool::new(true);
+        let read: Vec<(String, Option<LeaseState>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..workers)
+                .map(|w| {
+                    let (to_read, read_ok) = (&to_read, &read_ok);
+                    sc.spawn(move || {
+                        let mut got = Vec::new();
+                        for id in to_read.iter().skip(w).step_by(workers) {
+                            match lease_state(self.bucket.as_ref(), id) {
+                                Ok(s) => got.push(((*id).clone(), s)),
+                                Err(_) => {
+                                    read_ok.store(false, std::sync::atomic::Ordering::Relaxed)
+                                }
+                            }
+                        }
+                        got
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+
+        let mut st = lock(&self.scan);
+        for (id, s) in read {
+            match s {
+                Some(s) => st.leases.insert(id, s),
+                None => st.leases.remove(&id),
             };
-            if owned.contains(id) {
-                continue;
-            }
-            // Holder last seen: alive -> skip; gone (left or lapsed) ->
-            // read now, even if the lease itself was cached as valid
-            // (a node that left released its leases before its expiry).
-            if let Some(h) = holders.get(id) {
-                let live = *live_nodes
-                    .entry(h.clone())
-                    .or_insert_with(|| h != &self.id && self.alive_until(h, now) > now);
-                if live {
-                    continue;
-                }
-                todo.push(id.to_string());
-                continue;
-            }
-            if self
-                .seen_valid
-                .lock()
-                .unwrap()
-                .get(id)
-                .is_some_and(|until| *until > now)
-            {
-                continue;
-            }
-            todo.push(id.to_string());
         }
-        // Read the remaining leases concurrently: live owners keep pushing
-        // their expiry forward, so nearly every foreign lease is re-read on
-        // every scan, and one-by-one reads made a scan of a few hundred
-        // leases on a loaded bucket take seconds -- all of it added to the
-        // takeover time.
-        let workers = todo.len().div_ceil(8).clamp(1, SCAN_READERS);
-        let mut buckets: Vec<Vec<String>> = vec![Vec::new(); workers];
-        for (i, id) in todo.into_iter().enumerate() {
-            buckets[i % workers].push(id);
+        let mut still_bound: HashSet<(String, String)> = HashSet::new();
+        let mut free: Vec<String> = Vec::new();
+        for id in ids {
+            let is_free = match st.leases.get(&id) {
+                Some(LeaseState::Released) => true,
+                Some(LeaseState::Timed { expires_wall_ms }) => *expires_wall_ms <= wall,
+                Some(LeaseState::Bound { node, sid: s }) => {
+                    // Bound to the current session but not served here: being
+                    // created or adopted right now, or in `loose`.
+                    if *node == self.id && sid.as_deref() == Some(s.as_str()) {
+                        false
+                    } else {
+                        let o = is_over(node, s);
+                        if o {
+                            still_bound.insert((node.clone(), s.clone()));
+                        }
+                        o
+                    }
+                }
+                _ => false,
+            };
+            if is_free {
+                free.push(id);
+            } else {
+                st.free_since.remove(&id);
+            }
         }
-        let mut out = Vec::new();
-        let read_bucket = |ids: Vec<String>| {
-            let mut expired = Vec::new();
-            for id in ids {
-                match self.leases.read(&id) {
-                    Ok(Some((r, _))) if !r.released && r.expires_wall_ms > now => {
-                        self.holders
-                            .lock()
-                            .unwrap()
-                            .insert(id.clone(), r.holder.clone());
-                        self.seen_valid
-                            .lock()
-                            .unwrap()
-                            .insert(id, r.expires_wall_ms);
-                    }
-                    Ok(Some(_)) => {
-                        self.holders.lock().unwrap().remove(&id);
-                        expired.push(id)
-                    }
-                    Ok(None) | Err(_) => {}
+        if read_ok.load(std::sync::atomic::Ordering::Relaxed) {
+            for k in over {
+                if !still_bound.contains(&k) {
+                    st.cleared.insert(k);
                 }
             }
-            expired
-        };
-        if workers == 1 {
-            for b in buckets {
-                out.extend(read_bucket(b));
+        }
+        // The preferred node goes first; the others wait their turn, so
+        // survivors do not all race for every cell.
+        let stagger = self.ttl / 2;
+        for id in free {
+            let since = *st.free_since.entry(id.clone()).or_insert(now);
+            let rank = takeover_rank(&live, &self.id, &id) as u32;
+            let due = now.duration_since(since) >= stagger * rank;
+            if due && st.retry_at.get(&id).is_none_or(|t| *t <= now) && !out.contains(&id) {
+                out.push(id);
             }
-        } else {
-            std::thread::scope(|sc| {
-                let hs: Vec<_> = buckets
-                    .into_iter()
-                    .map(|b| sc.spawn(|| read_bucket(b)))
-                    .collect();
-                for h in hs {
-                    if let Ok(v) = h.join() {
-                        out.extend(v);
-                    }
-                }
-            });
         }
         Ok(out)
     }
 
-    /// One failover pass: adopt every cell under `scope` whose lease lapsed
-    /// (after the confirmed-loss hold) or was released, up to `parallel`
-    /// adoptions at once. Several nodes may run this concurrently: the
-    /// lease claim is a conditional write, so each cell gets exactly one
-    /// new owner. Returns the ids adopted by this node in this pass.
+    /// One failover pass: adopt the cells under `scope` that lost their
+    /// owner (its session lapsed and stayed lapsed for the confirmed-loss
+    /// hold, or it released them) and whose turn it is on this node, up to
+    /// `parallel` adoptions at once. Several nodes may run this
+    /// concurrently: the lease claim is a conditional write, so each cell
+    /// gets exactly one new owner. Returns the ids adopted by this node in
+    /// this pass.
     pub async fn adopt_orphans(self: &Arc<Self>, scope: &str, parallel: usize) -> Vec<String> {
         if self.is_dead() {
             return Vec::new();
@@ -679,7 +799,11 @@ impl ClusterNode {
         let sc = scope.to_string();
         let cands = match tokio::task::spawn_blocking(move || me.orphan_candidates(&sc)).await {
             Ok(Ok(c)) => c,
-            _ => return Vec::new(),
+            Ok(Err(e)) => {
+                tracing::debug!(node = %self.id, error = %e, "cluster: orphan scan failed");
+                return Vec::new();
+            }
+            Err(_) => return Vec::new(),
         };
         let sem = Arc::new(tokio::sync::Semaphore::new(parallel.max(1)));
         let mut js = tokio::task::JoinSet::new();
@@ -688,25 +812,7 @@ impl ClusterNode {
             let sem = sem.clone();
             js.spawn(async move {
                 let _permit = sem.acquire().await.ok()?;
-                let (vat, name) = id.split_once('/')?;
-                let (vat, name) = (vat.to_string(), name.to_string());
-                let n2 = node.clone();
-                let cid = id.clone();
-                // claim (+ loss hold bookkeeping) and fence: bucket I/O
-                let held = tokio::task::spawn_blocking(move || n2.claim_and_fence(&cid, None))
-                    .await
-                    .ok()?
-                    .ok()?;
-                node.seen_valid.lock().unwrap().remove(&id);
-                if node.finish_adopt(&vat, &name, held).await.is_err() {
-                    // e.g. no checkpoint (a deleted cell): back off this id
-                    let until = sieveplate_store::fencing::wall_ms() + ORPHAN_RETRY_MS;
-                    // Forget the holder so the back-off below applies.
-                    node.holders.lock().unwrap().remove(&id);
-                    node.seen_valid.lock().unwrap().insert(id, until);
-                    return None;
-                }
-                Some(id)
+                node.adopt_one(id).await
             });
         }
         let mut adopted = Vec::new();
@@ -716,6 +822,56 @@ impl ClusterNode {
             }
         }
         adopted
+    }
+
+    async fn adopt_one(&self, id: String) -> Option<String> {
+        let (vat, name) = id.split_once('/')?;
+        let one = self.cell_lock(&id);
+        let _g = one.lock().await;
+        if self.is_dead() || self.incarnation(vat, name).is_some() {
+            return None;
+        }
+        let refused = match self.claim_async(&id, None).await {
+            Ok((lease, bytes)) => match self.finish_adopt(lease, bytes).await {
+                Ok(_) => None,
+                // E.g. no checkpoint (a deleted cell): back off this id.
+                Err(e) => {
+                    tracing::debug!(cell = %id, error = %e, "cluster: adoption failed");
+                    lock(&self.scan)
+                        .retry_at
+                        .insert(id.clone(), Instant::now() + ORPHAN_RETRY);
+                    Some(false)
+                }
+            },
+            Err(FenceError::Obj(_) | FenceError::Codec(_)) => {
+                // The claim may have landed without an answer: this node
+                // has to look after the cell, nobody else can tell.
+                lock(&self.scan).loose.insert(id.clone());
+                Some(false)
+            }
+            Err(FenceError::LossHold { .. }) => Some(false),
+            // Somebody else has it (or is taking it).
+            Err(_) => Some(true),
+        };
+        let mut st = lock(&self.scan);
+        match refused {
+            None => {
+                st.leases.remove(&id);
+                st.free_since.remove(&id);
+                st.retry_at.remove(&id);
+                st.loose.remove(&id);
+                drop(st);
+                Some(id)
+            }
+            Some(taken) => {
+                if taken {
+                    // Read afresh on the next listing.
+                    st.leases.remove(&id);
+                    st.loose.remove(&id);
+                }
+                None
+            }
+        }
     }
 
     /// Run [`ClusterNode::adopt_orphans`] every `every` until the node
@@ -817,7 +973,7 @@ pub async fn handoff(
         .unwrap()
         .get(&id)
         .cloned()
-        .filter(|h| h.is_valid())
+        .filter(|l| from.session.is_valid(&l.sid))
         .ok_or_else(|| CellError::Other(format!("{} does not own {id}", from.id)))?;
     from.handing_off.lock().unwrap().insert(id.clone());
     let unmark = || {
@@ -833,7 +989,7 @@ pub async fn handoff(
             .put(&id, held.incarnation, &encode_export(&e)?)
             .map_err(fence_err)?;
         fp("handoff.release")?;
-        from.leases.release(&held).map_err(fence_err)?;
+        from.session.release(&held).map_err(fence_err)?;
         Ok::<(), CellError>(())
     }
     .await;
@@ -844,11 +1000,14 @@ pub async fn handoff(
     from.owned.lock().unwrap().remove(&id);
 
     // 4. target claims (released lease: no hold) + fences.
-    let claimed = fp("handoff.claim").and_then(|_| to.claim_and_fence(&id, None));
+    let claimed = match fp("handoff.claim") {
+        Ok(()) => to.claim_async(&id, None).await.map_err(fence_err),
+        Err(e) => Err(e),
+    };
     let new_held = match claimed {
-        Ok(h) => h,
+        Ok((l, _)) => l,
         Err(e) => {
-            let r = from.reclaim_local(&id);
+            let r = from.reclaim_local(&id).await;
             unmark();
             r?;
             return Err(e);
@@ -862,8 +1021,8 @@ pub async fn handoff(
     }
     .await;
     if let Err(e) = imported {
-        let _ = to.leases.release(&new_held);
-        let r = from.reclaim_local(&id);
+        to.release_async(new_held).await;
+        let r = from.reclaim_local(&id).await;
         unmark();
         r?;
         return Err(e);

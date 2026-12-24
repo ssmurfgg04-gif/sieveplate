@@ -26,6 +26,7 @@ pub mod objstore;
 pub mod quorum;
 pub mod replog;
 pub mod scrub;
+pub mod session;
 
 pub use bucket_spec::open_bucket_spec;
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
