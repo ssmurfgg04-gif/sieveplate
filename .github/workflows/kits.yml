@@ -78,6 +78,9 @@ jobs:
             cargo build -p sieveplate-ctl --release --locked --no-default-features --target "$t"
             cp "target/$t/release/sieve" "bin/sieve-$p"
             strip "bin/sieve-$p"
+            # Apple silicon runs signed programs only; stripping can break
+            # the linker's signature.
+            if [ "$(uname)" = Darwin ]; then codesign --force --sign - "bin/sieve-$p"; fi
           done
           file bin/*; ls -l bin
           "./bin/sieve-${PLATFORMS%% *}" --version
