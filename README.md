@@ -179,8 +179,8 @@ The crates are on [crates.io](https://crates.io/crates/sieveplate-engine):
 
 ```toml
 [dependencies]
-sieveplate-core = "0.2"
-sieveplate-engine = { version = "0.2", default-features = false }
+sieveplate-core = "1"
+sieveplate-engine = { version = "1", default-features = false }
 async-trait = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
