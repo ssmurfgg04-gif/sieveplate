@@ -24,8 +24,9 @@ were not done.
 Workflow: [`.github/workflows/cluster-scale.yml`](../.github/workflows/cluster-scale.yml)
 (`scripts/cluster-scale.sh`, table and gate: `scripts/cluster-scale-check.py`).
 Run [51570103809](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51570103809)
-at commit dccf3f9. (The one later change to the store makes writers of the
-same key in one process take turns.)
+at commit dccf3f9. Two small changes came after it: writers of the same key in
+one process take turns on a quorum, and renewals are spaced from start to
+start, so a slow bucket does not delay them.
 
 Three builds in the same job on the same runner, one after the other, each on
 an empty bucket:
