@@ -647,4 +647,95 @@ mod tests {
         );
         assert!(fabric.overloaded_total() > 0);
     }
+
+    /// Sends that 1.0 committed and never delivered: their keys name no
+    /// outbox place, yet they are kept until the receiver has them, and
+    /// marked then.
+    #[tokio::test]
+    async fn a_send_committed_by_an_older_version_is_settled() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-relay-old-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        let store = Arc::new(ContentStore::open(dir.join("objects")).unwrap());
+        let log = Arc::new(EventLog::open(dir.join("events.jsonl")).unwrap());
+        let mut env = Envelope::new(Port::new("h", "core", "c"), "k", vec![1]);
+        env.dedup = Some("h/core/18a3f00d/77".into());
+        let outbox = store
+            .put(&bincode::serialize(&vec![env.clone()]).unwrap())
+            .unwrap();
+        log.append(
+            "turn.ok",
+            vec![
+                ("vat".into(), "core".into()),
+                ("cell".into(), "s".into()),
+                ("outbox".into(), outbox),
+                ("oseq".into(), "9".into()),
+                ("n".into(), "1".into()),
+            ],
+        )
+        .unwrap();
+        let fabric = Fabric::new("h", Promises::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VatInput>(8);
+        fabric.attach_local_vat("core", tx);
+        let relay = RelayService::new(
+            "h",
+            store,
+            Arc::clone(&log),
+            Arc::new(fabric),
+            Arc::new(Metrics::new()),
+        );
+        assert_eq!(relay.recover().unwrap()["core"], 9);
+        let unacked = || crate::compaction::unacked_outboxes(&log.records().unwrap()).len();
+        relay.tick().await;
+        let Some(VatInput::Env(got)) = rx.recv().await else {
+            panic!("not delivered");
+        };
+        assert_eq!(got.dedup, env.dedup);
+        assert_eq!(unacked(), 1, "taken by a mailbox is not delivered");
+        // The cell is not back yet: it is delivered again, a little later.
+        assert!(relay.try_again(&got, Unsettled::NoCell));
+        tokio::time::sleep(AGAIN_WAIT_MIN).await;
+        relay.tick().await;
+        assert!(matches!(rx.recv().await, Some(VatInput::Env(_))));
+        relay.settled(&got);
+        assert_eq!(unacked(), 0);
+        relay.tick().await;
+        assert!(rx.try_recv().is_err(), "settled, yet delivered again");
+        // Not one of ours to wait for: no cell means refused.
+        env.dedup = Some(SendOrigin::key("h", "core", 1, 10, 0));
+        assert!(!relay.try_again(&env, Unsettled::NoCell));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the host a message went to can settle it.
+    #[tokio::test]
+    async fn a_receipt_from_another_host_settles_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-relay-forged-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        let store = Arc::new(ContentStore::open(dir.join("objects")).unwrap());
+        let log = Arc::new(EventLog::open(dir.join("events.jsonl")).unwrap());
+        let fabric = Arc::new(Fabric::new("a", Promises::new()));
+        let relay = RelayService::new("a", store, log, fabric, Arc::new(Metrics::new()));
+        let key = SendOrigin::key("a", "core", 1, 3, 1);
+        let mut envelope = Envelope::new(Port::new("b", "core", "c"), "k", vec![]);
+        envelope.dedup = Some(key.clone());
+        relay.await_receipt(OutboxItem {
+            vat: "core".into(),
+            oseq: 3,
+            idx: 1,
+            envelope,
+        });
+        relay.receipts_arrived("mallory", std::slice::from_ref(&key));
+        // The right host, about another boot's message in the same place.
+        relay.receipts_arrived("b", &[SendOrigin::key("a", "core", 2, 3, 1)]);
+        assert_eq!(relay.pending_len(), 1);
+        relay.receipts_arrived("b", &[key]);
+        assert_eq!(relay.pending_len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
