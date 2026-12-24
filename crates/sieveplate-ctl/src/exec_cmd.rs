@@ -431,10 +431,7 @@ pub fn lock_down_self(ro: &[PathBuf], rw: &[PathBuf]) -> anyhow::Result<()> {
         bail!("this Linux kernel does not offer Landlock (needs 5.13 or newer), so cell code cannot be locked down");
     }
     let seccomp = build_seccomp(false, Some(std::process::id()))?;
-    // SAFETY: prctl with integer arguments only.
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    // (restrict_self sets no_new_privs, which the seccomp filter needs too.)
     match apply_landlock(ro, rw, abi, false) {
         Ok(RulesetStatus::NotEnforced) => bail!("Landlock rules were not enforced"),
         Ok(_) => {}

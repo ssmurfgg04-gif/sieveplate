@@ -69,6 +69,16 @@ impl Drop for Proc {
     }
 }
 
+/// SIGKILL to a worker's own process group (see `Proc::start`).
+fn kill_group(pid: i32) {
+    if pid > 1 {
+        // SAFETY: kill(2) takes two integers; -pid names the group only.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+}
+
 fn crashed(m: impl Into<String>) -> KitError {
     KitError::new(Code::Crashed, m)
 }
@@ -81,11 +91,7 @@ impl Proc {
     /// Kill the worker and everything it started.
     pub fn kill(&self) {
         if !self.dead.swap(true, Ordering::SeqCst) {
-            // SAFETY: the worker leads its own process group (see `start`);
-            // it is reaped only after `dead` is set by the waiter task.
-            unsafe {
-                libc::kill(-self.pid, libc::SIGKILL);
-            }
+            kill_group(self.pid);
         }
     }
 
@@ -173,10 +179,7 @@ impl Proc {
         let status = tokio::spawn(async move {
             let s = child.wait().await.ok();
             // Anything it left behind goes too.
-            // SAFETY: signals the worker's own process group.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
+            kill_group(pid);
             s
         });
         let hello = match tokio::time::timeout(l.start_timeout, app_rx).await {

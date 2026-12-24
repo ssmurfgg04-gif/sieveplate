@@ -38,15 +38,16 @@ env:
 
 jobs:
   program:
-    name: sieve for ${{ matrix.platform }}
+    name: sieve for ${{ matrix.platforms }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { platform: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { platform: darwin-arm64, os: macos-latest, target: aarch64-apple-darwin }
-          - { platform: darwin-x64, os: macos-15-intel, target: x86_64-apple-darwin }
+          - { platforms: linux-x64, os: ubuntu-latest, targets: x86_64-unknown-linux-musl }
+          - { platforms: linux-arm64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl }
+          # Both on Intel: GitHub's Apple silicon pool runs short at times
+          # (see macos.yml), and everything below waits for this.
+          - { platforms: "darwin-x64 darwin-arm64", os: macos-15-intel, targets: "x86_64-apple-darwin,aarch64-apple-darwin" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -57,20 +58,29 @@ jobs:
 
       - uses: ./.github/actions/rust-setup
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: musl C compiler
         if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
 
       - name: Build
+        env:
+          PLATFORMS: ${{ matrix.platforms }}
+          TARGETS: ${{ matrix.targets }}
         run: |
           set -euo pipefail
-          cargo build -p sieveplate-ctl --release --locked --no-default-features --target ${{ matrix.target }}
           mkdir bin
-          cp target/${{ matrix.target }}/release/sieve bin/sieve-${{ matrix.platform }}
-          strip bin/sieve-${{ matrix.platform }}
-          file bin/*; ls -l bin; ./bin/sieve-${{ matrix.platform }} --version
+          IFS=, read -ra targets <<< "$TARGETS"
+          i=0
+          for p in $PLATFORMS; do
+            t=${targets[$i]}; i=$((i + 1))
+            cargo build -p sieveplate-ctl --release --locked --no-default-features --target "$t"
+            cp "target/$t/release/sieve" "bin/sieve-$p"
+            strip "bin/sieve-$p"
+          done
+          file bin/*; ls -l bin
+          "./bin/sieve-${PLATFORMS%% *}" --version
 
       # One static program for every Linux, old or new, glibc or not.
       - name: Statically linked
@@ -80,7 +90,7 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: sieve-${{ matrix.platform }}
+          name: sieve-${{ strategy.job-index }}
           path: bin/
 
   packages:
@@ -100,7 +110,7 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: sieve-*
+          pattern: sieve-[0-9]
           path: bins
           merge-multiple: true
 
@@ -163,8 +173,9 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: sieve-${{ matrix.platform }}
+          pattern: sieve-[0-9]
           path: bin
+          merge-multiple: true
 
       - name: Python tests
         working-directory: kits/python

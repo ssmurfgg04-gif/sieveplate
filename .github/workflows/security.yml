@@ -87,7 +87,11 @@ jobs:
           # allocation regression gate): `unsafe impl GlobalAlloc` with
           # `alloc` and `dealloc`, each a direct call into `System` with the
           # caller's layout. Not compiled into any library or binary.
-          budget=29
+          # 30-31: language kits, crates/sieveplate-ctl/src/kit/worker.rs:
+          # pre_exec that passes the worker its socket as fd 3 (prctl, fcntl,
+          # dup2: async-signal-safe, integers only), and kill(-pgid) of the
+          # worker's own process group.
+          budget=31
           if [ "$total" -gt "$budget" ]; then
             echo "::error::unsafe sites grew from $budget to $total — review and update the audit + budget"
             exit 1
