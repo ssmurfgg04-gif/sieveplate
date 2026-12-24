@@ -80,6 +80,72 @@ impl Default for SaveOptions {
     }
 }
 
+impl SaveOptions {
+    /// From the environment, as `sieve run` reads it for each node:
+    ///
+    /// | Variable | Meaning |
+    /// |---|---|
+    /// | `SIEVE_SAVE_ACK` | `bucket` (default) or `second-machine` |
+    /// | `SIEVE_REPLICA_LISTEN` | [`SaveOptions::listen`] |
+    /// | `SIEVE_REPLICA_ADDR` | [`SaveOptions::advertise`] |
+    /// | `SIEVE_REPLICA_DIR` | [`SaveOptions::journal_dir`] |
+    /// | `SIEVE_UPLOAD_EVERY_MS` | [`SaveOptions::upload_every`] |
+    /// | `SIEVE_REPLICA_TIMEOUT_MS` | [`SaveOptions::replica_timeout`] |
+    /// | `SIEVE_REPLICA_LOST_AFTER_MS` | [`SaveOptions::replica_lost_after`] |
+    ///
+    /// A value that makes no sense is an error, not a silent default.
+    pub fn from_env() -> Result<Self, CellError> {
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, CellError> {
+        let var = |k: &str| {
+            get(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let ms = |k: &str| match var(k) {
+            None => Ok(None),
+            Some(v) => v
+                .parse::<u64>()
+                .map(|n| Some(Duration::from_millis(n)))
+                .map_err(|_| CellError::Other(format!("{k}: {v:?} is not a number of ms"))),
+        };
+        let d = Self::default();
+        let o = Self {
+            ack: match var("SIEVE_SAVE_ACK").as_deref() {
+                None | Some("bucket") => SaveAck::Bucket,
+                Some("second-machine") => SaveAck::SecondMachine,
+                Some(v) => {
+                    return Err(CellError::Other(format!(
+                        "SIEVE_SAVE_ACK: {v:?} (bucket or second-machine)"
+                    )))
+                }
+            },
+            listen: var("SIEVE_REPLICA_LISTEN"),
+            advertise: var("SIEVE_REPLICA_ADDR"),
+            journal_dir: var("SIEVE_REPLICA_DIR").map(PathBuf::from),
+            upload_every: ms("SIEVE_UPLOAD_EVERY_MS")?.unwrap_or(d.upload_every),
+            replica_timeout: ms("SIEVE_REPLICA_TIMEOUT_MS")?.unwrap_or(d.replica_timeout),
+            replica_lost_after: ms("SIEVE_REPLICA_LOST_AFTER_MS")?,
+        };
+        if o.ack == SaveAck::SecondMachine && o.listen.is_none() {
+            return Err(CellError::Other(
+                "SIEVE_SAVE_ACK=second-machine needs SIEVE_REPLICA_LISTEN on every node".into(),
+            ));
+        }
+        let everywhere = |a: &str| a.starts_with("0.0.0.0:") || a.starts_with("[::]:");
+        if o.advertise.is_none() && o.listen.as_deref().is_some_and(everywhere) {
+            return Err(CellError::Other(
+                "SIEVE_REPLICA_LISTEN listens on every address: set SIEVE_REPLICA_ADDR to the \
+                 one other nodes reach"
+                    .into(),
+            ));
+        }
+        Ok(o)
+    }
+}
+
 /// Counters of a node's saving, since start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -428,6 +494,41 @@ impl Saver {
         let session = self.session.clone();
         if let Err(e) = blocking(move || session.commit(&sid, &[], ReplicaChange::Keep)).await {
             tracing::warn!(error = %e, "cluster: upload failed; session given up");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_from_the_environment() {
+        let with = |v: &[(&str, &str)]| {
+            let v: HashMap<String, String> = v
+                .iter()
+                .map(|(k, x)| (k.to_string(), x.to_string()))
+                .collect();
+            SaveOptions::from_vars(move |k| v.get(k).cloned())
+        };
+        let d = with(&[]).unwrap();
+        assert_eq!((d.ack, d.listen), (SaveAck::Bucket, None));
+        assert_eq!(d.replica_lost_after, None);
+        let o = with(&[
+            ("SIEVE_SAVE_ACK", "second-machine"),
+            ("SIEVE_REPLICA_LISTEN", "10.0.0.5:7791"),
+            ("SIEVE_REPLICA_LOST_AFTER_MS", "60000"),
+        ])
+        .unwrap();
+        assert_eq!(o.ack, SaveAck::SecondMachine);
+        assert_eq!(o.replica_lost_after, Some(Duration::from_secs(60)));
+        for bad in [
+            &[("SIEVE_SAVE_ACK", "peer")][..],
+            &[("SIEVE_SAVE_ACK", "second-machine")],
+            &[("SIEVE_REPLICA_LISTEN", "0.0.0.0:7791")],
+            &[("SIEVE_UPLOAD_EVERY_MS", "soon")],
+        ] {
+            assert!(with(bad).is_err(), "{bad:?}");
         }
     }
 }

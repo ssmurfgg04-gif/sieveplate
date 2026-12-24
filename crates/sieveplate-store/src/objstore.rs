@@ -23,7 +23,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -370,6 +370,25 @@ pub struct S3Bucket {
     hostport: String,
     /// Key prefix so several test suites can share one bucket.
     prefix: String,
+    /// Open connections nobody is using.
+    idle: Mutex<Vec<(TcpStream, Instant)>>,
+}
+
+/// Unused connections kept open at most.
+const MAX_IDLE_CONNS: usize = 32;
+/// An unused connection is not trusted for longer than this (servers close
+/// them after 20 s or more).
+const IDLE_CONN_FOR: Duration = Duration::from_secs(8);
+
+/// Nothing has happened on this unused connection: not closed by the other
+/// side, no stray bytes.
+fn conn_is_quiet(s: &TcpStream) -> bool {
+    if s.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut b = [0u8; 1];
+    let quiet = matches!(s.peek(&mut b), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+    quiet && s.set_nonblocking(false).is_ok()
 }
 
 struct Resp {
@@ -494,6 +513,7 @@ impl S3Bucket {
             cfg,
             hostport,
             prefix,
+            idle: Mutex::new(Vec::new()),
         };
         let r = b.request("PUT", "", &[], &[], &[])?;
         if !(r.status == 200 || r.status == 409) {
@@ -622,13 +642,40 @@ impl S3Bucket {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str(&format!(
-            "authorization: {auth}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "authorization: {auth}\r\ncontent-length: {}\r\n\r\n",
             body.len()
         ));
+        let mut out = req.into_bytes();
+        out.extend_from_slice(body);
+        let mut s = self.connection()?;
+        s.write_all(&out)?;
+        let (resp, reusable) = read_response(&mut s, method == "HEAD")?;
+        if reusable {
+            let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+            if idle.len() < MAX_IDLE_CONNS {
+                idle.push((s, Instant::now()));
+            }
+        }
+        Ok(resp)
+    }
+
+    /// An open connection: one kept from an earlier request if it is still
+    /// good, else a new one.
+    fn connection(&self) -> Result<TcpStream, ObjError> {
+        loop {
+            let last = self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop();
+            match last {
+                Some((s, since)) if since.elapsed() < IDLE_CONN_FOR && conn_is_quiet(&s) => {
+                    return Ok(s)
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
         let addr = std::net::ToSocketAddrs::to_socket_addrs(&self.hostport.as_str())?
             .next()
             .ok_or_else(|| ObjError::Io(format!("cannot resolve {}", self.hostport)))?;
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .map_err(|e| ObjError::Io(format!("connect {}: {e}", self.hostport)))?;
         // Idle limit per read/write call (data that keeps flowing is never
         // cut). It was 30 s on reads and unbounded on writes: a request
@@ -638,11 +685,7 @@ impl S3Bucket {
         s.set_read_timeout(Some(idle))?;
         s.set_write_timeout(Some(idle))?;
         s.set_nodelay(true)?;
-        s.write_all(req.as_bytes())?;
-        s.write_all(body)?;
-        let mut raw = Vec::new();
-        s.read_to_end(&mut raw)?;
-        parse_response(&raw, method == "HEAD")
+        Ok(s)
     }
 
     fn err(r: &Resp, what: &str) -> ObjError {
@@ -661,58 +704,138 @@ fn now_nanos() -> u128 {
         .as_nanos()
 }
 
-fn parse_response(raw: &[u8], head: bool) -> Result<Resp, ObjError> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| ObjError::Io("truncated HTTP response".into()))?;
-    let head_s = String::from_utf8_lossy(&raw[..split]).to_string();
-    let mut lines = head_s.split("\r\n");
-    let status: u16 = lines
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| ObjError::Io("bad status line".into()))?;
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect();
-    let rest = &raw[split + 4..];
-    let chunked = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
-    });
-    let body = if head {
-        Vec::new()
-    } else if chunked {
-        let mut out = Vec::new();
-        let mut p = rest;
+/// Read one HTTP/1.1 response. The second value says whether the connection
+/// can carry another request (the end of this response is certain and the
+/// server did not announce a close).
+fn read_response(s: &mut impl Read, head: bool) -> Result<(Resp, bool), ObjError> {
+    let io = |m: &str| ObjError::Io(m.into());
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    // More bytes, or an error at the end of the stream.
+    fn more(s: &mut impl Read, buf: &mut Vec<u8>) -> Result<usize, ObjError> {
+        let mut chunk = [0u8; 16 * 1024];
         loop {
-            let nl = p
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .ok_or_else(|| ObjError::Io("bad chunk".into()))?;
-            let size_s = String::from_utf8_lossy(&p[..nl]).to_string();
+            match s.read(&mut chunk) {
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    let (status, headers, mut at) = loop {
+        let end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+            if buf.len() > 256 * 1024 {
+                return Err(io("HTTP header too long"));
+            }
+            if more(s, &mut buf)? == 0 {
+                return Err(io("truncated HTTP response"));
+            }
+        };
+        let head_s = String::from_utf8_lossy(&buf[..end]).to_string();
+        let mut lines = head_s.split("\r\n");
+        let status: u16 = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| io("bad status line"))?;
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        if (100..200).contains(&status) {
+            // Interim answer: the real one follows.
+            buf.drain(..end + 4);
+            continue;
+        }
+        break (status, headers, end + 4);
+    };
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.to_ascii_lowercase())
+    };
+    let mut reusable = !header("connection").is_some_and(|v| v.contains("close"));
+    let body = if head || status == 204 || status == 304 {
+        Vec::new()
+    } else if header("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
+        let mut out = Vec::new();
+        loop {
+            let nl = loop {
+                if let Some(i) = buf[at..].windows(2).position(|w| w == b"\r\n") {
+                    break at + i;
+                }
+                if more(s, &mut buf)? == 0 {
+                    return Err(io("truncated chunk"));
+                }
+            };
+            let size_s = String::from_utf8_lossy(&buf[at..nl]).to_string();
             let size = usize::from_str_radix(size_s.split(';').next().unwrap_or("").trim(), 16)
-                .map_err(|_| ObjError::Io("bad chunk size".into()))?;
-            p = &p[nl + 2..];
+                .map_err(|_| io("bad chunk size"))?;
+            at = nl + 2;
             if size == 0 {
+                // Trailers (if any) up to an empty line.
+                loop {
+                    let e = loop {
+                        if let Some(i) = buf[at..].windows(2).position(|w| w == b"\r\n") {
+                            break i;
+                        }
+                        if more(s, &mut buf)? == 0 {
+                            return Err(io("truncated chunk"));
+                        }
+                    };
+                    at += e + 2;
+                    if e == 0 {
+                        break;
+                    }
+                }
                 break;
             }
-            if p.len() < size {
-                return Err(ObjError::Io("truncated chunk".into()));
+            while buf.len() < at + size + 2 {
+                if more(s, &mut buf)? == 0 {
+                    return Err(io("truncated chunk"));
+                }
             }
-            out.extend_from_slice(&p[..size]);
-            p = &p[(size + 2).min(p.len())..];
+            out.extend_from_slice(&buf[at..at + size]);
+            at += size + 2;
+            // Large bodies: do not keep what is already copied.
+            buf.drain(..at);
+            at = 0;
         }
         out
+    } else if let Some(n) = header("content-length") {
+        let n: usize = n.parse().map_err(|_| io("bad content-length"))?;
+        while buf.len() < at + n {
+            if more(s, &mut buf)? == 0 {
+                return Err(io("truncated HTTP body"));
+            }
+        }
+        let b = buf[at..at + n].to_vec();
+        at += n;
+        b
     } else {
-        rest.to_vec()
+        // Ends with the connection.
+        reusable = false;
+        while more(s, &mut buf)? > 0 {}
+        let b = buf[at..].to_vec();
+        at = buf.len();
+        b
     };
-    Ok(Resp {
-        status,
-        headers,
-        body,
-    })
+    // Bytes nobody asked for: do not guess what they are.
+    reusable &= buf.len() == at;
+    Ok((
+        Resp {
+            status,
+            headers,
+            body,
+        },
+        reusable,
+    ))
 }
 
 impl ObjectStore for S3Bucket {
@@ -831,6 +954,70 @@ mod tests {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(19723), (2024, 1, 1));
         assert_eq!(civil(11016), (2000, 2, 29));
+    }
+
+    /// Feeds bytes in small pieces, as a network does.
+    struct Drip<'a>(&'a [u8], usize);
+    impl Read for Drip<'_> {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            let n = self.1.min(self.0.len()).min(b.len());
+            b[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn responses_end_where_they_say() {
+        let cases: [(&[u8], u16, &[u8], bool); 7] = [
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+                200,
+                b"hello",
+                true,
+            ),
+            (b"HTTP/1.1 204 No Content\r\n\r\n", 204, b"", true),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=1\r\nde\r\n0\r\nT: 1\r\n\r\n",
+                200,
+                b"abcde",
+                true,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx",
+                200,
+                b"x",
+                false,
+            ),
+            (b"HTTP/1.1 200 OK\r\n\r\nto the end", 200, b"to the end", false),
+            (
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 412 P\r\ncontent-length: 0\r\n\r\n",
+                412,
+                b"",
+                true,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx?",
+                200,
+                b"x",
+                false,
+            ),
+        ];
+        for (raw, status, body, reusable) in cases {
+            for step in [1, 3, 1000] {
+                let (r, again) = read_response(&mut Drip(raw, step), false).unwrap();
+                assert_eq!((r.status, &r.body[..]), (status, body));
+                // Stray bytes are only seen if they arrived in time.
+                if step == 1000 {
+                    assert_eq!(again, reusable, "{}", String::from_utf8_lossy(raw));
+                }
+            }
+            if raw.windows(4).any(|w| w == b"ngth" || w == b"ding") && status != 412 {
+                let cut = &raw[..raw.len() - 2];
+                assert!(read_response(&mut Drip(cut, 7), false).is_err() || raw.ends_with(b"?"));
+            }
+        }
+        assert!(read_response(&mut Drip(b"HTTP/1.1 200", 4), false).is_err());
     }
 
     #[test]
