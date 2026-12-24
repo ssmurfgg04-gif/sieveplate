@@ -460,8 +460,9 @@ pub struct CellCfg {
     pub audit: Option<sieveplate_core::AuditLevel>,
     #[serde(default = "default_restarts")]
     pub max_restarts: u32,
-    /// `thread` (default) or `process` (jailed OS process with seccomp +
-    /// Landlock). See ADR-0005.
+    /// `thread` (default), `process` (jailed OS process with seccomp +
+    /// Landlock) or `wasm` (Wasmtime WASI instance). Anything else is
+    /// rejected. See ADR-0005 and ADR-0008.
     #[serde(default)]
     pub isolation: Option<String>,
     /// Sandbox policy JSON for process cells.
@@ -534,6 +535,15 @@ impl SystemSpec {
             if let Some(d) = &c.durability {
                 d.parse::<sieveplate_core::Durability>()
                     .map_err(|e| SpecError::Validation(format!("cell '{}': {e}", c.name)))?;
+            }
+            // Refuse unknown levels instead of falling back to `thread`: a
+            // typo must not run a cell with less isolation than it asked for.
+            let known = ["thread", "process", "wasm"];
+            if let Some(i) = c.isolation.as_deref().filter(|i| !known.contains(i)) {
+                return Err(SpecError::Validation(format!(
+                    "cell '{}': unknown isolation '{i}', expected one of {known:?}",
+                    c.name
+                )));
             }
         }
         self.validate_web_search()?;
@@ -714,6 +724,26 @@ name = "add"
         assert_eq!(spec.cells.len(), 1);
         assert_eq!(spec.routes.len(), 1);
         assert_eq!(spec.cells[0].caps[0].rights, vec!["send"]);
+    }
+
+    #[test]
+    fn unknown_isolation_is_rejected() {
+        let with = |i: &str| {
+            DEMO.replace(
+                "sleep_after_ms = 250",
+                &format!("sleep_after_ms = 250\nisolation = \"{i}\""),
+            )
+        };
+        for ok in ["thread", "process", "wasm"] {
+            let spec = SystemSpec::from_toml(&with(ok)).unwrap();
+            assert_eq!(spec.cells[0].isolation.as_deref(), Some(ok));
+        }
+        // `microvm` was documented but never wired up: such a cell ran as a
+        // plain thread. `proces` stands for any typo.
+        for bad in ["microvm", "proces", ""] {
+            let e = SystemSpec::from_toml(&with(bad)).unwrap_err().to_string();
+            assert!(e.contains("unknown isolation"), "{bad}: {e}");
+        }
     }
 
     #[test]

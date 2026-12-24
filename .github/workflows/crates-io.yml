@@ -46,6 +46,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo semver-checks --workspace \
-            --exclude sieveplate-ctl --exclude sieveplate-os \
+            --exclude sieveplate-ctl \
             --exclude sieveplate-testkit --exclude sieveplate-validate \
             2>&1 | tee semver.log
