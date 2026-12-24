@@ -59,5 +59,17 @@ if [ "$found" = 0 ]; then
   exit 1
 fi
 
-(cd "$kits/typescript" && npm run --silent build && npm pack --silent --pack-destination "$out" >/dev/null)
+# The program packages are named here, not in the kit's own package.json:
+# a lock file cannot hold packages the registry does not have yet.
+(cd "$kits/typescript" && npm run --silent build)
+mkdir "$work/kit"
+cp -R "$kits/typescript/dist" "$kits/typescript/README.md" "$kits/typescript/LICENSE" "$work/kit/"
+node -e '
+  const kit = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  delete kit.scripts;
+  delete kit.devDependencies;
+  kit.optionalDependencies = Object.fromEntries(
+    process.argv.slice(2).sort().map((p) => [`sieveplate-${p}`, kit.version]));
+  console.log(JSON.stringify(kit, null, 2));' "$kits/typescript/package.json" "${!wheel[@]}" > "$work/kit/package.json"
+npm pack --silent --pack-destination "$out" "$work/kit" >/dev/null
 ls -l "$out"

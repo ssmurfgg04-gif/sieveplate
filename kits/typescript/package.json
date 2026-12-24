@@ -27,11 +27,5 @@
   "devDependencies": {
     "@types/node": "^22.18.0",
     "typescript": "^5.9.0"
-  },
-  "optionalDependencies": {
-    "sieveplate-darwin-arm64": "0.1.0",
-    "sieveplate-darwin-x64": "0.1.0",
-    "sieveplate-linux-arm64": "0.1.0",
-    "sieveplate-linux-x64": "0.1.0"
   }
 }
