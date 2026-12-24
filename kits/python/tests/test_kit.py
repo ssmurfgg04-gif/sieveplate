@@ -244,7 +244,7 @@ def test_cells_survive_a_stop(tmp_path):
 def test_an_outside_call_cut_off_by_a_crash_runs_again(tmp_path):
     data, f = str(tmp_path / "data"), tmp_path / "n"
     with app.running(data=data) as c:
-        t = threading.Thread(target=lambda: _quiet(lambda: c.cell(Agent, "a").note(str(f), "tried", 3)))
+        t = threading.Thread(target=lambda: _quiet(lambda: c.cell(Agent, "a").note(str(f), "tried", 50)))
         t.start()
         until(f.exists, bool)
         c.process.kill()
@@ -260,7 +260,7 @@ def test_a_message_that_waits_long_is_not_repeated_by_a_crash(tmp_path):
     the cell must still know that it has the message."""
     data, f = str(tmp_path / "data"), tmp_path / "n"
     with app.running(data=data) as c:
-        t = threading.Thread(target=lambda: _quiet(lambda: c.cell(Agent, "boss").delegate_note(str(f), 2)))
+        t = threading.Thread(target=lambda: _quiet(lambda: c.cell(Agent, "boss").delegate_note(str(f), 50)))
         t.start()
         until(f.exists, bool)
         with ThreadPoolExecutor(20) as ex:

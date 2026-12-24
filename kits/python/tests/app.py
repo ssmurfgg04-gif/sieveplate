@@ -40,10 +40,13 @@ def broken() -> None:
 
 @app.outside
 def note(path: str, line: str, pause: float = 0) -> None:
-    """Leaves a trace outside, so tests can see if and how often it ran."""
+    """Leaves a trace outside, so tests can see if and how often it ran.
+    Only the first run pauses."""
     with open(path, "a") as f:
+        first = f.tell() == 0
         f.write(line + "\n")
-    time.sleep(pause)
+    if first:
+        time.sleep(pause)
 
 
 @app.cell
