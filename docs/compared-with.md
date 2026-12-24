@@ -38,7 +38,7 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
 | Datalog policy/query in the runtime | ● | ○ | ○ | ○ | ○ | ○ | ○ |
 | Reboot persistence of live objects | ● (sprint-verified @100k) | ● (managed) | ◐ (opt-in persistence) | ◐ (Mnesia disc_copies, opt-in) | ● (kernel) | ● (bucket replication) | ● (bucket LTX) |
 | Self-hostable on one cheap box | ● | ○ (Cloudflare only) | ● | ● | ● | ● | ● |
-| Multi-node failover, measured | ● (3 nodes, kill under durable load: 14.2 s p50 default leases, 1.1–2.3 s short leases, zero acked loss) | ● (managed) | ● | ● (clusters) | ◐ (blockchain consensus above) | ● (measured 9–16s takeover) | ● (measured 9–10s) |
+| Multi-node failover, measured | ● (3–8 nodes, kill under durable load: 2.5–2.6 s with 1 s claims, zero acked loss) | ● (managed) | ● | ● (clusters) | ◐ (blockchain consensus above) | ● (measured 9–16s takeover) | ● (measured 9–10s) |
 
 ## Where each one is better than Sieveplate today
 
@@ -55,14 +55,17 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
   first request to a new actor 0.49ms p50 (Rust, Ryzen 7950X, tmpfs
   counter), resident read 61µs p50 over HTTP, 250KB per resident actor,
   bucket-ack durable write 2.31ms median / ~1,710 writes/s on three
-  nodes, dead-node takeover 15–16s. Sieveplate's three-node rig on one
-  GitHub runner (one MinIO bucket) takes over a killed node's cells in
-  14.2 s p50 at default leases (5 s TTL, 10 s confirmed-loss hold) and
-  1.1–2.3 s with short leases, with zero acknowledged-write loss and zero
-  duplicates in 55 trials, at 750–910 bucket-acked durable writes/s
-  across the three nodes. WasmKeep's rate (~1,710/s) is higher, and
-  WasmKeep's numbers come from separate machines; ours share one runner
-  and one MinIO, so compare the shape, not the absolute.
+  nodes, dead-node takeover 15–16s. Sieveplate's three-node rig (nodes,
+  clients and one MinIO bucket on one 4 vCPU GitHub runner) brings a killed
+  node's cells back in 2.5 s with 1 s claims and a 1 s confirmed-loss hold;
+  the defaults (5 s claim, 5 to 10 s hold) add 8 to 13 s to that. Durable writes: 4,854/s
+  acknowledged by the bucket at 8.5 ms p50, or 17,957/s at 2.6 ms with the
+  second-machine option, which promises less. Zero acknowledged writes lost
+  or duplicated. The rate comes from saving many cells in one bucket write:
+  under many concurrent writers it is higher than WasmKeep's ~1,710/s, but a
+  lone writer still waits for one bucket round trip, and WasmKeep's numbers
+  come from separate machines while ours share one runner. Compare the
+  shape, not the absolute.
 - **celld (and the dvse/candensa forks)** — runs real Workers/Durable
   Objects code unchanged; capability RPC with pipelined promises across
   processes is its specialty (the dvse patch series ports workerd's
@@ -103,11 +106,12 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
   1.2 ms p50 (gap rows, ext4 runner), and group commit reaches
   3,300–4,800 turns/s at 8 vats × 16 senders
   on two quiet runners (+42–70% over main in the same job). Replicated through a bucket (three nodes, one
-  MinIO on the same runner), a durable write is acknowledged in ~45–70 ms
-  p50 at 750–910 writes/s, below WasmKeep's 2.31 ms / ~1,710 writes/s
-  and celld's ~1,857 writes/s: each write is two bucket requests on a
-  fresh connection, and the rig shares one runner. Quorum mode (Paxos
-  over three buckets) is slower still: 95–160 writes/s. The sprint's
+  MinIO on the same runner), 48 concurrent writers get 4,854 writes/s at
+  8.5 ms p50, against WasmKeep's 2.31 ms / ~1,710 writes/s and celld's
+  ~1,857 writes/s on other hardware. Until 1.0.0 it was 500–900 writes/s:
+  each write was two bucket requests of its own on a fresh connection; now
+  one request saves every cell that is waiting. Quorum mode (Paxos over
+  three buckets) reaches 1,679 writes/s, up from 88 in the same job. The sprint's
   15–22 ms btrfs fsync and 35 sleeps/s are fixed (README, "Fixed since
   the sprint": 16,047 cells/s to sleep).
 

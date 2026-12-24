@@ -226,17 +226,33 @@ Measured numbers, with what each one does and does not cover:
   Akka's time on ping-pong and 3.8–38× slower on the other benchmarks
   ([details](docs/benchmarks-standard-2026-12-15.md)).
 
-- **Several machines** (Dec 22, 3 to 12 nodes, each in its own network
-  namespace with its own IP and netem delay on one 4 vCPU runner: simulated
-  multi-host, not separate machines; [full tables and
-  limits](docs/multi-node-results.md)). 0 acknowledged asks lost or
-  duplicated in every run, including silent partitions, restarts and
-  frozen nodes. A silent host is noticed in about 3 s, the others keep
-  74-88% of their throughput meanwhile, and links come back 0.25-0.6 s
-  after the network heals. A dead node's cells are taken over in 2.3-4 s
-  on one S3 bucket (3-8 nodes) and 7-27 s on a 3-bucket quorum (3-5
-  nodes). Limit: 8 nodes on the quorum overloaded this rig (takeover
-  26-41 s), because every cell renews its own lease.
+- **Several machines** (3 to 12 nodes, each in its own network namespace
+  with its own IP on one 4 vCPU runner that also runs the clients and the
+  buckets: simulated multi-host, not separate machines; [full tables and
+  limits](docs/multi-node-results.md)). Dec 24, against 1.0.0 in the same
+  job, 16 counters per node, medians of 3 trials with a node killed under
+  full write load:
+
+  | nodes, store | durable writes/s: 1.0.0 | now | now, second machine first | a dead node's cells are back in: 1.0.0 | now | now, second machine first |
+  |---|---|---|---|---|---|---|
+  | 3, 1 bucket | 468 | 4,854 | 17,957 | 2.5 s | 2.5 s | 2.3 s |
+  | 5, 1 bucket | 476 | 7,464 | 23,809 | 3.0 s | 2.6 s | 2.3 s |
+  | 8, 1 bucket | 527 | 10,241 | 37,990 | 3.5 s | 2.6 s | 2.2 s |
+  | 3, 3 buckets | 88 | 1,679 | 16,650 | 8.3 s | 8.3 s | 6.7 s |
+  | 5, 3 buckets | 159 | 2,739 | 37,110 | 9.3 s | 8.5 s | 6.9 s |
+  | 8, 3 buckets | 25 | 2,055 | 26,120 | 51.6 s | 9.9 s | 7.2 s |
+
+  A node renews one claim for all of its cells, and one bucket write saves
+  many cells. "Second machine first" (`SIEVE_SAVE_ACK=second-machine`, off by
+  default) confirms a write once another node has it on disk and uploads it
+  0.2 s later: if both machines are lost for good before that, so are those
+  writes. 0 acknowledged writes lost or duplicated in every run, through
+  kills, frozen nodes, silent partitions, and both machines of a pair dying
+  at once.
+
+  Links (Dec 22): a silent host is noticed in about 3 s, the others keep
+  74-88% of their throughput meanwhile, and links come back 0.25-0.6 s after
+  the network heals.
 
 Older measurements, the before/after tables from each round of fixes and
 the cost model are in [docs/benchmark-history.md](docs/benchmark-history.md).
@@ -369,7 +385,7 @@ CAS, so `sieve rollback` is applying the previous plan.
 | Durability classes | Per cell: `fast` (ack after the in-memory turn; can be lost on node death) or `durable` (ack after the group-committed, fsynced turn record) | `docs/durability-classes.md` |
 | No duplicate delivery | Relayed sends carry a durable idempotency key; receivers drop repeats, also across restart (window 100k keys/vat) | `duplicate_delivery.rs` |
 | Bounded overload | Per-vat limit on blocked senders; beyond it a typed `Overloaded` error, never a silent drop; the relay backs off and retries | `router.rs::storm_is_shed_with_bounded_waiters_and_no_loss`, `relay.rs::relay_retries_overloaded_until_all_arrive` |
-| Multi-node durability without consensus | Object-store tier (off / async / durable; S3-compatible or local) + per-cell lease fencing: one owner, stale incarnations rejected, crash tested at every handoff step | `fencing_cluster.rs`, `objstore_contract.rs`, `objstore-fencing.yml` (MinIO) |
+| Multi-node durability without consensus | Object-store tier (off / async / durable; S3-compatible or local) + one renewed claim per node and per-cell fencing: one owner, stale incarnations rejected, crash tested at every handoff step | `fencing_cluster.rs`, `node_sessions.rs`, `session_saves.rs`, `objstore_contract.rs`, `objstore-fencing.yml` (MinIO) |
 | Quorum durability | `QuorumStore`: Paxos over N independent buckets (crash-stop); `QuorumLog`: ballot-fenced leader and replicated log. A minority of buckets down still acks; a majority down fails writes cleanly | `quorum_faults.rs`, `quorum_cluster.rs` |
 | Safe log compaction + scrub | Compaction clamps to the last checkpoint, oldest unacked send, oldest open prepare and each replay cell's newest `cell.rckpt`; `sieve store scrub` re-hashes every reachable object and can quarantine | `compaction_scrub.rs` |
 | Capability sessions across hosts | Exactly-once promise resolution per session, session loss fails waiting calls, exported caps expire; peers may only claim their own name and only send control kinds they take part in | `capsession.rs`, `docs/capability-sessions.md` |
