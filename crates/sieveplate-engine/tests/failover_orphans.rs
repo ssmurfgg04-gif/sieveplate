@@ -5,6 +5,12 @@
 //! without releasing its leases; the other two run `start_failover` and
 //! must take every orphan over exactly once, with every acknowledged write
 //! intact, while leaving cells that are still renewed alone.
+//!
+//! The bucket is in memory and claims last [`CLAIM`]'s two seconds. With a
+//! bucket on disk and claims of 0.3-1 s, a loaded Intel Mac runner (an fsync
+//! per bucket write) let live nodes miss their renewals, and the tests failed
+//! on refusals that are the right answer then. `fencing_cluster` covers the
+//! on-disk bucket.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -12,7 +18,14 @@ use std::time::{Duration, Instant};
 
 use sieveplate_engine::{CellSpec, ClusterNode, Host, HostConfig, Isolation};
 use sieveplate_store::fencing::wall_ms;
-use sieveplate_store::{FsBucket, LeaseConfig, LeaseManager, ObjectStore};
+use sieveplate_store::{LeaseConfig, LeaseManager, MemBucket, ObjectStore};
+
+/// A claim long enough for a node to renew it on a machine that stalls.
+const CLAIM: LeaseConfig = LeaseConfig {
+    ttl: Duration::from_millis(2000),
+    loss_hold: Duration::from_millis(500),
+    safety_margin: Duration::from_millis(200),
+};
 
 fn tmp(tag: &str) -> std::path::PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -79,12 +92,8 @@ async fn get(n: &ClusterNode, cell: &str, k: &str) -> Result<String, String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn survivors_adopt_a_crashed_nodes_cells() {
-    let cfg = LeaseConfig {
-        ttl: Duration::from_millis(1000),
-        loss_hold: Duration::from_millis(300),
-        safety_margin: Duration::from_millis(100),
-    };
-    let b: Arc<dyn ObjectStore> = Arc::new(FsBucket::open(tmp("bucket")).unwrap());
+    let cfg = CLAIM;
+    let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
     let a = node("fa", &b, cfg);
     let bn = node("fb", &b, cfg);
     let c = node("fc", &b, cfg);
@@ -112,7 +121,7 @@ async fn survivors_adopt_a_crashed_nodes_cells() {
     assert!(refused.contains("redirect"), "{refused}");
 
     // Survivors must not adopt cells whose owner keeps renewing.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep((cfg.ttl + cfg.loss_hold) * 2).await;
     for cell in &mine {
         assert!(a.serves("core", cell), "{cell} taken from a live owner");
     }
@@ -197,15 +206,15 @@ async fn survivors_adopt_a_crashed_nodes_cells() {
 /// still be adopted by the periodic full scan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lapsed_lease_of_a_live_node_is_still_adopted() {
-    let b: Arc<dyn ObjectStore> = Arc::new(FsBucket::open(tmp("live-bucket")).unwrap());
-    // 500 ms leases: on the Intel Mac runner (fsync per bucket write) a
-    // create plus first put could outlast a 200 ms lease ("not owner").
+    let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
+    // c's short claim only sets how often it scans (every ten TTLs); a, whose
+    // claim must hold, gets a long one.
     let cfg = LeaseConfig {
         ttl: Duration::from_millis(500),
         loss_hold: Duration::from_millis(100),
         safety_margin: Duration::from_millis(50),
     };
-    let a = node("la", &b, cfg);
+    let a = node("la", &b, CLAIM);
     let c = node("lc", &b, cfg);
     let _ra = a.start_renewal();
     let _rc = c.start_renewal();
@@ -215,7 +224,7 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(c.adopt_orphans("core/l", 4).await.is_empty());
     // a gives the lease up but keeps running (and renewing its session).
-    let mgr = LeaseManager::new(b.clone(), "la", cfg);
+    let mgr = LeaseManager::new(b.clone(), "la", CLAIM);
     // a's own renewal can rewrite the lease between our read and release
     // (a new etag): read again and retry.
     let mut released = false;
@@ -248,7 +257,17 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
     // Full scans come every 10 TTLs (5 s here), and the two nodes take turns
     // re-reading each lease: c reads this one in every second scan.
     assert!(t.elapsed() < full_scan * 3, "took {:?}", t.elapsed());
-    assert_eq!(get(&c, "lx", "k").await.unwrap(), "v1");
+    // If the machine stalls past c's short claim, c refuses until its next
+    // renewal; that is not what this test is about, so ask again.
+    let t = Instant::now();
+    let v = loop {
+        match get(&c, "lx", "k").await {
+            Ok(v) => break v,
+            Err(e) => assert!(t.elapsed() < Duration::from_secs(10), "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(v, "v1");
 }
 
 /// A write that ran but could not be checkpointed is reported as failed;
@@ -257,17 +276,9 @@ async fn lapsed_lease_of_a_live_node_is_still_adopted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unacked_write_is_not_kept() {
     use sieveplate_store::{FaultMode, FaultyBucket};
-    let fb = Arc::new(FaultyBucket::new(
-        Arc::new(FsBucket::open(tmp("unacked")).unwrap()),
-        7,
-    ));
+    let fb = Arc::new(FaultyBucket::new(Arc::new(MemBucket::new()), 7));
     let b: Arc<dyn ObjectStore> = fb.clone();
-    let cfg = LeaseConfig {
-        ttl: Duration::from_millis(300),
-        loss_hold: Duration::from_millis(100),
-        safety_margin: Duration::from_millis(30),
-    };
-    let a = node("ua", &b, cfg);
+    let a = node("ua", &b, CLAIM);
     let _r = a.start_renewal();
     a.create(&kv("u0")).await.unwrap();
     put(&a, "u0", "k", "v1").await.unwrap();
@@ -339,7 +350,7 @@ impl ObjectStore for PutCounter {
 async fn renewal_cost_is_per_node_and_takeover_is_shared() {
     const CELLS: usize = 24;
     let pc = Arc::new(PutCounter {
-        inner: Arc::new(sieveplate_store::MemBucket::new()),
+        inner: Arc::new(MemBucket::new()),
         lease: AtomicUsize::new(0),
         session: AtomicUsize::new(0),
         other: AtomicUsize::new(0),
@@ -439,7 +450,7 @@ async fn renewal_cost_is_per_node_and_takeover_is_shared() {
 /// so does a cell it made since the last one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dead_1_0_0_nodes_cells_come_back_without_a_full_scan() {
-    let b: Arc<dyn ObjectStore> = Arc::new(sieveplate_store::MemBucket::new());
+    let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
     let cfg = LeaseConfig {
         ttl: Duration::from_millis(2000),
         loss_hold: Duration::from_millis(1000),
