@@ -54,9 +54,9 @@
 //! [`QuorumConfig::fast_reads`] answers from one parallel GET when a
 //! majority agree — valid only if backend GETs are linearizable.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -395,6 +395,43 @@ enum Change {
     Identity,
 }
 
+/// One decision per key at a time within this process. Proposers on one key
+/// reject each other's rounds; those that share a process can simply queue.
+/// (Between processes only the random pauses keep them apart.)
+#[derive(Default)]
+struct Turns {
+    busy: Mutex<HashSet<String>>,
+    freed: Condvar,
+}
+
+struct Turn<'a>(&'a Turns, String);
+
+impl Turns {
+    /// `None`: not free before `deadline`.
+    fn wait(&self, key: &str, deadline: Instant) -> Option<Turn<'_>> {
+        let mut busy = self.busy.lock().unwrap_or_else(|p| p.into_inner());
+        while busy.contains(key) {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            busy = self
+                .freed
+                .wait_timeout(busy, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        busy.insert(key.to_string());
+        Some(Turn(self, key.to_string()))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.0.busy.lock().unwrap_or_else(|p| p.into_inner());
+        busy.remove(&self.1);
+        drop(busy);
+        self.0.freed.notify_all();
+    }
+}
+
 /// An [`ObjectStore`] over N backends with majority-quorum consensus per key.
 pub struct QuorumStore {
     backends: Vec<Arc<Backend>>,
@@ -402,6 +439,7 @@ pub struct QuorumStore {
     proposer: u64,
     counter: AtomicU64,
     rng: AtomicU64,
+    turns: Turns,
     mutation: QuorumMutation,
     /// Test hook: fail the next N writes AFTER a majority accepted (the
     /// "crash between majority write and ack" window). The write is decided;
@@ -490,6 +528,7 @@ impl QuorumStore {
             proposer: random_u64() | 1,
             counter: AtomicU64::new(0),
             rng: AtomicU64::new(random_u64() | 1),
+            turns: Turns::default(),
             mutation: QuorumMutation::None,
             crash_after_accept: AtomicU32::new(0),
             blobs_in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -651,6 +690,12 @@ impl QuorumStore {
     fn decide(&self, key: &str, change: Change) -> Result<Option<QVal>, ObjError> {
         let op = random_op();
         let deadline = Instant::now() + self.cfg.op_timeout;
+        let Some(_turn) = self.turns.wait(key, deadline) else {
+            return Err(ObjError::Io(format!(
+                "quorum: no decision on {key} within {:?} (others were being decided)",
+                self.cfg.op_timeout
+            )));
+        };
         let need = self.majority();
         let retries = self.cfg.acceptor_retries;
         let mut maybe_applied = false;

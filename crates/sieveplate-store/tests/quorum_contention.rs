@@ -261,6 +261,42 @@ fn if_absent_race_on_slow_backends_has_exactly_one_winner() {
     }
 }
 
+/// Threads of one process take turns; separate clients (other nodes) cannot.
+/// Their rounds do collide, and still exactly one wins.
+#[test]
+fn if_absent_race_of_separate_clients_has_exactly_one_winner() {
+    let mems: Vec<Arc<dyn ObjectStore>> = (0..3).map(|_| Arc::new(MemBucket::new()) as _).collect();
+    let clients: Vec<QuorumStore> = (0..5)
+        .map(|c| {
+            let over = |(i, m): (usize, &Arc<dyn ObjectStore>)| {
+                let delay = Duration::from_millis(1 + i as u64);
+                slow(m.clone(), (c * 3 + i) as u64 + 1, delay, FaultMode::Up)
+            };
+            QuorumStore::with_config(mems.iter().enumerate().map(over).collect(), cfg()).unwrap()
+        })
+        .collect();
+    for round in 0..15 {
+        let key = format!("race/{round}");
+        let bar = Barrier::new(clients.len());
+        let got: Vec<Result<String, ObjError>> = std::thread::scope(|s| {
+            let (bar, key) = (&bar, &key);
+            let hs: Vec<_> = clients
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    s.spawn(move || {
+                        bar.wait();
+                        c.put(key, &[i as u8], PutCond::IfAbsent)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let wins = got.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(wins, 1, "round {round}: {got:?}");
+    }
+}
+
 #[test]
 fn if_absent_race_on_serialized_slow_writes_decides_in_time() {
     // 15 ms per write, queued per backend; one of 3 backends down. With the
