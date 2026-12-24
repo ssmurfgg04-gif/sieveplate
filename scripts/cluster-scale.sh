@@ -45,13 +45,19 @@ as_root() {
     "SIEVE_S3_ENDPOINT=$SIEVE_S3_ENDPOINT" "SIEVE_S3_BUCKET=$SIEVE_S3_BUCKET" "$@"
 }
 case $STORE in
-  s3) B=s3@10.77.0.1:9000/fo ttl=1000 hold=1000 ;;
-  quorum) B=quorum-fast:s3@10.77.0.1:9101/q,s3@10.77.0.1:9102/q,s3@10.77.0.1:9103/q ttl=3000 hold=3000 ;;
+  s3) ttl=1000 hold=1000 ;;
+  quorum) ttl=3000 hold=3000 ;;
 esac
 port=7400
 run() { # label bin mode cells_per_node [NAME=value ...]
   local label=$1 bin=$2 mode=$3 cells=$4
   shift 4
+  # Every row starts on an empty bucket: the trials end by killing all nodes
+  # at once, and what that leaves behind is work for the next ones.
+  local B=s3@10.77.0.1:9000/r$port
+  if [ "$STORE" = quorum ]; then
+    B=quorum-fast:s3@10.77.0.1:9101/r$port,s3@10.77.0.1:9102/r$port,s3@10.77.0.1:9103/r$port
+  fi
   echo "== $label $STORE nodes=$N cells/node=$cells mode=$mode $*"
   as_root "$@" "$PWD/bin/$bin" failover "$B" 3 $ttl $hold "$cells" $((16 * N)) 10 "$N" $port "$mode" \
     2> >(grep -E "LOSS|DUP|STALE|WARN|rror" >&2) \

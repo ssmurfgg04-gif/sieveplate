@@ -7,10 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sieveplate_store::replica_journal::ReplicaJournal;
-use sieveplate_store::session::{BoundLease, NodeSession, ReplicaChange, SessionDirectory};
+use sieveplate_store::session::{
+    BoundLease, NodeSession, ReplicaChange, SessionDirectory, SessionPhase,
+};
 use sieveplate_store::{
     CheckpointStore, FaultMode, FaultyBucket, FenceError, LeaseConfig, MemBucket, ObjectStore,
 };
+
+type ObjResult<T> = Result<T, sieveplate_store::ObjError>;
 
 fn cfg(ttl_ms: u64, hold_ms: u64) -> LeaseConfig {
     LeaseConfig {
@@ -242,6 +246,75 @@ fn only_the_named_replica_can_complete_a_dead_nodes_saves() {
     r.directory()
         .set_journal(Arc::new(ReplicaJournal::open(&dir).unwrap()));
     assert_eq!(take_within(&r, &ck, "v/x", Duration::from_secs(5)).1, 2);
+}
+
+/// Counts reads of session records.
+struct SessionReads(Arc<dyn ObjectStore>, AtomicU64);
+impl ObjectStore for SessionReads {
+    fn put(&self, k: &str, b: &[u8], c: sieveplate_store::PutCond) -> ObjResult<String> {
+        self.0.put(k, b, c)
+    }
+    fn get(&self, k: &str) -> ObjResult<Option<(Vec<u8>, String)>> {
+        if k.starts_with("session/") {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+        self.0.get(k)
+    }
+    fn delete(&self, k: &str) -> ObjResult<()> {
+        self.0.delete(k)
+    }
+    fn list(&self, p: &str) -> ObjResult<Vec<String>> {
+        self.0.list(p)
+    }
+    fn kind(&self) -> &'static str {
+        self.0.kind()
+    }
+    fn durability_boundary(&self) -> &'static str {
+        self.0.durability_boundary()
+    }
+}
+
+/// Cells can wait for a lost replica for hours: the survivors look less and
+/// less often, yet notice at once when somebody settles it.
+#[test]
+fn waiting_for_a_replica_does_not_keep_the_bucket_busy() {
+    let b = mem();
+    let c = cfg(200, 40);
+    let a = node(&b, "a", c);
+    let l = a.claim("v/x").unwrap();
+    let set = ReplicaChange::Set {
+        node: "gone".into(),
+        journal: "j".into(),
+    };
+    a.commit(&l.sid, &[], set).unwrap();
+    let sid = l.sid.to_string();
+    drop(a);
+    let counted = Arc::new(SessionReads(b.clone(), AtomicU64::new(0)));
+    let cb: Arc<dyn ObjectStore> = counted.clone();
+    let o = SessionDirectory::new(cb, "o", c);
+    let pass = || {
+        std::thread::sleep(Duration::from_millis(10));
+        let phase = o.refresh().unwrap().remove(0).2;
+        (phase, o.end("a", &sid))
+    };
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(1000) {
+        let _ = pass();
+    }
+    let before = counted.1.load(Ordering::Relaxed);
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(1000) {
+        let (phase, ended) = pass();
+        assert!(matches!(phase, SessionPhase::Fenced { replica: Some(_) }));
+        assert!(matches!(ended, Err(FenceError::LossHold { .. })));
+    }
+    let reads = counted.1.load(Ordering::Relaxed) - before;
+    assert!(reads <= 10, "{reads} reads in a second of waiting");
+    b.delete(&format!("session/a/{sid}")).unwrap();
+    let t = Instant::now();
+    while !matches!(pass(), (_, Ok(()))) {
+        assert!(t.elapsed() < Duration::from_millis(400), "noticed late");
+    }
 }
 
 #[test]

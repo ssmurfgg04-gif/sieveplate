@@ -233,6 +233,14 @@ struct Seen {
     listener: Option<ReplicaListener>,
 }
 
+/// A fenced session whose last saves only its (absent) replica has.
+struct Waiting {
+    replica: Option<String>,
+    since: Instant,
+    /// Not looked at again before then, unless its record goes away.
+    next: Instant,
+}
+
 /// Every node's sessions, as seen from one process (cached).
 pub struct SessionDirectory {
     store: Arc<dyn ObjectStore>,
@@ -256,6 +264,7 @@ pub struct SessionDirectory {
     /// Give a dead node's replica up after this long (`None`: never).
     replica_lost_after: Mutex<Option<Duration>>,
     replica_wait: LossWatch,
+    waiting: Mutex<HashMap<String, Waiting>>,
     warnings: Mutex<Vec<String>>,
 }
 
@@ -269,6 +278,7 @@ impl SessionDirectory {
             journal: OnceLock::new(),
             replica_lost_after: Mutex::new(None),
             replica_wait: LossWatch::default(),
+            waiting: Mutex::new(HashMap::new()),
             warnings: Mutex::new(Vec::new()),
             store,
             me: me.to_string(),
@@ -320,7 +330,34 @@ impl SessionDirectory {
         if gone {
             self.watch.forget(key);
             self.replica_wait.forget(key);
+            lock(&self.waiting).remove(key);
         }
+    }
+
+    /// `key` is fenced and waits for its replica, and it is too early to look
+    /// again. A cluster can sit in this state for hours; it must not keep
+    /// every node reading the same record.
+    fn still_waiting(&self, key: &str) -> Option<SessionPhase> {
+        let w = lock(&self.waiting);
+        let w = w.get(key).filter(|w| w.next > Instant::now())?;
+        lock(&self.listed)
+            .contains(key)
+            .then(|| SessionPhase::Fenced {
+                replica: w.replica.clone(),
+            })
+    }
+
+    fn wait_for_replica(&self, key: &str, replica: Option<String>, left_ms: u64) {
+        let now = Instant::now();
+        let mut w = lock(&self.waiting);
+        let e = w.entry(key.to_string()).or_insert(Waiting {
+            replica: None,
+            since: now,
+            next: now,
+        });
+        let pause = (now.duration_since(e.since) / 4).min(self.cfg.ttl * 5);
+        e.replica = replica;
+        e.next = now + pause.min(Duration::from_millis(left_ms));
     }
 
     fn cached(&self, key: &str) -> Option<Seen> {
@@ -408,9 +445,19 @@ impl SessionDirectory {
                 return Err(refuse_live(s.until_ms));
             }
         }
+        let hold = |left_ms: u64| FenceError::LossHold {
+            id: key.clone(),
+            remaining_ms: left_ms,
+        };
+        if self.still_waiting(&key).is_some() {
+            return Err(hold(1));
+        }
         let _one = lock(&self.ending);
         if self.cached(&key).is_some_and(|s| s.gone) {
             return Ok(());
+        }
+        if self.still_waiting(&key).is_some() {
+            return Err(hold(1));
         }
         let Some(mut st) = self.look(&key)? else {
             return Ok(());
@@ -442,7 +489,12 @@ impl SessionDirectory {
             }
             self.note(&key, false, 0);
         }
-        self.drain(&key, &st)?;
+        self.drain(&key, &st).inspect_err(|e| {
+            if let FenceError::LossHold { remaining_ms, .. } = e {
+                let replica = st.rec.replica.as_ref().map(|r| r.node.clone());
+                self.wait_for_replica(&key, replica, *remaining_ms);
+            }
+        })?;
         let (node, sid) = (st.rec.node.clone(), st.rec.sid.clone());
         st.rec.state = SessionState::Ended;
         st.rec.packs.clear();
@@ -590,6 +642,9 @@ impl SessionDirectory {
             .collect();
         let now = wall_ms();
         let phase = |(key, _): &(String, Seen)| {
+            if let Some(p) = self.still_waiting(key) {
+                return Some(p);
+            }
             Some(match self.look(key).ok()? {
                 None => SessionPhase::Gone,
                 Some(s) if s.rec.state == SessionState::Fenced => SessionPhase::Fenced {
