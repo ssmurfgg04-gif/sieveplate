@@ -5,9 +5,10 @@
 //! reads only of the system, the language runtime and the app's own folder.
 //!
 //! - **Linux:** Landlock (files, and TCP on ABI 4+) plus a seccomp filter
-//!   that fails `socket()`, io_uring and `ptrace`/`process_vm_*`.
+//!   that fails `socket()`, io_uring, `ptrace`/`process_vm_*`, and signals
+//!   to other processes.
 //! - **macOS:** `sandbox-exec` with a profile that denies network, file
-//!   writes, and reads of the home folder outside the app.
+//!   writes, signals to others, and reads of the home folder outside the app.
 //!
 //! The limits survive `execve`, so the locked-down process simply execs the
 //! real worker. It runs before the Tokio runtime starts (see `main`): the
@@ -101,6 +102,7 @@ fn macos_profile(ro: &[PathBuf]) -> String {
     };
     let mut s = String::from(
         "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n\
+         (deny signal)\n(allow signal (target self))\n\
          (allow file-write* (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))\n\
          (deny file-read-data (subpath \"/Users\") (subpath \"/private/var/root\") \
          (subpath \"/Volumes\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\"))\n",

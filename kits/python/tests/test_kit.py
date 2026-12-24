@@ -191,6 +191,8 @@ def test_handler_code_is_locked_down(run, tmp_path):
     with fails("failed", "PermissionError"):
         s.write(str(tmp_path / "w"))
     assert not (tmp_path / "w").exists()
+    with fails("failed", "PermissionError"):
+        s.signal(run.process.pid)
     secret = Path.home() / f".kit-secret-{os.getpid()}"
     secret.write_text("secret")
     try:

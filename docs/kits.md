@@ -23,7 +23,7 @@ client ──HTTP──▶ sieve kit run ──▶ handler process   no network,
 | Undo | A message that fails changes nothing: not the state, not other cells, nothing outside. "Fails" covers a refusal, an exception, a hang (`--turn-timeout-ms`), and a dead process | The handler works on a copy. The host takes the new state and the wishes together, in one saved turn, or not at all |
 | Saved | A caller that got an answer can rely on it after a crash | A kit cell is a [durable](durability-classes.md) cell |
 | Permissions | A cell reaches only the cells in its `may_message` and the functions in its `may_run`. Its internal handlers answer to nobody else | Checked in the host for every wish; a violation fails the message |
-| Lock-down | Handler code has no network, cannot write files, reads only the system, the language runtime and the app's project, and does not see your environment variables | Linux: Landlock and seccomp. macOS: `sandbox-exec`. If the machine cannot do it, the app does not start (`--no-sandbox` overrides) |
+| Lock-down | Handler code has no network, cannot write files or signal other processes, reads only the system, the language runtime and the app's project, and does not see your environment variables | Linux: Landlock and seccomp. macOS: `sandbox-exec`. If the machine cannot do it, the app does not start (`--no-sandbox` overrides) |
 | Messages between cells | Arrive once, in the order one cell sent them to another, also if the host is killed at any moment | Wishes are saved with the state; the receiver remembers the last 64 ids it has applied |
 | Sleep | A cell without messages for 30 seconds (`sleep_after`) leaves memory and keeps its state | Scale-to-zero of thread cells |
 
@@ -47,8 +47,8 @@ row on Linux and macOS, including a host killed with SIGKILL under load.
   other's code.** All cells of an app run in the same processes: treat an app
   as one trust domain. For untrusted code use a
   [WebAssembly cell](wasm-abi.md), which gets a fresh sandbox per message.
-- **Handlers can read the app's project folder**, a `.env` file in it
-  included. They have no way to send it out except through an outside
+- **Handlers can read the app's project folder**, including a `.env` file and
+  the saved cells if they are in it (as by default). They have no way to send it out except through an outside
   function.
 - **One machine.** `sieve kit run` does not join a [cluster](cluster-mode.md)
   yet.

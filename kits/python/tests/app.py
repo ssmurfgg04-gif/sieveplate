@@ -242,6 +242,11 @@ class Snoop(Cell):
         return "written"
 
     @message
+    def signal(self, pid: int) -> None:
+        os.kill(os.getpid(), 0)  # itself: fine
+        os.kill(pid, 0)
+
+    @message
     def look(self, path: str) -> str:
         return Path(path).read_text()[:20]
 

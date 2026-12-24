@@ -45,6 +45,8 @@ pub const RUNNER: &str = "runner";
 /// Answers remembered per cell, so a message redelivered after a crash is
 /// answered again instead of run again.
 const REMEMBER: usize = 64;
+/// ... and fewer, but not under 8, once they take more room than this.
+const REMEMBER_BYTES: usize = 1 << 20;
 /// Largest state a cell may hold, as JSON.
 pub const MAX_STATE: usize = 8 << 20;
 /// Most effects one turn may ask for.
@@ -275,8 +277,7 @@ impl KitCell {
         }
         if let Some(eid) = msg.eid {
             self.saved.seen.push((eid, answer.clone()));
-            let over = self.saved.seen.len().saturating_sub(REMEMBER);
-            self.saved.seen.drain(..over);
+            trim(&mut self.saved.seen);
         }
         // This message finished what an earlier one promised: from now on a
         // redelivery of that one gets the real answer.
@@ -304,6 +305,22 @@ impl KitCell {
         self.saved.open.extend(effects);
         Ok(())
     }
+}
+
+/// Forget the oldest answers beyond what is worth its space.
+fn trim(seen: &mut Vec<(String, Answer)>) {
+    let size = |a: &Answer| match a {
+        Answer::Final(v) => v.get().len(),
+        Answer::Later => 0,
+    };
+    let mut bytes: usize = seen.iter().map(|(_, a)| size(a)).sum();
+    let mut drop = seen.len().saturating_sub(REMEMBER);
+    bytes -= seen[..drop].iter().map(|(_, a)| size(a)).sum::<usize>();
+    while bytes > REMEMBER_BYTES && seen.len() - drop > 8 {
+        bytes -= size(&seen[drop].1);
+        drop += 1;
+    }
+    seen.drain(..drop);
 }
 
 /// May this cell do what its handler asked for? Nothing it was not given.
@@ -532,6 +549,26 @@ mod tests {
         let used: std::collections::BTreeSet<_> =
             (0..200).map(|i| vat_of(&format!("Agent.u{i}"))).collect();
         assert_eq!(used.len(), VATS);
+    }
+
+    #[test]
+    fn old_answers_are_forgotten_by_number_and_by_size() {
+        let mk = |n: usize, len: usize| -> Vec<(String, Answer)> {
+            (0..n)
+                .map(|i| (i.to_string(), Answer::Final(raw(&"x".repeat(len)))))
+                .collect()
+        };
+        for (n, len, left) in [
+            (3, 10, 3),
+            (70, 10, 64),
+            (20, 100_000, 10),
+            (20, 1 << 20, 8),
+        ] {
+            let mut s = mk(n, len);
+            trim(&mut s);
+            assert_eq!(s.len(), left, "{n} of {len}");
+            assert_eq!(s.last().unwrap().0, (n - 1).to_string());
+        }
     }
 
     #[test]
