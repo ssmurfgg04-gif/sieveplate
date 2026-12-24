@@ -9,6 +9,19 @@ use crate::envelope::{Envelope, PromiseId};
 use crate::error::CellError;
 use crate::promise::Continuation;
 
+/// Whether another host answers committed sends with a receipt (`__ack`)
+/// once their receiver is done with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Receipts {
+    /// It does.
+    Sent,
+    /// It does not (it runs 1.0 or older): a send counts as delivered when
+    /// the link has taken it.
+    Never,
+    /// Not known yet: it has not been heard from.
+    Unknown,
+}
+
 /// Something that can deliver an envelope to its destination vat/host.
 #[async_trait::async_trait]
 pub trait Route: Send + Sync {
@@ -25,6 +38,11 @@ pub trait Route: Send + Sync {
     /// the async call on the vat's hot path. Default: always hand back.
     fn deliver_now(&self, env: Envelope) -> Option<Envelope> {
         Some(env)
+    }
+
+    /// Does `host` answer committed sends with receipts?
+    fn receipts(&self, _host: &str) -> Receipts {
+        Receipts::Never
     }
 
     /// Queue a pipelined continuation on a promise. When the promise

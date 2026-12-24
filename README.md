@@ -392,7 +392,7 @@ CAS, so `sieve rollback` is applying the previous plan.
 | Reproducible systems | Closure hash = f(spec, template descriptors); content-addressed plans; rollback | declarative layer |
 | Restart recovery | Event log carries cell specs + snapshot pointers; `recover_cells` brings back thread, process and wasm cells; 2PC participants journal `tx.prepared` and ask a remote coordinator for the verdict (presumed abort) | `restart_recovery.rs`, `out_of_vat_recovery.rs`, `tx_participant_crash.rs`, `tx_remote_inquiry.rs` |
 | Durability classes | Per cell: `fast` (ack after the in-memory turn; can be lost on node death) or `durable` (ack after the group-committed, fsynced turn record) | `docs/durability-classes.md` |
-| No duplicate delivery | Relayed sends carry a durable idempotency key; receivers drop repeats, also across restart (window 100k keys/vat) | `duplicate_delivery.rs` |
+| Saved messages arrive once | What a durable cell sends stays in its outbox until the receiver has committed it, here or on another host: a crash of either side leads to a redelivery, and receivers drop repeats by key, also across restart (window 100k keys/vat) | `saved_sends.rs`, `duplicate_delivery.rs`, `docs/durability-classes.md` |
 | Bounded overload | Per-vat limit on blocked senders; beyond it a typed `Overloaded` error, never a silent drop; the relay backs off and retries | `router.rs::storm_is_shed_with_bounded_waiters_and_no_loss`, `relay.rs::relay_retries_overloaded_until_all_arrive` |
 | Multi-node durability without consensus | Object-store tier (off / async / durable; S3-compatible or local) + one renewed claim per node and per-cell fencing: one owner, stale incarnations rejected, crash tested at every handoff step | `fencing_cluster.rs`, `node_sessions.rs`, `session_saves.rs`, `objstore_contract.rs`, `objstore-fencing.yml` (MinIO) |
 | Quorum durability | `QuorumStore`: Paxos over N independent buckets (crash-stop); `QuorumLog`: ballot-fenced leader and replicated log. A minority of buckets down still acks; a majority down fails writes cleanly | `quorum_faults.rs`, `quorum_cluster.rs` |
@@ -558,7 +558,7 @@ The name has no prior software collision on GitHub (verified 2026-10).
   hybrid post-quantum links, crash-failure detection, hearth versioning,
   adversarial test suite, honest benchmarks/docs.
 - **Phase 6 (Dec 2026) — operability**: restart recovery for every cell
-  kind, durable 2PC participants, exactly-once relayed sends, reachability
+  kind, durable 2PC participants, saved sends applied once, reachability
   gc and scrub, safe compaction, durability classes, bounded overload, an
   object-store tier with lease fencing and placement at wake, capability
   sessions across hosts, atomic subtree clone, live template upgrade, a

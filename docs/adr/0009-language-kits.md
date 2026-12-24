@@ -64,6 +64,8 @@ cannot be undone in any sandbox.
   answer. That is more to write than an inline call, and it is what makes
   undo mean something.
 - Decision 4 does not lean on the runtime's own outbox for messages between
-  cells. A test that kills the host under load lost messages with it: a
-  committed send is ticked off when the receiving vat's queue takes it, not
-  when the receiver has committed, so a kill in between loses it.
+  cells. When it was made, a committed send was ticked off when the receiving
+  vat's queue took it, not when the receiver had committed, so a kill in
+  between lost it. That is fixed (#93, see
+  [durability classes](../durability-classes.md)); the kits keep their own
+  record, which also covers calls to code outside the runtime.

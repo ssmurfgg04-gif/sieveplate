@@ -212,7 +212,10 @@ impl Vat {
         // Fabric-level control envelopes never reach cells — they are
         // resolved by the router on receipt. Dropping them here breaks any
         // fault-feedback loop by construction.
-        if env.kind == Envelope::KIND_REPLY || env.kind == Envelope::KIND_FAULT {
+        if env.kind == Envelope::KIND_REPLY
+            || env.kind == Envelope::KIND_FAULT
+            || env.kind == Envelope::KIND_ACK
+        {
             tracing::debug!(kind = %env.kind, cell = %env.to.cell, "control envelope consumed at vat boundary");
             return;
         }
@@ -234,11 +237,16 @@ impl Vat {
 
     pub(super) async fn run_turn(&mut self, env: Envelope, tb: &mut TurnBatch) {
         if let Some(k) = &env.dedup {
-            if self.seen.contains(k) || tb.dedup.contains(k) {
+            let done = self.seen.contains(k);
+            if done || tb.dedup.contains(k) {
                 // Second delivery of a send we already applied (relay
                 // redelivery after a crash between apply and delivery mark).
                 self.metrics
                     .inc(crate::metrics::Ctr::DuplicateDeliveryDropped, 1);
+                if done {
+                    // The mark or the receipt got lost: write it again.
+                    self.settle_send(&env);
+                }
                 return;
             }
         }
@@ -262,7 +270,15 @@ impl Vat {
             }
             Ok(WakeOutcome::AlreadyLive) => {}
             Ok(WakeOutcome::Unknown) => {
-                self.signal_failure(&env, format!("unknown cell '{cname}'"));
+                let later = env.dedup.is_some()
+                    && self
+                        .relay
+                        .as_ref()
+                        .is_some_and(|r| r.try_again(&env, Unsettled::NoCell));
+                if !later {
+                    self.signal_failure(&env, format!("unknown cell '{cname}'"));
+                    self.settle_send(&env);
+                }
                 return;
             }
             Err(e) => {
@@ -332,12 +348,21 @@ impl Vat {
                 // Build the delivery set in place: the auto-reply first,
                 // then every outbox send, sender stamped.
                 let mut durable = outbox;
-                for o in durable.iter_mut() {
+                // (The reply, inserted below, takes place 0.)
+                let first = u32::from(env.reply_to.is_some());
+                for (i, o) in durable.iter_mut().enumerate() {
                     if o.from.is_none() {
                         o.from = Some(self_port.clone());
                     }
                     if persist_on_turn && o.dedup.is_none() {
-                        o.dedup = Some(self.mint_dedup_key());
+                        // `stage_turn` gives this turn the next `oseq`.
+                        o.dedup = Some(SendOrigin::key(
+                            &self.host,
+                            &self.name,
+                            self.boot_nonce,
+                            self.outbox_seq + 1,
+                            first + i as u32,
+                        ));
                     }
                 }
                 if let Some(pid) = env.reply_to {
@@ -424,6 +449,7 @@ impl Vat {
                                 elapsed_us,
                             )
                             .await;
+                            self.not_saved(&env);
                         }
                         Ok((snap, oseq, attrs, prev_chain)) => {
                             if let Some(k) = &env.dedup {
@@ -500,6 +526,7 @@ impl Vat {
                     }
                     if let Some(k) = &env.dedup {
                         self.mark_seen(k);
+                        self.settle_send(&env);
                     }
                 }
             }
@@ -509,6 +536,7 @@ impl Vat {
                 self.turn_outbox = outbox;
                 self.rollback(&cname, &env, &rollback_point, e.to_string(), elapsed_us)
                     .await;
+                self.refused(&env);
             }
             Err(panic) => {
                 outbox.clear();
@@ -516,6 +544,7 @@ impl Vat {
                 let msg = panic_message(panic);
                 self.rollback(&cname, &env, &rollback_point, msg, elapsed_us)
                     .await;
+                self.refused(&env);
             }
         }
     }
@@ -695,6 +724,7 @@ impl Vat {
                         p.elapsed_us,
                     )
                     .await;
+                    self.not_saved(&p.env);
                 }
             }
             Ok(()) => {
@@ -704,6 +734,7 @@ impl Vat {
                 for mut p in pending {
                     if let Some(k) = &p.env.dedup {
                         self.mark_seen(k);
+                        self.settle_send(&p.env);
                     }
                     self.publish_and_deliver(
                         &p.cname,
@@ -726,10 +757,11 @@ impl Vat {
     /// place deliveries for a handler-success turn happen, and it runs only
     /// after the commit boundary succeeded.
     ///
-    /// With `committed_oseq = Some`, every delivered item gets an
-    /// `outbox.del` mark (best-effort: losing it to a crash costs one
-    /// redelivery after restart, never a loss) and every rejected item is
-    /// handed to the relay, which owns retries. With `None` (the
+    /// With `committed_oseq = Some`, a send stays in the outbox until its
+    /// receiver settles it (see [`crate::relay`]): nothing is marked here
+    /// but replies, which only resolve a promise, and sends to hosts that
+    /// give no receipts. Every rejected item is handed to the relay, which
+    /// owns retries. With `None` (the
     /// `persist_on_turn = false` path, where nothing was durably committed)
     /// a rejected item is dropped exactly as before the relay existed.
     pub(super) async fn publish_and_deliver(
@@ -759,20 +791,9 @@ impl Vat {
                 self.local.push_back(item);
                 self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
                 self.metrics.inc(crate::metrics::Ctr::LocalFastPath, 1);
-                if let Some(oseq) = committed_oseq {
-                    let (mut ob, mut ib) = ([0u8; 20], [0u8; 20]);
-                    let _ = self.log.append_attrs(
-                        "outbox.del",
-                        &[
-                            ("vat", &self.name),
-                            ("oseq", fmt_u64(oseq, &mut ob)),
-                            ("idx", fmt_u64(u64::from(idx), &mut ib)),
-                        ],
-                    );
-                }
                 continue;
             }
-            if committed_oseq.is_none() {
+            let Some(oseq) = committed_oseq else {
                 // Non-durable send: released at the end of the batch (see
                 // `remote_out`), in order, with the same failure policy.
                 self.remote_out.push(item);
@@ -780,60 +801,71 @@ impl Vat {
                     self.flush_remote().await;
                 }
                 continue;
-            }
-            // Only a committed send can be handed to the relay after a
-            // failed delivery, so only it needs a copy kept back; a
-            // non-durable send goes as is (dropped on failure, by policy).
-            let (item, keep) = match (&self.relay, committed_oseq) {
-                (Some(_), Some(_)) => (item.clone(), Some(item)),
-                _ => (item, None),
             };
-            let res = match self.fabric.deliver_now(item) {
-                None => Ok(()),
-                Some(item) => self.fabric.deliver(item).await,
-            };
-            match res {
-                Ok(()) => {
-                    self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
-                    if let Some(oseq) = committed_oseq {
-                        let (mut ob, mut ib) = ([0u8; 20], [0u8; 20]);
-                        let _ = self.log.append_attrs(
-                            "outbox.del",
-                            &[
-                                ("vat", &self.name),
-                                ("oseq", fmt_u64(oseq, &mut ob)),
-                                ("idx", fmt_u64(u64::from(idx), &mut ib)),
-                            ],
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, idx, "outbox delivery failed");
-                    match (&self.relay, committed_oseq, keep) {
-                        (Some(relay), Some(oseq), Some(item)) => {
-                            // The turn IS committed; the relay owns this
-                            // envelope until the fabric accepts it.
-                            relay
-                                .submit(OutboxItem {
-                                    vat: self.name.clone(),
-                                    oseq,
-                                    idx,
-                                    envelope: item,
-                                })
-                                .await;
-                            self.metrics.inc(crate::metrics::Ctr::OutboxRelayed, 1);
-                        }
-                        _ => {
-                            // Nothing durable to recover from — the message
-                            // is dropped (at-most-once boundary).
-                            self.metrics.count("outbox_dropped");
-                        }
-                    }
-                }
-            }
+            self.deliver_committed(item, oseq, idx).await;
         }
         self.metrics.inc(crate::metrics::Ctr::TurnsOk, 1);
         self.metrics.sample(crate::metrics::Ser::TurnUs, elapsed_us);
+    }
+
+    /// Hand one item of a committed outbox to the fabric.
+    async fn deliver_committed(&mut self, item: Envelope, oseq: u64, idx: u32) {
+        // Who marks it delivered: its receiver, unless nobody will (a reply
+        // has no key, an older host gives no receipts).
+        let keyed = item.dedup.is_some();
+        let here = item.to.host == self.host;
+        let receipt = keyed && !here && self.fabric.receipts(&item.to.host) != Receipts::Never;
+        let mark_now = !keyed || !(here || receipt);
+        let item = match self.fabric.deliver_now(item) {
+            None => {
+                self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
+                if mark_now {
+                    self.mark_delivered(&self.name, oseq, idx);
+                }
+                return;
+            }
+            Some(item) => item,
+        };
+        let kept = self.relay.is_some().then(|| OutboxItem {
+            vat: self.name.clone(),
+            oseq,
+            idx,
+            envelope: item.clone(),
+        });
+        // Before it leaves: the receipt may be here before we are back.
+        if let (true, Some(relay), Some(kept)) = (receipt, &self.relay, &kept) {
+            relay.await_receipt(kept.clone());
+        }
+        match self.fabric.deliver(item).await {
+            Ok(()) => {
+                self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
+                if mark_now {
+                    self.mark_delivered(&self.name, oseq, idx);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, idx, "outbox delivery failed");
+                if let (Some(relay), Some(kept)) = (&self.relay, kept) {
+                    // The turn IS committed; the relay owns this envelope
+                    // until it is delivered.
+                    relay.submit(kept).await;
+                    self.metrics.inc(crate::metrics::Ctr::OutboxRelayed, 1);
+                } else {
+                    // No relay: the message waits in the outbox for the
+                    // next start of a host that has one.
+                    self.metrics.count("outbox_dropped");
+                }
+            }
+        }
+    }
+
+    /// The handler refused a message (it failed): the sender's outbox is
+    /// done with it all the same.
+    fn refused(&mut self, env: &Envelope) {
+        if let Some(k) = &env.dedup {
+            self.mark_seen(k);
+            self.settle_send(env);
+        }
     }
 
     /// An envelope the fast path may keep inside this vat: a plain message

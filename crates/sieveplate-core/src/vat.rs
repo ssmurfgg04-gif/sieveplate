@@ -48,8 +48,8 @@ use crate::error::CellError;
 use crate::metrics::Metrics;
 use crate::port::{Name, Port};
 use crate::promise::Promises;
-use crate::relay::{OutboxItem, OutboxRelay};
-use crate::route::Route;
+use crate::relay::{OutboxItem, OutboxRelay, SendOrigin, Unsettled};
+use crate::route::{Receipts, Route};
 
 /// A cell stub left behind when a cell is evicted (scaled to zero).
 /// Live references stay valid: a message to the stub wakes the cell.
@@ -240,6 +240,7 @@ fn is_special(env: &Envelope) -> bool {
         || env.kind == Envelope::KIND_FAULT
         || env.kind == Envelope::KIND_PING
         || env.kind == Envelope::KIND_REPLICA_PUT
+        || env.kind == Envelope::KIND_ACK
         || env.kind.starts_with(Envelope::KIND_TX_PREFIX)
 }
 /// Audit-only `turn.ok` records of `persist_on_turn = false` turns are made

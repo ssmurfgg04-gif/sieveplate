@@ -359,6 +359,15 @@ impl Host {
             Arc::clone(&metrics),
         );
         let outbox_seq = relay.recover()?;
+        {
+            // Weak: links outlive a crashed host's log handle otherwise.
+            let relay = Arc::downgrade(&relay);
+            fabric.set_receipt_sink(Box::new(move |from, keys| {
+                if let Some(r) = relay.upgrade() {
+                    r.receipts_arrived(from, &keys);
+                }
+            }));
+        }
 
         let transactions = Arc::new(Mutex::new(TransactionCoordinator::open(
             root.join("transactions.json"),
@@ -425,9 +434,11 @@ impl Host {
                 Arc::clone(&metrics),
             ));
             w.set_log(Arc::clone(&log));
+            w.set_relay(&relay);
             w
         };
         procs.set_log(Arc::clone(&log));
+        procs.set_relay(&relay);
         let timers = Arc::new(Mutex::new(TimerQueue::open(root.join("timers.json"))?));
         let replication = Arc::new(Mutex::new(ReplicationLedger::open(
             root.join("replication.json"),
@@ -1273,12 +1284,7 @@ impl Host {
                             state.map(|(_, b)| b),
                         )
                         .await
-                        .map(|c| {
-                            if let Some(h) = snap {
-                                *c.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(h.to_string());
-                            }
-                        })
+                        .map(|_| ())
                 }
                 #[cfg(not(feature = "wasm"))]
                 {

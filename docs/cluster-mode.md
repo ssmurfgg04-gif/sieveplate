@@ -80,6 +80,12 @@ store-only partitions, at 3, 5 and 8 nodes.
   rebalancing yet when a node joins (new nodes take cells only on
   failover).
 - Senses (`[[sense]]`) feed cells owned by the node they run on.
+- The cells of a cluster do not message each other safely. What a cell
+  sends is kept on the disk of the node it runs on, not in the store, and
+  only the cell a client called is saved before the reply. If that node
+  dies, a message on its way to another cell, or applied there and not yet
+  saved, is lost. Let clients call each cell they need changed.
+- Thread cells only: `sieve run` refuses process and WebAssembly cells.
 - Every write saves the whole state of the cell: keep per-cell state small,
   or use read kinds for reads. Cells written together share one store write
   (up to 64 KiB in total; two writes above that).

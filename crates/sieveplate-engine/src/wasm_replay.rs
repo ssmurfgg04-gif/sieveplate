@@ -106,6 +106,28 @@ pub fn split_template(template: &str) -> (&str, bool) {
     }
 }
 
+/// Why a wasm turn did not happen.
+pub(crate) enum TurnFailure {
+    /// The guest (or its runtime) failed: the message is refused.
+    Refused(String),
+    /// The turn ran, but could not be made durable and was undone.
+    NotSaved(String),
+}
+
+impl TurnFailure {
+    pub(crate) fn reason(self) -> String {
+        match self {
+            TurnFailure::Refused(r) | TurnFailure::NotSaved(r) => r,
+        }
+    }
+}
+
+impl From<String> for TurnFailure {
+    fn from(r: String) -> Self {
+        TurnFailure::Refused(r)
+    }
+}
+
 /// Checkpoint / digest cadence.
 #[derive(Clone, Debug)]
 pub struct ReplayConfig {
@@ -660,9 +682,20 @@ impl ReplayCell {
     /// output lines for delivery. Errored/trapped turns change nothing and
     /// log nothing.
     pub fn turn(&self, stdin: Vec<u8>) -> Result<Vec<String>, String> {
+        self.turn_keyed(stdin, None).map_err(TurnFailure::reason)
+    }
+
+    /// [`Self::turn`], with the key of the message that causes it: logged
+    /// with the input, so a repeat of the message is recognised after a
+    /// restart.
+    pub(crate) fn turn_keyed(
+        &self,
+        stdin: Vec<u8>,
+        key: Option<&str>,
+    ) -> Result<Vec<String>, TurnFailure> {
         let mut g = self.lock();
         if let Some(q) = &g.r.quarantined {
-            return Err(format!("cell quarantined: {q}"));
+            return Err(format!("cell quarantined: {q}").into());
         }
         let ts_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -686,7 +719,7 @@ impl ReplayCell {
             return Ok(lines); // state unchanged, nothing to log
         }
         if self.cfg.test_crash == Some(CrashPoint::AfterGuestBeforeAppend) {
-            return Err("simulated crash before append".into());
+            return Err("simulated crash before append".to_string().into());
         }
         let mut attrs = vec![
             ("vat".to_string(), self.vat.clone()),
@@ -699,10 +732,13 @@ impl ReplayCell {
         if input.seq.is_multiple_of(m) {
             attrs.push(("digest".into(), digest(&state)));
         }
+        if let Some(k) = key {
+            attrs.push(("dk".into(), k.to_string()));
+        }
         self.log
             .append(REC_INPUT, attrs)
             .and_then(|_| self.log.flush())
-            .map_err(|e| format!("turn not committed (input log): {e}"))?;
+            .map_err(|e| TurnFailure::NotSaved(format!("turn not committed (input log): {e}")))?;
         g.r.state = state;
         g.r.seq = input.seq;
         g.since_ckpt_turns += 1;

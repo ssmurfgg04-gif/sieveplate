@@ -407,14 +407,48 @@ impl Vat {
             .collect()
     }
 
-    pub(super) fn mint_dedup_key(&self) -> String {
-        format!(
-            "{}/{}/{:x}/{}",
-            self.host,
-            self.name,
-            self.boot_nonce,
-            crate::ids::next_id()
-        )
+    /// The receiver here is done with a committed send (see
+    /// [`crate::relay`]): mark it delivered, best effort. A mark lost to a
+    /// crash costs one redelivery, which the key's presence in the
+    /// receiver's own commit turns into a no-op.
+    pub(super) fn settle_send(&self, env: &Envelope) {
+        let Some(key) = &env.dedup else { return };
+        if let Some(o) = SendOrigin::parse(key).filter(|o| o.host == self.host) {
+            self.mark_delivered(o.vat, o.oseq, o.idx);
+        }
+        if let Some(relay) = &self.relay {
+            relay.settled(env);
+        }
+    }
+
+    /// A keyed message whose turn could not be made durable is still owed:
+    /// it is delivered again later. (A caller waiting for a reply has been
+    /// told that the call failed, so a call is not.)
+    pub(super) fn not_saved(&self, env: &Envelope) {
+        if env.dedup.is_none() {
+            return;
+        }
+        let again = env.reply_to.is_none()
+            && self
+                .relay
+                .as_ref()
+                .is_some_and(|r| r.try_again(env, Unsettled::NotSaved));
+        if !again {
+            self.settle_send(env);
+        }
+    }
+
+    /// Append the delivery mark of one outbox item.
+    pub(super) fn mark_delivered(&self, vat: &str, oseq: u64, idx: u32) {
+        let (mut ob, mut ib) = ([0u8; 20], [0u8; 20]);
+        let _ = self.log.append_attrs(
+            "outbox.del",
+            &[
+                ("vat", vat),
+                ("oseq", fmt_u64(oseq, &mut ob)),
+                ("idx", fmt_u64(u64::from(idx), &mut ib)),
+            ],
+        );
     }
 
     /// Remember an applied key; bounded so memory does not grow forever.

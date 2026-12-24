@@ -461,7 +461,8 @@ pub struct CellCfg {
     #[serde(default = "default_restarts")]
     pub max_restarts: u32,
     /// `thread` (default), `process` (jailed OS process with seccomp +
-    /// Landlock) or `wasm` (Wasmtime WASI instance). Anything else is
+    /// Landlock) or `wasm` (Wasmtime WASI instance; the default, and the
+    /// only choice, for `wasm:` and `cas:` templates). Anything else is
     /// rejected. See ADR-0005 and ADR-0008.
     #[serde(default)]
     pub isolation: Option<String>,
@@ -544,6 +545,14 @@ impl SystemSpec {
                     "cell '{}': unknown isolation '{i}', expected one of {known:?}",
                     c.name
                 )));
+            }
+            if let Some(i) = c.isolation.as_deref().filter(|i| *i != "wasm") {
+                if c.is_module() {
+                    return Err(SpecError::Validation(format!(
+                        "cell '{}': template '{}' is a WebAssembly module and needs isolation \"wasm\", not \"{i}\"",
+                        c.name, c.template
+                    )));
+                }
             }
         }
         self.validate_web_search()?;
@@ -688,6 +697,22 @@ impl CellCfg {
             .map(|d| d.persist_on_turn())
             .unwrap_or(self.persist_on_turn)
     }
+
+    /// Whether the template is a WebAssembly module (`wasm:` or `cas:`).
+    pub fn is_module(&self) -> bool {
+        self.template.starts_with("wasm:") || self.template.starts_with("cas:")
+    }
+
+    /// The isolation the cell runs with (already checked by `validate`).
+    pub fn effective_isolation(&self) -> sieveplate_engine::Isolation {
+        use sieveplate_engine::Isolation;
+        match self.isolation.as_deref() {
+            Some("process") => Isolation::Process,
+            Some("wasm") => Isolation::Wasm,
+            None if self.is_module() => Isolation::Wasm,
+            _ => Isolation::Thread,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -734,15 +759,40 @@ name = "add"
                 &format!("sleep_after_ms = 250\nisolation = \"{i}\""),
             )
         };
-        for ok in ["thread", "process", "wasm"] {
+        use sieveplate_engine::Isolation;
+        for (ok, want) in [
+            ("thread", Isolation::Thread),
+            ("process", Isolation::Process),
+            ("wasm", Isolation::Wasm),
+        ] {
             let spec = SystemSpec::from_toml(&with(ok)).unwrap();
-            assert_eq!(spec.cells[0].isolation.as_deref(), Some(ok));
+            assert_eq!(spec.cells[0].effective_isolation(), want);
         }
+        assert_eq!(
+            SystemSpec::from_toml(DEMO).unwrap().cells[0].effective_isolation(),
+            Isolation::Thread
+        );
         // `microvm` was documented but never wired up: such a cell ran as a
         // plain thread. `proces` stands for any typo.
         for bad in ["microvm", "proces", ""] {
             let e = SystemSpec::from_toml(&with(bad)).unwrap_err().to_string();
             assert!(e.contains("unknown isolation"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_module_runs_as_a_wasm_cell() {
+        use sieveplate_engine::Isolation;
+        for t in ["wasm:counter.wasm", "cas:00ff"] {
+            let src = DEMO.replace("builtin:counter", t);
+            let spec = SystemSpec::from_toml(&src).unwrap();
+            assert_eq!(spec.cells[0].effective_isolation(), Isolation::Wasm);
+            let e = src.replace(
+                "sleep_after_ms = 250",
+                "sleep_after_ms = 250\nisolation = \"process\"",
+            );
+            let e = SystemSpec::from_toml(&e).unwrap_err().to_string();
+            assert!(e.contains("needs isolation"), "{e}");
         }
     }
 
