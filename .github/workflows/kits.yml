@@ -134,7 +134,8 @@ jobs:
           set -euo pipefail
           twine check --strict dist/*.whl
           [ "$(ls dist/*.whl | wc -l)" = 4 ] && [ "$(ls dist/*.tgz | wc -l)" = 5 ]
-          for t in dist/*.tgz; do npm publish --dry-run --access public "$t" 2>&1 | grep -E "name|version|unpacked|total files|^\+"; done
+          # The ./ matters: npm reads dist/x.tgz as a GitHub repository.
+          for t in ./dist/*.tgz; do npm publish --dry-run --access public "$t"; done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

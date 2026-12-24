@@ -96,5 +96,6 @@ jobs:
           if [ -n "$NPM_TOKEN" ]; then export NODE_AUTH_TOKEN=$NPM_TOKEN; fi
           for p in sieveplate-linux-x64 sieveplate-linux-arm64 sieveplate-darwin-x64 sieveplate-darwin-arm64 sieveplate; do
             if npm view "$p@$V" version >/dev/null 2>&1; then echo "$p $V is there already"; continue; fi
-            npm publish --access public --provenance "dist/$p-$V.tgz"
+            # The ./ matters: npm reads dist/x.tgz as a GitHub repository.
+            npm publish --access public --provenance "./dist/$p-$V.tgz"
           done
