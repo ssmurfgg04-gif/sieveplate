@@ -8,6 +8,13 @@ impl Vat {
     // -----------------------------------------------------------------
     /// Returns true when the vat should exit.
     pub(super) async fn handle_ctrl(&mut self, c: VatCtrl) -> bool {
+        let exports = {
+            let mut q = self.exports.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *q)
+        };
+        for ExportRequest { names, reply } in exports {
+            let _ = reply.send(names.iter().map(|n| self.export_with_state(n)).collect());
+        }
         match c {
             VatCtrl::Inject {
                 name,

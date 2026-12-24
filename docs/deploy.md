@@ -46,7 +46,7 @@ sandbox (`ProtectSystem=strict`, `NoNewPrivileges`), secrets from
 |---|---|
 | `GET /v1/health` | liveness: 200 while the process runs |
 | `GET /v1/ready` | readiness: 200 once booted, 503 while shutting down |
-| `GET /metrics` | Prometheus text: turn, commit and delivery counters, latency summaries, `sieveplate_up`, and in cluster mode `sieveplate_cluster_owned_cells` (bearer token if one is set) |
+| `GET /metrics` | Prometheus text: turn, commit and delivery counters, latency summaries, `sieveplate_up`, and in cluster mode `sieveplate_cluster_owned_cells`, `sieveplate_cluster_saved_calls_total`, `sieveplate_cluster_save_batches_total`, `sieveplate_cluster_save_batches_second_machine_total` and `sieveplate_cluster_replica_fallbacks_total` (bearer token if one is set) |
 
 Prometheus scrape config with the token:
 

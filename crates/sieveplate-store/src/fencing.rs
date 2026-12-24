@@ -24,12 +24,15 @@
 //!   writer cannot resurrect a deleted checkpoint.
 
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::objstore::{ObjError, ObjectStore, PutCond};
+use crate::savelog::Save;
+use crate::session::SessionDirectory;
 
 /// Fencing errors.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -93,6 +96,37 @@ pub struct LeaseRecord {
     pub released: bool,
 }
 
+/// The stored form of a lease. `node` and `session` are set when the lease
+/// is bound to a node session ([`crate::session`]): it then has no expiry of
+/// its own and is valid exactly as long as that session is. Such a record
+/// carries [`BOUND_EXPIRES_MS`] and a tagged holder, so a build from before
+/// sessions sees a lease that somebody else holds, and leaves it alone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct WireLease {
+    pub holder: String,
+    pub incarnation: u64,
+    pub expires_wall_ms: u64,
+    pub released: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// `expires_wall_ms` of a session-bound lease (2^53 - 1: exact in every JSON
+/// reader).
+pub(crate) const BOUND_EXPIRES_MS: u64 = (1 << 53) - 1;
+
+impl WireLease {
+    /// `(node, session id)` if this lease is bound to a session.
+    pub fn bound(&self) -> Option<(&str, &str)> {
+        if self.released {
+            return None;
+        }
+        Some((self.node.as_deref()?, self.session.as_deref()?))
+    }
+}
+
 /// A lease this process holds.
 #[derive(Debug, Clone)]
 pub struct Held {
@@ -114,21 +148,152 @@ pub struct LeaseManager {
     store: Arc<dyn ObjectStore>,
     holder: String,
     cfg: LeaseConfig,
-    /// id → (etag observed expired, first observation) for the loss hold.
-    suspects: Mutex<HashMap<String, (String, Instant)>>,
+    /// Loss hold for timed leases.
+    suspects: LossWatch,
+    /// Node sessions that session-bound leases refer to.
+    sessions: Arc<SessionDirectory>,
 }
 
-fn lease_key(id: &str) -> String {
+/// Confirmed-loss hold: how long one version (ETag) of an expired record has
+/// been watched.
+#[derive(Default)]
+pub(crate) struct LossWatch(Mutex<HashMap<String, (String, Instant)>>);
+
+impl LossWatch {
+    pub fn forget(&self, id: &str) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+    }
+
+    /// Record that `id` was seen expired at `etag`; the hold still left
+    /// (zero: the loss is confirmed).
+    pub fn watch(&self, id: &str, etag: &str, hold: Duration) -> Duration {
+        let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let ent = s
+            .entry(id.to_string())
+            .or_insert_with(|| (etag.to_string(), Instant::now()));
+        if ent.0 != etag {
+            *ent = (etag.to_string(), Instant::now());
+        }
+        hold.saturating_sub(ent.1.elapsed())
+    }
+}
+
+/// What [`claim_check`] found.
+pub(crate) enum Claimable {
+    /// No record: create it with `IfAbsent` at incarnation 1.
+    Absent,
+    /// Take it over with `IfMatch(etag)`; the last incarnation is given.
+    Yes { incarnation: u64, etag: String },
+}
+
+pub(crate) fn lease_key(id: &str) -> String {
     format!("lease/{id}")
+}
+
+/// Read a stored lease.
+pub(crate) fn read_wire(
+    store: &dyn ObjectStore,
+    id: &str,
+) -> Result<Option<(WireLease, String)>, FenceError> {
+    match store.get(&lease_key(id))? {
+        None => Ok(None),
+        Some((b, etag)) => {
+            let r = serde_json::from_slice(&b).map_err(|e| FenceError::Codec(e.to_string()))?;
+            Ok(Some((r, etag)))
+        }
+    }
+}
+
+/// May this lease record be taken over now? Shared by timed and
+/// session-bound claims: released leases at once, timed leases after their
+/// expiry plus the loss hold, bound leases once their session is gone
+/// (which this call brings about when the session's loss is confirmed).
+pub(crate) fn claim_check(
+    id: &str,
+    cur: Option<(WireLease, String)>,
+    watch: &LossWatch,
+    sessions: &SessionDirectory,
+    loss_hold: Duration,
+) -> Result<Claimable, FenceError> {
+    let Some((rec, etag)) = cur else {
+        return Ok(Claimable::Absent);
+    };
+    let yes = Claimable::Yes {
+        incarnation: rec.incarnation,
+        etag: etag.clone(),
+    };
+    if rec.released {
+        watch.forget(id);
+        return Ok(yes);
+    }
+    if let Some((node, sid)) = rec.bound() {
+        sessions.end(node, sid).map_err(|e| e.for_lease(id, &rec))?;
+        return Ok(yes);
+    }
+    let now = wall_ms();
+    if rec.expires_wall_ms > now {
+        watch.forget(id);
+        return Err(FenceError::Held {
+            id: id.into(),
+            holder: rec.holder,
+            incarnation: rec.incarnation,
+            remaining_ms: rec.expires_wall_ms - now,
+        });
+    }
+    let left = watch.watch(id, &etag, loss_hold);
+    if !left.is_zero() {
+        return Err(FenceError::LossHold {
+            id: id.into(),
+            remaining_ms: left.as_millis() as u64,
+        });
+    }
+    Ok(yes)
+}
+
+impl FenceError {
+    /// Restate a session's refusal for one lease bound to it.
+    fn for_lease(self, lease: &str, rec: &WireLease) -> Self {
+        match self {
+            FenceError::Held {
+                holder,
+                remaining_ms,
+                ..
+            } => FenceError::Held {
+                id: lease.into(),
+                holder,
+                incarnation: rec.incarnation,
+                remaining_ms,
+            },
+            FenceError::LossHold { remaining_ms, .. } => FenceError::LossHold {
+                id: lease.into(),
+                remaining_ms,
+            },
+            FenceError::Contended { .. } => FenceError::Contended { id: lease.into() },
+            e => e,
+        }
+    }
 }
 
 impl LeaseManager {
     pub fn new(store: Arc<dyn ObjectStore>, holder: &str, cfg: LeaseConfig) -> Self {
+        let sessions = Arc::new(SessionDirectory::new(store.clone(), holder, cfg));
+        Self::with_sessions(store, holder, cfg, sessions)
+    }
+
+    /// Like [`LeaseManager::new`], sharing a session directory (and its
+    /// cache) with a [`crate::session::NodeSession`].
+    pub fn with_sessions(
+        store: Arc<dyn ObjectStore>,
+        holder: &str,
+        cfg: LeaseConfig,
+        sessions: Arc<SessionDirectory>,
+    ) -> Self {
         Self {
             store,
             holder: holder.to_string(),
             cfg,
-            suspects: Mutex::new(HashMap::new()),
+            suspects: LossWatch::default(),
+            sessions,
         }
     }
 
@@ -140,16 +305,26 @@ impl LeaseManager {
         self.cfg
     }
 
-    /// Current lease record (if any).
+    /// Current lease record (if any). For a lease bound to a node session
+    /// the holder is that node and the expiry is the session's (0 once the
+    /// session has ended).
     pub fn read(&self, id: &str) -> Result<Option<(LeaseRecord, String)>, FenceError> {
-        match self.store.get(&lease_key(id))? {
-            None => Ok(None),
-            Some((b, etag)) => {
-                let r: LeaseRecord =
-                    serde_json::from_slice(&b).map_err(|e| FenceError::Codec(e.to_string()))?;
-                Ok(Some((r, etag)))
-            }
-        }
+        let Some((r, etag)) = read_wire(self.store.as_ref(), id)? else {
+            return Ok(None);
+        };
+        let (holder, expires_wall_ms) = match r.bound() {
+            Some((node, sid)) => (node.to_string(), self.sessions.expiry(node, sid)?),
+            None => (r.node.unwrap_or(r.holder), r.expires_wall_ms),
+        };
+        Ok(Some((
+            LeaseRecord {
+                holder,
+                incarnation: r.incarnation,
+                expires_wall_ms,
+                released: r.released,
+            },
+            etag,
+        )))
     }
 
     /// Who may serve `id` right now (by the wall-clock record), if anyone.
@@ -189,57 +364,28 @@ impl LeaseManager {
     /// `Contended` for the caller to retry.
     pub fn claim(&self, id: &str) -> Result<Held, FenceError> {
         let started = Instant::now();
-        let cur = self.read(id)?;
-        let (rec, etag) = match cur {
-            None => return self.write(id, 1, PutCond::IfAbsent, started),
-            Some(x) => x,
-        };
-        if rec.holder == self.holder && !rec.released {
-            // Re-claim our own lease: same incarnation if still live.
-            let inc = if rec.expires_wall_ms > wall_ms() {
-                rec.incarnation
-            } else {
-                rec.incarnation + 1
-            };
-            return self.write(id, inc, PutCond::IfMatch(etag), started);
-        }
-        if rec.released {
-            self.suspects.lock().unwrap().remove(id);
-            return self.write(id, rec.incarnation + 1, PutCond::IfMatch(etag), started);
-        }
-        let now = wall_ms();
-        if rec.expires_wall_ms > now {
-            self.suspects.lock().unwrap().remove(id);
-            return Err(FenceError::Held {
-                id: id.into(),
-                holder: rec.holder,
-                incarnation: rec.incarnation,
-                remaining_ms: rec.expires_wall_ms - now,
-            });
-        }
-        // Expired: confirmed-loss hold on THIS version of the record.
-        let first_seen = {
-            let mut s = self.suspects.lock().unwrap();
-            let ent = s
-                .entry(id.to_string())
-                .or_insert_with(|| (etag.clone(), Instant::now()));
-            if ent.0 != etag {
-                *ent = (etag.clone(), Instant::now());
+        let cur = read_wire(self.store.as_ref(), id)?;
+        if let Some((rec, etag)) = &cur {
+            if rec.holder == self.holder && !rec.released {
+                // Re-claim our own lease: same incarnation if still live.
+                let inc = if rec.expires_wall_ms > wall_ms() {
+                    rec.incarnation
+                } else {
+                    rec.incarnation + 1
+                };
+                return self.write(id, inc, PutCond::IfMatch(etag.clone()), started);
             }
-            ent.1
-        };
-        let waited = first_seen.elapsed();
-        if waited < self.cfg.loss_hold {
-            return Err(FenceError::LossHold {
-                id: id.into(),
-                remaining_ms: (self.cfg.loss_hold - waited).as_millis() as u64,
-            });
         }
-        let r = self.write(id, rec.incarnation + 1, PutCond::IfMatch(etag), started);
-        if r.is_ok() {
-            self.suspects.lock().unwrap().remove(id);
+        match claim_check(id, cur, &self.suspects, &self.sessions, self.cfg.loss_hold)? {
+            Claimable::Absent => self.write(id, 1, PutCond::IfAbsent, started),
+            Claimable::Yes { incarnation, etag } => {
+                let r = self.write(id, incarnation + 1, PutCond::IfMatch(etag), started);
+                if r.is_ok() {
+                    self.suspects.forget(id);
+                }
+                r
+            }
         }
-        r
     }
 
     /// Claim, retrying through hold/contention, up to `timeout`.
@@ -436,9 +582,57 @@ impl CheckpointStore {
         }
     }
 
+    /// Every write gets its own key: two writers that work from the same
+    /// record (a slow owner and the node draining its session) must not
+    /// overwrite each other's data behind a record already written.
+    ///
+    /// A write that brings the checkpoint up to a save of the owner's save
+    /// log carries the incarnation and version of that save in its name: see
+    /// [`CheckpointStore::holds_save`].
+    fn data_key(id: &str, incarnation: u64, seq: u64, save: Option<(u64, u64)>) -> String {
+        static N: AtomicU64 = AtomicU64::new(0);
+        static PROCESS: OnceLock<u64> = OnceLock::new();
+        let p = PROCESS.get_or_init(|| {
+            let mut r = [0u8; 8];
+            let _ = getrandom::fill(&mut r);
+            u64::from_le_bytes(r) ^ wall_ms().rotate_left(20) ^ u64::from(std::process::id())
+        });
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let v = save
+            .map(|(i, v)| format!("-v{i:016x}-{v:016x}"))
+            .unwrap_or_default();
+        format!("ckpt/{id}/d-{incarnation:016x}-{seq:016x}-{p:016x}{n:x}{v}")
+    }
+
+    /// Does the checkpoint `meta` describes hold save number `version` of
+    /// `incarnation`, or a later one? Each owner numbers its own saves, so
+    /// numbers compare within one incarnation only. The save log may still
+    /// name an older save than the checkpoint has (in a pack kept for
+    /// another cell's sake), and that one must not replace it.
+    pub fn holds_save(meta: &CkptMeta, incarnation: u64, version: u64) -> bool {
+        let saved = || {
+            let name = meta.data_key.as_deref()?.rsplit('/').next()?;
+            let (i, v) = name.rsplit_once("-v")?.1.split_once('-')?;
+            let hex = |s| u64::from_str_radix(s, 16).ok();
+            Some((hex(i)?, hex(v)?))
+        };
+        saved().is_some_and(|(i, v)| i == incarnation && v >= version)
+    }
+
     /// Write a checkpoint under `incarnation`. Rejects with
     /// `StaleIncarnation` if the HWM is higher. Returns the new seq.
     pub fn put(&self, id: &str, incarnation: u64, bytes: &[u8]) -> Result<u64, FenceError> {
+        self.put_version(id, incarnation, None, bytes)
+    }
+
+    /// [`CheckpointStore::put`] of a state numbered in the owner's save log.
+    pub(crate) fn put_version(
+        &self,
+        id: &str,
+        incarnation: u64,
+        version: Option<u64>,
+        bytes: &[u8],
+    ) -> Result<u64, FenceError> {
         let mut fresh = false;
         loop {
             let cur = if fresh {
@@ -462,7 +656,8 @@ impl CheckpointStore {
                     hwm,
                 });
             }
-            let data_key = format!("ckpt/{id}/d-{incarnation:016x}-{:016x}", seq + 1);
+            let data_key =
+                Self::data_key(id, incarnation, seq + 1, version.map(|v| (incarnation, v)));
             self.store.put_blob(&data_key, bytes)?;
             let m = CkptMeta {
                 incarnation,
@@ -479,6 +674,68 @@ impl CheckpointStore {
                 return Ok(seq + 1);
             }
             // Lost the race: drop our orphan and re-evaluate.
+            let _ = self.store.delete_blob(&data_key);
+        }
+    }
+
+    /// The owner writes a save its session acknowledged into the ordinary
+    /// checkpoint, unless the cell moved on: a newer incarnation owns it, or
+    /// it was deleted. `Ok(false)`: moved on, nothing written.
+    pub fn restore(&self, save: &Save) -> Result<bool, FenceError> {
+        self.put_unless_moved_on(save, save.incarnation)
+    }
+
+    /// Like [`CheckpointStore::restore`], on behalf of an owner whose session
+    /// is over: also raises the high-water mark to the *next* incarnation.
+    /// That shuts out the old owner (which may be half way through writing an
+    /// older state), and makes repeating this harmless: whoever comes second
+    /// finds the mark raised and leaves the cell to its next owner, which
+    /// will claim it with exactly that incarnation.
+    pub fn hand_over(&self, save: &Save) -> Result<bool, FenceError> {
+        self.put_unless_moved_on(save, save.incarnation + 1)
+    }
+
+    fn put_unless_moved_on(&self, save: &Save, write_as: u64) -> Result<bool, FenceError> {
+        let id = save.id.as_str();
+        loop {
+            let cur = self.meta(id)?;
+            let etag = cur.as_ref().map(|(_, e)| e.as_str());
+            let (seq, old_key) = match &cur {
+                Some((m, _)) if m.incarnation > save.incarnation || m.deleted => return Ok(false),
+                // The checkpoint is as new as this save, or newer.
+                Some((m, _))
+                    if m.incarnation == save.incarnation
+                        && Self::holds_save(m, save.incarnation, save.version) =>
+                {
+                    let mut m = m.clone();
+                    m.incarnation = write_as;
+                    if write_as == save.incarnation || self.cas_meta(id, &m, etag)? {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                Some((m, _)) => (m.seq, m.data_key.clone()),
+                None => (0, None),
+            };
+            let data_key = Self::data_key(
+                id,
+                write_as,
+                seq + 1,
+                Some((save.incarnation, save.version)),
+            );
+            self.store.put_blob(&data_key, &save.bytes)?;
+            let m = CkptMeta {
+                incarnation: write_as,
+                seq: seq + 1,
+                data_key: Some(data_key.clone()),
+                deleted: false,
+            };
+            if self.cas_meta(id, &m, etag)? {
+                if let Some(k) = old_key {
+                    self.drop_data(k);
+                }
+                return Ok(true);
+            }
             let _ = self.store.delete_blob(&data_key);
         }
     }
@@ -508,6 +765,31 @@ impl CheckpointStore {
             if self.cas_meta(id, &m, cur.as_ref().map(|(_, e)| e.as_str()))? {
                 return Ok(());
             }
+        }
+    }
+
+    /// [`CheckpointStore::fence`], then read the checkpoint the fenced record
+    /// points at. Once the high-water mark is raised no older incarnation
+    /// can replace it, so the record is not read a second time.
+    pub fn fence_and_get(&self, id: &str, incarnation: u64) -> Result<Option<Vec<u8>>, FenceError> {
+        self.fence(id, incarnation)?;
+        let cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .filter(|(m, _)| m.incarnation == incarnation)
+            .map(|(m, _)| m.clone());
+        let Some(m) = cached else {
+            return Ok(self.get(id)?.map(|(_, _, b)| b));
+        };
+        let Some(k) = m.data_key.filter(|_| !m.deleted) else {
+            return Ok(None);
+        };
+        match self.store.get_blob(&k)? {
+            Some(b) => Ok(Some(b)),
+            // Replaced since (same incarnation): follow the new record.
+            None => Ok(self.get(id)?.map(|(_, _, b)| b)),
         }
     }
 

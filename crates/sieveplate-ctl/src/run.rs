@@ -335,7 +335,7 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             }
         };
         let ttl = std::time::Duration::from_millis(cc.lease_ttl_ms);
-        let node = Arc::new(sieveplate_engine::ClusterNode::new(
+        let node = Arc::new(sieveplate_engine::ClusterNode::with_saving(
             host.clone(),
             bucket.clone(),
             sieveplate_store::LeaseConfig {
@@ -343,7 +343,8 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                 loss_hold: std::time::Duration::from_millis(cc.loss_hold_ms),
                 safety_margin: ttl / 10,
             },
-        ));
+            sieveplate_engine::SaveOptions::from_env()?,
+        )?);
         wait_for_bucket(&bucket).await;
         cluster_tasks.push(node.start_renewal());
         let mine = cluster_boot(&node, &specs).await;
@@ -539,6 +540,17 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                                     "# TYPE sieveplate_cluster_owned_cells gauge\nsieveplate_cluster_owned_cells {}\n",
                                     n.owned_count()
                                 ));
+                                let s = n.save_stats();
+                                for (k, v) in [
+                                    ("saved_calls", s.calls),
+                                    ("save_batches", s.batches),
+                                    ("save_batches_second_machine", s.second_machine),
+                                    ("replica_fallbacks", s.fallbacks),
+                                ] {
+                                    t.push_str(&format!(
+                                        "# TYPE sieveplate_cluster_{k}_total counter\nsieveplate_cluster_{k}_total {v}\n"
+                                    ));
+                                }
                             }
                             t
                         })

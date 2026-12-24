@@ -242,10 +242,32 @@ pub async fn restore_host_from_bucket(
     root: Option<&Path>,
 ) -> Result<Vec<String>, CellError> {
     let ckpts = CheckpointStore::new(bucket.clone());
+    // Saves a node had acknowledged but not yet folded into the ordinary
+    // checkpoints.
+    let logged: std::collections::HashMap<String, sieveplate_store::savelog::Save> =
+        sieveplate_store::session::logged_saves(bucket.as_ref())
+            .map_err(fence_err)?
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
     let mut out = Vec::new();
     for id in ckpts.ids().map_err(fence_err)? {
-        let Some((_, _, bytes)) = ckpts.get(&id).map_err(fence_err)? else {
+        let Some((inc, _, bytes)) = ckpts.get(&id).map_err(fence_err)? else {
             continue;
+        };
+        let bytes = match logged.get(&id) {
+            Some(s) if s.incarnation >= inc => {
+                let meta = ckpts.meta(&id).map_err(fence_err)?;
+                let newer = meta.is_some_and(|(m, _)| {
+                    CheckpointStore::holds_save(&m, s.incarnation, s.version + 1)
+                });
+                if newer {
+                    bytes
+                } else {
+                    s.bytes.to_vec()
+                }
+            }
+            _ => bytes,
         };
         let export = decode_export(&bytes)?;
         host.import_cell(export).await?;

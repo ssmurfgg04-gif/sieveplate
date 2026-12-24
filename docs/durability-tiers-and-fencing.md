@@ -28,6 +28,9 @@ approximated.** Concretely:
 |---|---|
 | Bucket trait + backends (mem CAS, fs, S3/MinIO with SigV4) | `crates/sieveplate-store/src/objstore.rs` |
 | Leases, incarnations, checkpoint store (HWM, fence, fenced delete) | `crates/sieveplate-store/src/fencing.rs` |
+| Node sessions: one claim per node, takeover, draining a dead node's saves | `crates/sieveplate-store/src/session.rs` |
+| Save log (batches of cells in one or two bucket writes) and the replica's disk journal | `crates/sieveplate-store/src/savelog.rs`, `replica_journal.rs` |
+| Group saving and the wire to a second machine | `crates/sieveplate-engine/src/saver.rs`, `replica_net.rs` |
 | Failpoints (`SIEVE_FAILPOINTS=` or `failpoint::arm`) | `crates/sieveplate-store/src/failpoint.rs` |
 | Durability tier (off / async / durable), log-segment shipping, restore-from-bucket | `crates/sieveplate-engine/src/objtier.rs` |
 | Cluster node: lease-gated routing, adopt, handoff, placement at wake | `crates/sieveplate-engine/src/cluster.rs` |
@@ -58,19 +61,93 @@ done).
 | `fs` | file fsync → rename → dir fsync done on the local fs | processes on one machine sharing the dir (`flock`); NOT NFS/multi-machine |
 | `s3` | endpoint answered 200 — MinIO single node: its disk; AWS S3: multi-AZ | every client of the bucket (server-side `If-Match`/`If-None-Match`) |
 
-## Leases and incarnations
+## Node sessions and cell leases
 
-* Lease object `lease/<vat>/<cell>`: `{holder, incarnation, expires_wall_ms, released}`,
-  every transition a conditional write (`IfAbsent` / `IfMatch(etag)`).
-* Expiry: others judge by the wall clock in the record; the holder judges
-  itself by a monotonic deadline taken *before* its write, minus a safety
-  margin — it always gives up first.
-* Confirmed-loss hold (default **10 s**): an expired lease is only taken over
-  after the claimer saw the *same* lease version stay expired for the hold.
-  A voluntarily released lease skips the hold (handoff path).
-* Claim-time guard: a new holder raises the checkpoint HWM to its incarnation
-  (`CheckpointStore::fence`) before reading state, so a zombie write cannot
-  land between the read and the new owner's first checkpoint.
+A node keeps **one** claim alive, its session `session/<node>/<sid>`. The
+lease of every cell it owns (`lease/<vat>/<cell>`) names that session and has
+no expiry of its own. Keeping 10 cells or 10,000 costs the same: one
+conditional write every third of a TTL.
+
+* **Expiry.** Others judge a session by the wall clock in its record; the
+  holder judges itself by a monotonic deadline taken *before* its write,
+  minus a safety margin, so it always gives up first.
+* **Confirmed-loss hold** (default **10 s**; `[cluster]` uses 5 s). An
+  expired session is only touched after the *same* version of its record was
+  seen expired for that long. A node that was merely slow renews within the
+  hold and carries on.
+* **Ending.** After the hold one survivor marks the session over with a
+  conditional write. The old node's next renewal is made against the previous
+  version and fails, so it can never come back to its cells: it starts over
+  with a new session. Session ids are never reused.
+* **Draining.** If the session still holds saves (next section), they are
+  moved to the ordinary checkpoints before any of its cells can be claimed.
+  This also raises each cell's high-water mark, which shuts out writes the
+  old node may still have under way.
+* **Claiming.** The survivors share the cells out by rendezvous hashing: each
+  cell has one preferred next owner, the others step in only if that one does
+  not. A new owner gets the next incarnation and raises the checkpoint's
+  high-water mark to it before it reads the state.
+* A node that restarts under its own name ends its earlier session at once.
+  Node names must therefore be unique.
+
+Timed leases as 1.0.0 wrote them are still honored, and `LeaseManager` still
+makes them (`QuorumLog` uses one).
+
+## Saving: batches in the session record
+
+A durable call is acknowledged once the new state of its cell is saved. Saves
+of all cells on a node go out together, one batch at a time; the next batch
+collects while one is on its way.
+
+The batch travels **with the renewal of the session**: up to 64 KiB inside
+the session record itself (one bucket write), more than that as an immutable
+pack that the record then names (two writes). Since it is the same
+conditional write that proves the node still owns its cells, a node that has
+been taken for dead cannot commit anything.
+
+Record plus packs always hold the newest save of every cell that is not yet
+in its ordinary checkpoint. A cell that goes quiet is written to its ordinary
+checkpoint in the background and leaves the log; an idle cluster has nothing
+in it. `restore_host_from_bucket` reads both.
+
+If the bucket fails, a batch is retried until the session's own deadline. If
+its fate is still unknown then, the node gives the whole session up and every
+cell starts again from its last acknowledged save. A call that reported an
+error is therefore not kept by accident in the node's memory.
+
+## Where a save is acknowledged
+
+| `SIEVE_SAVE_ACK` | Acknowledged when | Survives | What can be lost |
+|---|---|---|---|
+| `bucket` (default) | the bucket confirmed it | the loss of every node | nothing acknowledged |
+| `second-machine` | another node has it on disk (fsync); the bucket gets it within `SIEVE_UPLOAD_EVERY_MS` (200 ms) | the loss of either machine; a power cut of both, if the second one's disk comes back | see below |
+
+In second-machine mode the owner's session record names its **replica**: the
+node, and the random id of the journal on that node's disk.
+
+* **Owner dies.** The replica seals its journal, adds what the bucket does not
+  have, and only then can the cells be claimed.
+* **Replica dies, or answers slower than `SIEVE_REPLICA_TIMEOUT_MS`.** The
+  waiting saves go to the bucket together with everything else it does not
+  have, in the same write that stops naming the replica. The callers see one
+  slower save. The next node in line becomes the replica.
+* **Both die before the last upload.** The newest acknowledged saves exist
+  only on the replica's disk: normally those of the last 200 ms, and never
+  more than one lease TTL's worth (a node that cannot upload for that long
+  has stopped serving). The cells are then
+  **not served** from the older state in the bucket. They wait until the
+  replica is back with its disk. If that disk is gone for good, somebody has
+  to decide to go on without it: `SIEVE_REPLICA_LOST_AFTER_MS` lets the
+  survivors do so after that long. They then log an error, and **those last
+  saves are lost**. Without the setting the cells stay unavailable.
+* A replica that comes back with an empty disk is recognized by its journal
+  id. It cannot pass "I have nothing" off as "there was nothing".
+
+Use `second-machine` where fast saves matter more than surviving the loss of
+two machines at once, and give the nodes disks that survive a restart. The
+frames between nodes are authenticated with a key that only readers of the
+bucket know, but not encrypted, as is the plain-HTTP bucket traffic: keep both
+on a private network.
 
 ## Handoff (migrate / relocate / takeover)
 

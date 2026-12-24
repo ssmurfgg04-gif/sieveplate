@@ -291,6 +291,33 @@ impl Vat {
         }
     }
 
+    /// Like [`Vat::export_one`], but the state is handed over instead of
+    /// being written (and fsynced) to the local content store.
+    pub(super) fn export_with_state(
+        &self,
+        name: &str,
+    ) -> Result<(VatCellExport, Vec<u8>), CellError> {
+        if let Some(VatEntry::Live(e)) = self.entries.get(name) {
+            let bytes = e.cell.snapshot()?;
+            let caps = bincode::serialize(&e.caps).map_err(|e| CellError::Store(e.to_string()))?;
+            return Ok((
+                VatCellExport {
+                    name: name.to_string(),
+                    template: e.template.clone(),
+                    persist_on_turn: e.policy.persist_on_turn,
+                    audit: e.policy.audit,
+                    caps,
+                    snapshot_hash: sieveplate_store::snapshot_hash(&bytes)?,
+                },
+                bytes,
+            ));
+        }
+        let x = self.export_one(name)?;
+        let bytes = sieveplate_store::get_snapshot(&self.store, &x.snapshot_hash)?
+            .ok_or_else(|| CellError::Store(format!("snapshot {} missing", x.snapshot_hash)))?;
+        Ok((x, bytes))
+    }
+
     /// One cell's portable export (live: fresh durable snapshot; asleep:
     /// the stub's snapshot).
     pub(super) fn export_one(&self, name: &str) -> Result<VatCellExport, CellError> {

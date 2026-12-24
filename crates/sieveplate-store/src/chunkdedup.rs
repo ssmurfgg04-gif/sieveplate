@@ -275,6 +275,27 @@ pub fn put_snapshot_deferred_with_base(
     store.put_deferred(&serde_json::to_vec(&m)?)
 }
 
+/// The hash [`put_snapshot`] would return for `state`, without storing it.
+pub fn snapshot_hash(state: &[u8]) -> Result<Hash, StoreError> {
+    let looks_like_manifest = parse_snapshot_manifest(state).is_some()
+        || crate::deltachain::parse_delta_head(state).is_some();
+    if !worth_chunking(state.len()) && !looks_like_manifest {
+        return Ok(crate::content_hash(state));
+    }
+    let m = SnapshotManifest {
+        magic: SNAPSHOT_MAGIC.into(),
+        manifest: ChunkManifest {
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            total_len: state.len() as u64,
+            chunk_hashes: chunk_hashes(state, DEFAULT_CHUNK_SIZE)
+                .into_iter()
+                .map(|(h, _)| h)
+                .collect(),
+        },
+    };
+    Ok(crate::content_hash(&serde_json::to_vec(&m)?))
+}
+
 /// [`put_snapshot_deferred`] + flush: durable on return.
 pub fn put_snapshot(store: &ContentStore, state: &[u8]) -> Result<Hash, StoreError> {
     let h = put_snapshot_deferred(store, state)?;
@@ -346,6 +367,19 @@ mod tests {
     /// On-disk object path (git-style 2-char fan-out under `objects/`).
     fn object_path(root: &std::path::Path, hash: &str) -> PathBuf {
         root.join("objects").join(&hash[..2]).join(&hash[2..])
+    }
+
+    #[test]
+    fn snapshot_hash_matches_what_storing_returns() {
+        let (store, _root) = test_store();
+        let mut big = vec![0u8; 200 * 1024];
+        getrandom::fill(&mut big).unwrap();
+        // A state that looks like a manifest is stored chunked.
+        let h = put_snapshot(&store, &big).unwrap();
+        let tricky = store.get(&h).unwrap().unwrap();
+        for s in [&b""[..], b"small", &big, &tricky] {
+            assert_eq!(snapshot_hash(s).unwrap(), put_snapshot(&store, s).unwrap());
+        }
     }
 
     #[test]

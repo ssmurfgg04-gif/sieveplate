@@ -19,6 +19,7 @@ cells = ["dep:sieveplate-core", "dep:sieveplate-engine", "dep:sieveplate-fabric"
 sieveplate-store.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+tracing-subscriber.workspace = true
 sieveplate-core = { workspace = true, optional = true }
 sieveplate-engine = { workspace = true, optional = true, features = ["wasm"] }
 sieveplate-fabric = { workspace = true, optional = true }

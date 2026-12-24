@@ -45,7 +45,13 @@ sieve store backup --root ./runtime --destination ./backup-before-0.2
 
 and restore it with `sieve store restore --backup ./backup-before-0.2 --destination ./runtime` if you need the old version.
 
-Cluster mode keeps cell state in the shared store as checkpoints: nodes
-of the old and new versions can run side by side during a rolling upgrade
-only if both read the checkpoint format; upgrade all nodes within one
-release step.
+Cluster mode keeps cell state in the shared store as checkpoints, plus the
+newest saves in each node's session record (since node sessions). Nodes can be
+upgraded one by one from 1.0.0: a newer node honors the leases of a 1.0.0
+node and takes its cells over when it dies. The other way round, a 1.0.0 node
+sees the cells of a newer node as held, does not know that node's address,
+and never takes them over, so finish the upgrade rather than running mixed.
+
+Going back to 1.0.0 needs a clean stop of every newer node (Ctrl-C or
+SIGTERM): that moves everything into ordinary checkpoints and releases the
+leases. After a crash, start the newer version once and stop it cleanly.
