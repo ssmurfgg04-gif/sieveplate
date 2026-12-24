@@ -62,7 +62,7 @@ jobs:
           tool: cargo-deny
       # Same policy file as the runtime; this workspace has its own lock file.
       - name: cargo deny
-        run: cargo deny --all-features check --config ../deny.toml advisories bans licenses sources
+        run: cargo deny --all-features --config ../deny.toml check advisories bans licenses sources
       - name: Unsafe budget
         run: |
           set -euo pipefail
