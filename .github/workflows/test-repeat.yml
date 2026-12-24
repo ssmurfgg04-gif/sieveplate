@@ -93,8 +93,8 @@ jobs:
                 | sed -E "s/^thread '([^']+)'.*/\1/" | sort | uniq -c \
                 | awk '{printf "%s %s; ", $2, $1}')
               echo "RESULT os=$RUNNER_OS-$RUNNER_ARCH commit=$bin par=$par runs=$RUNS failed=$failed secs=$(( $(date +%s) - start )) tests: ${bytest:-none}"
-              grep -h -A1 "panicked at" /tmp/out/*.log 2>/dev/null | grep -v "panicked at" \
-                | cut -c1-200 | sort | uniq -c | sort -rn | head -5
+              grep -h -A3 "panicked at" /tmp/out/*.log 2>/dev/null | grep -v "panicked at" \
+                | cut -c1-200 | sort | uniq -c | sort -rn | head -20
               echo "| $bin ($RUNNER_OS $RUNNER_ARCH) | $par | $RUNS | $failed | ${bytest:-none} |" >> "$GITHUB_STEP_SUMMARY"
             done
           done

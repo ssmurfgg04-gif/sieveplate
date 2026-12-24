@@ -737,10 +737,15 @@ async fn kill_nine(from: &str, kind: &str) {
     // A message that was applied before the crash, but not ticked off, comes
     // again. If its cell is not back yet, that takes a few tries, which can
     // be further apart than the pause above.
+    let early = unsettled(&h);
+    if early > 0 {
+        eprintln!("retries so far {}", h.metrics.counter("outbox_retry"));
+    }
     let t0 = Instant::now();
     while unsettled(&h) > 0 && t0.elapsed() < Duration::from_secs(20) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let late = t0.elapsed();
     let left = unsettled(&h);
     // Before any assert: a wasm cell's pump would keep a failed test alive.
     h.shutdown().await;
@@ -756,6 +761,7 @@ async fn kill_nine(from: &str, kind: &str) {
         );
     }
     assert_eq!(left, 0, "sends left unsettled");
+    assert_eq!(early, 0, "EARLY: ticked off {:?} later", late);
     let _ = std::fs::remove_dir_all(&base.root);
 }
 
