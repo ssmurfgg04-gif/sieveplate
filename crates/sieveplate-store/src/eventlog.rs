@@ -439,8 +439,9 @@ const MAX_BATCH: usize = 4096;
 /// ONE writer thread serves every shard of a log (a thread per shard woke
 /// N threads per burst and measurably cost non-durable throughput): each
 /// drained batch is split by shard, each shard's part keeps its enqueue
-/// order and goes out in one `write_all` to that shard's file.
-fn run_writer(rx: mpsc::Receiver<Msg>, mut ws: Vec<Writer>) {
+/// order and goes out in one `write_all` to that shard's file. `coalesce` is
+/// [`APPEND_COALESCE`] except in tests.
+fn run_writer(rx: mpsc::Receiver<Msg>, mut ws: Vec<Writer>, coalesce: std::time::Duration) {
     let mut appends: Vec<(usize, Pending)> = Vec::new();
     let mut part: Vec<Pending> = Vec::new();
     let mut actions: Vec<Action> = Vec::new();
@@ -457,7 +458,7 @@ fn run_writer(rx: mpsc::Receiver<Msg>, mut ws: Vec<Writer>) {
         if actions.is_empty() {
             match rx.try_recv() {
                 Ok(m) => classify(m, &mut appends, &mut actions),
-                Err(mpsc::TryRecvError::Empty) => std::thread::park_timeout(APPEND_COALESCE),
+                Err(mpsc::TryRecvError::Empty) => std::thread::park_timeout(coalesce),
                 Err(mpsc::TryRecvError::Disconnected) => {}
             }
         }
@@ -883,6 +884,14 @@ impl EventLog {
     }
 
     fn open_with_threshold(path: PathBuf, threshold: u64) -> Result<Self, StoreError> {
+        Self::open_with(path, threshold, APPEND_COALESCE)
+    }
+
+    fn open_with(
+        path: PathBuf,
+        threshold: u64,
+        coalesce: std::time::Duration,
+    ) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
             // Make a freshly created log directory durable too: if the
             // power loss forgets the directory, the file entry inside it
@@ -939,7 +948,7 @@ impl EventLog {
         drop(tx);
         let writer = std::thread::Builder::new()
             .name("eventlog-writer".to_string())
-            .spawn(move || run_writer(rx, ws))
+            .spawn(move || run_writer(rx, ws, coalesce))
             .map_err(StoreError::from)?;
         let _ = wake.set(writer.thread().clone());
         let stats = Arc::new(CoordStats::default());
