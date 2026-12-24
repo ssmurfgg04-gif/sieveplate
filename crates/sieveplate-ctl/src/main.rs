@@ -20,6 +20,7 @@ mod exec_cmd;
 #[path = "exec_cmd_unsupported.rs"]
 mod exec_cmd;
 mod hearth_cmd;
+mod kit;
 mod metrics_cmd;
 mod run;
 mod store_cmd;
@@ -105,6 +106,12 @@ enum Cmd {
         /// Data root for the store/event log/plans
         #[arg(long, default_value = "./runtime")]
         root: String,
+    },
+    /// Host cells written in TypeScript or Python. Normally started by the
+    /// kits (`sieveplate run app.py`, `npx sieveplate run app.ts`)
+    Kit {
+        #[command(subcommand)]
+        cmd: KitCmd,
     },
     /// Validate a spec and record its plan (content-addressed)
     Apply {
@@ -215,6 +222,12 @@ enum Cmd {
         #[arg(long, default_value = "")]
         token: String,
     },
+}
+
+#[derive(Subcommand)]
+enum KitCmd {
+    /// Run an app until Ctrl-C
+    Run(kit::RunArgs),
 }
 
 #[derive(Subcommand)]
@@ -455,6 +468,11 @@ fn main() -> anyhow::Result<()> {
     if argv.get(1).map(|a| a == "__worker").unwrap_or(false) {
         return worker_main(&argv[2..]);
     }
+    // Locks itself down and execs the worker of a kit app: one thread, no
+    // runtime.
+    if argv.get(1).map(|a| a == "__kit-jail").unwrap_or(false) {
+        return kit::jail::main(&argv[2..]);
+    }
     // `sieve exec` forks the sandboxed command: do it before the Tokio
     // runtime starts any thread, so the forked child is a copy of a
     // single-threaded process and its pre_exec hook may allocate.
@@ -556,6 +574,20 @@ async fn cli_main() -> anyhow::Result<()> {
         Cmd::Bench { suite, json } => {
             init_logging(true);
             bench::run(&suite, json.as_deref()).await
+        }
+        Cmd::Kit {
+            cmd: KitCmd::Run(a),
+        } => {
+            // Not on stdout: that is for what the developer reads.
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+                )
+                .with_target(false)
+                .with_writer(std::io::stderr)
+                .init();
+            kit::run(a).await
         }
         Cmd::Bus {
             name,

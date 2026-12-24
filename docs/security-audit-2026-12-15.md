@@ -346,3 +346,14 @@ allocator (`unsafe impl GlobalAlloc` with `alloc` and `dealloc`) that
 forwards each call to `std::alloc::System` with the caller's layout and
 only increments a counter. It is compiled into that test binary alone, and
 gates the turn-path allocation count per message hop.
+
+## Update, Dec 24, 2026: language kits
+
+Two new `unsafe` sites (budget 22 → 24, after the
+OS crate and its 7 sites moved to `platforms/`), both in
+`crates/sieveplate-ctl/src/kit/worker.rs`: the `pre_exec` hook that hands a
+worker its socket on descriptor 3 (`prctl`, `fcntl` and `dup2`, all
+async-signal-safe and integer-only), and `kill` of the worker's own process
+group. The lock-down itself (`sieve __kit-jail`) reuses the Landlock and
+seccomp code of `sieve exec`, adds a rule against signalling other processes,
+and runs in a fresh single-threaded process that then execs the worker.

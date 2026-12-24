@@ -1,6 +1,7 @@
 # Docs
 
 ## Start here
+- [Cells in TypeScript and Python](kits.md) ([protocol](kit-protocol.md))
 - [Pilot kit](pilot/pilot-kit.md)
 - [Pilot: solar device fleet](pilot/solar-device-fleet.md)
 - [Device fleet SLO (measured)](pilot/slo-device-fleet.md)
