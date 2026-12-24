@@ -26,7 +26,7 @@
 //! * **Restart.** A node may end earlier sessions of its own name at once
 //!   (the operator guarantees node names are unique, as for timed leases).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -41,9 +41,6 @@ use crate::fencing::{
 use crate::objstore::{ObjError, ObjectStore, PutCond};
 use crate::replica_journal::{JournalError, ReplicaJournal};
 use crate::savelog::{decode_saves, encode_saves, newest, Save, SaveLog};
-
-/// An ended session's record is removed this long after its last expiry.
-const KEEP_ENDED_MS: u64 = 10 * 60 * 1000;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -246,6 +243,8 @@ pub struct SessionDirectory {
     watch: LossWatch,
     seen: Mutex<HashMap<String, Seen>>,
     last_list: Mutex<Option<Instant>>,
+    /// Keys in the last listing.
+    listed: Mutex<HashSet<String>>,
     /// One session is ended at a time: the many claims that follow a node's
     /// death wait for the first instead of all doing the same.
     ending: Mutex<()>,
@@ -306,6 +305,7 @@ impl SessionDirectory {
             watch: LossWatch::default(),
             seen: Mutex::new(HashMap::new()),
             last_list: Mutex::new(None),
+            listed: Mutex::new(HashSet::new()),
             ending: Mutex::new(()),
         }
     }
@@ -465,6 +465,7 @@ impl SessionDirectory {
             st.etag = self.replace(&key, &st)?;
             if st.rec.state == SessionState::Ended {
                 self.note(&key, true, 0);
+                self.remove_ended(&key, node, sid);
                 return Ok(());
             }
             self.note(&key, false, 0);
@@ -482,14 +483,18 @@ impl SessionDirectory {
             Err(e) => return Err(e),
         }
         self.note(&key, true, 0);
-        for k in self
-            .store
-            .list(&pack_prefix(&node, &sid))
-            .unwrap_or_default()
-        {
+        self.remove_ended(&key, &node, &sid);
+        Ok(())
+    }
+
+    /// Remove what an ended session leaves in the bucket. A missing record
+    /// means the same as an ended one. Best effort: a later sweep finds what
+    /// is left.
+    fn remove_ended(&self, key: &str, node: &str, sid: &str) {
+        for k in self.store.list(&pack_prefix(node, sid)).unwrap_or_default() {
             let _ = self.store.delete_blob(&k);
         }
-        Ok(())
+        let _ = self.store.delete(key);
     }
 
     fn replace(&self, key: &str, st: &Stored) -> Result<String, FenceError> {
@@ -584,7 +589,7 @@ impl SessionDirectory {
             due
         };
         if list_now {
-            let present: std::collections::HashSet<String> = match self.store.list("session/") {
+            let present: HashSet<String> = match self.store.list("session/") {
                 Ok(k) => k.into_iter().collect(),
                 Err(e) => {
                     *lock(&self.last_list) = None;
@@ -606,46 +611,73 @@ impl SessionDirectory {
                     v.until_ms = 0;
                 }
             }
+            drop(s);
+            *lock(&self.listed) = present;
         }
         let known: Vec<(String, Seen)> = lock(&self.seen)
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let now = wall_ms();
-        let mut out = Vec::with_capacity(known.len());
-        for (key, s) in known {
-            let Some((node, sid)) = parse_key(&key) else {
-                continue;
-            };
-            let phase = if s.gone {
-                SessionPhase::Gone
-            } else if s.until_ms > now {
-                SessionPhase::Live
-            } else {
-                match self.look(&key) {
-                    Ok(None) => SessionPhase::Gone,
-                    Ok(Some(s)) if s.rec.state == SessionState::Fenced => SessionPhase::Fenced {
-                        replica: s.rec.replica.map(|r| r.node),
-                    },
-                    Ok(Some(s)) if s.rec.expires_wall_ms > now => {
-                        self.watch.forget(&key);
-                        SessionPhase::Live
-                    }
-                    Ok(Some(s)) => SessionPhase::Lapsed {
-                        hold_left: self.watch.watch(&key, &s.etag, self.cfg.loss_hold),
-                        replica: s.rec.replica.map(|r| r.node),
-                    },
-                    Err(_) => continue,
+        let phase = |(key, _): &(String, Seen)| {
+            Some(match self.look(key).ok()? {
+                None => SessionPhase::Gone,
+                Some(s) if s.rec.state == SessionState::Fenced => SessionPhase::Fenced {
+                    replica: s.rec.replica.map(|r| r.node),
+                },
+                Some(s) if s.rec.expires_wall_ms > now => {
+                    self.watch.forget(key);
+                    SessionPhase::Live
                 }
-            };
-            out.push((node.to_string(), sid.to_string(), phase));
-        }
-        Ok(out)
+                Some(s) => SessionPhase::Lapsed {
+                    hold_left: self.watch.watch(key, &s.etag, self.cfg.loss_hold),
+                    replica: s.rec.replica.map(|r| r.node),
+                },
+            })
+        };
+        // At most one read per session, several at once: a loaded bucket
+        // may need 100 ms for each, and all of it adds to takeover time.
+        let (reads, rest): (Vec<_>, Vec<_>) = known
+            .into_iter()
+            .partition(|(_, s)| !s.gone && s.until_ms <= now);
+        let phases = parallel(&reads, 8, phase);
+        Ok(rest
+            .iter()
+            .map(|k| {
+                let p = if k.1.gone {
+                    SessionPhase::Gone
+                } else {
+                    SessionPhase::Live
+                };
+                (k, Some(p))
+            })
+            .chain(reads.iter().zip(phases))
+            .filter_map(|((key, _), p)| {
+                let (node, sid) = parse_key(key)?;
+                Some((node.to_string(), sid.to_string(), p?))
+            })
+            .collect())
     }
 
-    /// Remove records of sessions that ended long ago, and the journals kept
-    /// here for sessions that are over.
+    /// Clean up after sessions that are over: records whose removal did not
+    /// happen when they ended, and journals kept here for them.
     pub fn sweep_ended(&self) {
+        let left: Vec<String> = {
+            let listed = lock(&self.listed);
+            let mut seen = lock(&self.seen);
+            // Neither recorded nor asked about any more.
+            seen.retain(|k, v| !v.gone || listed.contains(k));
+            seen.iter()
+                .filter(|(_, v)| v.gone)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        // Known to have ended: an ended session never changes again.
+        parallel(&left, 8, |k| {
+            if let Some((node, sid)) = parse_key(k) {
+                self.remove_ended(k, node, sid);
+            }
+        });
         if let Some(j) = self.journal.get() {
             for (node, sid) in j.sessions() {
                 // `look` says gone only after reading the record (or its
@@ -653,25 +685,6 @@ impl SessionDirectory {
                 if matches!(self.look(&session_key(&node, &sid)), Ok(None)) {
                     j.discard(&node, &sid);
                 }
-            }
-        }
-        let gone: Vec<String> = lock(&self.seen)
-            .iter()
-            .filter(|(_, v)| v.gone)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in gone {
-            match read_session(self.store.as_ref(), &key) {
-                Ok(Some(s))
-                    if s.rec.state == SessionState::Ended
-                        && s.rec.expires_wall_ms + KEEP_ENDED_MS < wall_ms() =>
-                {
-                    let _ = self.store.delete(&key);
-                }
-                Ok(None) => {
-                    lock(&self.seen).remove(&key);
-                }
-                _ => {}
             }
         }
     }
@@ -1314,15 +1327,8 @@ impl NodeSession {
         let Some(c) = lock(&self.cur).take() else {
             return Ok(());
         };
-        let key = session_key(&self.node, &c.sid);
         // `end` treats it as a past session of this node.
-        match self.dir.end(&self.node, &c.sid) {
-            Ok(()) => {
-                self.store.delete(&key)?;
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
+        self.dir.end(&self.node, &c.sid)
     }
 
     /// Restate a bound lease as a [`Held`] with the session's deadline.

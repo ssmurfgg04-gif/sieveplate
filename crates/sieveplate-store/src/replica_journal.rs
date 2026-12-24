@@ -50,13 +50,16 @@ struct Stream {
     next: u64,
 }
 
+/// `(node, sid)`.
+type SessionId = (String, String);
+
 /// Journals of the sessions this node is the replica of
 /// (`<dir>/<node>/<sid>/<segment>`).
 pub struct ReplicaJournal {
     dir: PathBuf,
     id: String,
-    streams: Mutex<HashMap<(String, String), Arc<Mutex<Stream>>>>,
-    sealed: Mutex<HashSet<(String, String)>>,
+    streams: Mutex<HashMap<SessionId, Arc<Mutex<Stream>>>>,
+    sealed: Mutex<HashSet<SessionId>>,
 }
 
 fn sync_dir(p: &Path) -> std::io::Result<()> {
@@ -237,7 +240,7 @@ impl ReplicaJournal {
     }
 
     /// Sessions with a journal on this disk.
-    pub fn sessions(&self) -> Vec<(String, String)> {
+    pub fn sessions(&self) -> Vec<SessionId> {
         let mut out = Vec::new();
         for n in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             if !n.path().is_dir() {

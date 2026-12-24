@@ -59,10 +59,15 @@ run() { # label bin mode cells_per_node [NAME=value ...]
     || echo "== $label $mode: ended with an error (recorded)"
   port=$((port + 50))
 }
+second="SIEVE_SAVE_ACK=second-machine"
 run 1.0.0 validate-base kill 16
-run new validate kill 16
+run "bucket ack" validate kill 16
+run "second machine" validate kill 16 $second
 run 1.0.0 validate-base kill 64
-run new validate kill 64
-run new validate pause 16
-run new validate partition 16
-run new validate bucket-partition 16
+run "bucket ack" validate kill 64
+run "second machine" validate kill 64 $second
+for mode in pause partition bucket-partition; do
+  run "bucket ack" validate $mode 16
+  run "second machine" validate $mode 16 $second
+done
+run "second machine" validate kill-pair 16 $second
