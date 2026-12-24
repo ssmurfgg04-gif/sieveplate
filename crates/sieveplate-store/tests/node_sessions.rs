@@ -381,3 +381,20 @@ fn ended_sessions_on_a_quorum_cost_nothing() {
     a.close().unwrap();
     phase_is(SessionPhase::Gone);
 }
+
+/// A claim starts with at least half a session ahead of it, also on a node
+/// whose last renewal was a while ago: loading the cell takes time.
+#[test]
+fn a_claim_late_in_a_session_renews_it_first() {
+    let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
+    let c = cfg(4000, 50);
+    let a = node(&b, "a", c);
+    a.claim("v/first").unwrap();
+    let before = a.valid_until().unwrap();
+    a.claim("v/soon").unwrap();
+    assert_eq!(a.valid_until().unwrap(), before, "no renewal needed yet");
+    std::thread::sleep(Duration::from_millis(2300));
+    let l = a.claim("v/late").unwrap();
+    assert!(a.valid_until().unwrap() > before, "renewed before claiming");
+    assert!(a.is_valid(&l.sid));
+}

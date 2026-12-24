@@ -1309,18 +1309,27 @@ impl NodeSession {
         }
     }
 
-    /// A session this node may act on: the current one if it is valid, else
-    /// renewed or newly opened.
+    /// A session to claim a cell in: the current one, renewed first when half
+    /// of it is used up (whoever claims still has to load the cell before it
+    /// can serve), else a new one.
     fn ensure(&self) -> Result<Arc<str>, FenceError> {
-        if let Some(s) = self.current() {
+        let roomy = || {
+            lock(&self.cur)
+                .as_ref()
+                .filter(|c| c.valid_until > Instant::now() + self.cfg.ttl / 2)
+                .map(|c| c.sid.clone())
+        };
+        if let Some(s) = roomy() {
             return Ok(s);
         }
         let _io = lock(&self.io);
-        if let Some(s) = self.current() {
+        if let Some(s) = roomy() {
             return Ok(s);
         }
         match self.renew_locked() {
             Err(FenceError::Lost { .. }) => self.renew_locked(),
+            // It could not be renewed now, but it still stands.
+            Err(e) => self.current().ok_or(e),
             r => r,
         }
     }
@@ -1362,6 +1371,9 @@ impl NodeSession {
                 Claimable::Yes { incarnation, etag } => (incarnation + 1, PutCond::IfMatch(etag)),
             },
         };
+        // Ending another node's session and bringing its saves over can take
+        // most of this node's own.
+        let sid = self.ensure()?;
         let rec = WireLease {
             holder: format!("{}#{sid}", self.node),
             incarnation,
