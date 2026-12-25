@@ -57,7 +57,7 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
   nodes, dead-node takeover 15–16s. Sieveplate's three-node rig (nodes,
   clients and one MinIO bucket on one 4 vCPU GitHub runner) brings a killed
   node's cells back in 2.5 s with 1 s claims and a 1 s confirmed-loss hold;
-  the defaults (5 s claim, 5 to 10 s hold) add 8 to 13 s to that. Durable writes: 6,110/s
+  the defaults (3 s claims, no hold) take about 3 s. Durable writes: 6,110/s
   acknowledged by the bucket at 7.6 ms p50, or 17,605/s at 2.6 ms with the
   second-machine option, which promises less. Zero acknowledged writes lost
   or duplicated. The rate comes from saving many cells in one bucket write:

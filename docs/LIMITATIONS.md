@@ -25,11 +25,10 @@ fixed are in [limitations-history.md](limitations-history.md).
   to balance it.
 - **Rust cells only.** Process and WebAssembly cells, and the Python and
   TypeScript kits, cannot join a cluster.
-- **Failover takes at least the claim plus the hold.** That is 10 seconds with
-  the defaults (5 + 5) and 2 seconds at the shortest settings measured with
-  one store. A machine that is frozen, not dead, is noticed only by these
-  timeouts.
-- **Every write saves the whole cell**, so large cells are slow in a cluster.
+- **Failover takes at least the claim**, 3 seconds with the defaults. A machine
+  that is frozen, not dead, is noticed only by this timeout, and one that
+  freezes for longer than it loses its cells.
+- **A cell that changes most of a large state at once** still saves all of it.
 - **Quorum stores** have a fixed set of buckets, and do not survive a bucket
   that goes back to older data.
 - **Second-machine saves** (off by default) can lose about the last 0.2
@@ -61,8 +60,9 @@ The full model: [SECURITY.md](../SECURITY.md).
 - **Replies, and calls waiting for an answer**, live in memory only.
 - **Repeats are recognised within limits.** A vat remembers the last 100,000
   message keys. A message sent again after more than that is applied again.
-- **Whole-state saves.** Only `builtin:kv` and the kits write just what changed.
-  Other cells write their whole state with every durable message.
+- **Whole-state saves.** Rust cells without `take_delta` still write their whole
+  state with every durable message on one machine. `builtin:kv`, the kits,
+  process and WebAssembly cells, and cells in a cluster write what changed.
 
 ## Speed and size
 

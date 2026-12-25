@@ -149,6 +149,36 @@ async fn checkpoint_then_more_commits_then_restart() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The host makes its cell table while it starts. What was logged between
+/// that and the recovery must count too.
+#[tokio::test]
+async fn recovery_sees_what_was_logged_after_the_start() {
+    let root = fresh_root("after-start");
+    {
+        let host = mk_host(&root);
+        for c in ["a", "b"] {
+            host.create_cell(&kv_spec(c)).await.unwrap();
+            kv_put(&host, c, "k", "old").await;
+        }
+        host.shutdown().await;
+    }
+    let host = mk_host(&root);
+    host.create_cell(&kv_spec("new")).await.unwrap();
+    kv_put(&host, "new", "k", "fresh").await;
+    // (Only sleeping cells of the run before are to be registered.)
+    let rep = host.recover_cells().await.unwrap();
+    assert_eq!(rep.recovered, ["core/a", "core/b"]);
+    assert_eq!(rep.failed.len(), 1, "{rep:?}");
+    assert_eq!(kv_get(&host, "a", "k").await.unwrap(), "old");
+    assert_eq!(kv_get(&host, "new", "k").await.unwrap(), "fresh");
+    // A second time from the log itself: the same cells, all there by now.
+    let again = host.recover_cells().await.unwrap();
+    assert!(again.recovered.is_empty());
+    assert_eq!(again.failed.len(), 3, "{again:?}");
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn missing_snapshot_is_reported_not_papered_over() {
     let root = fresh_root("missing");

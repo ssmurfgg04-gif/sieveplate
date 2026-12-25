@@ -169,7 +169,6 @@ pub(super) fn next_frame(bytes: &[u8], pos: usize) -> Result<Option<(Frame<'_>, 
     Ok(Some((Frame::Json(line), next)))
 }
 
-/// Decode a format-2 record. `None` = structurally invalid.
 /// `hex::encode`, without going character by character: a start of the host
 /// does it twice for every record of the log.
 fn to_hex(h: &[u8; 32]) -> String {
@@ -187,6 +186,7 @@ pub(super) fn bin_seq(rec: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(rec.get(5..13)?.try_into().ok()?))
 }
 
+/// Decode a format-2 record. `None` = structurally invalid.
 pub(super) fn decode_bin(rec: &[u8]) -> Option<(EventRecord, [u8; 32], [u8; 32])> {
     let len = u32::from_le_bytes(rec.get(1..5)?.try_into().ok()?) as usize;
     let body = rec.get(5..5 + len)?;
