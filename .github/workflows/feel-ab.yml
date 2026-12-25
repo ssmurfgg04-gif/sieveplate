@@ -82,7 +82,8 @@ jobs:
                   # The claim settings `sieve run` has in each tree.
                   src=$PWD; [ $v = after ] || src=/tmp/before-src
                   ms() { grep -A1 "fn default_$1_ms" "$src/crates/sieveplate-sysdef/src/spec.rs" | tail -1 | tr -dc 0-9; }
-                  set -- takeover "$D" "$(ms lease_ttl)" "$(ms loss_hold)" ;;
+                  scan=500; grep -q '/ 10).clamp(20, 500)' "$src/crates/sieveplate-ctl/src/run.rs" && scan=$(($(ms lease_ttl) / 10))
+                  set -- takeover "$D" "$(ms lease_ttl)" "$(ms loss_hold)" $scan ;;
                 restart) set -- restart "$D" 100000 ;;
               esac
               /tmp/$v "$@" 2>>out/$v.err | sed "s/^RESULT /$v /" | tee -a out/ab.log

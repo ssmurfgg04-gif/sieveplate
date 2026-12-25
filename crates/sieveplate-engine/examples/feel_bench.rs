@@ -9,7 +9,7 @@
 //! * `wasm <dir> <replay-kit.wasm>`: WebAssembly cell with 1 MiB of state
 //! * `cluster <dir> [bucket spec]`: kv cell of a cluster node, by state size
 //! * `chain <dir> <bucket ms>`: one message through five cells of a cluster
-//! * `takeover <dir> <claim ms> <hold ms>`: a node dies
+//! * `takeover <dir> <claim ms> <hold ms> <scan ms>`: a node dies
 //! * `restart <dir> <cells>`: this process is killed and starts again
 
 use std::collections::HashMap;
@@ -103,6 +103,18 @@ fn put(k: &str, v: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({"k": k, "v": v})).unwrap()
 }
 
+/// Text that is different for every `seed` and does not repeat.
+fn text(len: usize, seed: usize) -> String {
+    let mut x = (seed as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let next = |_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        char::from(b'a' + (x >> 32) as u8 % 26)
+    };
+    (0..len).map(next).collect()
+}
+
 /// Median, 99th percentile and rate of the given waits.
 fn report(case: &str, state: usize, mut us: Vec<f64>) {
     let sum: f64 = us.iter().sum();
@@ -147,15 +159,13 @@ async fn process(dir: &Path, sieve: PathBuf) {
                     .unwrap();
             }
         };
-        let fill = "x".repeat(size / 100);
         for i in 0..100 {
-            call(put(&format!("fill{i:03}"), &fill)).await;
+            call(put(&format!("fill{i:03}"), &text(size / 100, i))).await;
         }
-        let small = "s".repeat(100);
         // (The reply of a process cell that sends nothing may come before
         // its state is saved; the ping after it is answered in order.)
         let us = writes(|i| {
-            let (c, h) = (call(put(&format!("hot{}", i % 8), &small)), &h);
+            let (c, h) = (call(put(&format!("hot{}", i % 8), &text(100, i))), &h);
             async move {
                 c.await;
                 h.procs.wake(&h.fabric, "v0", "kv").await.unwrap();
@@ -167,7 +177,7 @@ async fn process(dir: &Path, sieve: PathBuf) {
         let mut js = tokio::task::JoinSet::new();
         let n = if size > 1 << 20 { 100 } else { 1000 };
         for i in 0..n {
-            js.spawn(call(put(&format!("hot{}", i % 8), &small)));
+            js.spawn(call(put(&format!("hot{}", i % 8), &text(100, i))));
         }
         while let Some(r) = js.join_next().await {
             r.unwrap();
@@ -189,7 +199,7 @@ async fn wasm(dir: &Path, kit: &Path) {
         h.create_cell(&s).await.unwrap();
         let us = writes(|i| {
             let mut p = ((i * 37 % 1000) as u32).to_le_bytes().to_vec();
-            p.extend([7; 64]);
+            p.extend(text(64, i).into_bytes());
             let f = h.fabric.clone();
             async move {
                 f.call(Port::new("a", "v0", cell), kind, p, LONG)
@@ -223,13 +233,12 @@ async fn cluster(dir: &Path, bucket: Option<&str>) {
     n.start_renewal();
     for size in SIZES {
         // Eight cells of this size, written to one at a time, then together.
-        let fill = "x".repeat(size / 100);
         for c in 0..8 {
             let name = format!("kv{size}-{c}");
             let s = spec("v0", &name, "builtin:kv", &[], Isolation::Thread);
             n.create(&s).await.unwrap();
             for i in 0..100 {
-                n.call("v0", &name, "put", put(&format!("fill{i:03}"), &fill))
+                n.call("v0", &name, "put", put(&format!("fill{i:03}"), &text(size / 100, i)))
                     .await
                     .unwrap();
             }
@@ -237,10 +246,9 @@ async fn cluster(dir: &Path, bucket: Option<&str>) {
                 .await
                 .unwrap();
         }
-        let small = "s".repeat(100);
         let node = n.clone();
         let one = move |c: usize, i: usize| {
-            let (n, p) = (node.clone(), put(&format!("hot{}", i % 8), &small));
+            let (n, p) = (node.clone(), put(&format!("hot{}", i % 8), &text(100, i)));
             async move {
                 n.call_durable("v0", &format!("kv{size}-{c}"), "put", p)
                     .await
@@ -348,7 +356,7 @@ async fn chain(dir: &Path, delay: u64) {
 }
 
 /// Three nodes set up as `sieve run` does it; one dies.
-async fn takeover(dir: &Path, claim: u64, hold: u64) {
+async fn takeover(dir: &Path, claim: u64, hold: u64, scan: u64) {
     let mut us = Vec::new();
     for trial in 0..5 {
         let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
@@ -368,7 +376,6 @@ async fn takeover(dir: &Path, claim: u64, hold: u64) {
             };
             let n = Arc::new(ClusterNode::new(h, b.clone(), cfg));
             n.start_renewal();
-            let scan = (claim.min(hold) / 5).clamp(20, 500);
             n.start_failover("", Duration::from_millis(scan), 16);
             ns.push(n);
         }
@@ -492,8 +499,8 @@ async fn main() {
         "cluster" => cluster(&dir, arg(0)).await,
         "chain" => chain(&dir, arg(0).unwrap_or("5").parse().unwrap()).await,
         "takeover" => {
-            let ms = |i: usize| arg(i).unwrap_or("5000").parse().unwrap();
-            takeover(&dir, ms(0), ms(1)).await
+            let ms = |i: usize, d| arg(i).unwrap_or(d).parse().unwrap();
+            takeover(&dir, ms(0, "3000"), ms(1, "3000"), ms(2, "300")).await
         }
         "restart" => restart(&dir, arg(0).unwrap_or("100000").parse().unwrap()).await,
         c => panic!("no case {c}"),
