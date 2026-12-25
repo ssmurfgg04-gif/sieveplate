@@ -246,51 +246,72 @@ async fn wait_for_bucket(bucket: &Arc<dyn sieveplate_store::ObjectStore>) {
     }
 }
 
+/// Create the cells nobody has yet, and take over those without an owner:
+/// how many this node has in the end.
 async fn cluster_boot(
     node: &Arc<sieveplate_engine::ClusterNode>,
     specs: &[sieveplate_engine::CellSpec],
 ) -> usize {
-    let mut mine = 0;
+    // Each costs a few round trips to the store.
+    let gate = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut js = tokio::task::JoinSet::new();
     for cs in specs {
-        if node.serves(&cs.vat, &cs.name) {
-            mine += 1;
-            continue;
-        }
-        let id = format!("{}/{}", cs.vat, cs.name);
-        // "Can't read the bucket" must not pass for "no checkpoint": that
-        // would create a fresh cell over one that exists.
-        let mut has_ckpt = None;
-        for attempt in 0..5u32 {
-            let (n, cid) = (node.clone(), id.clone());
-            match tokio::task::spawn_blocking(move || n.checkpoints().get(&cid)).await {
-                Ok(Ok(c)) => {
-                    has_ckpt = Some(c.is_some());
-                    break;
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(cell = %id, error = %e, attempt, "cluster: checkpoint read failed")
-                }
-                Err(e) => {
-                    tracing::warn!(cell = %id, error = %e, "cluster: checkpoint read panicked")
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        let Some(has_ckpt) = has_ckpt else {
-            tracing::warn!(cell = %id, "cluster: bucket unreadable, not booting this cell here");
-            continue;
-        };
-        let r = if has_ckpt {
-            node.adopt(&cs.vat, &cs.name, None).await.map(|_| ())
-        } else {
-            node.create(cs).await
-        };
-        match r {
-            Ok(()) => mine += 1,
-            Err(e) => tracing::debug!(cell = %id, error = %e, "cluster: cell owned elsewhere"),
-        }
+        let (node, gate, cs) = (node.clone(), gate.clone(), cs.clone());
+        js.spawn(async move {
+            let _permit = gate.acquire().await;
+            cluster_boot_cell(node, cs).await
+        });
+    }
+    let mut mine = 0;
+    while let Some(r) = js.join_next().await {
+        mine += usize::from(r.unwrap_or(false));
     }
     mine
+}
+
+async fn cluster_boot_cell(
+    node: Arc<sieveplate_engine::ClusterNode>,
+    cs: sieveplate_engine::CellSpec,
+) -> bool {
+    if node.serves(&cs.vat, &cs.name) {
+        return true;
+    }
+    let id = format!("{}/{}", cs.vat, cs.name);
+    // "Can't read the bucket" must not pass for "no checkpoint": that
+    // would create a fresh cell over one that exists.
+    let mut has_ckpt = None;
+    for attempt in 0..5u32 {
+        let (n, cid) = (node.clone(), id.clone());
+        match tokio::task::spawn_blocking(move || n.checkpoints().get(&cid)).await {
+            Ok(Ok(c)) => {
+                has_ckpt = Some(c.is_some());
+                break;
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(cell = %id, error = %e, attempt, "cluster: checkpoint read failed")
+            }
+            Err(e) => {
+                tracing::warn!(cell = %id, error = %e, "cluster: checkpoint read panicked")
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let Some(has_ckpt) = has_ckpt else {
+        tracing::warn!(cell = %id, "cluster: bucket unreadable, not booting this cell here");
+        return false;
+    };
+    let r = if has_ckpt {
+        node.adopt(&cs.vat, &cs.name, None).await.map(|_| ())
+    } else {
+        node.create(&cs).await
+    };
+    match r {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::debug!(cell = %id, error = %e, "cluster: cell owned elsewhere");
+            false
+        }
+    }
 }
 
 pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
@@ -352,17 +373,6 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
     let mut api_url = None;
     let mut cluster_tasks = Vec::new();
     if let Some(cc) = &spec.cluster {
-        // A cluster cell's state is saved from, and handed to, a vat.
-        if let Some(c) = specs
-            .iter()
-            .find(|c| c.isolation != sieveplate_engine::Isolation::Thread)
-        {
-            return Err(anyhow!(
-                "cell {}/{}: process and WebAssembly cells cannot run in cluster mode yet",
-                c.vat,
-                c.name
-            ));
-        }
         // Cluster mode: cells live in the shared store, not this host's
         // log. Local recovery is skipped: resurrecting a cell another node
         // now owns would serve stale state.
@@ -393,6 +403,15 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             },
             sieveplate_engine::SaveOptions::from_env()?,
         )?);
+        // A module that is not there, or a sandbox that does not start, is
+        // for whoever starts this node to see; other nodes may do better.
+        for c in &specs {
+            if c.isolation != sieveplate_engine::Isolation::Thread {
+                node.check(c)
+                    .await
+                    .map_err(|e| anyhow!("cell {}/{}: {e}", c.vat, c.name))?;
+            }
+        }
         wait_for_bucket(&bucket).await;
         cluster_tasks.push(node.start_renewal());
         let mine = cluster_boot(&node, &specs).await;

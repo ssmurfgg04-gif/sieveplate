@@ -5,6 +5,7 @@ pub mod capsession;
 pub mod cluster;
 pub mod compaction;
 pub mod facets;
+mod guest;
 pub mod host;
 mod mail;
 pub mod migration;

@@ -80,6 +80,10 @@ fn start_with(dir: &std::path::Path, name: &str, spec: impl Fn(u16) -> String) -
         .arg("--root")
         .arg(nd.join("root"))
         .env("SIEVE_NODE", name)
+        .env(
+            "SIEVE_WASM_MODULE_DIRS",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/cells"),
+        )
         .env("SIEVE_API_URL", format!("http://127.0.0.1:{port}"))
         .stdout(Stdio::piped())
         .spawn()
@@ -173,19 +177,37 @@ fn add(entry: u16, i: usize) {
 
 const SENDERS: usize = 3;
 
+const COUNTER: &str = "template = \"builtin:counter\"";
+const WASM_COUNTER: &str = "template = \"wasm:counter.wasm\"";
+const SENDER: &str = "template = \"builtin:sender\"";
+
+/// The same as a cell in a process of its own, where those can run.
+fn jailed(template: &str) -> String {
+    if cfg!(target_os = "linux") {
+        format!("{template}\nisolation = \"process\"")
+    } else {
+        template.to_string()
+    }
+}
+
 /// Senders that each send ones to the same two counters.
-fn mail_spec(bucket: &std::path::Path, port: u16) -> String {
+fn mail_spec(
+    bucket: &std::path::Path,
+    port: u16,
+    [ta, tb]: [&str; 2],
+    senders: [&str; SENDERS],
+) -> String {
     let mut s = spec(bucket, port);
     s.truncate(s.find("\n[[cell]]").unwrap());
-    for t in ["ta", "tb"] {
+    for (t, what) in [("ta", ta), ("tb", tb)] {
         s.push_str(&format!(
-            "\n[[cell]]\nname = \"{t}\"\nvat = \"core\"\ntemplate = \"builtin:counter\"\n\
+            "\n[[cell]]\nname = \"{t}\"\nvat = \"core\"\n{what}\n\
              \n[[api.allow]]\ncell = \"core/{t}\"\nkinds = [\"get\"]\nread_kinds = [\"get\"]\n"
         ));
     }
-    for i in 0..SENDERS {
+    for (i, what) in senders.iter().enumerate() {
         s.push_str(&format!(
-            "\n[[cell]]\nname = \"s{i}\"\nvat = \"core\"\ntemplate = \"builtin:sender\"\n\
+            "\n[[cell]]\nname = \"s{i}\"\nvat = \"core\"\n{what}\n\
              caps = [{{ to = \"core/ta\", rights = [\"send\"] }}, {{ to = \"core/tb\", rights = [\"send\"] }}]\n\
              \n[[api.allow]]\ncell = \"core/s{i}\"\nkinds = [\"send\", \"sent\"]\n"
         ));
@@ -198,11 +220,30 @@ fn mail_spec(bucket: &std::path::Path, port: u16) -> String {
 /// have sent is what the counters have got.
 #[test]
 fn messages_between_cells_survive_killed_nodes() {
+    mail_and_kills("mail", [COUNTER; 2], [SENDER; SENDERS]);
+}
+
+/// The same with cells of every kind: WebAssembly, processes and plain ones.
+#[test]
+fn cells_of_every_kind_survive_killed_nodes() {
+    let (counter, sender) = (jailed(COUNTER), jailed(SENDER));
+    mail_and_kills(
+        "kinds",
+        [WASM_COUNTER, &counter],
+        [&sender, SENDER, &sender],
+    );
+}
+
+fn mail_and_kills(tag: &str, counters: [&str; 2], senders: [&str; SENDERS]) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    let dir = std::env::temp_dir().join(format!("sp-cluster-mail-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sp-cluster-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let bucket = dir.join("bucket");
-    let node = |name: &str| start_with(&dir, name, |port| mail_spec(&bucket, port));
+    let node = |name: &str| {
+        start_with(&dir, name, |port| {
+            mail_spec(&bucket, port, counters, senders)
+        })
+    };
     let mut nodes: Vec<Node> = ["n0", "n1", "n2"].iter().map(|n| node(n)).collect();
     let ports = std::sync::Mutex::new(nodes.iter().map(|n| n.port).collect::<Vec<_>>());
     let (stop, answered) = (AtomicBool::new(false), AtomicU64::new(0));

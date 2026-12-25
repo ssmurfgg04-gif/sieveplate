@@ -40,6 +40,7 @@ use sieveplate_store::{
 };
 
 use crate::balance::Moves;
+use crate::guest::Guests;
 use crate::host::{CellSpec, Host};
 use crate::mail::{cluster_hosts, Mail, PeerCarrier, Trailer};
 use crate::objtier::{cell_id, decode_export, fence_err};
@@ -90,6 +91,7 @@ pub struct ClusterNode {
     pub(crate) ttl: Duration,
     scan: Mutex<ScanState>,
     pub(crate) moves: Moves,
+    guests: Arc<Guests>,
     /// Background tasks that end with this node.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
@@ -233,6 +235,7 @@ impl ClusterNode {
         let owned = Arc::new(Mutex::new(HashMap::new()));
         let leases = Arc::new(LeaseManager::with_sessions(bucket.clone(), &id, cfg, dir));
         let mail = Mail::new(host.clone(), bucket.clone(), leases.clone());
+        let guests = Guests::install(&host);
         Self {
             renew_every,
             ttl: cfg.ttl,
@@ -257,6 +260,7 @@ impl ClusterNode {
             cell_locks: Mutex::new(HashMap::new()),
             scan: Mutex::new(ScanState::default()),
             moves: Moves::default(),
+            guests,
             tasks: Mutex::new(Vec::new()),
         }
     }
@@ -653,8 +657,22 @@ impl ClusterNode {
         let _ = tokio::task::spawn_blocking(move || session.release(&l)).await;
     }
 
+    /// Can this node run this cell? For a process or WebAssembly cell it
+    /// finds out by starting its template once (not the cell).
+    pub async fn check(&self, spec: &CellSpec) -> Result<(), CellError> {
+        let spec = crate::guest::in_a_vat(spec)?;
+        self.guests.check(&spec.template).await?;
+        self.host.registry.build(&spec.template).map(|_| ())
+    }
+
     /// Create a new cell owned by this node and checkpoint it durably.
+    ///
+    /// A process or WebAssembly cell runs under the same sandbox as on a
+    /// single machine, and is saved, moved and taken over like any other.
+    /// Every node needs what it runs: the template, or the module's file.
     pub async fn create(&self, spec: &CellSpec) -> Result<(), CellError> {
+        let spec = &crate::guest::in_a_vat(spec)?;
+        self.guests.check(&spec.template).await?;
         let id = cell_id(&spec.vat, &spec.name);
         let _g = self.cell_lock(&id).write_owned().await;
         let (lease, _) = self.claim_async(&id, None).await.map_err(fence_err)?;
@@ -781,6 +799,7 @@ impl ClusterNode {
         } else {
             post
         };
+        self.guests.check(&export.cell.template).await?;
         export.cell.caps = self.localize_caps(&export.cell.caps, saver).await?;
         let (vat, name) = (export.vat.clone(), export.cell.name.clone());
         // A leftover local copy (e.g. failed destroy earlier) is replaced.
