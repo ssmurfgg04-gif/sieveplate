@@ -264,7 +264,15 @@ fn send_all_the_time(
 async fn in_time<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
     match tokio::time::timeout(Duration::from_secs(60), f).await {
         Ok(r) => r,
-        Err(_) => panic!("{what} does not come to an end"),
+        Err(_) => {
+            let me = std::process::id().to_string();
+            let _ = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("sample {me} 1 -mayDie 2>/dev/null || for t in /proc/{me}/task/*; do cat $t/comm $t/wchan; echo; done"))
+                .stdout(std::process::Stdio::inherit())
+                .status();
+            panic!("{what} does not come to an end")
+        }
     }
 }
 
