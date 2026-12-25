@@ -2,17 +2,20 @@
 //! comes back.
 //!
 //! Both ends prove they can read the cluster's bucket: the replica publishes
-//! a random key in its session record, and every frame after the greeting
-//! carries an HMAC under a key derived from it and from both sides' nonces.
-//! A stranger on the network can neither inject saves nor pretend to have
-//! stored them. The payload is not encrypted (nor is the plain-HTTP bucket
-//! traffic): run both on a private network.
+//! a random key in its session record, and every frame after the greeting is
+//! encrypted (ChaCha20-Poly1305) under a key derived from it and from both
+//! sides' nonces. A stranger on the network can neither read saves, nor
+//! inject them, nor pretend to have stored them. Whoever can read the bucket
+//! or its traffic can: reach it over `https://`.
 //!
-//! Frame: `u32 length | payload | 32-byte HMAC` (the greeting has no HMAC).
+//! Frame: `u32 length | payload` (greeting), then `u32 length | sealed
+//! payload | 16-byte tag`, the length being that of what follows it.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use serde::{Deserialize, Serialize};
 use sieveplate_store::objstore::hmac_sha256;
 use sieveplate_store::replica_journal::{JournalError, ReplicaJournal};
@@ -78,59 +81,61 @@ fn nonce() -> String {
     h
 }
 
-/// One authenticated direction pair.
+/// Both directions of one connection, encrypted.
 struct Sealer {
-    key: [u8; 32],
+    cipher: ChaCha20Poly1305,
     sent: u64,
     received: u64,
     /// 0 for the dialing side, 1 for the replica.
     side: u8,
 }
 
+/// The key is of one connection only, and there each side counts its frames.
+fn frame_nonce(side: u8, n: u64) -> Nonce {
+    let mut b = [0u8; 12];
+    b[0] = side;
+    b[4..].copy_from_slice(&n.to_le_bytes());
+    b.into()
+}
+
 impl Sealer {
     fn new(listener_key: &str, hello: &Hello, back: &HelloBack, side: u8) -> Self {
         let msg = format!(
-            "sieve-replica-1\n{}\n{}\n{}\n{}\n{}",
+            "sieve-replica-2\n{}\n{}\n{}\n{}\n{}",
             hello.node, hello.sid, hello.nonce, back.nonce, back.journal
         );
+        let key = Key::from(hmac_sha256(listener_key.as_bytes(), msg.as_bytes()));
         Self {
-            key: hmac_sha256(listener_key.as_bytes(), msg.as_bytes()),
+            cipher: ChaCha20Poly1305::new(&key),
             sent: 0,
             received: 0,
             side,
         }
     }
 
-    fn mac(&self, side: u8, n: u64, payload: &[u8]) -> [u8; 32] {
-        let mut m = Vec::with_capacity(payload.len() + 9);
-        m.push(side);
-        m.extend_from_slice(&n.to_le_bytes());
-        m.extend_from_slice(payload);
-        hmac_sha256(&self.key, &m)
+    fn seal(&mut self, payload: &[u8]) -> std::io::Result<Vec<u8>> {
+        let nonce = frame_nonce(self.side, self.sent);
+        self.sent += 1;
+        self.cipher
+            .encrypt(&nonce, payload)
+            .map_err(|_| bad("payload too large"))
+    }
+
+    /// The next frame of the other side; anything else is an error.
+    fn open(&mut self, sealed: &[u8]) -> std::io::Result<Vec<u8>> {
+        let nonce = frame_nonce(1 - self.side, self.received);
+        self.received += 1;
+        self.cipher
+            .decrypt(&nonce, sealed)
+            .map_err(|_| bad("wrong key"))
     }
 
     async fn send(&mut self, s: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
-        let mac = self.mac(self.side, self.sent, payload);
-        self.sent += 1;
-        let mut out = Vec::with_capacity(payload.len() + 36);
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(payload);
-        out.extend_from_slice(&mac);
-        s.write_all(&out).await
+        write_plain(s, &self.seal(payload)?).await
     }
 
     async fn recv(&mut self, s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
-        let payload = read_plain(s, MAX_FRAME).await?;
-        let mut mac = [0u8; 32];
-        s.read_exact(&mut mac).await?;
-        let want = self.mac(1 - self.side, self.received, &payload);
-        self.received += 1;
-        // Compare without an early exit.
-        let diff = mac.iter().zip(want).fold(0u8, |d, (a, b)| d | (a ^ b));
-        if diff != 0 {
-            return Err(bad("wrong key"));
-        }
-        Ok(payload)
+        self.open(&read_plain(s, MAX_FRAME).await?)
     }
 }
 
@@ -170,7 +175,7 @@ impl ReplicaLink {
             let mut s = TcpStream::connect(&peer.listener.addr).await?;
             s.set_nodelay(true)?;
             let hello = Hello {
-                v: 1,
+                v: 2,
                 node: me.to_string(),
                 sid: sid.to_string(),
                 nonce: nonce(),
@@ -268,7 +273,7 @@ async fn connection(
                     .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
         };
         // Both become directory names here.
-        if hello.v != 1 || !plain(&hello.node) || !plain(&hello.sid) {
+        if hello.v != 2 || !plain(&hello.node) || !plain(&hello.sid) {
             return Err(bad("greeting"));
         }
         let back = HelloBack {
@@ -330,6 +335,37 @@ mod tests {
             version: v,
             bytes: vec![v as u8; len].into(),
         }
+    }
+
+    #[test]
+    fn frames_are_unreadable_and_good_for_one_place() {
+        let hello = Hello {
+            v: 2,
+            node: "a".into(),
+            sid: "s".into(),
+            nonce: nonce(),
+        };
+        let back = HelloBack {
+            journal: "j".into(),
+            nonce: nonce(),
+        };
+        let pair = || [0, 1].map(|side| Sealer::new("key", &hello, &back, side));
+        let secret = b"the state of a cell";
+        let [mut a, mut b] = pair();
+        let one = a.seal(secret).unwrap();
+        assert!(!one.windows(8).any(|w| secret.windows(8).any(|x| x == w)));
+        assert_eq!(b.open(&one).unwrap(), secret);
+        // Again, or as the second frame.
+        assert!(b.open(&one).is_err());
+        // Back to where it came from.
+        let [mut a, _] = pair();
+        let one = a.seal(secret).unwrap();
+        assert!(a.open(&one).is_err());
+        // Changed on the way.
+        let [_, mut b] = pair();
+        let mut bent = one;
+        bent[3] ^= 1;
+        assert!(b.open(&bent).is_err());
     }
 
     #[tokio::test]

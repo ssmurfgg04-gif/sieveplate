@@ -12,8 +12,8 @@ approximated.** Concretely:
   fail. If the endpoint ignores conditional writes, `open` returns
   `ObjError::Unsupported` — fencing on such a store would be silently unsafe,
   so we do not run on it.
-* `https://` endpoints are refused (no TLS client is built in) rather than
-  downgraded.
+* An `https://` endpoint whose certificate is not trusted, valid and its own
+  gets no request; there is no falling back to `http://` ([tls.md](tls.md)).
 * Keys outside `[A-Za-z0-9._~/-]` or with `..`/empty segments are refused,
   not escaped.
 * A checkpoint write with an incarnation below the high-water mark is refused
@@ -145,9 +145,9 @@ node, and the random id of the journal on that node's disk.
 
 Use `second-machine` where fast saves matter more than surviving the loss of
 two machines at once, and give the nodes disks that survive a restart. The
-frames between nodes are authenticated with a key that only readers of the
-bucket know, but not encrypted, as is the plain-HTTP bucket traffic: keep both
-on a private network.
+frames between nodes are encrypted with a key that only readers of the bucket
+know, so reach the bucket over `https://` ([tls.md](tls.md)) unless its network
+is private.
 
 ## Handoff (migrate / relocate / takeover)
 

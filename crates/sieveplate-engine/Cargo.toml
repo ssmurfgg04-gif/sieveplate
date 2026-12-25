@@ -30,6 +30,7 @@ thiserror.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
 bincode.workspace = true
+chacha20poly1305.workspace = true
 wasmtime = { version = "51.0.2", optional = true }
 wasmtime-wasi = { version = "51.0.2", optional = true }
 wat = { version = "1.261.0", optional = true }
