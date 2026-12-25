@@ -29,9 +29,10 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::objstore::{ObjError, ObjectStore, PutCond};
-use crate::savelog::Save;
+use crate::savelog::{follow, Fold, History, Steps};
 use crate::session::SessionDirectory;
 
 /// Fencing errors.
@@ -455,9 +456,131 @@ pub struct CkptMeta {
     pub deleted: bool,
 }
 
+/// What a checkpoint's data object holds, if it is not the whole state: the
+/// patches ([`crate::bytepatch`]) that lead on from an older data object.
+///
+/// So that reading one costs two rounds of the bucket however long the chain
+/// is, it names all the objects before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChainObject {
+    head: ChainHead,
+    patches: Vec<Arc<[u8]>>,
+}
+
+/// First line of a chain object. The patches follow it, then the SHA-256 of
+/// everything before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ChainHead {
+    /// Data objects before this one: a whole state, then chain objects.
+    before: Vec<String>,
+    /// Bytes of patches in the whole chain, this object included.
+    patched: u64,
+    /// Lengths of the patches in this object.
+    patches: Vec<u64>,
+}
+
+/// Most chain objects behind one whole state.
+const CHAIN_OBJECTS: usize = 16;
+/// Patches on a whole state may take half its size, and at least this much.
+const CHAIN_BYTES: u64 = 4096;
+/// A state up to this size is written whole.
+const WHOLE_BELOW: usize = 16 * 1024;
+
+impl ChainObject {
+    fn new(before: Vec<String>, patched: u64, patches: Vec<Arc<[u8]>>) -> Self {
+        Self {
+            head: ChainHead {
+                before,
+                patched,
+                patches: patches.iter().map(|p| p.len() as u64).collect(),
+            },
+            patches,
+        }
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, FenceError> {
+        let mut b = serde_json::to_vec(&self.head).map_err(|e| FenceError::Codec(e.to_string()))?;
+        b.push(b'\n');
+        for p in &self.patches {
+            b.extend_from_slice(p);
+        }
+        let sum = Sha256::digest(&b);
+        b.extend_from_slice(&sum);
+        Ok(b)
+    }
+
+    fn decode(b: &[u8]) -> Result<Self, FenceError> {
+        let bad = |m: &str| FenceError::Codec(format!("checkpoint patches: {m}"));
+        let (body, sum) = b.split_last_chunk::<32>().ok_or_else(|| bad("too short"))?;
+        if Sha256::digest(body).as_slice() != sum {
+            return Err(bad("checksum mismatch"));
+        }
+        let at = body.iter().position(|c| *c == b'\n');
+        let (head, rest) = body.split_at(at.ok_or_else(|| bad("no header"))?);
+        let head: ChainHead = serde_json::from_slice(head).map_err(|e| bad(&e.to_string()))?;
+        let (mut rest, mut patches) = (&rest[1..], Vec::new());
+        for n in &head.patches {
+            let n = usize::try_from(*n).unwrap_or(usize::MAX);
+            let (p, r) = rest.split_at_checked(n).ok_or_else(|| bad("truncated"))?;
+            patches.push(Arc::from(p));
+            rest = r;
+        }
+        Ok(Self { head, patches })
+    }
+}
+
+/// Is `key` the name of a [`ChainObject`]?
+fn is_chain(key: &str) -> bool {
+    key.rsplit('/').next().is_some_and(|n| n.starts_with("c-"))
+}
+
+/// Length of the state a patch leads to.
+fn patched_len(p: &[u8]) -> u64 {
+    p.first_chunk::<8>().map_or(0, |b| u64::from_le_bytes(*b))
+}
+
+/// Read a data object and, if it is part of a chain, what it builds on.
+/// `None`: something of it is gone, so it has been replaced meanwhile.
+fn read_data(store: &dyn ObjectStore, key: &str) -> Result<Option<Vec<u8>>, FenceError> {
+    let Some(b) = store.get_blob(key)? else {
+        return Ok(None);
+    };
+    if !is_chain(key) {
+        return Ok(Some(b));
+    }
+    let top = ChainObject::decode(&b)?;
+    let mut whole = Vec::new();
+    let mut patches = Vec::new();
+    let read = crate::parallel(&top.head.before, CHAIN_OBJECTS + 1, |k| store.get_blob(k));
+    for (k, r) in top.head.before.iter().zip(read) {
+        match r? {
+            None => return Ok(None),
+            Some(b) if is_chain(k) => patches.extend(ChainObject::decode(&b)?.patches),
+            Some(b) => whole = b,
+        }
+    }
+    patches.extend(top.patches);
+    follow(&whole, &patches).map(Some)
+}
+
+/// Delete a data object that no checkpoint names any more, and what it
+/// builds on. Best effort.
+fn delete_data(store: &dyn ObjectStore, key: &str) {
+    if is_chain(key) {
+        if let Ok(Some(b)) = store.get_blob(key) {
+            for k in ChainObject::decode(&b).map_or(Vec::new(), |c| c.head.before) {
+                let _ = store.delete_blob(&k);
+            }
+        }
+    }
+    let _ = store.delete_blob(key);
+}
+
 /// Incarnation-fenced checkpoint store over a bucket.
 ///
-/// Data objects are immutable and sequence-named, so they are written with
+/// A checkpoint is one data object with the whole state, or a chain: a whole
+/// state and patches on it, so that a large state of which little changed
+/// need not be written again. Data objects are immutable and sequence-named, so they are written with
 /// [`ObjectStore::put_blob`] (no consensus round on a quorum bucket); only
 /// the meta record goes through a conditional write. The meta record this
 /// store last wrote or read is cached with its ETag, so a writer that keeps
@@ -494,7 +617,7 @@ impl CheckpointStore {
             .name("sieve-ckpt-gc".into())
             .spawn(move || {
                 while let Ok(k) = rx.recv() {
-                    let _ = bucket.delete_blob(&k);
+                    delete_data(bucket.as_ref(), &k);
                 }
             });
         Self {
@@ -509,9 +632,7 @@ impl CheckpointStore {
             Some(tx) => {
                 let _ = tx.lock().unwrap_or_else(|p| p.into_inner()).send(key);
             }
-            None => {
-                let _ = self.store.delete_blob(&key);
-            }
+            None => delete_data(self.store.as_ref(), &key),
         }
     }
 
@@ -589,7 +710,13 @@ impl CheckpointStore {
     /// A write that brings the checkpoint up to a save of the owner's save
     /// log carries the incarnation and version of that save in its name: see
     /// [`CheckpointStore::holds_save`].
-    fn data_key(id: &str, incarnation: u64, seq: u64, save: Option<(u64, u64)>) -> String {
+    fn data_key(
+        id: &str,
+        kind: char,
+        incarnation: u64,
+        seq: u64,
+        save: Option<(u64, u64)>,
+    ) -> String {
         static N: AtomicU64 = AtomicU64::new(0);
         static PROCESS: OnceLock<u64> = OnceLock::new();
         let p = PROCESS.get_or_init(|| {
@@ -601,7 +728,7 @@ impl CheckpointStore {
         let v = save
             .map(|(i, v)| format!("-v{i:016x}-{v:016x}"))
             .unwrap_or_default();
-        format!("ckpt/{id}/d-{incarnation:016x}-{seq:016x}-{p:016x}{n:x}{v}")
+        format!("ckpt/{id}/{kind}-{incarnation:016x}-{seq:016x}-{p:016x}{n:x}{v}")
     }
 
     /// Does the checkpoint `meta` describes hold save number `version` of
@@ -610,13 +737,16 @@ impl CheckpointStore {
     /// name an older save than the checkpoint has (in a pack kept for
     /// another cell's sake), and that one must not replace it.
     pub fn holds_save(meta: &CkptMeta, incarnation: u64, version: u64) -> bool {
-        let saved = || {
-            let name = meta.data_key.as_deref()?.rsplit('/').next()?;
-            let (i, v) = name.rsplit_once("-v")?.1.split_once('-')?;
-            let hex = |s| u64::from_str_radix(s, 16).ok();
-            Some((hex(i)?, hex(v)?))
-        };
-        saved().is_some_and(|(i, v)| i == incarnation && v >= version)
+        Self::save_held(meta).is_some_and(|(i, v)| i == incarnation && v >= version)
+    }
+
+    /// `(incarnation, version)` of the save the checkpoint holds, if it
+    /// holds one.
+    fn save_held(meta: &CkptMeta) -> Option<(u64, u64)> {
+        let name = meta.data_key.as_deref()?.rsplit('/').next()?;
+        let (i, v) = name.rsplit_once("-v")?.1.split_once('-')?;
+        let hex = |s| u64::from_str_radix(s, 16).ok();
+        Some((hex(i)?, hex(v)?))
     }
 
     /// Write a checkpoint under `incarnation`. Rejects with
@@ -656,8 +786,8 @@ impl CheckpointStore {
                     hwm,
                 });
             }
-            let data_key =
-                Self::data_key(id, incarnation, seq + 1, version.map(|v| (incarnation, v)));
+            let save = version.map(|v| (incarnation, v));
+            let data_key = Self::data_key(id, 'd', incarnation, seq + 1, save);
             self.store.put_blob(&data_key, bytes)?;
             let m = CkptMeta {
                 incarnation,
@@ -681,8 +811,8 @@ impl CheckpointStore {
     /// The owner writes a save its session acknowledged into the ordinary
     /// checkpoint, unless the cell moved on: a newer incarnation owns it, or
     /// it was deleted. `Ok(false)`: moved on, nothing written.
-    pub fn restore(&self, save: &Save) -> Result<bool, FenceError> {
-        self.put_unless_moved_on(save, save.incarnation)
+    pub(crate) fn restore(&self, f: &Fold) -> Result<bool, FenceError> {
+        self.put_unless_moved_on(&f.history, f.save.incarnation, Some(&f.save.bytes))
     }
 
     /// Like [`CheckpointStore::restore`], on behalf of an owner whose session
@@ -691,25 +821,31 @@ impl CheckpointStore {
     /// older state), and makes repeating this harmless: whoever comes second
     /// finds the mark raised and leaves the cell to its next owner, which
     /// will claim it with exactly that incarnation.
-    pub fn hand_over(&self, save: &Save) -> Result<bool, FenceError> {
-        self.put_unless_moved_on(save, save.incarnation + 1)
+    pub(crate) fn hand_over(&self, h: &History) -> Result<bool, FenceError> {
+        self.put_unless_moved_on(h, h.incarnation + 1, None)
     }
 
-    fn put_unless_moved_on(&self, save: &Save, write_as: u64) -> Result<bool, FenceError> {
-        let id = save.id.as_str();
+    fn put_unless_moved_on(
+        &self,
+        h: &History,
+        write_as: u64,
+        state: Option<&[u8]>,
+    ) -> Result<bool, FenceError> {
+        let id = h.id.as_str();
+        let mut replaced = 0;
         loop {
             let cur = self.meta(id)?;
             let etag = cur.as_ref().map(|(_, e)| e.as_str());
             let (seq, old_key) = match &cur {
-                Some((m, _)) if m.incarnation > save.incarnation || m.deleted => return Ok(false),
+                Some((m, _)) if m.incarnation > h.incarnation || m.deleted => return Ok(false),
                 // The checkpoint is as new as this save, or newer.
                 Some((m, _))
-                    if m.incarnation == save.incarnation
-                        && Self::holds_save(m, save.incarnation, save.version) =>
+                    if m.incarnation == h.incarnation
+                        && Self::holds_save(m, h.incarnation, h.version) =>
                 {
                     let mut m = m.clone();
                     m.incarnation = write_as;
-                    if write_as == save.incarnation || self.cas_meta(id, &m, etag)? {
+                    if write_as == h.incarnation || self.cas_meta(id, &m, etag)? {
                         return Ok(true);
                     }
                     continue;
@@ -717,13 +853,22 @@ impl CheckpointStore {
                 Some((m, _)) => (m.seq, m.data_key.clone()),
                 None => (0, None),
             };
-            let data_key = Self::data_key(
-                id,
-                write_as,
-                seq + 1,
-                Some((save.incarnation, save.version)),
-            );
-            self.store.put_blob(&data_key, &save.bytes)?;
+            let have = cur
+                .as_ref()
+                .and_then(|(m, _)| Self::save_held(m))
+                .filter(|(i, _)| *i == h.incarnation)
+                .map(|(_, v)| v);
+            let Some((kind, body)) = self.data_for(h, have, old_key.as_deref(), state)? else {
+                // Replaced while we were reading it: look again.
+                replaced += 1;
+                if replaced > 20 {
+                    return Err(FenceError::Contended { id: id.into() });
+                }
+                continue;
+            };
+            let save = Some((h.incarnation, h.version));
+            let data_key = Self::data_key(id, kind, write_as, seq + 1, save);
+            self.store.put_blob(&data_key, &body)?;
             let m = CkptMeta {
                 incarnation: write_as,
                 seq: seq + 1,
@@ -731,13 +876,106 @@ impl CheckpointStore {
                 deleted: false,
             };
             if self.cas_meta(id, &m, etag)? {
-                if let Some(k) = old_key {
+                if let Some(k) = old_key.filter(|_| kind == 'd') {
                     self.drop_data(k);
                 }
                 return Ok(true);
             }
             let _ = self.store.delete_blob(&data_key);
         }
+    }
+
+    /// The data object that brings the checkpoint from save `have` (stored
+    /// at `old_key`) to the newest save of `h`, and its kind: patches (`c`)
+    /// where they are the smaller part, else the whole state (`d`), which is
+    /// `state` if the caller has it. `None`: `old_key` is gone.
+    fn data_for(
+        &self,
+        h: &History,
+        have: Option<u64>,
+        old_key: Option<&str>,
+        state: Option<&[u8]>,
+    ) -> Result<Option<(char, Vec<u8>)>, FenceError> {
+        if let Some(b) = state.filter(|b| b.len() <= WHOLE_BELOW) {
+            return Ok(Some(('d', b.to_vec())));
+        }
+        let (steps, old_key) = match (h.steps(have), old_key) {
+            // Everything it takes is in the log.
+            (
+                Some(Steps {
+                    whole: Some(w),
+                    patches,
+                }),
+                _,
+            ) => {
+                let b = match state {
+                    Some(b) => b.to_vec(),
+                    None => follow(&w, &patches)?,
+                };
+                return Ok(Some(('d', b)));
+            }
+            (Some(s), Some(k)) => (s, k),
+            _ => {
+                return state.map(|b| Some(('d', b.to_vec()))).ok_or_else(|| {
+                    FenceError::Codec(format!(
+                        "{}: what leads to save {} is missing (its checkpoint holds {have:?})",
+                        h.id, h.version
+                    ))
+                })
+            }
+        };
+        let (mut before, mut patched) = (vec![old_key.to_string()], 0);
+        if is_chain(old_key) {
+            let Some(b) = self.store.get_blob(old_key)? else {
+                return Ok(None);
+            };
+            let old = ChainObject::decode(&b)?;
+            before.splice(0..0, old.head.before);
+            patched = old.head.patched;
+        }
+        patched += steps.patches.iter().map(|p| p.len() as u64).sum::<u64>();
+        let len = steps.patches.last().map_or(0, |p| patched_len(p));
+        if before.len() <= CHAIN_OBJECTS && patched <= (len / 2).max(CHAIN_BYTES) {
+            let c = ChainObject::new(before, patched, steps.patches);
+            return Ok(Some(('c', c.encode()?)));
+        }
+        let b = match state {
+            Some(b) => b.to_vec(),
+            None => match read_data(self.store.as_ref(), old_key)? {
+                Some(old) => follow(&old, &steps.patches)?,
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(('d', b)))
+    }
+
+    /// The state that `h` leads to, from what the log and this cell's
+    /// checkpoint hold. `None`: the checkpoint is as new, or newer.
+    pub(crate) fn resolve(&self, h: &History) -> Result<Option<Vec<u8>>, FenceError> {
+        for _ in 0..20 {
+            let cur = self.meta(&h.id)?;
+            if cur
+                .as_ref()
+                .is_some_and(|(m, _)| m.incarnation > h.incarnation)
+            {
+                return Ok(None);
+            }
+            let held = cur.as_ref().and_then(|(m, _)| Self::save_held(m));
+            let have = held.filter(|(i, _)| *i == h.incarnation).map(|(_, v)| v);
+            if have.is_some_and(|v| v >= h.version) {
+                return Ok(None);
+            }
+            let missing = || FenceError::Codec(format!("{}: part of a save is missing", h.id));
+            let steps = h.steps(have).ok_or_else(missing)?;
+            if let Some(w) = &steps.whole {
+                return follow(w, &steps.patches).map(Some);
+            }
+            let key = cur.and_then(|(m, _)| m.data_key).ok_or_else(missing)?;
+            if let Some(b) = read_data(self.store.as_ref(), &key)? {
+                return follow(&b, &steps.patches).map(Some);
+            }
+        }
+        Err(FenceError::Contended { id: h.id.clone() })
     }
 
     /// Raise the HWM to `incarnation` without changing data (claim-time
@@ -786,7 +1024,7 @@ impl CheckpointStore {
         let Some(k) = m.data_key.filter(|_| !m.deleted) else {
             return Ok(None);
         };
-        match self.store.get_blob(&k)? {
+        match read_data(self.store.as_ref(), &k)? {
             Some(b) => Ok(Some(b)),
             // Replaced since (same incarnation): follow the new record.
             None => Ok(self.get(id)?.map(|(_, _, b)| b)),
@@ -795,20 +1033,27 @@ impl CheckpointStore {
 
     /// Latest checkpoint: `(incarnation, seq, bytes)`.
     pub fn get(&self, id: &str) -> Result<Option<(u64, u64, Vec<u8>)>, FenceError> {
-        let Some((m, _)) = self.meta(id)? else {
-            return Ok(None);
-        };
-        if m.deleted {
-            return Ok(None);
-        }
-        let Some(k) = m.data_key else {
-            return Ok(None);
-        };
-        match self.store.get_blob(&k)? {
-            Some(b) => Ok(Some((m.incarnation, m.seq, b))),
-            None => Err(FenceError::Obj(ObjError::Io(format!(
-                "checkpoint {id} meta points at missing {k}"
-            )))),
+        let mut last = None;
+        loop {
+            let Some((m, _)) = self.meta(id)? else {
+                return Ok(None);
+            };
+            if m.deleted {
+                return Ok(None);
+            }
+            let Some(k) = m.data_key else {
+                return Ok(None);
+            };
+            if let Some(b) = read_data(self.store.as_ref(), &k)? {
+                return Ok(Some((m.incarnation, m.seq, b)));
+            }
+            // Replaced between the two reads, unless the record stands.
+            if last.as_ref() == Some(&k) {
+                return Err(FenceError::Obj(ObjError::Io(format!(
+                    "checkpoint {id} meta points at missing {k}"
+                ))));
+            }
+            last = Some(k);
         }
     }
 
@@ -833,7 +1078,7 @@ impl CheckpointStore {
             };
             if self.cas_meta(id, &t, Some(&etag))? {
                 if let Some(k) = m.data_key {
-                    self.store.delete_blob(&k)?;
+                    delete_data(self.store.as_ref(), &k);
                 }
                 return Ok(());
             }

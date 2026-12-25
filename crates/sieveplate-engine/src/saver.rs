@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sieveplate_core::{CellError, Post};
-use sieveplate_store::savelog::Save;
+use sieveplate_store::savelog::{Part, Save};
 use sieveplate_store::session::{BoundLease, NodeSession, ReplicaChange};
 use sieveplate_store::FenceError;
 use tokio::sync::oneshot;
@@ -423,7 +423,8 @@ impl Saver {
             // Everything up to here the bucket has; this batch it does not.
             let first = saves.iter().map(|s| s.version).min().unwrap_or(1);
             let through = self.session.sent_through().min(first - 1);
-            match link.store(&saves, through, self.opts.replica_timeout).await {
+            let parts: Vec<Part> = saves.iter().map(Save::part).collect();
+            match link.store(&parts, through, self.opts.replica_timeout).await {
                 Ok(()) => {
                     self.session.replicated(sid, saves);
                     lock(&self.link).open = Some(link);

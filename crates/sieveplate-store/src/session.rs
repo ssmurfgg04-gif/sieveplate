@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::bytepatch;
 use crate::fencing::{
     claim_check, lease_key, read_wire, wall_ms, CheckpointStore, Claimable, FenceError, Held,
     LeaseConfig, LossWatch, WireLease, BOUND_EXPIRES_MS,
@@ -41,7 +42,7 @@ use crate::fencing::{
 use crate::objstore::{ObjError, ObjectStore, PutCond};
 use crate::parallel;
 use crate::replica_journal::{JournalError, ReplicaJournal};
-use crate::savelog::{decode_saves, encode_saves, newest, Save, SaveLog, COLD_AFTER};
+use crate::savelog::{decode_parts, encode_parts, Follows, History, Save, SaveLog, COLD_AFTER};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -565,16 +566,16 @@ impl SessionDirectory {
     }
 
     /// Every save a fenced session holds, newest per cell.
-    fn collect_saves(&self, key: &str, st: &Stored) -> Result<Vec<Save>, FenceError> {
+    fn collect_saves(&self, key: &str, st: &Stored) -> Result<Vec<History>, FenceError> {
         let mut all = if st.inline.is_empty() {
             Vec::new()
         } else {
-            decode_saves(&st.inline)?
+            decode_parts(&st.inline)?
         };
         let packs = parallel(&st.rec.packs, 8, |n| {
             let k = pack_key(&st.rec.node, &st.rec.sid, *n);
             match self.store.get_blob(&k)? {
-                Some(b) => decode_saves(&b),
+                Some(b) => decode_parts(&b),
                 None => Err(FenceError::Codec(format!("{key}: pack {n} is missing"))),
             }
         });
@@ -582,7 +583,7 @@ impl SessionDirectory {
             all.extend(p?);
         }
         let Some(r) = &st.rec.replica else {
-            return Ok(newest(all).into_values().collect());
+            return Ok(History::collect(all));
         };
         // The replica may have acknowledged saves the bucket never got: only
         // its own journal, the very one the record names, can tell.
@@ -596,7 +597,7 @@ impl SessionDirectory {
         match mine {
             Some(Ok(v)) => {
                 all.extend(v.into_iter().filter(|s| s.version > r.since));
-                return Ok(newest(all).into_values().collect());
+                return Ok(History::collect(all));
             }
             Some(Err(JournalError::Unknown)) | None => {}
             Some(Err(e)) => return Err(FenceError::Codec(e.to_string())),
@@ -616,7 +617,7 @@ impl SessionDirectory {
              alone. Saves acknowledged after the last upload are lost.",
             st.rec.node, r.node
         ));
-        Ok(newest(all).into_values().collect())
+        Ok(History::collect(all))
     }
 
     /// Move a fenced session's saves into the ordinary checkpoints. Safe to
@@ -1064,10 +1065,10 @@ impl NodeSession {
             };
             (s.log.plan(batch), replica)
         };
-        if let Some((n, saves)) = &plan.pack {
+        if let Some((n, parts)) = &plan.pack {
             let (k, body) = (
                 pack_key(&self.node, sid, *n),
-                Arc::<[u8]>::from(encode_saves(saves.iter())),
+                Arc::<[u8]>::from(encode_parts(parts.iter())),
             );
             loop {
                 let (store, k, body) = (self.store.clone(), k.clone(), body.clone());
@@ -1081,7 +1082,7 @@ impl NodeSession {
         let inline = if plan.inline.is_empty() {
             Vec::new()
         } else {
-            encode_saves(plan.inline.iter())
+            encode_parts(plan.inline.iter())
         };
         let mut rec = self.record(sid, 0);
         rec.packs = plan.packs.clone();
@@ -1154,26 +1155,53 @@ impl NodeSession {
         Ok(())
     }
 
-    /// Number the current states of some cells for saving under `sid`.
+    /// Number the current states of some cells for saving under `sid`, and
+    /// find out what changed in them. One caller at a time, which commits
+    /// them (or hands them to the replica) before it numbers more.
     /// `Lost` if that session is over.
     pub fn number(
         &self,
         sid: &str,
         states: Vec<(String, u64, Vec<u8>)>,
     ) -> Result<Vec<Save>, FenceError> {
-        let mut s = lock(&self.saves);
-        if s.sid.as_deref() != Some(sid) || self.sid().as_deref() != Some(sid) {
-            return Err(self.over(sid));
-        }
-        Ok(states
-            .into_iter()
-            .map(|(id, incarnation, bytes)| Save {
-                id,
-                incarnation,
-                version: s.log.next_version(),
-                bytes: bytes.into(),
+        let current = |s: &Saves| {
+            let same = s.sid.as_deref() == Some(sid) && self.sid().as_deref() == Some(sid);
+            same.then_some(()).ok_or_else(|| self.over(sid))
+        };
+        let before: Vec<_> = {
+            let mut s = lock(&self.saves);
+            current(&s)?;
+            states
+                .iter()
+                .map(|(id, inc, b)| s.log.compare_with(id, *inc, b.len()))
+                .collect()
+        };
+        // Compared without the lock: it takes a while for a large state.
+        let follows: Vec<Option<Follows>> = states
+            .iter()
+            .zip(&before)
+            .map(|((_, _, b), before)| {
+                let (from, old) = before.as_ref()?;
+                let patch = bytepatch::diff(old, b, b.len() / 2)?.into();
+                Some(Follows { from: *from, patch })
             })
-            .collect())
+            .collect();
+        let mut s = lock(&self.saves);
+        current(&s)?;
+        let mut out = Vec::with_capacity(states.len());
+        for (((id, incarnation, bytes), before), follows) in
+            states.into_iter().zip(before).zip(follows)
+        {
+            if before.is_some() {
+                s.log.compared(&id, follows.is_some());
+            }
+            let version = s.log.next_version();
+            out.push(Save {
+                follows,
+                ..Save::whole(&id, incarnation, version, bytes)
+            });
+        }
+        Ok(out)
     }
 
     /// Commit saves to the bucket: durable there when this returns `Ok`.
@@ -1230,7 +1258,7 @@ impl NodeSession {
             return 0;
         };
         let (sid, todo) = {
-            let s = lock(&self.saves);
+            let mut s = lock(&self.saves);
             let idle = s.last_batch.is_none_or(|t| t.elapsed() >= self.cfg.ttl);
             let quiet_for = if idle { Duration::ZERO } else { COLD_AFTER };
             (s.sid.clone(), s.log.to_fold(quiet_for, 256))
@@ -1246,7 +1274,7 @@ impl NodeSession {
         let mut n = 0;
         for (v, ok) in todo.iter().zip(done) {
             if ok {
-                s.log.folded(&v.id, v.version);
+                s.log.folded(&v.save.id, v.save.version);
                 n += 1;
             }
         }
@@ -1269,7 +1297,7 @@ impl NodeSession {
             self.dir.ckpts.restore(&v)?;
             let mut s = lock(&self.saves);
             if s.sid.as_ref() == Some(&lease.sid) {
-                s.log.settled(&v.id, v.version);
+                s.log.folded(&v.save.id, v.save.version);
             }
         }
         Ok(())
@@ -1481,37 +1509,43 @@ impl NodeSession {
 
 /// Every save that is so far only in the save log of some session, live or
 /// not, newest per cell: what a restore from the bucket alone has to put on
-/// top of the ordinary checkpoints, where those are not newer (see
-/// [`CheckpointStore::holds_save`]). Saves that only a replica has on its
+/// top of the ordinary checkpoints. Saves that only a replica has on its
 /// disk are not in the bucket and not in here.
-pub fn logged_saves(store: &dyn ObjectStore) -> Result<Vec<Save>, FenceError> {
-    let mut best: HashMap<String, Save> = HashMap::new();
+pub fn logged_saves(store: &Arc<dyn ObjectStore>) -> Result<Vec<Save>, FenceError> {
+    let mut best: HashMap<String, History> = HashMap::new();
     for key in store.list("session/")? {
-        let Some(st) = read_session(store, &key)? else {
+        let Some(st) = read_session(store.as_ref(), &key)? else {
             continue;
         };
         let mut all = if st.inline.is_empty() {
             Vec::new()
         } else {
-            decode_saves(&st.inline)?
+            decode_parts(&st.inline)?
         };
         for n in &st.rec.packs {
             let k = pack_key(&st.rec.node, &st.rec.sid, *n);
             match store.get_blob(&k)? {
-                Some(b) => all.extend(decode_saves(&b)?),
+                Some(b) => all.extend(decode_parts(&b)?),
                 None => return Err(FenceError::Codec(format!("{key}: pack {n} is missing"))),
             }
         }
-        for (id, s) in newest(all) {
+        for h in History::collect(all) {
             if best
-                .get(&id)
-                .is_none_or(|have| have.incarnation < s.incarnation)
+                .get(&h.id)
+                .is_none_or(|have| have.incarnation < h.incarnation)
             {
-                best.insert(id, s);
+                best.insert(h.id.clone(), h);
             }
         }
     }
-    Ok(best.into_values().collect())
+    let ckpts = CheckpointStore::new(store.clone());
+    let mut out = Vec::new();
+    for h in best.into_values() {
+        if let Some(b) = ckpts.resolve(&h)? {
+            out.push(Save::whole(&h.id, h.incarnation, h.version, b));
+        }
+    }
+    Ok(out)
 }
 
 /// Which session a stored lease is bound to, for an orphan scan.

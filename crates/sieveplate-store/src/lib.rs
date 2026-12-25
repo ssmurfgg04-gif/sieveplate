@@ -11,6 +11,7 @@
 
 pub mod backup;
 pub mod bucket_spec;
+pub mod bytepatch;
 pub mod cas;
 pub mod chunkdedup;
 pub mod compress;

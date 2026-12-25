@@ -20,7 +20,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::savelog::{decode_saves, encode_saves, newest, Save};
+use crate::savelog::{decode_parts, encode_parts, Part};
 
 /// A new segment is started once the current one holds this much.
 const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
@@ -142,7 +142,7 @@ impl ReplicaJournal {
         &self,
         node: &str,
         sid: &str,
-        saves: &[Save],
+        saves: &[Part],
         sent_through: u64,
     ) -> Result<(), JournalError> {
         let key = (node.to_string(), sid.to_string());
@@ -156,7 +156,7 @@ impl ReplicaJournal {
         if lock(&self.sealed).contains(&key) {
             return Err(JournalError::Sealed);
         }
-        let body = encode_saves(saves.iter());
+        let body = encode_parts(saves.iter());
         let max_version = saves.iter().map(|s| s.version).max().unwrap_or(0);
         if st.segments.last().is_none_or(|s| s.len >= SEGMENT_BYTES) {
             let d = self.stream_dir(node, sid);
@@ -194,9 +194,9 @@ impl ReplicaJournal {
     }
 
     /// Takeover: refuse any further save of this session, then return the
-    /// newest save of every cell in the journal. `Unknown` if this journal
-    /// never kept anything for it.
-    pub fn seal_and_read(&self, node: &str, sid: &str) -> Result<Vec<Save>, JournalError> {
+    /// saves in the journal. `Unknown` if this journal never kept anything
+    /// for it.
+    pub fn seal_and_read(&self, node: &str, sid: &str) -> Result<Vec<Part>, JournalError> {
         let key = (node.to_string(), sid.to_string());
         let stream = {
             let streams = lock(&self.streams);
@@ -223,12 +223,12 @@ impl ReplicaJournal {
                 let Some(body) = p.get(4..4 + n) else { break };
                 // A torn record is the last thing in its segment, and was
                 // never acknowledged.
-                let Ok(v) = decode_saves(body) else { break };
+                let Ok(v) = decode_parts(body) else { break };
                 all.extend(v);
                 p = &p[4 + n..];
             }
         }
-        Ok(newest(all).into_values().collect())
+        Ok(all)
     }
 
     /// The session is over and its saves are in the bucket.
@@ -276,13 +276,8 @@ mod tests {
         d
     }
 
-    fn save(id: &str, version: u64, len: usize) -> Save {
-        Save {
-            id: id.into(),
-            incarnation: 1,
-            version,
-            bytes: vec![version as u8; len].into(),
-        }
+    fn save(id: &str, version: u64, len: usize) -> Part {
+        crate::savelog::Save::whole(id, 1, version, vec![version as u8; len]).part()
     }
 
     #[test]
@@ -309,10 +304,9 @@ mod tests {
         assert_eq!(j.id(), id, "the id belongs to the disk");
         j.begin("a", "s").unwrap();
         j.append("a", "s", &[save("z", 4, 9)], 0).unwrap();
-        let mut got = j.seal_and_read("a", "s").unwrap();
-        got.sort_by(|a, b| a.id.cmp(&b.id));
+        let got = j.seal_and_read("a", "s").unwrap();
         let v: Vec<_> = got.iter().map(|s| (s.id.as_str(), s.version)).collect();
-        assert_eq!(v, [("x", 3), ("y", 2), ("z", 4)]);
+        assert_eq!(v, [("x", 1), ("y", 2), ("x", 3), ("z", 4)]);
         assert!(matches!(
             j.append("a", "s", &[save("x", 5, 9)], 0),
             Err(JournalError::Sealed)
@@ -338,6 +332,9 @@ mod tests {
         }
         let files = segment_files(&d.join("a").join("s")).unwrap();
         assert!(files.len() <= 2, "{} segments kept", files.len());
-        assert_eq!(j.seal_and_read("a", "s").unwrap()[0].version, 40);
+        assert_eq!(
+            j.seal_and_read("a", "s").unwrap().last().unwrap().version,
+            40
+        );
     }
 }
