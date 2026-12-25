@@ -98,6 +98,10 @@ codegen-units = 16
 [profile.quick.package.zstd-sys]
 opt-level = 1
 
+# The same for the TLS library's C code; its inner loops are assembly.
+[profile.quick.package.aws-lc-sys]
+opt-level = 1
+
 # Dev builds carry no debug info: the wasmtime dependency makes debug
 # objects enormous (and slow to link) for no benefit in CI/test runs.
 [profile.dev]
