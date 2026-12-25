@@ -1,18 +1,18 @@
 # Platform support and longevity runs
 
-Status: 2026-12-17
+Status: 2026-12-25
 
 ## Platform support (item 29)
 
-Sieveplate is primarily developed and tested on Linux.
+Sieveplate is developed on Linux and tested on Linux and macOS.
 
-- **CI:** GitHub Actions runs on `ubuntu-latest` (`x86_64-linux`). This is the exercised platform.
-- **Store/event log:** uses POSIX file APIs and `flock` for single-opener locking (via `libc`). This should work on other Unix-like systems, but non-Linux Unix targets are not regularly CI-tested.
+- **Linux:** everything, on `ubuntu-latest` (x86-64); the kits also on ARM.
+- **Store/event log:** uses POSIX file APIs and `flock` for single-opener locking (via `libc`). Other Unix systems than Linux and macOS are not tested.
 - **Windows:** not a supported or tested target. File locking, process-cell supervision, and path handling would need a dedicated port and CI.
-- **macOS:** not regularly CI-tested. POSIX flock exists, but process-cell and benchmark behavior are unverified.
+- **macOS:** the runtime's tests, the demo and the kits run on Apple and Intel chips on every change (`macos.yml`, `kits.yml`). Process cells, `sieve exec`, and inotify and eBPF sources need Linux and say so when asked for. Benchmarks and power-loss tests do not run there.
 - **WASM/cells:** the wasm target is separate from the host runtime; host durability features are for the native runtime.
 
-If you need a non-Linux target, treat it as a port: run the store crash/recovery tests, the cluster/quorum tests, and the durability workflow on that platform before relying on it.
+If you need another target, treat it as a port: run the store crash/recovery tests, the cluster/quorum tests, and the durability workflow on that platform before relying on it.
 
 ## Longevity / soak runbook (item 31)
 

@@ -183,12 +183,6 @@ Remaining gaps (still open, not closed by the above):
 - **The event log is plaintext.** The unkeyed hash chain detects damage
   and partial edits only (§4); it provides no confidentiality for logged
   records and no proof against someone who can rewrite the files.
-- **Sandbox report surfacing is landing:** reporting the applied
-  sandbox back to the parent (`Ready{report}`) is part of a concurrent
-  change, not yet the shipped behaviour described in §2.
-- **Single-open store guard is landing:** a flock-based guard so a
-  store is opened by one process at a time is likewise in a concurrent
-  change, not yet shipped.
 - Side channels and denial of service between hosts remain out of
   scope (§6).
 
@@ -206,8 +200,7 @@ Remaining gaps (still open, not closed by the above):
 - Runtime backup/restore commands copy a stopped runtime root into a new
   runtime root and verify a backup-v1 manifest.
 
-Distributed scope, for the avoidance of doubt: the mesh and three-host
-demo prove routing and invocation across hosts. There is no state
-replication, consensus, or live migration — cells are single-homed
-and an unreachable home host makes the cell unreachable. CAS snapshot
-transfer by hash is the available portability primitive.
+Distributed scope, for the avoidance of doubt: linked hosts (`[network]`)
+only route messages, so a cell on an unreachable host is unreachable.
+Failover needs [cluster mode](docs/cluster-mode.md), where cells are saved in
+a shared object store and move to another node.
