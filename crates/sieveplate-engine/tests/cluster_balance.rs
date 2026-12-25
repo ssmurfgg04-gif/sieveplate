@@ -269,12 +269,21 @@ async fn check(load: &Load, nodes: &[Arc<ClusterNode>], cells: &[(String, Vec<St
         assert_eq!(got.2, 0, "{c}: notes out of order");
     }
     for (c, _) in cells {
-        let owners: Vec<&str> = nodes
-            .iter()
-            .filter(|n| n.serves("core", c))
-            .map(|n| n.id.as_str())
-            .collect();
-        assert_eq!(owners.len(), 1, "{c} is served by {owners:?}");
+        // None for a moment, if it is just on its way to another node.
+        let t = Instant::now();
+        loop {
+            let owners: Vec<&str> = nodes
+                .iter()
+                .filter(|n| n.serves("core", c))
+                .map(|n| n.id.as_str())
+                .collect();
+            assert!(owners.len() <= 1, "{c} is served by {owners:?}");
+            if owners.len() == 1 {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "nobody has {c}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 

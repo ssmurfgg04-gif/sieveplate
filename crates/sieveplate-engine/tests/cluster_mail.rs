@@ -260,6 +260,14 @@ fn send_all_the_time(
     })
 }
 
+/// Say what it was that never ended, long before the test runner gives up.
+async fn in_time<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+    match tokio::time::timeout(Duration::from_secs(60), f).await {
+        Ok(r) => r,
+        Err(_) => panic!("{what} does not come to an end"),
+    }
+}
+
 /// Wait until `n` more calls were answered, however slow the machine is.
 async fn progress(answered: &AtomicU64, n: u64) {
     let (t, from) = (Instant::now(), answered.load(Ordering::SeqCst));
@@ -299,7 +307,7 @@ async fn machines_die_in_turn(durable: bool) {
         tokio::time::sleep(Duration::from_millis(500 + 37 * round)).await;
         let next = boot(&format!("m{round}"), &b);
         let dead = nodes.lock().unwrap().remove(0);
-        dead.crash().await;
+        in_time("the crash", dead.crash()).await;
         nodes.lock().unwrap().push(next.clone());
         let t = Instant::now();
         while !["from", "to", "further"]
@@ -312,7 +320,7 @@ async fn machines_die_in_turn(durable: bool) {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     stop.store(true, Ordering::SeqCst);
-    let acked = sender.await.unwrap();
+    let acked = in_time("the sender", sender).await.unwrap();
     let now = nodes.lock().unwrap().clone();
     let last = check(&now, "from", &["to", "further"]).await;
     assert!(last >= acked, "acked {acked}, last {last}");
@@ -360,7 +368,7 @@ async fn machines_dying_between_sender_and_receiver_lose_no_message() {
         tokio::time::sleep(Duration::from_millis(400 + 53 * round)).await;
         let next = join(&net, &format!("n{}", 3 + round), &b).await;
         let dead = nodes.lock().unwrap().remove(0);
-        dead.crash().await;
+        in_time("the crash", dead.crash()).await;
         nodes.lock().unwrap().push(next);
         let t = Instant::now();
         let served = |c: &str| {
@@ -374,7 +382,7 @@ async fn machines_dying_between_sender_and_receiver_lose_no_message() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     stop.store(true, Ordering::SeqCst);
-    let acked = sender.await.unwrap();
+    let acked = in_time("the sender", sender).await.unwrap();
     let now = nodes.lock().unwrap().clone();
     let last = check(&now, "from", &["to", "also", "further"]).await;
     assert!(last >= acked, "acked {acked}, last {last}");
@@ -416,7 +424,7 @@ async fn moving_cells_lose_no_message() {
             .unwrap();
     }
     stop.store(true, Ordering::SeqCst);
-    sender.await.unwrap();
+    in_time("the sender", sender).await.unwrap();
     check(&nodes, "from", &["to"]).await;
 }
 
