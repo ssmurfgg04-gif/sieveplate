@@ -151,6 +151,8 @@ pub async fn spawn_process_only(
     .env_clear()
     // The worker gets NO ambient environment: no HOME, no TMPDIR, no PATH.
     .env(crate::proto::CHANGES_ENV, "1")
+    // (What the allocator sets aside is not under the memory limit.)
+    .env("MIMALLOC_ARENA_RESERVE", "512MiB")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());

@@ -36,7 +36,8 @@ pub struct SandboxPolicy {
     /// seccomp denies `open` regardless, so file access is blocked twice).
     #[serde(default)]
     pub readonly_paths: Vec<PathBuf>,
-    /// Address-space cap in MiB (rlimit). 0 = unlimited.
+    /// Address-space cap in MiB (rlimit), on top of what the worker has
+    /// mapped when it starts. 0 = unlimited.
     #[serde(default = "default_mem")]
     pub max_mem_mib: u64,
     /// SA-15: run the worker in fresh user+mount+pid+net+ipc namespaces
@@ -244,6 +245,18 @@ pub fn apply_self(_policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError
     )))
 }
 
+/// Address space of this process, in bytes. 0 if it cannot be read.
+#[cfg(target_os = "linux")]
+fn mapped_bytes() -> u64 {
+    let pages = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split(' ').next()?.parse::<u64>().ok())
+        .unwrap_or(0);
+    // SAFETY: no arguments to get wrong.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    pages.saturating_mul(u64::try_from(page).unwrap_or(4096))
+}
+
 /// Apply the sandbox to the CURRENT process. Order matters:
 /// rlimits → Landlock (may set NO_NEW_PRIVS itself) → explicit
 /// `PR_SET_NO_NEW_PRIVS` → seccomp (last: cannot be undone).
@@ -251,7 +264,14 @@ pub fn apply_self(_policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError
 pub fn apply_self(policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError> {
     // 1. Address-space cap.
     if policy.max_mem_mib > 0 {
-        let limit = policy.max_mem_mib * 1024 * 1024;
+        // What the process holds already counts towards the limit: its code
+        // and what its allocator set aside (mimalloc: 1 GiB unless told
+        // otherwise). With a limit below that, every mapping after this
+        // fails, and the worker dies the first time it needs one.
+        let limit = policy
+            .max_mem_mib
+            .saturating_mul(1024 * 1024)
+            .saturating_add(mapped_bytes());
         let rl = libc::rlimit {
             rlim_cur: limit,
             rlim_max: limit,
