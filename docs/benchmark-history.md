@@ -1,13 +1,13 @@
 # Benchmark history
 
-The measurements that used to open the README, kept as they were
-written, newest round last. The README has the current summary.
+The measurements that used to be in the README, kept as they were
+written. The README has the current summary.
 
 ## Measured at 1M cells (Dec 2026 validation sprint, commit `4e05ce9`)
 
 Laptop-class CPU (i5-8350U, powersave governor, loaded box — conservative).
 Full tables, raw CSV/JSON, and caveats: [FINAL-BENCHMARK-REPORT.md](FINAL-BENCHMARK-REPORT.md),
-[LIMITATIONS.md](LIMITATIONS.md), [ECONOMICS.md](ECONOMICS.md).
+[limitations-history.md](limitations-history.md), [ECONOMICS.md](ECONOMICS.md).
 
 | Claim | Measured |
 |---|---|
@@ -38,8 +38,8 @@ the laptop numbers above; compare within a row.
 | Lease takeover (holder killed) | — | **10.8 s** p50 at default 10 s hold; **320 ms** at 250/100 ms leases (two processes, no load) |
 | Multi-node failover under durable load (3 nodes, one killed, 5 trials) | not measured | takeover **14.2 s** p50 at default leases, **2.3 s** at 1 s / 1 s, **1.1 s** at 500 / 250 ms; **0** acked writes lost, **0** duplicates; 750–910 bucket-acked writes/s |
 
-Full list, with the limits that are still open:
-[LIMITATIONS.md](LIMITATIONS.md) (status update section) and
+Full list: [limitations-history.md](limitations-history.md) (status update
+section) and
 [docs/round4-recovery-and-validation-2026-12-15.md](round4-recovery-and-validation-2026-12-15.md).
 
 Standard suites, main before vs after merging the validation branches
@@ -133,3 +133,49 @@ asks/s were 1.2× Ractor's and 3.2× Kameo's, behind Orleans' client-to-silo
 asks. The largest remaining gaps are per-message work on cross-vat
 hand-offs (ring) and per-session CPU in spawn/stop (mixed: a logged,
 recoverable cell, a rollback snapshot per turn, ~36 allocations).
+
+## The README's "cost curve" (until Dec 25)
+
+These come from different machines and dates (mostly a laptop in mid-December,
+minimal cells), which is why they disagree with each other and with the
+README. Its wake figure of 31 µs stood beside 55 µs at the top of the same
+page. Since Dec 22 every push to main measures wake, turn and spawn on a
+GitHub runner (`bench-vs-linux`); over the last 14 runs the medians were 27 to
+53 µs for a wake, 14 to 29 µs for a turn and 0.2 to 1.1 ms for starting a
+process cell.
+
+Most systems charge you an environment per unit of work — a container per
+service, a VM per tenant, a database row plus a process per object. Sieveplate
+inverts the economics: **the cost of giving one thing its own governed
+environment drops to microseconds and hundreds of bytes**, so "one
+environment per thing" stops being aspirational. The claims below are scoped
+to what is measured (release build; local i5-8350U at the performance
+governor unless stated, and the `ubuntu-latest` CI runner in
+[BENCHMARKS.md](../BENCHMARKS.md)).
+
+| Unit of isolation | Measured cost (p50) | Comparison |
+|---|---|---|
+| In-process cell turn | 11 µs external p50 (7–9 µs internal metric) | same-machine pipe IPC 26–48 µs; UDS 12 µs |
+| Cell create (in-process) | 16 µs (5.3 µs sequential probe) | bare fork+exec floor 449 µs here (~28× cheaper) |
+| Sleeping cell wake | 31 µs (100k-scale external: p50 18 µs current-thread / 29 µs multi-thread, p95 35/47 µs, p99 47/86 µs) | Lambda cold start is industry-typical 100–500 ms |
+| Process cell spawn (seccomp jail) | 1.51 ms (`bench --suite jail`) | ~3.4× the bare fork+exec floor on this machine |
+| Hybrid-PQ handshake (SIEVE1 full) | 4.9 ms | sealed round-trip 24 µs vs raw UDS 12 µs (×2 here) |
+
+Million-cell probe (minimal cells; see [BENCHMARKS.md](../BENCHMARKS.md) for
+methodology): awake RSS was 341 B/cell at 100k cells; asleep RSS after the
+single-map live/stub redesign was 352 B/cell (about 352 MB per million).
+These exclude application state, populated queues, capabilities and other
+production workload data. The separate one-million-cell destructive cycle
+measured create at 27.9 µs/cell, scale-to-zero at 31.1 µs/cell and cold
+restore in about 63 seconds; verification was sampled, not exhaustive.
+The event log used 468 B/cell for create/evict records; identical snapshots
+deduplicated in the CAS. Wake-all at 100k measured p50 18 µs
+current-thread / 29 µs multi-thread (p99 47/86 µs). Eight-vat throughput
+was about 2.7× sequential: the dedicated event-log writer is still a
+cross-vat serialization ceiling, not a global event-log mutex.
+A 2026-12-17 GitHub runner limit hunt (80 GiB disk cap, 90% RAM soft cap)
+hit RAM at 50,000,000 simultaneous cells before completion (287.6s, peak RSS
+14.07 GiB, peak store 19.15 GiB, exit -15). Batch-and-clear runs are the
+larger cumulative path.
+Per-object costs scale with each cell's own state size; the floor above is
+the governed-environment overhead itself.

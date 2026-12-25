@@ -7,16 +7,16 @@
 //!
 //! Run: cargo run -p sieveplate-engine --no-default-features --example hello_cell
 //!
-//! The README shows this file between its `hello_cell` markers, and CI
+//! The README shows the part between the `hello_cell` markers, and CI
 //! checks that the two stay the same.
 
-// README:hello_cell:start
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use sieveplate_core::{BoxedCell, Cell, CellError, CellFactory, Envelope, Port, TurnCtx};
 use sieveplate_engine::{CellSpec, Host, HostConfig, Isolation};
 
+// README:hello_cell:start
 /// A cell is a plain struct. Its state must round-trip through bytes.
 #[derive(Default)]
 struct Account {
@@ -56,6 +56,7 @@ impl Cell for Account {
         Ok(())
     }
 }
+// README:hello_cell:end
 
 struct AccountFactory;
 
@@ -120,4 +121,3 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
-// README:hello_cell:end
