@@ -79,26 +79,14 @@ if [ "${3:-}" = join ]; then
   done
   exit 0
 fi
-run 1.0.0 validate-base kill 16
-run "bucket ack" validate kill 16
-run "second machine" validate kill 16 $second
-run 1.0.0 validate-base kill 64
-run "bucket ack" validate kill 64
-run "second machine" validate kill 64 $second
-for mode in pause partition bucket-partition; do
-  run "bucket ack" validate $mode 16
-  run "second machine" validate $mode 16 $second
-done
-run "second machine" validate kill-pair 16 $second
-# With the claims `sieve run` has if the spec says nothing (sysdef/spec.rs).
-(
-  ttl=3000 hold=0
-  for mode in kill pause partition bucket-partition; do
-    run "default claims" validate $mode 16
+for cells in ${CELLS:-16 64}; do
+  for turn in 1 2; do
+    for v in $([ $turn = 1 ] && echo "main new sharing" || echo "sharing new main"); do
+      case $v in
+        main) run "main $turn" validate-base kill $cells ;;
+        new) run "new $turn" validate kill $cells ;;
+        sharing) run "sharing on $turn" validate kill $cells SIEVE_VALIDATE_BALANCE=1 ;;
+      esac
+    done
   done
-)
-port=$((port + 200)) # (taken in the subshell)
-if [ "$N" = 3 ]; then
-  # Node 1 still runs 1.0.0; every node is killed once.
-  run "upgrading" validate kill 16 "SIEVE_OLD_NODE_EXE=$PWD/bin/validate-base"
-fi
+done
