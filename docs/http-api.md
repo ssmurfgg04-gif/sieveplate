@@ -47,8 +47,9 @@ Rules the runtime enforces:
 
 - A listener that is not on loopback must have `token_env` (the spec is
   refused otherwise); tokens shorter than 16 bytes are refused. Tokens are
-  compared in constant time. The API speaks plain HTTP: put TLS in front of
-  it (a reverse proxy) when it leaves the machine.
+  compared in constant time. With `SIEVE_API_TLS_CERT` and
+  `SIEVE_API_TLS_KEY` the API speaks HTTPS only ([tls.md](tls.md)); without
+  them, plain HTTP, which should not leave the machine.
 - The token lives in the environment, never in the spec or its plan.
 - Calls enter like any other external message: the cell still runs a
   transactional turn (rolled back on failure), and its own outgoing sends

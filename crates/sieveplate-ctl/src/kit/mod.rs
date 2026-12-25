@@ -70,6 +70,7 @@ fn token(listen: &std::net::SocketAddr) -> Result<Option<Vec<u8>>> {
 
 pub async fn run(a: RunArgs) -> Result<()> {
     let token = token(&a.listen)?;
+    let https = crate::tls::Https::from_env()?;
     let launch = Arc::new(worker::Launch {
         cmd: a.worker,
         ro: a.ro,
@@ -94,7 +95,11 @@ pub async fn run(a: RunArgs) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(a.listen)
         .await
         .with_context(|| format!("cannot listen on {}", a.listen))?;
-    let url = format!("http://{}", listener.local_addr()?);
+    let url = format!(
+        "{}://{}",
+        crate::tls::scheme(&https),
+        listener.local_addr()?
+    );
 
     std::fs::create_dir_all(&a.data)
         .with_context(|| format!("cannot create {}", a.data.display()))?;
@@ -141,7 +146,7 @@ pub async fn run(a: RunArgs) -> Result<()> {
         token,
         answer_timeout: Duration::from_secs(a.answer_timeout_s.max(1)),
     });
-    let api = tokio::spawn(http::accept(srv, listener));
+    let api = tokio::spawn(http::accept(srv, listener, https));
 
     let names = |v: Vec<&String>| v.into_iter().cloned().collect::<Vec<_>>().join(", ");
     println!(
@@ -160,6 +165,11 @@ pub async fn run(a: RunArgs) -> Result<()> {
     let cells = back.present().filter(|c| !c.ends_with("/index")).count();
     if cells > 0 {
         println!("\u{2713} {cells} saved cells, {left} unfinished steps taken up again");
+    }
+    if url.starts_with("http:") && !a.listen.ip().is_loopback() {
+        println!(
+            "! no encryption: the token and all data can be read on the network (docs/tls.md)"
+        );
     }
     println!("\u{2713} ready on {url}  (Ctrl-C to stop)");
     if let Some(f) = &a.ready_file {

@@ -283,7 +283,32 @@ async fn cluster_boot(
     mine
 }
 
+/// Where clients, and the other nodes, reach this one (redirect target).
+fn api_url(cc: &sieveplate_sysdef::ClusterCfg, https: bool) -> Result<Option<String>> {
+    let url = std::env::var("SIEVE_API_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cc.api_url.clone());
+    match &url {
+        Some(u) if https && u.starts_with("http://") => Err(anyhow!(
+            "SIEVE_API_URL is {u}, but this node's API has a certificate and speaks https:// only"
+        )),
+        _ => Ok(url),
+    }
+}
+
 pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
+    // Certificates first: a mistake there should not cost a cluster a node
+    // that has already taken cells.
+    let https = match &spec.api {
+        Some(_) => crate::tls::Https::from_env()?,
+        None => None,
+    };
+    let peer_tls = crate::tls::for_peers()?;
+    let api_url = match &spec.cluster {
+        Some(cc) => api_url(cc, https.is_some())?,
+        None => None,
+    };
     let host_name = match &spec.cluster {
         Some(c) => cluster_node_name(c)?,
         None => spec.system.name.clone(),
@@ -338,8 +363,6 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
     let specs: Vec<sieveplate_engine::CellSpec> =
         spec.cells.iter().map(cell_spec).collect::<Result<_>>()?;
     let mut cluster = None;
-    // Where clients, and the other nodes, reach this one.
-    let mut api_url = None;
     let mut cluster_tasks = Vec::new();
     if let Some(cc) = &spec.cluster {
         // A cluster cell's state is saved from, and handed to, a vat.
@@ -362,7 +385,10 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         let bucket = loop {
             match sieveplate_store::open_bucket_spec(&cc.bucket) {
                 Ok(b) => break b,
-                Err(e) if tries < 30 => {
+                // Waiting changes nothing about settings that cannot work.
+                Err(e)
+                    if tries < 30 && !matches!(e, sieveplate_store::ObjError::Unsupported(_)) =>
+                {
                     if tries == 0 {
                         eprintln!("sieve: waiting for the shared store: {e}");
                     }
@@ -390,12 +416,7 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             (cc.lease_ttl_ms.min(cc.loss_hold_ms) / 5).clamp(20, 500),
         );
         cluster_tasks.push(node.start_failover("", scan, 16));
-        // Advertise where clients reach this node (redirect target).
-        let url = std::env::var("SIEVE_API_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| cc.api_url.clone());
-        if let Some(u) = &url {
+        if let Some(u) = &api_url {
             let u = u.clone();
             let (b, k) = (bucket.clone(), crate::api::api_url_key(&node.id));
             tokio::task::spawn_blocking(move || {
@@ -410,7 +431,6 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             specs.len()
         );
         cluster = Some(crate::api::ClusterCtx { node, bucket });
-        api_url = url;
     }
     let recovered = if cluster.is_some() {
         sieveplate_engine::RecoveryReport::default()
@@ -561,7 +581,7 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             }
             let cfg = &cfg;
             let token = crate::api::token_from_env(cfg)?;
-            let carrier = crate::api::HttpCarrier::new(token.as_deref());
+            let carrier = crate::api::HttpCarrier::new(token.as_deref(), peer_tls);
             let api = Some(
                 crate::api::serve(
                     cfg.clone(),
@@ -600,6 +620,7 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                             t
                         })
                     },
+                    https,
                 )
                 .await?,
             );
@@ -648,7 +669,7 @@ pub async fn run_file(file: &str, root: &str) -> Result<()> {
         println!("\u{2713} listening on {} (secure link)", n.local_addr);
     }
     if let Some(a) = &booted.api {
-        println!("\u{2713} API on http://{}", a.local_addr);
+        println!("\u{2713} API on {}://{}", a.scheme, a.local_addr);
     }
     for s in &spec.senses {
         println!("\u{2713} sense {} (kind={})", s.name, s.kind);

@@ -23,9 +23,18 @@ permissions:
 
 jobs:
   compose:
+    name: compose (${{ matrix.over }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { over: http, tls: "0" }
+          - { over: https, tls: "1" }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: cluster smoke test
+        env:
+          TLS: ${{ matrix.tls }}
         run: scripts/deploy-smoke.sh

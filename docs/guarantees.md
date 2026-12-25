@@ -40,7 +40,8 @@ Details and scope: [SECURITY.md](../SECURITY.md).
 
 | Guarantee | How | Holds for | Shown by |
 |---|---|---|---|
-| Links are private and authenticated | X25519 with ML-KEM-768 for the key, Ed25519 with ML-DSA-65 for identity, ChaCha20-Poly1305 for each frame; replays are refused. There is no unencrypted mode. | Links between hosts. The HTTP API and the S3 client are plain HTTP. | `adversarial.rs`, `crates/sieveplate-fabric` |
+| Links are private and authenticated | X25519 with ML-KEM-768 for the key, Ed25519 with ML-DSA-65 for identity, ChaCha20-Poly1305 for each frame; replays are refused. There is no unencrypted mode. | Links between hosts | `adversarial.rs`, `crates/sieveplate-fabric` |
+| Nothing goes to a server whose certificate is not trusted, valid and its own | TLS 1.2 or 1.3; no switch turns the check off, and nothing falls back to plain HTTP | `https://` addresses of the storage and of other nodes' APIs ([tls.md](tls.md)). Plain HTTP is the default. | `s3_tls.rs`, `https.rs` in the store and ctl crates, workflow `tls` |
 | Hosts reach each other through others | Messages are relayed over any number of hosts; routes through a dead host are withdrawn | Linked hosts | `mesh.rs` |
 | Host keys can be changed | A statement signed by the old and the new key; peers switch at the next connection | Linked hosts | `identity_rotation.rs` |
 | One cell, one owner | Each node renews one claim in a shared store, and an owner that was replaced can no longer save. Takeover was crash-tested at every step. | Cluster mode | `fencing_cluster.rs` and `node_sessions.rs` in the engine and store crates, workflow `objstore-fencing` |

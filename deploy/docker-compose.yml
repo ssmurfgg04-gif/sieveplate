@@ -3,6 +3,7 @@
 #   docker compose -f deploy/docker-compose.yml up -d --build
 #   curl -s --location-trusted -X POST -H "Authorization: Bearer $SIEVE_API_TOKEN" \
 #     http://127.0.0.1:7791/v1/call/core/orders/get | od -An -tu8
+# Everything over HTTPS: add docker-compose.tls.yml (docs/tls.md).
 # For real deployments run MinIO (or use S3) on its own machines, ideally
 # three of them with bucket = "quorum-fast:..." (docs/cluster-mode.md).
 

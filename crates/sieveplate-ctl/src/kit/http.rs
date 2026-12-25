@@ -12,6 +12,7 @@
 //! an address other machines can reach is refused without one. Without a
 //! token, requests that come from a web page (an `Origin` header) are
 //! refused, so a site open in the developer's browser cannot call cells.
+//! With a certificate (`crate::tls`) all of this goes over HTTPS.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -37,25 +38,24 @@ pub struct Server {
     pub answer_timeout: Duration,
 }
 
-pub async fn accept(srv: Arc<Server>, listener: tokio::net::TcpListener) {
+pub async fn accept(
+    srv: Arc<Server>,
+    listener: tokio::net::TcpListener,
+    https: Option<Arc<crate::tls::Https>>,
+) {
     loop {
         let Ok((sock, _)) = listener.accept().await else {
             // Out of descriptors, most likely: do not spin on it.
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
-        let _ = sock.set_nodelay(true);
-        let srv = srv.clone();
+        let (srv, https) = (srv.clone(), https.clone());
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req| {
                 let srv = srv.clone();
                 async move { Ok::<_, Infallible>(srv.handle(req).await) }
             });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(30))
-                .serve_connection(hyper_util::rt::TokioIo::new(sock), svc)
-                .await;
+            crate::tls::serve(sock, https, Duration::from_secs(30), svc).await;
         });
     }
 }
