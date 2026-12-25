@@ -4,10 +4,31 @@ Cells for AI agents and other things that must not lose or corrupt their
 work. A cell has state and handles messages. Each message either succeeds and
 is on disk, or fails and never happened.
 
-```bash
+## Install
+
+<!-- When 0.1.0 is on npm, replace this section with:
 npm install sieveplate        # Linux or macOS, Node 22.18+; no Rust needed
 npm pkg set type=module
+-->
+Not on npm yet, so for now you build it from source. That takes Linux or
+macOS, Node 22.18+, git, a C compiler and [Rust](https://rustup.rs). In your
+project's folder:
+
+```bash
+# the sieve program, which runs your cells; takes 2 to 10 minutes
+cargo install --locked --no-default-features \
+  --git https://github.com/ssmurfgg04-gif/sieveplate sieveplate-ctl
+# the npm package, built next to your project and linked into it
+git clone --depth 1 https://github.com/ssmurfgg04-gif/sieveplate ../sieveplate
+(cd ../sieveplate/kits/typescript && npm ci && npm run build)
+npm install ../sieveplate/kits/typescript
+npm pkg set type=module
 ```
+
+`cargo install sieveplate-ctl` without `--git` gets 1.0.0 from crates.io,
+which is older than the kits and cannot run them.
+
+## Quick start
 
 Save this as `app.ts` (Node runs TypeScript as it is; `app.js` works too):
 

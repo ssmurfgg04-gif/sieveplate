@@ -31,7 +31,8 @@ def sieve_path() -> str:
         return found
     raise SystemExit(
         "sieveplate: no sieve program for this machine. Ready-made ones cover Linux and macOS on "
-        "x86-64 and ARM; elsewhere build it with `cargo install sieveplate-ctl` (Windows is not supported)."
+        "x86-64 and ARM; to build it yourself, see "
+        "https://github.com/ssmurfgg04-gif/sieveplate/tree/main/kits/python#install (Windows is not supported)."
     )
 
 
