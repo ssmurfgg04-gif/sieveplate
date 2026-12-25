@@ -6,9 +6,9 @@
 //! * [`FsBucket`]  — a directory on a local filesystem; conditional writes
 //!   are serialized by an `flock` on `<root>/.bucket.lock`, so two
 //!   *processes* sharing the directory get real CAS semantics.
-//! * [`S3Bucket`]  — any S3-compatible endpoint (AWS, MinIO) over plain
-//!   HTTP/1.1 with SigV4 signing, conditional writes via `If-None-Match: *`
-//!   and `If-Match: <etag>`. No SDK dependency.
+//! * [`S3Bucket`]  — any S3-compatible endpoint (AWS, MinIO) over HTTPS or
+//!   plain HTTP (HTTP/1.1) with SigV4 signing, conditional writes via
+//!   `If-None-Match: *` and `If-Match: <etag>`. No SDK dependency.
 //!
 //! Rule: behavior that cannot be represented safely is refused, not
 //! approximated. [`S3Bucket::open`] probes the endpoint for conditional
@@ -22,9 +22,10 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
 
 /// Write precondition.
@@ -335,7 +336,8 @@ impl ObjectStore for FsBucket {
 /// S3 connection settings.
 #[derive(Debug, Clone)]
 pub struct S3Config {
-    /// `http://host:port` (TLS endpoints are refused: no TLS client here).
+    /// `https://host[:port]`, or `http://host[:port]` for a connection
+    /// without encryption.
     pub endpoint: String,
     pub bucket: String,
     pub region: String,
@@ -373,11 +375,123 @@ fn s3_io_timeout() -> Duration {
 /// S3-compatible bucket (path-style addressing, SigV4, HTTP/1.1).
 pub struct S3Bucket {
     cfg: S3Config,
-    hostport: String,
+    at: Endpoint,
+    /// Set for `https://` endpoints.
+    tls: Option<Arc<rustls::ClientConfig>>,
     /// Key prefix so several test suites can share one bucket.
     prefix: String,
     /// Open connections nobody is using.
-    idle: Mutex<Vec<(TcpStream, Instant)>>,
+    idle: Mutex<Vec<(Conn, Instant)>>,
+}
+
+/// Where an endpoint URL leads.
+#[derive(Debug, PartialEq, Eq)]
+struct Endpoint {
+    tls: bool,
+    /// As written in the URL (the `Host` header).
+    hostport: String,
+    /// Without the brackets of an IPv6 address.
+    host: String,
+    port: u16,
+}
+
+impl Endpoint {
+    fn parse(url: &str) -> Result<Self, ObjError> {
+        let bad = |why: &str| ObjError::Unsupported(format!("S3 endpoint '{url}': {why}"));
+        let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+            (Some(r), _) => (true, r),
+            (_, Some(r)) => (false, r),
+            _ => return Err(bad("must start with https:// or http://")),
+        };
+        let hostport = rest.trim_end_matches('/');
+        if hostport.contains(['/', '?', '#', '@']) {
+            return Err(bad("only a host and a port may follow the scheme"));
+        }
+        let default = if tls { 443 } else { 80 };
+        let (host, port) = match hostport.rsplit_once(':') {
+            // A colon inside [..] belongs to the address.
+            Some((h, p)) if !p.ends_with(']') => {
+                (h, p.parse().map_err(|_| bad("the port is not a number"))?)
+            }
+            _ => (hostport, default),
+        };
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        if host.is_empty() {
+            return Err(bad("no host"));
+        }
+        Ok(Self {
+            tls,
+            hostport: hostport.to_string(),
+            host: host.to_string(),
+            port,
+        })
+    }
+}
+
+/// One connection to the endpoint.
+enum Conn {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for Conn {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(b),
+            Conn::Tls(s) => s.read(b),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(b),
+            Conn::Tls(s) => s.write(b),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            Conn::Tls(s) => s.flush(),
+        }
+    }
+}
+
+impl Conn {
+    /// Nothing has happened on this unused connection: not closed by the
+    /// other side, no stray bytes.
+    fn is_quiet(&mut self) -> bool {
+        match self {
+            Conn::Plain(s) => {
+                let mut b = [0u8; 1];
+                s.set_nonblocking(true).is_ok()
+                    && matches!(s.peek(&mut b), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+                    && s.set_nonblocking(false).is_ok()
+            }
+            // Bytes may be waiting that are not an answer: a server sends
+            // session tickets whenever it likes. Take those in.
+            Conn::Tls(s) => {
+                s.sock.set_nonblocking(true).is_ok()
+                    && loop {
+                        match s.conn.read_tls(&mut s.sock) {
+                            Ok(0) => break false,
+                            Ok(_) => match s.conn.process_new_packets() {
+                                Ok(st)
+                                    if st.plaintext_bytes_to_read() == 0
+                                        && !st.peer_has_closed() => {}
+                                _ => break false,
+                            },
+                            Err(e) => break e.kind() == io::ErrorKind::WouldBlock,
+                        }
+                    }
+                    && s.sock.set_nonblocking(false).is_ok()
+            }
+        }
+    }
 }
 
 /// Unused connections kept open at most.
@@ -385,17 +499,6 @@ const MAX_IDLE_CONNS: usize = 32;
 /// An unused connection is not trusted for longer than this (servers close
 /// them after 20 s or more).
 const IDLE_CONN_FOR: Duration = Duration::from_secs(8);
-
-/// Nothing has happened on this unused connection: not closed by the other
-/// side, no stray bytes.
-fn conn_is_quiet(s: &TcpStream) -> bool {
-    if s.set_nonblocking(true).is_err() {
-        return false;
-    }
-    let mut b = [0u8; 1];
-    let quiet = matches!(s.peek(&mut b), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
-    quiet && s.set_nonblocking(false).is_ok()
-}
 
 struct Resp {
     status: u16,
@@ -505,29 +608,49 @@ fn xml_values(body: &str, tag: &str) -> Vec<String> {
 impl S3Bucket {
     /// Open and probe. Creates the bucket if missing. Refuses endpoints
     /// that do not enforce conditional writes.
+    ///
+    /// The certificate of an `https://` endpoint must be signed by a public
+    /// authority or, if `SIEVE_S3_CA_FILE` names a PEM file, by one of the
+    /// authorities in it.
     pub fn open(cfg: S3Config, prefix: &str) -> Result<Self, ObjError> {
-        let hostport = cfg
-            .endpoint
-            .strip_prefix("http://")
-            .ok_or_else(|| {
-                ObjError::Unsupported("only http:// endpoints (no TLS client built in)".into())
-            })?
-            .trim_end_matches('/')
-            .to_string();
+        let ca = std::env::var_os("SIEVE_S3_CA_FILE").filter(|v| !v.is_empty());
+        Self::open_with_ca(cfg, prefix, ca.as_deref().map(Path::new))
+    }
+
+    /// [`S3Bucket::open`] with the PEM file of the only authorities whose
+    /// certificates are accepted (`None`: the public ones).
+    pub fn open_with_ca(
+        cfg: S3Config,
+        prefix: &str,
+        ca_file: Option<&Path>,
+    ) -> Result<Self, ObjError> {
+        let at = Endpoint::parse(&cfg.endpoint)?;
+        let tls = match at.tls {
+            true => Some(
+                crate::tls::client_config(ca_file)
+                    .map_err(|e| ObjError::Unsupported(format!("SIEVE_S3_CA_FILE: {e}")))?,
+            ),
+            false => None,
+        };
         let prefix = prefix.trim_matches('/').to_string();
         let b = Self {
             cfg,
-            hostport,
+            at,
+            tls,
             prefix,
             idle: Mutex::new(Vec::new()),
         };
-        let r = b.request("PUT", "", &[], &[], &[])?;
-        if !(r.status == 200 || r.status == 409) {
-            return Err(ObjError::Io(format!(
-                "create bucket: HTTP {} {}",
-                r.status,
-                String::from_utf8_lossy(&r.body)
-            )));
+        // Creating a bucket that exists needs rights (and, outside AWS's
+        // first region, a request body) that using it does not.
+        if b.request("HEAD", "", &[], &[], &[])?.status != 200 {
+            let r = b.request("PUT", "", &[], &[], &[])?;
+            if !(r.status == 200 || r.status == 409) {
+                return Err(ObjError::Io(format!(
+                    "create bucket: HTTP {} {}",
+                    r.status,
+                    String::from_utf8_lossy(&r.body)
+                )));
+            }
         }
         // Probe: conditional create must be enforced.
         let probe = format!("_probe/{}", etag_of(&now_nanos().to_le_bytes()));
@@ -606,7 +729,7 @@ impl S3Bucket {
         let (amz, date) = amz_date();
         let payload_hash = hex::encode(Sha256::digest(body));
         let mut headers: Vec<(String, String)> = vec![
-            ("host".into(), self.hostport.clone()),
+            ("host".into(), self.at.hostport.clone()),
             ("x-amz-content-sha256".into(), payload_hash.clone()),
             ("x-amz-date".into(), amz.clone()),
         ];
@@ -655,6 +778,7 @@ impl S3Bucket {
         out.extend_from_slice(body);
         let mut s = self.connection()?;
         s.write_all(&out)?;
+        s.flush()?;
         let (resp, reusable) = read_response(&mut s, method == "HEAD")?;
         if reusable {
             let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
@@ -667,22 +791,25 @@ impl S3Bucket {
 
     /// An open connection: one kept from an earlier request if it is still
     /// good, else a new one.
-    fn connection(&self) -> Result<TcpStream, ObjError> {
+    fn connection(&self) -> Result<Conn, ObjError> {
         loop {
             let last = self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop();
             match last {
-                Some((s, since)) if since.elapsed() < IDLE_CONN_FOR && conn_is_quiet(&s) => {
-                    return Ok(s)
+                Some((mut s, since)) => {
+                    if since.elapsed() < IDLE_CONN_FOR && s.is_quiet() {
+                        return Ok(s);
+                    }
                 }
-                Some(_) => continue,
                 None => break,
             }
         }
-        let addr = std::net::ToSocketAddrs::to_socket_addrs(&self.hostport.as_str())?
-            .next()
-            .ok_or_else(|| ObjError::Io(format!("cannot resolve {}", self.hostport)))?;
-        let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .map_err(|e| ObjError::Io(format!("connect {}: {e}", self.hostport)))?;
+        let hostport = &self.at.hostport;
+        let addr =
+            std::net::ToSocketAddrs::to_socket_addrs(&(self.at.host.as_str(), self.at.port))?
+                .next()
+                .ok_or_else(|| ObjError::Io(format!("cannot resolve {hostport}")))?;
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map_err(|e| ObjError::Io(format!("connect {hostport}: {e}")))?;
         // Idle limit per read/write call (data that keeps flowing is never
         // cut). It was 30 s on reads and unbounded on writes: a request
         // caught by a network partition then held lease renewals and
@@ -691,7 +818,22 @@ impl S3Bucket {
         s.set_read_timeout(Some(idle))?;
         s.set_write_timeout(Some(idle))?;
         s.set_nodelay(true)?;
-        Ok(s)
+        let Some(tls) = &self.tls else {
+            return Ok(Conn::Plain(s));
+        };
+        // Finish the handshake before a request is handed over: until then
+        // nothing was sent, so a failure is safe to retry ("connect ..").
+        let mut hello = || -> io::Result<_> {
+            let name = ServerName::try_from(self.at.host.clone()).map_err(io::Error::other)?;
+            let mut c =
+                rustls::ClientConnection::new(tls.clone(), name).map_err(io::Error::other)?;
+            while c.is_handshaking() {
+                c.complete_io(&mut s)?;
+            }
+            Ok(c)
+        };
+        let conn = hello().map_err(|e| ObjError::Io(format!("connect {hostport}: TLS: {e}")))?;
+        Ok(Conn::Tls(Box::new(rustls::StreamOwned::new(conn, s))))
     }
 
     fn err(r: &Resp, what: &str) -> ObjError {
@@ -1024,6 +1166,38 @@ mod tests {
             }
         }
         assert!(read_response(&mut Drip(b"HTTP/1.1 200", 4), false).is_err());
+    }
+
+    #[test]
+    fn endpoints() {
+        let at = |u: &str| {
+            let e = Endpoint::parse(u).unwrap();
+            (e.tls, e.hostport, e.host, e.port)
+        };
+        let is = |tls, hp: &str, h: &str, p| (tls, hp.to_string(), h.to_string(), p);
+        assert_eq!(at("http://m:9000"), is(false, "m:9000", "m", 9000));
+        assert_eq!(at("http://m/"), is(false, "m", "m", 80));
+        assert_eq!(
+            at("https://s3.x.org"),
+            is(true, "s3.x.org", "s3.x.org", 443)
+        );
+        assert_eq!(
+            at("https://[::1]:9000"),
+            is(true, "[::1]:9000", "::1", 9000)
+        );
+        assert_eq!(at("https://[::1]"), is(true, "[::1]", "::1", 443));
+        for bad in [
+            "m:9000",
+            "ftp://m",
+            "https://",
+            "https://:1",
+            "https://m:x",
+            "https://m/path",
+            "https://user@m",
+        ] {
+            let e = Endpoint::parse(bad);
+            assert!(matches!(e, Err(ObjError::Unsupported(_))), "{bad}");
+        }
     }
 
     #[test]

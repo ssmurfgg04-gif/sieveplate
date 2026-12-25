@@ -1,7 +1,9 @@
 //! Open an object store from a one-line spec.
 //!
 //! `fs:<dir>`, `s3:<prefix>` (endpoint, bucket and keys from `SIEVE_S3_*`),
-//! `s3@<host:port>/<prefix>` (endpoint override, rest from `SIEVE_S3_*`),
+//! `s3@<host:port>/<prefix>` (another endpoint, the rest from `SIEVE_S3_*`;
+//! reached the way `SIEVE_S3_ENDPOINT` is, `https://` or `http://`, unless
+//! it says so itself: `s3@https://<host:port>/<prefix>`),
 //! `quorum:<member>,<member>,<member>[,...]` (a [`QuorumStore`] over the
 //! members; reads through a consensus round) or `quorum-fast:<member>,...`
 //! (reads answered by one parallel GET when a majority agree: valid on fs,
@@ -81,6 +83,20 @@ fn s3_env() -> Result<S3Config, ObjError> {
     })
 }
 
+/// `[scheme://]<host:port>/<prefix>` → (endpoint, prefix). Without a scheme
+/// it is that of `main`, so that one `https://` there covers every bucket.
+fn other_endpoint(s: &str, main: &str) -> Result<(String, String), ObjError> {
+    let (scheme, rest) = match s.split_once("://") {
+        Some(x) => x,
+        None if main.starts_with("https://") => ("https", s),
+        None => ("http", s),
+    };
+    let (hp, prefix) = rest
+        .split_once('/')
+        .ok_or_else(|| ObjError::Io("bucket spec: s3@<host:port>/<prefix>".into()))?;
+    Ok((format!("{scheme}://{hp}"), prefix.to_string()))
+}
+
 fn member(spec: &str, lazy: bool) -> Result<Arc<dyn ObjectStore>, ObjError> {
     if let Some(d) = spec.strip_prefix("fs:") {
         return Ok(Arc::new(FsBucket::open(d)?));
@@ -88,12 +104,10 @@ fn member(spec: &str, lazy: bool) -> Result<Arc<dyn ObjectStore>, ObjError> {
     let (cfg, prefix) = if let Some(p) = spec.strip_prefix("s3:") {
         (s3_env()?, p.to_string())
     } else if let Some(r) = spec.strip_prefix("s3@") {
-        let (hp, p) = r
-            .split_once('/')
-            .ok_or_else(|| ObjError::Io("bucket spec: s3@<host:port>/<prefix>".into()))?;
         let mut c = s3_env()?;
-        c.endpoint = format!("http://{hp}");
-        (c, p.to_string())
+        let p;
+        (c.endpoint, p) = other_endpoint(r, &c.endpoint)?;
+        (c, p)
     } else {
         return Err(ObjError::Io(format!(
             "bucket spec '{spec}' must be fs:<dir>, s3:<prefix>, s3@<host:port>/<prefix>, \
@@ -142,6 +156,17 @@ pub fn open_bucket_spec(spec: &str) -> Result<Arc<dyn ObjectStore>, ObjError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_endpoints_keep_the_scheme() {
+        let at = |s, main| other_endpoint(s, main).unwrap();
+        let is = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(at("m:9/a/b", "http://x"), is("http://m:9", "a/b"));
+        assert_eq!(at("m:9/a", "https://x"), is("https://m:9", "a"));
+        assert_eq!(at("https://m:9/a", "http://x"), is("https://m:9", "a"));
+        assert_eq!(at("http://m:9/a", "https://x"), is("http://m:9", "a"));
+        assert!(other_endpoint("https://m:9", "http://x").is_err());
+    }
 
     #[test]
     fn fs_and_bad_specs() {
