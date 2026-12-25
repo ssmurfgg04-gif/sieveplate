@@ -13,6 +13,8 @@ from test_kit import fails, until
 
 from sieveplate import CellError
 
+# How soon a dead machine is given up. By default it is 10 seconds; tests that
+# kill none leave it at that, so that a slow test machine is not taken for one.
 FAST = ["--lease-ttl-ms", "1500", "--loss-hold-ms", "700"]
 
 
@@ -23,11 +25,11 @@ class Machines:
         self.dir, self.n, self.all = tmp_path, 0, []
         self.lock = threading.Lock()
 
-    def start(self, *options):
+    def start(self, times=FAST):
         self.n += 1
         name = f"m{self.n}"
         cluster = ["--cluster", f"fs:{self.dir / 'store'}", "--node", name]
-        host = app.running(*cluster, *FAST, *options, data=str(self.dir / name))
+        host = app.running(*cluster, *times, data=str(self.dir / name))
         client = host.__enter__()
         client.host = host
         with self.lock:
@@ -70,7 +72,7 @@ def patient(f, limit=40.0):
 
 
 def test_any_machine_answers_for_any_cell(machines):
-    a, b = machines.start(), machines.start()
+    a, b = machines.start([]), machines.start([])
     with ThreadPoolExecutor(10) as p:
         list(p.map(lambda i: [a, b][i % 2].cell(Account, f"k{i % 20}").deposit(1), range(200)))
     for c in (a, b):
@@ -96,13 +98,13 @@ def test_any_machine_answers_for_any_cell(machines):
 
 
 def test_moves_do_not_repeat_an_outside_call(machines, tmp_path):
-    a = machines.start()
+    a = machines.start([])
     files = [tmp_path / f"n{i}" for i in range(12)]
     with ThreadPoolExecutor(12) as p:
         calls = [p.submit(a.cell(Agent, f"a{i}").note, str(f), "ran", 3) for i, f in enumerate(files)]
         until(lambda: sum(f.exists() for f in files), lambda n: n == 12)
         # Another machine joins and would like half of the cells.
-        b = machines.start()
+        b = machines.start([])
         for i in range(12):
             b.cell(Agent, f"other{i}").note(str(tmp_path / f"o{i}"), "ran")
         assert [c.result() for c in calls] == [1] * 12
