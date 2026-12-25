@@ -67,12 +67,17 @@ The full model: [SECURITY.md](../SECURITY.md).
 ## Speed and size
 
 - **Slower than frameworks that keep nothing.** Kameo, Ractor and Actix are
-  faster on several of the six workloads compared
+  faster on most of the six workloads compared
   ([tables](../comparisons/actors/RESULTS.md)). With its log on, Akka was up to
   38 times faster on the Savina suite
   ([tables](benchmarks-standard-2026-12-15.md), Dec 17).
 - **Disk sync sets the pace of durable writes**, and 2 vats can be slower than
   1 at 16 senders, because one vat batches better.
+- **Waking many cells from disk at once takes time.** With 1 million cells of 1
+  to 16 KiB on one event loop, 1,000 wakes took 1.9 seconds and 10,000 took
+  15.3. Of 100,000 at once, 24,028 were refused as `Overloaded`, as intended
+  ([run](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51721829884),
+  Dec 25). An event loop (vat) wakes its cells one after another.
 - **Memory is not all handed back.** After destroying every cell, a process
   kept 74 to 89% of its peak memory (Dec 16, up to 25 million cells).
 - **Replay cells recover slowly**: 4.1 seconds for 1,000 messages since the

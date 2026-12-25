@@ -15,8 +15,9 @@ takes one message at a time.
 
 - **A failed message never happened.** If the handler returns an error or
   panics, its changes are undone and nothing it wanted to send goes out.
-- **Idle cells leave memory.** The next message wakes them, in about
-  25 to 55 µs. So you can keep one cell per user, device or AI agent.
+- **Idle cells leave memory.** The next message wakes them, within a
+  millisecond or two even from disk. So you can keep one cell per user, device
+  or AI agent.
 - **A cell reaches only what you allow.** It can message a cell only if it
   was given permission for that one.
 
@@ -135,29 +136,30 @@ What is missing or unproven: [limitations](docs/LIMITATIONS.md).
 ## How fast it is
 
 Everything here was measured on GitHub's shared 4-core runners in December
-2026, on small cells. Expect other numbers on your machine.
+2026. Expect other numbers on your machine.
 
 | | |
 |---|---|
-| Wake a sleeping cell | 27 to 53 µs (median, 14 runs) |
+| Wake a small sleeping cell | 27 to 53 µs (median, 14 runs) |
+| Wake 1,000 random cells out of a million, 1 to 16 KiB each on disk | 1.9 ms per cell |
 | Call a cell and get the answer, in one process | 14 to 29 µs (median, same runs) |
 | Durable write, one at a time | 0.6 ms each |
 | Durable writes, 2,048 waiting at once | about 8,800 a second |
-| Memory per sleeping cell | 416 to 575 bytes, plus its permissions and timers; its state is on disk |
+| Memory per sleeping cell | 416 to 576 bytes, plus its permissions and timers; its state is on disk |
 | CPU for 100,000 sleeping cells | 0.1% of one core |
 
-**Against other actor frameworks** it wins some and loses more. Same machines,
-same work; sieveplate, with `fast` cells, is 1. Above 1 is faster than
+**Against other actor frameworks** it is slower more often than faster. Same
+machines, same work; sieveplate, with `fast` cells, is 1. Above 1 is faster than
 sieveplate:
 
 | | Kameo | Ractor | Actix, spread over cores | Actix, on one | Orleans |
 |---|---|---|---|---|---|
-| ping-pong | 0.64 | 0.93 | 3.25 | 3.18 | 0.12 |
-| ring | 1.60 | 2.56 | 0.18 | 11.3 | 0.85 |
-| fan-out | 1.07 | 2.60 | 0.52 | 2.10 | 0.65 |
-| mailbox pressure | 1.06 | 1.44 | 1.43 | 2.30 | 0.52 |
-| supervision | 0.95 | 2.28 | 1.32 | 1.30 | 1.01 |
-| spawn, message, stop | 1.84 | 2.95 | 3.50 | 1.44 | 0.21 |
+| ping-pong | 0.80 | 1.15 | 6.19 | 6.41 | 0.16 |
+| ring | 1.96 | 3.04 | 0.17 | 20.1 | 0.83 |
+| fan-out | 1.14 | 3.05 | 0.47 | 2.61 | 0.72 |
+| mailbox pressure | 1.18 | 1.63 | 1.42 | 2.35 | 0.55 |
+| supervision | 1.28 | 3.12 | 1.86 | 2.05 | 1.14 |
+| spawn, message, stop | 1.94 | 3.17 | 3.79 | 1.48 | 0.23 |
 
 Part of the gap is that sieveplate also logs its work, so that cells survive a
 restart. Kameo, Ractor and Actix keep nothing on disk.
