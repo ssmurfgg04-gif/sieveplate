@@ -107,9 +107,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 **1.0.0 on crates.io is older than this page.** Only the `main` branch has the
 Python and TypeScript kits, WebAssembly cells in `sieve run`, messages that
-survive a crash of the receiver, and the cluster speeds below. To get those,
-replace `version = "1"` with
-`git = "https://github.com/ssmurfgg04-gif/sieveplate"`.
+survive a crash of the receiver, and the cluster speeds below. To get those, use
+`git = "https://github.com/ssmurfgg04-gif/sieveplate"` in place of the version
+for both crates.
 
 ## Python and TypeScript
 
@@ -143,22 +143,30 @@ Everything here was measured on GitHub's shared 4-core runners in December
 | Call a cell and get the answer, in one process | 14 to 29 µs (median, same runs) |
 | Durable write, one at a time | 0.6 ms each |
 | Durable writes, 2,048 waiting at once | about 8,800 a second |
-| Memory per sleeping cell | @@MEM@@ |
+| Memory per sleeping cell | 416 to 575 bytes, plus its permissions and timers; its state is on disk |
 | CPU for 100,000 sleeping cells | 0.1% of one core |
 
-**Against other actor frameworks** it wins some and loses more. Over six
-workloads on the same machines, this is how much each one gets done for every
-1 that sieveplate does:
+**Against other actor frameworks** it wins some and loses more. Same machines,
+same work; sieveplate, with `fast` cells, is 1. Above 1 is faster than
+sieveplate:
 
-@@CMP@@
+| | Kameo | Ractor | Actix, spread over cores | Actix, on one | Orleans |
+|---|---|---|---|---|---|
+| ping-pong | 0.64 | 0.93 | 3.25 | 3.18 | 0.12 |
+| ring | 1.60 | 2.56 | 0.18 | 11.3 | 0.85 |
+| fan-out | 1.07 | 2.60 | 0.52 | 2.10 | 0.65 |
+| mailbox pressure | 1.06 | 1.44 | 1.43 | 2.30 | 0.52 |
+| supervision | 0.95 | 2.28 | 1.32 | 1.30 | 1.01 |
+| spawn, message, stop | 1.84 | 2.95 | 3.50 | 1.44 | 0.21 |
 
-Part of the gap is that sieveplate logs its work so that cells survive a
+Part of the gap is that sieveplate also logs its work, so that cells survive a
 restart. Kameo, Ractor and Actix keep nothing on disk.
 [Method and full tables](comparisons/actors/RESULTS.md).
 
 **In a cluster**, 3 nodes confirm 6,110 writes a second and 8 nodes 9,802.
-When one is killed, its cells are back in 2.5 to 3 seconds. No confirmed write
-was lost or applied twice in 65 million. All the nodes ran on one runner, so
+When one is killed, its cells are back in 2.5 to 3 seconds with 1-second
+timeouts; the default timeouts make that 10 seconds or more. None of 65 million
+confirmed writes was lost or applied twice. All the nodes ran on one runner, so
 this shows how it behaves, not what separate machines would do.
 [Setup and full tables](docs/multi-node-results.md).
 

@@ -13,7 +13,7 @@ Not on PyPI yet, so for now you build it from source. That takes Linux or
 macOS, Python 3.10+, git, a C compiler and [Rust](https://rustup.rs):
 
 ```bash
-# the sieve program, which runs your cells; the slow part, a few minutes
+# the sieve program, which runs your cells; takes 2 to 8 minutes
 cargo install --locked --no-default-features \
   --git https://github.com/ssmurfgg04-gif/sieveplate sieveplate-ctl
 # the Python package

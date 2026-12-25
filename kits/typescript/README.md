@@ -15,7 +15,7 @@ macOS, Node 22.18+, git, a C compiler and [Rust](https://rustup.rs). In your
 project's folder:
 
 ```bash
-# the sieve program, which runs your cells; the slow part, a few minutes
+# the sieve program, which runs your cells; takes 2 to 8 minutes
 cargo install --locked --no-default-features \
   --git https://github.com/ssmurfgg04-gif/sieveplate sieveplate-ctl
 # the npm package, built next to your project and linked into it
