@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sieveplate_core::CellError;
 use sieveplate_engine::{CellHold, ClusterNode, Route};
 
-use super::cell::{cluster_name, tag, vat_of, Ran, KIT_CELL, VERB_OPEN, VERB_SYNC};
+use super::cell::{cluster_name, tag, vat_of, Ran, KIT_CELL, VERB_OPEN, VERB_SYNC, WHAT_IS_OPEN};
 use super::proto::{Answer, Code, Effect, KitError, Msg, News};
 use super::runner::{spec, Outcome, Runner};
 use super::worker::lock;
@@ -47,14 +47,23 @@ const HOMELESS_OWN: Duration = Duration::from_secs(5);
 pub struct Net {
     pub node: Arc<ClusterNode>,
     /// Per `Type/key`: deliveries to it that this node has made or may make.
-    lines: Mutex<HashMap<String, HashMap<String, Sent>>>,
+    lines: Mutex<HashMap<String, Line>>,
     attempts: AtomicU64,
     /// Per cell: the incarnation whose open effects have been begun here.
     opened: Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>,
 }
 
+#[derive(Default)]
+struct Line {
+    sent: HashMap<String, Sent>,
+    /// Cells (tag, incarnation) that the receiver knows ([`News::open`]).
+    met: HashSet<(String, u64)>,
+}
+
 /// A delivery from one of this node's cells.
 struct Sent {
+    /// The cell it is from (`Type/key`), and its incarnation.
+    src: String,
     inc: u64,
     /// Number of the last attempt; 0 = none yet.
     n: u64,
@@ -106,7 +115,13 @@ impl Net {
 
     /// Is this node still the one to carry out `e`?
     pub fn owns(&self, e: &Effect) -> bool {
-        place(&e.src).is_some_and(|(vat, name)| self.node.incarnation(&vat, &name) == Some(e.inc))
+        self.incarnation_of(&e.src) == Some(e.inc)
+    }
+
+    /// Of a cell (`Type/key`) that is on this node.
+    fn incarnation_of(&self, cell: &str) -> Option<u64> {
+        let (vat, name) = place(cell)?;
+        self.node.incarnation(&vat, &name)
     }
 
     /// Have the cell that asked for `e` stay while the result lives. `None`:
@@ -123,11 +138,12 @@ impl Net {
         let mut l = lock(&self.lines);
         for (to, eid) in e.deliveries() {
             let s = Sent {
+                src: e.src.clone(),
                 inc: e.inc,
                 n: 0,
                 done: false,
             };
-            l.entry(to).or_default().insert(eid, s);
+            l.entry(to).or_default().sent.insert(eid, s);
         }
     }
 
@@ -136,14 +152,14 @@ impl Net {
         let mut l = lock(&self.lines);
         for (to, eid) in e.deliveries() {
             let Some(line) = l.get_mut(&to) else { continue };
-            match line.get_mut(&eid) {
+            match line.sent.get_mut(&eid) {
                 Some(s) if s.inc == e.inc && s.n > 0 => s.done = true,
                 Some(s) if s.inc == e.inc => {
-                    line.remove(&eid);
+                    line.sent.remove(&eid);
                 }
                 _ => {}
             }
-            if line.is_empty() {
+            if line.sent.is_empty() {
                 l.remove(&to);
             }
         }
@@ -154,56 +170,77 @@ impl Net {
         let mut l = lock(&self.lines);
         for (to, eid) in e.deliveries() {
             let Some(line) = l.get_mut(&to) else { continue };
-            if line.get(&eid).is_some_and(|s| s.inc == e.inc) {
-                line.remove(&eid);
+            if line.sent.get(&eid).is_some_and(|s| s.inc == e.inc) {
+                line.sent.remove(&eid);
             }
-            if line.is_empty() {
+            if line.sent.is_empty() {
                 l.remove(&to);
             }
         }
     }
 
-    /// Number this attempt, and say what the receiver can forget.
-    fn attempt(&self, to: &str, m: &Msg) -> Msg {
+    /// Number this attempt, and say what the receiver can forget. `None`:
+    /// the sending cell has gone.
+    fn attempt(&self, to: &str, m: &Msg) -> Option<Msg> {
         let (Some(eid), Some(mut from)) = (&m.eid, m.from.clone()) else {
-            return m.clone();
+            return Some(m.clone());
         };
         let mut news = News::default();
         let mut l = lock(&self.lines);
         from.n = self.attempts.fetch_add(1, Ordering::Relaxed);
-        if let Some(line) = l.get_mut(to) {
-            if let Some(s) = line.get_mut(eid).filter(|s| s.inc == from.inc) {
-                s.n = from.n;
+        let line = l.get_mut(to)?;
+        let own = line.sent.get_mut(eid).filter(|s| s.inc == from.inc)?;
+        own.n = from.n;
+        let src = own.src.clone();
+        let met = line.met.contains(&(from.tag.clone(), from.inc));
+        let mut open = Vec::new();
+        for (id, s) in &line.sent {
+            if s.done {
+                news.done.push((id.clone(), s.inc, s.n));
+            } else if !met && tag(id) == from.tag && s.inc == from.inc {
+                open.push(id.clone());
             }
-            let mut open = Vec::new();
-            for (id, s) in line.iter() {
-                if s.done {
-                    news.done.push((id.clone(), s.inc, s.n));
-                } else if tag(id) == from.tag && s.inc == from.inc {
-                    open.push(id.clone());
-                }
-            }
-            news.open = Some((from.tag.clone(), from.inc, open));
         }
-        Msg {
+        if !met {
+            // Not one that has already been dropped from the list, because
+            // the cell has gone.
+            if self.incarnation_of(&src) != Some(from.inc) {
+                return None;
+            }
+            news.open = Some(open);
+        }
+        Some(Msg {
             from: Some(from),
             news,
             ..m.clone()
-        }
+        })
     }
 
     /// The receiver has saved what `m` told it.
     fn heard(&self, to: &str, m: &Msg) {
         let mut l = lock(&self.lines);
-        if let Some(line) = l.get_mut(to) {
-            for (id, inc, n) in &m.news.done {
-                if line.get(id).is_some_and(|s| (s.inc, s.n) == (*inc, *n)) {
-                    line.remove(id);
-                }
+        let Some(line) = l.get_mut(to) else { return };
+        for (id, inc, n) in &m.news.done {
+            if line
+                .sent
+                .get(id)
+                .is_some_and(|s| (s.inc, s.n) == (*inc, *n))
+            {
+                line.sent.remove(id);
             }
-            if line.is_empty() {
-                l.remove(to);
-            }
+        }
+        if let (Some(f), Some(_)) = (&m.from, &m.news.open) {
+            line.met.insert((f.tag.clone(), f.inc));
+        }
+        if line.sent.is_empty() {
+            l.remove(to);
+        }
+    }
+
+    /// The receiver does not remember this cell.
+    fn unmet(&self, to: &str, m: &Msg) {
+        if let (Some(line), Some(f)) = (lock(&self.lines).get_mut(to), &m.from) {
+            line.met.remove(&(f.tag.clone(), f.inc));
         }
     }
 }
@@ -374,7 +411,9 @@ impl Runner {
         };
         let mut wait = Duration::from_millis(20);
         loop {
-            let m = net.attempt(to, m);
+            let Some(m) = net.attempt(to, m) else {
+                return Err(unavailable("the cell has moved"));
+            };
             let r = match net.node.find(&vat, &name).await {
                 Route::Local => self.deliver_here(&name, kind, &m).await,
                 Route::Redirect(other) => {
@@ -409,6 +448,9 @@ impl Runner {
                 }
             };
             match r {
+                Ok(Err(e)) if e.message == WHAT_IS_OPEN && m.news.open.is_none() => {
+                    net.unmet(to, &m);
+                }
                 Ok(r) => {
                     if r.is_ok() {
                         net.heard(to, &m);

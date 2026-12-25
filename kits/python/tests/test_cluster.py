@@ -130,7 +130,7 @@ def test_killed_machines_lose_and_repeat_nothing(machines):
                 answered[key] += 1
             except CellError as e:
                 assert e.code in ("unavailable", "timeout"), repr(e)
-            time.sleep(0.01)
+            time.sleep(0.05)
 
     threads = [threading.Thread(target=load, args=(k,)) for k in senders]
     for t in threads:

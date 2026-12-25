@@ -164,9 +164,13 @@ struct Saved {
     fences: Vec<(Fence, u64)>,
 }
 
+/// A cell's first message from a new incarnation has to say which of its
+/// deliveries are still open.
+pub const WHAT_IS_OPEN: &str = "first say what is open";
+
 /// A delivery that took longer than this will not come any more: the nodes
 /// wait a minute or two for each other.
-const FENCE_LASTS_MS: u64 = 3_600_000;
+const FENCE_LASTS_MS: u64 = 1_800_000;
 
 /// One exact change to a [`Saved`]. A turn is saved as its list of changes,
 /// not as the whole cell: a long state, or a long list of open effects,
@@ -288,24 +292,33 @@ impl Book {
     }
 
     /// [`Book::forget`] for what a cluster node tells. What is forgotten is
-    /// refused from then on.
-    fn forget_remote(&mut self, news: &News, now: u64) -> Result<(), CellError> {
-        for (eid, inc, n) in &news.done {
-            self.fence(tag(eid), *inc, n + 1, now)?;
+    /// refused from then on. An attempt can be overtaken by later ones, so of
+    /// lists of what is open only the first from each incarnation counts.
+    fn forget_remote(&mut self, m: &Msg, now: u64) -> Result<(), KitError> {
+        let keep = KitError::from_cell_error;
+        for (eid, inc, n) in &m.news.done {
+            self.fence(tag(eid), *inc, n + 1, now).map_err(keep)?;
             if let Some(i) = self.saved.seen.iter().position(|(e, _)| e == eid) {
-                self.change(Change::SeenDel(i))?;
+                self.change(Change::SeenDel(i)).map_err(keep)?;
             }
         }
-        if let Some((from, inc, open)) = &news.open {
-            let old = |e: &str| tag(e) == from && !open.iter().any(|o| o == e);
-            let mut some = false;
-            while let Some(i) = self.saved.seen.iter().position(|(e, _)| old(e)) {
-                self.change(Change::SeenDel(i))?;
-                some = true;
+        let Some(from) = &m.from else { return Ok(()) };
+        let met = self.saved.fences.iter().find(|(f, _)| f.tag == from.tag);
+        match (met, &m.news.open) {
+            (Some((f, at)), _) if f.inc >= from.inc => {
+                if at + FENCE_LASTS_MS / 2 < now {
+                    let (inc, n) = (f.inc, f.n);
+                    self.fence(&from.tag, inc, n, now).map_err(keep)?;
+                }
             }
-            if some {
-                self.fence(from, *inc, 0, now)?;
+            (_, Some(open)) => {
+                let old = |e: &str| tag(e) == from.tag && !open.iter().any(|o| o == e);
+                while let Some(i) = self.saved.seen.iter().position(|(e, _)| old(e)) {
+                    self.change(Change::SeenDel(i)).map_err(keep)?;
+                }
+                self.fence(&from.tag, from.inc, 0, now).map_err(keep)?;
             }
+            (_, None) => return Err(KitError::new(Code::Unavailable, WHAT_IS_OPEN)),
         }
         Ok(())
     }
@@ -504,11 +517,12 @@ impl KitCell {
             .map_err(|e| KitError::new(Code::Invalid, format!("bad message: {e}")))?;
         let now = sieveplate_core::now_ms() as u64;
         if self.host.cluster {
-            self.book.forget_remote(&msg.news, now)
+            self.book.forget_remote(&msg, now)?;
         } else {
-            self.book.forget(&msg.news)
+            self.book
+                .forget(&msg.news)
+                .map_err(KitError::from_cell_error)?;
         }
-        .map_err(KitError::from_cell_error)?;
         if let Some(eid) = &msg.eid {
             if let Some((_, a)) = self.book.saved.seen.iter().find(|(e, _)| e == eid) {
                 return Ok(a.clone());
@@ -1064,7 +1078,7 @@ mod tests {
             let before = bytes(&c);
             c.track = Some(Vec::new());
             for i in 0..rnd(5) {
-                match rnd(5) {
+                match rnd(6) {
                     0 => c.set_state(raw(&serde_json::json!({
                         "a": rnd(30),
                         "b": vec!["é".repeat(rnd(4) as usize); rnd(6) as usize],
@@ -1086,6 +1100,12 @@ mod tests {
                             .unwrap();
                         let k = rnd(c.saved.seen.len() as u64) as usize;
                         c.change(Change::SeenDel(k)).unwrap();
+                    }
+                    5 => {
+                        // Some of them are old enough to go.
+                        let at = turn * FENCE_LASTS_MS / 20;
+                        c.fence(&format!("t{}", rnd(9)), rnd(3), rnd(9), at)
+                            .unwrap();
                     }
                     4 if !c.saved.seen.is_empty() => {
                         let k = rnd(c.saved.seen.len() as u64) as usize;
@@ -1121,6 +1141,75 @@ mod tests {
         ] {
             assert!(Saved::default().apply(c).is_err());
         }
+    }
+
+    /// Copies of messages that come late, twice or out of order, before and
+    /// after their sender has moved to another node.
+    #[test]
+    fn late_copies_in_a_cluster_are_told_from_new_messages() {
+        type Done<'a> = &'a [(&'a str, u64, u64)];
+        let mut book = Book::default();
+        // New, a repetition, refused, or first to be told what is open.
+        let mut come = |eid: &str, inc, n, open: Option<&[&str]>, done: Done| {
+            let m = Msg {
+                args: raw(&[0u8; 0]),
+                kwargs: None,
+                caller: "A/a".into(),
+                rid: None,
+                eid: Some(eid.into()),
+                closes: None,
+                internal: false,
+                oneway: false,
+                news: News {
+                    done: done
+                        .iter()
+                        .map(|(e, i, n)| (e.to_string(), *i, *n))
+                        .collect(),
+                    open: open.map(|l| l.iter().map(|e| e.to_string()).collect()),
+                    ..News::default()
+                },
+                from: Some(Fence {
+                    tag: tag(eid).into(),
+                    inc,
+                    n,
+                }),
+            };
+            if let Err(e) = book.forget_remote(&m, 1) {
+                assert_eq!(e.message, WHAT_IS_OPEN);
+                return "ask";
+            }
+            if book.too_late(m.from.as_ref().unwrap()) {
+                return "late";
+            }
+            if book.saved.seen.iter().any(|(e, _)| e == eid) {
+                return "again";
+            }
+            let end = book.saved.seen.len();
+            book.change(Change::SeenAdd(end, eid.into(), Answer::Later))
+                .unwrap();
+            "new"
+        };
+        assert_eq!(come("t.1", 5, 10, None, &[]), "ask");
+        // Attempt 12, sent later, overtakes attempt 11.
+        assert_eq!(come("t.2", 5, 12, Some(&["t.1", "t.2"]), &[]), "new");
+        assert_eq!(come("t.1", 5, 11, Some(&["t.1"]), &[]), "new");
+        assert_eq!(come("t.2", 5, 13, None, &[]), "again");
+        assert_eq!(come("t.1", 5, 14, None, &[]), "again");
+        // Message 1 is done: no copy of it counts any more.
+        assert_eq!(come("t.3", 5, 15, None, &[("t.1", 5, 14)]), "new");
+        for n in [11, 14] {
+            assert_eq!(come("t.1", 5, n, None, &[]), "late");
+        }
+        // The sender has moved, with 3 and a new one open. Its list may come
+        // from any attempt, and lists of the old node count for nothing.
+        assert_eq!(come("t.4", 7, 2, None, &[]), "ask");
+        assert_eq!(come("t.4", 7, 3, Some(&["t.3", "t.4"]), &[]), "new");
+        assert_eq!(come("t.3", 7, 1, Some(&["t.3"]), &[]), "again");
+        assert_eq!(come("t.4", 7, 4, None, &[]), "again");
+        assert_eq!(come("t.2", 5, 99, Some(&["t.2"]), &[]), "late");
+        // Other cells are not concerned.
+        assert_eq!(come("u.1", 1, 1, Some(&["u.1"]), &[]), "new");
+        assert_eq!(come("t.4", 7, 5, None, &[]), "again");
     }
 
     #[test]

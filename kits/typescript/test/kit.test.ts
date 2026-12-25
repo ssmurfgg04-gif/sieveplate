@@ -214,6 +214,30 @@ test("a killed host takes up unfinished work again", async () => {
   rmSync(dir, { recursive: true });
 });
 
+test("machines of a cluster share the cells and outlive each other", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kit-test-"));
+  const machine = (name: string) =>
+    start(APP, {
+      data: join(dir, name),
+      args: ["--cluster", `fs:${join(dir, "store")}`, "--node", name, "--lease-ttl-ms", "1500", "--loss-hold-ms", "700"],
+    });
+  const [a, b] = await Promise.all([machine("m1"), machine("m2")]);
+  const keys = Array.from({ length: 12 }, (_, i) => `k${i}`);
+  await Promise.all(keys.map((k, i) => (i % 2 ? a : b).cell(Account, k).deposit(i)));
+  assert.equal(await a.cell(Agent, "x").pay("k5", 1), "Account/k5 now has 6");
+  const f = join(dir, "notes");
+  await b.cell(Agent, "y").note(f, "once", 0);
+  a.process.kill("SIGKILL");
+  await a.stop();
+  // Its cells are answered for as soon as the other machine has taken them.
+  const all = await Promise.all(keys.map((k) => b.cell(Account, k).read()));
+  assert.deepEqual(all.map((r) => r.balance), keys.map((_, i) => (i === 5 ? 6 : i)));
+  assert.deepEqual(await b.cell(Agent, "y").read(), ["noted"]);
+  assert.equal(readFileSync(f, "utf8"), "once\n");
+  await b.stop();
+  rmSync(dir, { recursive: true });
+});
+
 test("with a token, nothing works without it", async () => {
   const before = process.env.SIEVE_API_TOKEN;
   process.env.SIEVE_API_TOKEN = "0123456789abcdef-secret";

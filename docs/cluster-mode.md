@@ -122,6 +122,12 @@ and the permissions are the same as on one machine.
   run with the same restrictions as elsewhere, but their state is saved with
   each write instead of being replayed from the log.
 
+## Python and TypeScript
+
+`sieve kit run --cluster` does the same for apps written with the
+[language kits](kits.md#several-machines): no cluster file, the app says which
+cells there are.
+
 ## Messages between cells
 
 A cell of a cluster can send to any other cell of it (`ctx.send`, with a

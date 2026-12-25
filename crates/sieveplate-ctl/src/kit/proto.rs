@@ -333,10 +333,11 @@ pub struct News {
     /// (`inc`, `n`) to deliver them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub done: Vec<(String, u64, u64)>,
-    /// In a cluster: of all deliveries of the cell `.0`, now in incarnation
-    /// `.1`, only `.2` can still come again.
+    /// In a cluster, until the receiver has heard it once from the sending
+    /// cell's present incarnation: of all deliveries of that cell, only these
+    /// can still come again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open: Option<(String, u64, Vec<String>)>,
+    pub open: Option<Vec<String>>,
 }
 
 /// A kit cell's answer.
