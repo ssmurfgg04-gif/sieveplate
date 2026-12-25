@@ -1416,3 +1416,23 @@ async fn audit_none_wakes_leave_no_wake_record() {
         .collect();
     assert_eq!(wakes, vec!["loud".to_string()]);
 }
+
+/// A question that reaches a vat just as it is stopped gets no answer, but
+/// it must not wait for one for ever either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn questions_to_a_vat_that_is_stopped_come_back() {
+    for round in 0..400u64 {
+        let tv = Arc::new(TestVat::new());
+        let mut asking = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let tv = tv.clone();
+            asking.spawn(async move { while tv.handle.export_posts(vec![]).await.is_ok() {} });
+        }
+        tokio::time::sleep(std::time::Duration::from_micros(round % 7 * 100)).await;
+        tv.handle.abort();
+        let all = async { while asking.join_next().await.is_some() {} };
+        tokio::time::timeout(std::time::Duration::from_secs(10), all)
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: still waiting for a vat that is gone"));
+    }
+}
