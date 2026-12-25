@@ -260,7 +260,8 @@ pub async fn restore_host_from_bucket(
             Some(s) if s.incarnation >= inc => s.bytes.to_vec(),
             _ => bytes,
         };
-        let export = decode_export(&bytes)?;
+        let mut export = decode_export(&bytes)?;
+        export.hash_state()?;
         host.import_cell(export).await?;
         out.push(id);
     }

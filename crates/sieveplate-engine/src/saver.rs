@@ -327,7 +327,7 @@ impl Saver {
             for n in &names {
                 self.mail.exporting(&cell_id(&vat, n));
             }
-            let exports = self.host.export_saved(&vat, names.clone()).await;
+            let exports = self.host.export_saved(&vat, names.clone(), false).await;
             let mut exports: Vec<Option<_>> = match exports {
                 Ok(v) => v.into_iter().map(Some).collect(),
                 Err(e) => {

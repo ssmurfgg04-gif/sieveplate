@@ -628,7 +628,8 @@ impl VatHandle {
 
     /// The current state of several cells, taken in one vat step (no turn
     /// runs in between) and handed over in memory: nothing is written to
-    /// the local content store. One result per name, in order.
+    /// the local content store, and `snapshot_hash` is left empty. One
+    /// result per name, in order.
     pub async fn export_states(&self, names: Vec<String>) -> Result<Vec<CellState>, CellError> {
         let v = self.export_posts(names).await?;
         Ok(v.into_iter().map(|(state, _)| state).collect())

@@ -113,6 +113,16 @@ pub struct CellExport {
     pub bytes: Vec<u8>,
 }
 
+impl CellExport {
+    /// Fill in the hash of the state, if it was left out.
+    pub(crate) fn hash_state(&mut self) -> Result<(), CellError> {
+        if self.cell.snapshot_hash.is_empty() {
+            self.cell.snapshot_hash = sieveplate_store::snapshot_hash(&self.bytes)?;
+        }
+        Ok(())
+    }
+}
+
 /// Host configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
@@ -1592,30 +1602,40 @@ impl Host {
             .await?
             .into_iter()
             .map(|r| {
-                r.map(|(cell, bytes)| CellExport {
+                let (cell, bytes) = r?;
+                let mut e = CellExport {
                     vat: vat.to_string(),
                     cell,
                     bytes,
-                })
+                };
+                e.hash_state()?;
+                Ok(e)
             })
             .collect())
     }
 
     /// [`Self::export_states`], each in the form a cluster saves it in:
-    /// with the cell's post, which is also returned.
+    /// with the cell's post, which is also returned. Without `hashed` the
+    /// state's hash is left out: the save log has checksums of its own, and
+    /// for a large state the hash takes longer than all the rest.
     pub(crate) async fn export_saved(
         &self,
         vat: &str,
         names: Vec<String>,
+        hashed: bool,
     ) -> Result<Vec<Result<(Vec<u8>, sieveplate_core::Post), CellError>>, CellError> {
         let cells = self.vat_handle(vat)?.export_posts(names).await?;
         let one = |(state, post): (Result<_, CellError>, Option<sieveplate_core::Post>)| {
             let (cell, bytes) = state?;
-            let mut b = crate::objtier::encode_export(&CellExport {
+            let mut e = CellExport {
                 vat: vat.to_string(),
                 cell,
                 bytes,
-            })?;
+            };
+            if hashed {
+                e.hash_state()?;
+            }
+            let mut b = crate::objtier::encode_export(&e)?;
             let t = crate::mail::Trailer {
                 host: self.host.clone(),
                 post: post.unwrap_or_default(),

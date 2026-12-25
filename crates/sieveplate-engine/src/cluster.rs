@@ -547,7 +547,7 @@ impl ClusterNode {
     /// A cell's current state, ready to be stored.
     async fn export_bytes(&self, vat: &str, name: &str) -> Result<(Vec<u8>, Post), CellError> {
         self.host
-            .export_saved(vat, vec![name.to_string()])
+            .export_saved(vat, vec![name.to_string()], true)
             .await?
             .pop()
             .unwrap_or_else(|| Err(CellError::NotFound(name.to_string())))
@@ -736,6 +736,8 @@ impl ClusterNode {
     /// serves the cell.
     async fn import_bytes(&self, bytes: &[u8], inc: u64) -> Result<Post, CellError> {
         let mut export = decode_export(bytes)?;
+        // (Left out in the save log, which has checksums of its own.)
+        export.hash_state()?;
         let (saver, post) = match Trailer::read(bytes) {
             Some(t) => (Some(t.host), t.post),
             None => (None, Post::default()),
