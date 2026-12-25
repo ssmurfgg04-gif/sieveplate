@@ -128,7 +128,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn a_frame_that_arrives_byte_by_byte_is_read() {
         struct Slow<'a>(&'a [u8]);
         impl std::io::Read for Slow<'_> {

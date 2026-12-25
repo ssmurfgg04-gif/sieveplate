@@ -150,6 +150,7 @@ pub async fn spawn_process_only(
     ])
     .env_clear()
     // The worker gets NO ambient environment: no HOME, no TMPDIR, no PATH.
+    .env("MIMALLOC_ARENA_RESERVE", "512MiB")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
