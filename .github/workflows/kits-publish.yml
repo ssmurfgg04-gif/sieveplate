@@ -53,6 +53,10 @@ jobs:
           if [ "$CONFIRM" != "publish kits $v" ]; then
             echo "::error::confirm must be exactly 'publish kits $v'; nothing was published"; exit 1
           fi
+          # Both READMEs become the packages' pages.
+          if grep -nE "^Not on (PyPI|npm) yet" kits/*/README.md; then
+            echo "::error::put the short install lines back first (they are in a comment there); nothing was published"; exit 1
+          fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
   pypi:

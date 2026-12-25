@@ -92,8 +92,8 @@ timeouts-as-error-handling.
 
 ### 5. Everything that happened is in a hash chain (L3)
 
-The event log is append-only JSONL where each record commits to the SHA-256
-of the previous one; the log is re-verified on open. The log projects into
+The event log is append-only ([format](docs/event-log-format.md)); each
+record commits to the SHA-256 of the previous one; the log is re-verified on open. The log projects into
 Datalog facts (`turn_ok/4`, `wake/3`, `evict/2`, ...), and the bundled
 Datalog engine answers semantic queries — "which cells woke slowly",
 "who talked to whom", "what happened before the failure". The store is a
@@ -163,8 +163,8 @@ error** rather than faking events; CI runs the load test as root.
   the privilege boundary as an error, and CI proves the path as root.
 - **Multi-host mesh routing is implemented**, including multi-hop relay
   and route withdrawal (ADR-0006, `crates/sieveplate-ctl/tests/mesh.rs`).
-  Replication, consensus, persistent ownership and partition recovery are
-  not implemented; mesh delivery is not distributed consistency.
+  The mesh only delivers. Ownership, failover and replicated state are
+  [cluster mode](docs/cluster-mode.md), over a shared object store.
 
 ## Platform matrix
 

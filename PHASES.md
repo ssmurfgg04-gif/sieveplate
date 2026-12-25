@@ -151,6 +151,19 @@ sieve rollback --root ./runtime                          # apply previous plan
 
 ---
 
+## Phase 6 — Operability (Dec 2026) ✅
+
+Restart recovery for every cell kind, durable 2PC participants, saved sends
+applied once, reachability gc and scrub, safe compaction, durability classes,
+bounded overload, an object-store tier with fencing and placement at wake,
+capability sessions across hosts, atomic subtree clone, live template
+upgrade, a seeded fault testkit, an internal security audit (all 17 findings
+closed), standard benchmark suites against Akka and Erlang, cluster mode with
+failover, an HTTP API, and cells in Python and TypeScript.
+What is still open: [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+
+---
+
 ## The full verification sweep
 
 ```bash

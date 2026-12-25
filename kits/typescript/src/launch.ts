@@ -24,8 +24,8 @@ export function sievePath(): string {
   }
   throw new Error(
     `no sieve program for ${process.platform}-${process.arch}. Ready-made ones cover Linux and macOS on x86-64 ` +
-      "and ARM (npm must not skip optional dependencies); elsewhere build it with `cargo install sieveplate-ctl` " +
-      "(Windows is not supported).",
+      "and ARM (npm must not skip optional dependencies); to build it yourself, see " +
+      "https://github.com/ssmurfgg04-gif/sieveplate/tree/main/kits/typescript#install (Windows is not supported).",
   );
 }
 

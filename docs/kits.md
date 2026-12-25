@@ -112,7 +112,10 @@ Both kits share one version (`kits/python/pyproject.toml`,
 `kits/typescript/package.json`, its lock file) of their own, separate from the
 crates. The `kits` workflow builds and tests the real packages;
 `kits-publish`, run by hand on main with `publish kits <version>`, uploads
-exactly those. Its first lines say which accounts it needs.
+exactly those. Its first lines say which accounts it needs. Before the first
+release, put the short install lines back into both kits' READMEs (they stand
+there in a comment, and `kits-publish` refuses until it is done) and into the
+"Python and TypeScript" section of the main README.
 
 Another language needs only the [protocol](kit-protocol.md). Why it is built
 this way: [ADR-0009](adr/0009-language-kits.md).
