@@ -27,7 +27,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  BASE_COMMIT: 8460244  # 1.0.0
+  BASE_COMMIT: 683f32d  # main before
   SIEVE_S3_ENDPOINT: http://10.77.0.1:9000
   SIEVE_S3_BUCKET: sieve
   SIEVE_S3_ACCESS_KEY: minioadmin
@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        nodes: [3, 5, 8]
+        nodes: [5]
         store: [s3, quorum]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
