@@ -1,7 +1,9 @@
 # Multi-node results: 3 to 12 nodes
 
-Two sets of measurements on the same kind of rig:
+Measurements on the same kind of rig:
 
+* [Dec 25: a machine joins](#dec-25-a-machine-joins), and
+  [language kits in a cluster](#language-kits-in-a-cluster).
 * [Dec 24: one claim per node, batched saves](#dec-24-one-claim-per-node-batched-saves)
   (failover and durable writes, against 1.0.0). This is how cluster mode
   behaves now.
@@ -18,6 +20,101 @@ buckets share one 4 vCPU GitHub runner. Throughput numbers are what one
 shared CPU budget gives; they say how the system behaves as nodes are added,
 not what N real machines would do. Real multi-machine runs cost money and
 were not done.
+
+## Dec 25: a machine joins
+
+Workflow: [`.github/workflows/cluster-join.yml`](../.github/workflows/cluster-join.yml)
+(`scripts/cluster-scale.sh ... join`, table and gate:
+`scripts/cluster-join-check.py`). Run
+[51754114632](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51754114632)
+at commit 41f0780, medians of 3 trials, each on an empty bucket. A cluster with
+one node less than the number given is under full write load (16 clients per
+node) when another node starts. "Even" is when every node has its share, give
+or take one cell.
+
+What it says:
+
+- **Nothing lost, nothing applied twice, no cell served by two nodes.** 144
+  trials, 19.6 million acknowledged writes; in half of the trials a machine
+  was killed (SIGKILL) while cells were moving.
+- **A new machine is at work at once.** On one bucket it serves its first cell
+  after 0.5 to 0.6 s and has its share after 0.6 to 2.5 s (at worst 3.4 s), up
+  to 518 cells and 8 nodes. On three buckets, which are slower to answer, it takes 1.4
+  to 3.3 s and 2.2 to 11.7 s (at worst 16 s).
+- **A cell that moves pauses for 0.1 to 0.5 s** on one bucket and 0.2 to 1.4 s
+  (at worst 2.6 s) on three. That is its longest pause from the start of the
+  new node until the end of the trial. With 4 and 8 nodes on one bucket, cells
+  that stay pause as long, so there it is not the move; whether the store, the
+  runner or the new node holds everyone up was not looked into.
+- **Writes go on meanwhile**, on one bucket with 70 to 101% of the rate before,
+  on three with 50 to 114%.
+- **If a machine dies in the middle of it**, all cells are back after 2.4 to
+  3.0 s on one bucket (2 s of that is waiting out its claim) and 7.6 to 12.0 s
+  on three (6 s).
+- **Not shown:** more speed. A node more is one process more on the same four
+  processors. Only "second machine" gets faster from 1 to 2 nodes, because
+  that is when there is a second one.
+
+| nodes | store | saves confirmed by | cells | first cell s | even s (median / worst) | cells moved | longest pause of a cell that moved, p50 / p99 ms | of one that stayed | writes/s before / during / after |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | 1 bucket | bucket | 32 | 0.6 | 0.6 / 0.6 | 16 | 186 / 190 | 43 / 44 | 4,351 / 3,317 / 4,267 |
+| 2 | 1 bucket | second machine | 32 | 0.6 | 0.6 / 0.6 | 16 | 180 / 189 | 37 / 38 | 4,447 / 3,661 / 12,343 |
+| 2 | 1 bucket | bucket | 128 | 0.6 | 1.2 / 1.3 | 64 | 222 / 350 | 161 / 214 | 4,031 / 2,843 / 4,197 |
+| 2 | 1 bucket | second machine | 128 | 0.6 | 1.2 / 1.2 | 64 | 187 / 237 | 137 / 178 | 3,998 / 3,513 / 13,122 |
+| 4 | 1 bucket | bucket | 66 | 0.5 | 0.9 / 1.1 | 17 | 442 / 452 | 441 / 449 | 7,012 / 6,994 / 6,415 |
+| 4 | 1 bucket | second machine | 66 | 0.5 | 1.3 / 1.3 | 17 | 384 / 387 | 384 / 388 | 22,889 / 21,896 / 22,684 |
+| 4 | 1 bucket | bucket | 258 | 0.6 | 1.9 / 2.4 | 66 | 448 / 469 | 447 / 470 | 7,237 / 6,747 / 7,242 |
+| 4 | 1 bucket | second machine | 258 | 0.6 | 1.6 / 1.6 | 70 | 407 / 411 | 407 / 410 | 26,873 / 21,528 / 24,312 |
+| 8 | 1 bucket | bucket | 133 | 0.5 | 1.3 / 1.5 | 18 | 393 / 409 | 391 / 415 | 9,726 / 7,920 / 7,919 |
+| 8 | 1 bucket | second machine | 133 | 0.5 | 1.4 / 1.6 | 17 | 341 / 343 | 342 / 348 | 42,138 / 42,564 / 44,623 |
+| 8 | 1 bucket | bucket | 518 | 0.6 | 2.5 / 3.4 | 68 | 427 / 450 | 423 / 463 | 11,581 / 8,978 / 11,151 |
+| 8 | 1 bucket | second machine | 518 | 0.5 | 2.1 / 2.2 | 66 | 96 / 144 | 31 / 108 | 46,502 / 39,775 / 44,880 |
+| 2 | 3 buckets | bucket | 32 | 2.9 | 3.0 / 3.9 | 16 | 585 / 610 | 196 / 215 | 1,929 / 1,460 / 1,477 |
+| 2 | 3 buckets | second machine | 32 | 2.1 | 2.2 / 2.2 | 16 | 608 / 615 | 209 / 210 | 1,910 / 1,464 / 12,260 |
+| 2 | 3 buckets | bucket | 128 | 1.8 | 3.8 / 3.8 | 64 | 831 / 1,244 | 547 / 848 | 1,793 / 896 / 1,594 |
+| 2 | 3 buckets | second machine | 128 | 1.8 | 3.6 / 4.1 | 64 | 578 / 861 | 420 / 576 | 1,818 / 2,009 / 12,360 |
+| 4 | 3 buckets | bucket | 66 | 2.2 | 3.2 / 16.1 | 19 | 392 / 416 | 262 / 290 | 2,131 / 1,972 / 2,000 |
+| 4 | 3 buckets | second machine | 66 | 1.4 | 2.8 / 2.9 | 18 | 155 / 225 | 68 / 75 | 18,101 / 19,087 / 20,330 |
+| 4 | 3 buckets | bucket | 258 | 3.1 | 6.9 / 11.0 | 70 | 840 / 1,580 | 423 / 1,040 | 2,188 / 1,582 / 2,196 |
+| 4 | 3 buckets | second machine | 258 | 1.8 | 4.2 / 4.5 | 68 | 516 / 960 | 241 / 584 | 20,934 / 15,040 / 22,357 |
+| 8 | 3 buckets | bucket | 133 | 2.9 | 6.2 / 8.2 | 21 | 413 / 741 | 390 / 434 | 1,329 / 1,429 / 1,559 |
+| 8 | 3 buckets | second machine | 133 | 1.7 | 4.0 / 5.1 | 21 | 320 / 626 | 151 / 160 | 15,885 / 10,827 / 21,436 |
+| 8 | 3 buckets | bucket | 518 | 3.3 | 11.7 / 13.4 | 73 | 1,420 / 2,634 | 1,004 / 1,391 | 1,235 / 1,280 / 998 |
+| 8 | 3 buckets | second machine | 518 | 1.7 | 5.3 / 6.5 | 68 | 425 / 600 | 196 / 498 | 13,758 / 15,348 / 17,325 |
+
+A machine is killed in the middle of it (the one that gives cells away, or the
+one that has just joined):
+
+| nodes | store | saves confirmed by | cells | killed | all cells back s |
+|---|---|---|---|---|---|
+| 2 | 1 bucket | bucket | 128 | giver | 2.8 |
+| 2 | 1 bucket | bucket | 128 | joiner | 2.4 |
+| 2 | 1 bucket | second machine | 128 | giver | 3.0 |
+| 2 | 1 bucket | second machine | 128 | joiner | 2.5 |
+| 4 | 1 bucket | bucket | 258 | giver | 2.8 |
+| 4 | 1 bucket | bucket | 258 | joiner | 2.6 |
+| 4 | 1 bucket | second machine | 258 | giver | 2.7 |
+| 4 | 1 bucket | second machine | 258 | joiner | 2.4 |
+| 8 | 1 bucket | bucket | 518 | giver | 3.0 |
+| 8 | 1 bucket | bucket | 518 | joiner | 2.6 |
+| 8 | 1 bucket | second machine | 518 | giver | 2.8 |
+| 8 | 1 bucket | second machine | 518 | joiner | 2.6 |
+| 2 | 3 buckets | bucket | 128 | giver | 10.5 |
+| 2 | 3 buckets | bucket | 128 | joiner | 7.6 |
+| 2 | 3 buckets | second machine | 128 | giver | 10.7 |
+| 2 | 3 buckets | second machine | 128 | joiner | 7.6 |
+| 4 | 3 buckets | bucket | 258 | giver | 11.1 |
+| 4 | 3 buckets | bucket | 258 | joiner | 9.9 |
+| 4 | 3 buckets | second machine | 258 | giver | 10.2 |
+| 4 | 3 buckets | second machine | 258 | joiner | 7.7 |
+| 8 | 3 buckets | bucket | 518 | giver | 11.9 |
+| 8 | 3 buckets | bucket | 518 | joiner | 12.0 |
+| 8 | 3 buckets | second machine | 518 | giver | 10.9 |
+| 8 | 3 buckets | second machine | 518 | joiner | 8.4 |
+
+### Language kits in a cluster
+
+@@KITS@@
 
 ## Dec 24: one claim per node, batched saves
 
