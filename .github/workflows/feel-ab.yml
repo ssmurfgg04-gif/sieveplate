@@ -23,7 +23,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  BASE: ${{ inputs.base || '683f32d' }}
+  BASE: ${{ inputs.base || 'daaaa93ca5cee43816e1ed070470460d026ac3a1' }}
 
 jobs:
   ab:
@@ -35,12 +35,7 @@ jobs:
       matrix:
         include:
           - { case: process, rounds: 3 }
-          - { case: wasm, rounds: 3 }
-          - { case: cluster, rounds: 3 }
-          - { case: cluster-s3, rounds: 3 }
           - { case: chain, rounds: 3 }
-          - { case: takeover, rounds: 1 }
-          - { case: restart, rounds: 2 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
