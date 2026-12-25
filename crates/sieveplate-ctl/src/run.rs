@@ -174,6 +174,16 @@ fn cluster_node_name(c: &sieveplate_sysdef::ClusterCfg) -> Result<String> {
         .ok_or_else(|| anyhow!("[cluster] needs a node name: set SIEVE_NODE or [cluster] node"))
 }
 
+/// `SIEVE_REBALANCE`: does this node take a share of the others' cells, and
+/// give them some of its own?
+fn rebalance_on() -> Result<bool> {
+    match std::env::var("SIEVE_REBALANCE").as_deref().map(str::trim) {
+        Err(_) | Ok("") | Ok("on") => Ok(true),
+        Ok("off") => Ok(false),
+        Ok(v) => Err(anyhow!("SIEVE_REBALANCE: '{v}' (on or off)")),
+    }
+}
+
 /// The engine's spec for a declared cell.
 fn cell_spec(c: &sieveplate_sysdef::CellCfg) -> Result<sieveplate_engine::CellSpec> {
     Ok(sieveplate_engine::CellSpec {
@@ -586,7 +596,10 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                                     "# TYPE sieveplate_cluster_undelivered_messages gauge\nsieveplate_cluster_undelivered_messages {}\n",
                                     n.undelivered()
                                 ));
+                                let m = n.move_stats();
                                 for (k, v) in [
+                                    ("cells_moved_in", m.received),
+                                    ("cells_moved_out", m.given),
                                     ("saved_calls", s.calls),
                                     ("save_batches", s.batches),
                                     ("save_batches_second_machine", s.second_machine),
@@ -605,9 +618,14 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             );
             // Open for clients, so open for the other nodes' messages.
             match (&cluster, &api_url) {
-                (Some(c), Some(u)) => c.node.serve_peers(u, Arc::new(carrier)).await?,
+                (Some(c), Some(u)) => {
+                    c.node.serve_peers(u, Arc::new(carrier)).await?;
+                    if rebalance_on()? {
+                        cluster_tasks.push(c.node.start_balancing(""));
+                    }
+                }
                 (Some(_), None) => tracing::warn!(
-                    "cluster: without SIEVE_API_URL, other nodes cannot bring messages for this node's cells; they wait"
+                    "cluster: without SIEVE_API_URL, other nodes cannot bring messages for this node's cells (they wait), nor share cells out with it"
                 ),
                 _ => {}
             }

@@ -112,6 +112,8 @@ fn open<'a>(key: &str, what: &[u8], sealed: &'a [u8]) -> Option<(&'a [u8], &'a [
 }
 
 const REQUEST: &[u8] = b"sieve-mail-1";
+/// The other thing nodes tell each other this way: [`crate::balance`].
+pub(crate) const MOVES: &[u8] = b"sieve-moves-1";
 
 /// What an answer is sealed as: it belongs to one request.
 fn answer_to(request_mac: &[u8]) -> Vec<u8> {
@@ -479,7 +481,7 @@ impl Mail {
             Some(o) => Some(o),
             None => {
                 let (leases, t) = (self.leases.clone(), target.clone());
-                match blocking(move || leases.owner(&t).map_err(|e| e.to_string())).await {
+                match blocking(move || leases.owner_or_next(&t).map_err(|e| e.to_string())).await {
                     Ok(o) => o.filter(|o| *o != self.me),
                     Err(e) => return (Err(e), None),
                 }
@@ -503,10 +505,7 @@ impl Mail {
                 let e = format!("node {owner} has given no address for messages");
                 (Err(e), None)
             }
-            Err(e) => {
-                lock(&self.peers).remove(&owner);
-                (Err(format!("{owner}: {e}")), None)
-            }
+            Err(e) => (Err(format!("{owner}: {e}")), None),
         }
     }
 
@@ -571,6 +570,23 @@ impl Mail {
 
     /// Hand a batch to another node. `None`: that node has no address.
     async fn carry(&self, node: &str, batch: &Batch) -> Result<Option<Answer>, String> {
+        let body = bincode::serialize(batch).map_err(|e| e.to_string())?;
+        let Some(answer) = self.exchange(node, REQUEST, &body).await? else {
+            return Ok(None);
+        };
+        bincode::deserialize(&answer)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Send `body`, sealed as `what`, to another node; its answer. `None`:
+    /// that node has no address.
+    pub async fn exchange(
+        &self,
+        node: &str,
+        what: &[u8],
+        body: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
         let Some((_, carrier)) = self.carrier.get() else {
             return Ok(None);
         };
@@ -589,14 +605,19 @@ impl Mail {
                 p
             }
         };
-        let body = bincode::serialize(batch).map_err(|e| e.to_string())?;
-        let request = seal(&peer.key, REQUEST, &body);
+        let request = seal(&peer.key, what, body);
         let what = answer_to(&request[..32]);
-        let sealed = carrier.carry(&peer.url, request).await?;
-        let (_, body) = open(&peer.key, &what, &sealed).ok_or("answer with a wrong seal")?;
-        bincode::deserialize(body)
-            .map(Some)
-            .map_err(|e| e.to_string())
+        let answer = async {
+            let sealed = carrier.carry(&peer.url, request).await?;
+            let (_, body) = open(&peer.key, &what, &sealed).ok_or("answer with a wrong seal")?;
+            Ok(body.to_vec())
+        }
+        .await;
+        if answer.is_err() {
+            // It may have come back elsewhere, with a new key.
+            lock(&self.peers).remove(node);
+        }
+        answer.map(Some)
     }
 
     // ---- receiving ----
@@ -630,6 +651,10 @@ impl Mail {
     /// A sealed batch from another node; `None` if it is not one for us.
     pub async fn take_sealed(&self, node: &Arc<ClusterNode>, sealed: &[u8]) -> Option<Vec<u8>> {
         let (key, _) = self.carrier.get()?;
+        if let Some((mac, body)) = open(key, MOVES, sealed) {
+            let answer = node.answer_ask(body).await?;
+            return Some(seal(key, &answer_to(mac), &answer));
+        }
         let (mac, body) = open(key, REQUEST, sealed)?;
         let batch: Batch = bincode::deserialize(body).ok()?;
         let answer = if batch.v != VERSION || batch.to_node != self.me {
