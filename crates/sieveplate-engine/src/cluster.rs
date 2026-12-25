@@ -703,7 +703,7 @@ impl ClusterNode {
                 lock(&self.scan).loose.remove(&lease.id);
                 let id = lease.id.clone();
                 lock(&self.owned).insert(id.clone(), lease);
-                self.mail.saved(&id, &post);
+                self.mail.saved(&id, &post, |_| 0);
                 Ok(inc)
             }
             r => {
@@ -1444,7 +1444,7 @@ pub async fn handoff(
     };
     let inc = new_held.incarnation;
     to.owned.lock().unwrap().insert(id.clone(), new_held);
-    to.mail.saved(&id, &post);
+    to.mail.saved(&id, &post, |_| 0);
 
     // 6. source destroys its (now inert) copy.
     let destroyed = async {

@@ -23,7 +23,7 @@ use sieveplate_store::FenceError;
 use tokio::sync::oneshot;
 
 use crate::host::Host;
-use crate::mail::Mail;
+use crate::mail::{Ahead, Mail};
 use crate::objtier::{cell_id, fence_err};
 use crate::replica_net::ReplicaLink;
 
@@ -184,6 +184,24 @@ struct Waiter {
     done: oneshot::Sender<Result<Arc<Post>, SaveError>>,
 }
 
+/// A cell's state as it goes into a batch.
+struct Exported {
+    incarnation: u64,
+    bytes: Vec<u8>,
+    post: Arc<Post>,
+}
+
+#[derive(Default)]
+struct Batch {
+    cells: BTreeMap<String, Exported>,
+    waiters: Vec<(Waiter, String)>,
+}
+
+/// How long a batch may wait for the turns of cells that its cells have
+/// sent something to: half as long as a save takes, within these limits.
+const AHEAD_MIN: Duration = Duration::from_millis(2);
+const AHEAD_MAX: Duration = Duration::from_millis(10);
+
 /// Wait this long before looking for a replica again after losing one.
 const REPLICA_RETRY: Duration = Duration::from_secs(1);
 
@@ -211,6 +229,8 @@ pub(crate) struct Saver {
     batches: AtomicU64,
     second_machine: AtomicU64,
     fallbacks: AtomicU64,
+    /// About how long the last saves took.
+    save_us: AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -246,6 +266,7 @@ impl Saver {
             batches: AtomicU64::new(0),
             second_machine: AtomicU64::new(0),
             fallbacks: AtomicU64::new(0),
+            save_us: AtomicU64::new(0),
         }
     }
 
@@ -311,10 +332,71 @@ impl Saver {
                 .or_default()
                 .push(w);
         }
-        let sid = self.session.sid();
-        let mut waiters = Vec::new();
-        let mut states = Vec::new();
-        let mut posts = Vec::new();
+        let Some(sid) = self.session.sid() else {
+            for w in cells
+                .into_values()
+                .flat_map(BTreeMap::into_values)
+                .flatten()
+            {
+                let m = format!("lost ownership of {}/{} before it was saved", w.vat, w.name);
+                let _ = w.done.send(Err(SaveError::Session(m)));
+            }
+            return;
+        };
+        let mut b = Batch::default();
+        self.export(&sid, cells, &mut b).await;
+        // Cells here that these have sent something to: with their turns in
+        // the same save, a chain of cells takes one save and not one each.
+        let ahead = self.run_ahead(&sid, &mut b).await;
+        if b.cells.is_empty() {
+            return;
+        }
+        let states = b
+            .cells
+            .iter_mut()
+            .map(|(id, c)| (id.clone(), c.incarnation, std::mem::take(&mut c.bytes)))
+            .collect();
+        let t0 = Instant::now();
+        let r = match self.session.number(&sid, states) {
+            Ok(saves) => self.store(&sid, saves).await,
+            Err(e) => Err(e),
+        };
+        let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let before = self.save_us.load(Ordering::Relaxed);
+        self.save_us
+            .store(before / 4 * 3 + us / 4, Ordering::Relaxed);
+        let n = self.batches.fetch_add(1, Ordering::Relaxed);
+        if r.is_ok() {
+            // What the cells have sent up to this save may leave, if its
+            // receiver is not in this save itself.
+            for (id, c) in &b.cells {
+                self.mail.saved(id, &c.post, ahead.settled(id));
+            }
+            self.calls
+                .fetch_add(b.waiters.len() as u64, Ordering::Relaxed);
+        }
+        let r = r.map_err(|e| SaveError::Session(fence_err(e).to_string()));
+        for (w, id) in b.waiters {
+            let _ = w.done.send(match (&r, b.cells.get(&id)) {
+                (Ok(()), Some(c)) => Ok(c.post.clone()),
+                (Ok(()), None) => Err(SaveError::Cell(format!("{id} was not saved"))),
+                (Err(e), _) => Err(e.clone()),
+            });
+        }
+        if n.is_multiple_of(8) {
+            let session = self.session.clone();
+            tokio::task::spawn_blocking(move || session.fold());
+        }
+    }
+
+    /// Add the current state of these cells to a batch, in place of what it
+    /// has of them.
+    async fn export(
+        &self,
+        sid: &Arc<str>,
+        cells: BTreeMap<String, BTreeMap<String, Vec<Waiter>>>,
+        batch: &mut Batch,
+    ) {
         for (vat, by_name) in cells {
             let names: Vec<String> = by_name.keys().cloned().collect();
             let leases: Vec<Option<BoundLease>> = {
@@ -343,7 +425,7 @@ impl Saver {
                 // The copy just exported is the one that is owned now: it
                 // was the owner's before and after the export.
                 let lease = leases[i].clone().filter(|l| {
-                    Some(&l.sid) == sid.as_ref()
+                    l.sid == *sid
                         && lock(&self.owned)
                             .get(&id)
                             .is_some_and(|n| n.incarnation == l.incarnation && n.sid == l.sid)
@@ -359,6 +441,7 @@ impl Saver {
                     .get_mut(i)
                     .and_then(Option::take)
                     .unwrap_or_else(|| Err(CellError::NotFound(id.clone())));
+                let asked_by_nobody = ws.is_empty();
                 match bytes {
                     Ok((b, post)) => {
                         // A turn that ran on an earlier copy of the cell is
@@ -370,11 +453,16 @@ impl Saver {
                             let m = format!("{id} changed hands before it was saved");
                             let _ = w.done.send(Err(SaveError::Session(m)));
                         }
-                        if !now.is_empty() {
-                            states.push((id.clone(), lease.incarnation, b));
-                            let post = Arc::new(post);
-                            waiters.extend(now.into_iter().map(|w| (w, post.clone())));
-                            posts.push((id, post));
+                        if !now.is_empty() || asked_by_nobody {
+                            batch
+                                .waiters
+                                .extend(now.into_iter().map(|w| (w, id.clone())));
+                            let cell = Exported {
+                                incarnation: lease.incarnation,
+                                bytes: b,
+                                post: Arc::new(post),
+                            };
+                            batch.cells.insert(id, cell);
                         }
                     }
                     Err(e) => {
@@ -386,30 +474,39 @@ impl Saver {
                 }
             }
         }
-        let Some(sid) = sid.filter(|_| !states.is_empty()) else {
-            return;
-        };
-        let r = match self.session.number(&sid, states) {
-            Ok(saves) => self.store(&sid, saves).await,
-            Err(e) => Err(e),
-        };
-        let n = self.batches.fetch_add(1, Ordering::Relaxed);
-        if r.is_ok() {
-            // What the cells have sent up to this save may leave.
-            for (id, post) in &posts {
-                self.mail.saved(id, post);
+    }
+
+    /// Run the turns of cells here that a cell of this batch has sent
+    /// something to, and take those cells into the batch, and so on.
+    ///
+    /// A batch is saved as a whole or not at all (then this node gives up
+    /// all of its cells), so a cell that has applied a message is never
+    /// saved without the cell that sent it. No other save of a cell can come
+    /// in between: there is one batch at a time, and the cells cannot be
+    /// given to anybody else while `Ahead` is held. Cells that take long are
+    /// left alone; their messages go the usual way, after the save.
+    async fn run_ahead(&self, sid: &Arc<str>, b: &mut Batch) -> Ahead {
+        let mut ahead = Ahead::default();
+        let save_takes = Duration::from_micros(self.save_us.load(Ordering::Relaxed));
+        let deadline = Instant::now() + (save_takes / 2).clamp(AHEAD_MIN, AHEAD_MAX);
+        let mut fresh: Vec<String> = b.cells.keys().cloned().collect();
+        while !fresh.is_empty() {
+            let sent = fresh
+                .iter()
+                .filter_map(|id| Some((id.as_str(), b.cells.get(id)?.post.clone())));
+            let done = self.mail.pass_on(&mut ahead, sent, deadline).await;
+            let mut cells: BTreeMap<String, BTreeMap<String, Vec<Waiter>>> = BTreeMap::new();
+            for (vat, name) in &done {
+                let of_vat = cells.entry(vat.clone()).or_default();
+                of_vat.insert(name.clone(), Vec::new());
             }
-            self.calls
-                .fetch_add(waiters.len() as u64, Ordering::Relaxed);
+            self.export(sid, cells, b).await;
+            fresh = done.into_iter().map(|(v, n)| cell_id(&v, &n)).collect();
         }
-        let r = r.map_err(|e| SaveError::Session(fence_err(e).to_string()));
-        for (w, post) in waiters {
-            let _ = w.done.send(r.clone().map(|()| post));
-        }
-        if n.is_multiple_of(8) {
-            let session = self.session.clone();
-            tokio::task::spawn_blocking(move || session.fold());
-        }
+        // What counts is what the receivers' states here say.
+        self.mail
+            .passed(&mut ahead, |id| Some(b.cells.get(id)?.post.clone()));
+        ahead
     }
 
     /// Get one batch to where it counts as saved.
