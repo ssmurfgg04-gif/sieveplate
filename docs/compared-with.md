@@ -6,9 +6,8 @@ hardware differs between studies, so treat cross-project numbers as
 orders of magnitude. Sieveplate numbers are current main measured on
 GitHub `ubuntu-latest` runners (4 vCPU, ext4), from
 [benchmarks-standard-2026-12-15.md](benchmarks-standard-2026-12-15.md)
-(sections "Dec 17" and "Integration"), the README tables "Fixed since the
-sprint" and "Standard suites", and the status table in
-[LIMITATIONS.md](LIMITATIONS.md). The Dec 2026 sprint numbers
+(sections "Dec 17" and "Integration") and
+[benchmark-history.md](benchmark-history.md). The Dec 2026 sprint numbers
 ([FINAL-BENCHMARK-REPORT.md](FINAL-BENCHMARK-REPORT.md), commit `4e05ce9`,
 i5-8350U laptop) are kept there as history; several were fixed since.
 
@@ -87,11 +86,11 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
 ## Where Sieveplate is different (measured)
 
 - **Wake:** 51.5µs p50 for a cell with 500 B of state (53.1µs empty,
-  gap rows; the sprint measured 55µs p50 and 124µs scale-flat sequential
-  wake) — µs-class because native cells don't
-  spin up a Wasm instance or open a database per wake. (Empty-cell
-  29–43µs claims did not reproduce with realistic 500B state:
-  210–305µs same-cell baseline. We publish both.)
+  gap rows, Dec 16), and 27–53µs p50 for a small counter cell in the last 14
+  `bench-vs-linux` runs on main (Dec 22–25). The spread is the runners'.
+  µs-class because native cells don't
+  spin up a Wasm instance or open a database per wake. (The Dec 15 sprint's
+  210–305µs with realistic state did not reproduce on later code.)
 - **Sleeping footprint:** 382–544 B per cell resident in the scale
   ladder (100k to 25M cells, 4 vats, one 16 GB runner), ~1,030–1,520 B/cell
   on disk; the 184-byte map slot is held by a unit test. The sprint's
@@ -112,8 +111,8 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
   each write was two bucket requests of its own on a fresh connection; now
   one request saves every cell that is waiting. Quorum mode (Paxos over
   three buckets) reaches 1,679 writes/s, up from 88 in the same job. The sprint's
-  15–22 ms btrfs fsync and 35 sleeps/s are fixed (README, "Fixed since
-  the sprint": 16,047 cells/s to sleep).
+  15–22 ms btrfs fsync and 35 sleeps/s are fixed
+  ([history](benchmark-history.md): 16,047 cells/s to sleep).
 
 ## What we borrowed / would borrow
 
@@ -127,8 +126,8 @@ that architecture taken native (Rust), CAS-backed, and µs-scale.
   checklist for cross-host promises; atomic facet/subtree clone.
 - From rans_golang: pluggable per-entity idle policy and an
   incarnation-fenced checkpoint contract with fence tests, to replace
-  our hard-coded idle sweep (currently O(N) — 30.9% of a core at 1M
-  sleeping cells) and to fence restores.
+  our hard-coded idle sweep and to fence restores. (Done since: a
+  deadline index replaced the sweep, and cluster mode fences.)
 - From solid-objects: per-release benchmark tables with ranges and
   durability settings as named knobs.
 - From peren: a compatibility contract — refuse what can't be

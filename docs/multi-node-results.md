@@ -39,13 +39,14 @@ What it says:
   was killed (SIGKILL) while cells were moving.
 - **A new machine is at work at once.** On one bucket it serves its first cell
   after 0.5 to 0.6 s and has its share after 0.6 to 2.5 s (at worst 3.4 s), up
-  to 518 cells and 8 nodes. On three buckets, which are slower to answer, it takes 1.4
-  to 3.3 s and 2.2 to 11.7 s (at worst 16 s).
+  to 518 cells and 8 nodes. On three buckets, which are slower to answer, it
+  takes 1.4 to 3.3 s and 2.2 to 11.7 s (at worst 16 s).
 - **A cell that moves pauses for 0.1 to 0.5 s** on one bucket and 0.2 to 1.4 s
   (at worst 2.6 s) on three. That is its longest pause from the start of the
   new node until the end of the trial. With 4 and 8 nodes on one bucket, cells
-  that stay pause as long, so there it is not the move; whether the store, the
-  runner or the new node holds everyone up was not looked into.
+  that stay paused as long. A second run of those (below) shows that this comes
+  with a full runner: there cells that stay paused for 9 to 176 ms, and all
+  cells had paused for 15 to 413 ms before the new node even started.
 - **Writes go on meanwhile**, on one bucket with 70 to 101% of the rate before,
   on three with 50 to 114%.
 - **If a machine dies in the middle of it**, all cells are back after 2.4 to
@@ -54,6 +55,12 @@ What it says:
 - **Not shown:** more speed. A node more is one process more on the same four
   processors. Only "second machine" gets faster from 1 to 2 nodes, because
   that is when there is a second one.
+
+The second run,
+[51759998115](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51759998115)
+(4 and 8 nodes on one bucket, 48 trials, 8.5 million writes, 0 lost, 0 applied
+twice): first cell after 0.5 to 0.8 s, even after 0.9 to 3.6 s (at worst 5.2 s),
+moved cells paused for 53 to 308 ms, all cells back after a kill in 2.4 to 3.2 s.
 
 | nodes | store | saves confirmed by | cells | first cell s | even s (median / worst) | cells moved | longest pause of a cell that moved, p50 / p99 ms | of one that stayed | writes/s before / during / after |
 |---|---|---|---|---|---|---|---|---|---|
@@ -114,7 +121,22 @@ one that has just joined):
 
 ### Language kits in a cluster
 
-@@KITS@@
+Workflow: [`.github/workflows/kit-cluster.yml`](../.github/workflows/kit-cluster.yml),
+run [51758954798](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51758954798).
+`sieve kit run` with a Python app and one MinIO bucket, everything on one 4 vCPU
+runner, so more machines cannot be faster here
+(`scripts/kit-cluster-bench.py`).
+
+| host | one client, answer after p50 / p99 ms | 48 clients, messages/s | one cell to one other, messages/s |
+|---|---|---|---|
+| on its own | 0.8 / 1.7 | 2,864 | 704 |
+| cluster of 1 | 2.5 / 3.0 | 1,884 | 192 |
+| cluster of 2 | 2.9 / 3.6 | 1,812 | 200 |
+| cluster of 4 | 3.1 / 3.8 | 1,640 | 195 |
+
+The same run killed one of three machines after another under load, 11 times
+over with another seed each time (`kits/python/tests/test_cluster.py`): every
+message arrived once and in order.
 
 ## Dec 24: one claim per node, batched saves
 

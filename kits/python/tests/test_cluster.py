@@ -175,7 +175,8 @@ def test_an_answer_finds_its_way_past_a_killed_machine(machines, tmp_path):
     with ThreadPoolExecutor(6) as p:
         list(p.map(lambda k: a.cell(Agent, k).read(), bosses))
         calls = [p.submit(ask, k) for k in bosses]
-        until(f.exists, bool)
+        # Once every boss has asked: what is not saved yet dies with its machine.
+        until(lambda: f.exists() and f.read_text().count("\n"), lambda n: n >= 6)
         machines.kill(a)
         for c in calls:
             c.result()

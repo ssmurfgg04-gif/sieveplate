@@ -46,7 +46,10 @@ on restore, wall-clock timer drift and double fire after restart, unbounded
 blocked senders in wake storms (typed `Overloaded` shedding), cold bitrot
 (`sieve store scrub`), 13 of 17 security findings (all Critical/High).
 
-## Known limits (still open)
+## Known limits (as of Dec 17)
+
+> Some of these were closed since (for example, one claim per node instead of
+> one lease per cell). The current list is [LIMITATIONS.md](LIMITATIONS.md).
 
 Updated Dec 16 (evening) after all validation branches were merged onto
 main (`validation-integration-1216`). Measured or design limits that remain;

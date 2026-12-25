@@ -1,5 +1,33 @@
 # Results: Sieveplate vs Kameo, Ractor, Actix and Orleans
 
+## Dec 25: main again
+
+Run [51721651806](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51721651806)
+on main at `683f32d`, same workflow and settings, machines: two AMD EPYC 9V74
+and an Intel Xeon 8573C. The README shows this table. Throughput relative to
+default Sieveplate, same machine and pass, median of six pairs, lowest to
+highest in brackets; above 1 is faster than Sieveplate.
+
+| workload | Kameo | Ractor | Actix, spread | Actix, one arbiter | Orleans | Sieveplate at `eb29f3b` (Dec 22) |
+|---|---|---|---|---|---|---|
+| pingpong | 0.80 (0.55–0.83) | 1.15 (0.87–1.34) | 6.19 (2.85–6.72) | 6.41 (2.85–6.56) | 0.16 (0.11–0.17) | 1.03 (0.98–1.11) |
+| ring | 1.96 (1.60–2.11) | 3.04 (2.80–3.26) | 0.17 (0.15–0.18) | 20.1 (15.3–21.4) | 0.83 (0.72–0.91) | 1.03 (0.95–1.09) |
+| fanout | 1.14 (0.79–1.20) | 3.05 (2.03–3.18) | 0.47 (0.45–0.50) | 2.61 (2.04–2.95) | 0.72 (0.63–0.81) | 1.06 (1.02–1.11) |
+| pressure | 1.18 (1.00–1.22) | 1.63 (1.51–1.72) | 1.42 (1.20–1.46) | 2.35 (2.28–2.55) | 0.55 (0.52–0.62) | 1.03 (1.00–1.09) |
+| supervision | 1.28 (1.07–1.48) | 3.12 (2.34–4.02) | 1.86 (1.67–2.03) | 2.05 (1.39–2.20) | 1.14 (0.86–1.26) | 1.05 (0.97–1.33) |
+| mixed | 1.94 (1.60–2.13) | 3.17 (2.81–3.55) | 3.79 (3.23–4.12) | 1.48 (1.39–1.60) | 0.23 (0.19–0.24) | 0.99 (0.74–1.05) |
+
+The other frameworks look better here than in the run below mostly because the
+machines differ: in the last column, the Dec 22 code on these same machines is
+within 6% of main. Fan-out and pressure are the rows where main was not
+faster in any pair. Ractor again lost queued messages in supervision (116,694
+of 200,000); Sieveplate lost none. Between two nodes, Ractor made 0.91× and
+Kameo 0.33× Sieveplate's remote asks per second, Orleans 1.76×.
+
+Everything below describes the Dec 22 run and the rounds before it.
+
+## Dec 22
+
 Run [51055172775](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51055172775)
 of the `actor-comparison` workflow, Dec 22 2026, Sieveplate at commit
 `eb29f3b` (the mixed-workload work, pull request #67). Same workflow,

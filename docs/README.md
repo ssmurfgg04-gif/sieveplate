@@ -5,10 +5,22 @@
 - [Pilot kit](pilot/pilot-kit.md)
 - [Pilot: solar device fleet](pilot/solar-device-fleet.md)
 - [Device fleet SLO (measured)](pilot/slo-device-fleet.md)
-- [Limitations](LIMITATIONS.md)
+- [The `sieve` program and system files](sieve.md)
+- [What is guaranteed, and how](guarantees.md)
+- [Limitations](LIMITATIONS.md) ([fixed ones](limitations-history.md))
 - [Compared with](compared-with.md)
 
+## Running it
+- [HTTP API](http-api.md)
+- [Cluster mode](cluster-mode.md)
+- [Deploying](deploy.md)
+- [Upgrades and data compatibility](upgrades.md)
+- [Web search add-on](web-search-addon.md)
+
 ## Benchmarks and evidence
+- [Benchmark history](benchmark-history.md)
+- [Several machines, simulated](multi-node-results.md)
+- [Against Kameo, Ractor, Actix and Orleans](../comparisons/actors/RESULTS.md)
 - [Final benchmark report](FINAL-BENCHMARK-REPORT.md)
 - [Benchmark standard](benchmarks-standard-2026-12-15.md)
 - [Benchmark sprint 2026-12-15](benchmark-sprint-2026-12-15/)
