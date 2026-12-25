@@ -10,7 +10,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 /// Key exchange: X25519MLKEM768 (hybrid post-quantum) where the other side
-/// can, X25519 or a NIST curve otherwise.
+/// can, else P-384 before the 256-bit curves. That is the library's order,
+/// and on purpose: since December 2026 the 256-bit curves are held to be
+/// weaker than thought. It costs clients without the hybrid (OpenSSL before
+/// 3.5) a second round trip and more CPU for each new connection.
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(aws_lc_rs::default_provider())
 }
@@ -62,4 +65,57 @@ pub fn server_config(cert: (&Path, &[u8]), key: (&Path, &[u8])) -> Result<Server
         .map_err(|e| format!("{} with {}: {e}", cert.0.display(), key.0.display()))?;
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::NamedGroup::{secp256r1, secp384r1, X25519, X25519MLKEM768};
+    use rustls::{ClientConnection, NamedGroup, ServerConnection};
+
+    /// What a client that can do `groups` agrees on with our server.
+    fn agreed(groups: &[NamedGroup]) -> NamedGroup {
+        let pair = rcgen::generate_simple_self_signed(vec!["x".to_string()]).unwrap();
+        let (cert, key) = (pair.cert.pem(), pair.signing_key.serialize_pem());
+        let f = Path::new("f");
+        let server = server_config((f, cert.as_bytes()), (f, key.as_bytes())).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(pair.cert.der().clone()).unwrap();
+        let all = aws_lc_rs::ALL_KX_GROUPS;
+        let kx_groups = groups
+            .iter()
+            .map(|g| *all.iter().find(|k| k.name() == *g).unwrap())
+            .collect();
+        let client = ClientConfig::builder_with_provider(Arc::new(CryptoProvider {
+            kx_groups,
+            ..aws_lc_rs::default_provider()
+        }))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let mut c = ClientConnection::new(Arc::new(client), "x".try_into().unwrap()).unwrap();
+        let mut s = ServerConnection::new(Arc::new(server)).unwrap();
+        while c.is_handshaking() || s.is_handshaking() {
+            let mut wire = Vec::new();
+            c.write_tls(&mut wire).unwrap();
+            s.read_tls(&mut &wire[..]).unwrap();
+            s.process_new_packets().unwrap();
+            wire.clear();
+            s.write_tls(&mut wire).unwrap();
+            c.read_tls(&mut &wire[..]).unwrap();
+            c.process_new_packets().unwrap();
+        }
+        s.negotiated_key_exchange_group().unwrap().name()
+    }
+
+    #[test]
+    fn post_quantum_if_possible_then_p384() {
+        let new = [X25519MLKEM768, X25519, secp256r1, secp384r1];
+        assert_eq!(agreed(&new), X25519MLKEM768);
+        // As OpenSSL before 3.5 offers them.
+        assert_eq!(agreed(&[X25519, secp256r1, secp384r1]), secp384r1);
+        // Better than no connection.
+        assert_eq!(agreed(&[X25519]), X25519);
+    }
 }

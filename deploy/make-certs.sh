@@ -14,23 +14,24 @@ dir=$1; shift
 umask 077
 mkdir -p "$dir"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-new_key() { openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out "$1"; }
+# P-384: the 256-bit curves are on their way out (docs/tls.md).
+new_key() { openssl ecparam -name secp384r1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out "$1"; }
 
 if [ ! -f "$dir/ca.key" ]; then
-  cat > "$tmp/ca.cnf" <<'EOF'
+  cat > "$tmp/ca.cnf" <<EOF
 [req]
 distinguished_name = dn
 x509_extensions = ext
 prompt = no
 [dn]
-CN = sieveplate private authority
+CN = sieveplate private authority $(openssl rand -hex 4)
 [ext]
 basicConstraints = critical, CA:TRUE
 keyUsage = critical, keyCertSign, cRLSign
 subjectKeyIdentifier = hash
 EOF
   new_key "$tmp/ca.key"
-  openssl req -x509 -new -sha256 -days 3650 -config "$tmp/ca.cnf" -key "$tmp/ca.key" -out "$dir/ca.pem"
+  openssl req -x509 -new -sha384 -days 3650 -config "$tmp/ca.cnf" -key "$tmp/ca.key" -out "$dir/ca.pem"
   mv "$tmp/ca.key" "$dir/ca.key"
 fi
 
@@ -56,8 +57,8 @@ EOF
   # Written aside and moved, the certificate last: a running node that
   # looks in between finds no half-written file.
   new_key "$tmp/key"
-  openssl req -new -sha256 -key "$tmp/key" -subj "/CN=${name:0:64}" -out "$tmp/csr"
-  openssl x509 -req -sha256 -days 397 -in "$tmp/csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
+  openssl req -new -sha384 -key "$tmp/key" -subj "/CN=${name:0:64}" -out "$tmp/csr"
+  openssl x509 -req -sha384 -days 397 -in "$tmp/csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
     -set_serial "0x$(openssl rand -hex 16 | sed 's/^./1/')" -extfile "$tmp/ext" -out "$tmp/pem" 2> /dev/null
   mv "$tmp/key" "$dir/$name.key"
   mv "$tmp/pem" "$dir/$name.pem"

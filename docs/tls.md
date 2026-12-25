@@ -78,7 +78,12 @@ Ubuntu. CA files are read at the start.
 TLS 1.3 and 1.2 are spoken, through [rustls](https://github.com/rustls/rustls)
 with the aws-lc library. The key exchange is hybrid post-quantum
 (X25519MLKEM768) where the other side can do it, as on the links between
-hosts. Certificates of clients are not asked for: clients show the token.
+hosts, and P-384 where it cannot. Both follow what browsers and the NSA
+advise since December 2026, when 256-bit elliptic curves (P-256, X25519
+alone) came to be held weaker than thought. So get certificates with P-384 or
+RSA-3072 keys; `deploy/make-certs.sh` makes P-384 ones. P-256 ones still work.
+
+Certificates of clients are not asked for: clients show the token.
 
 ## Certificates of your own
 

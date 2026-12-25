@@ -43,7 +43,13 @@ for round in 1 2 3; do for over in http https; do for how in post close; do
   wrk -t2 -c32 -d4s --latency -s "$out/$how.lua" "${api[$over]}/v1/call/core/n/get" > "$out/w"
   ! grep -E "Non-2xx|Socket errors" "$out/w"
   echo "$over $how $(awk '/Requests\/sec/{r=$2} /50%/{p=$2} END{print r, p}' "$out/w")" >> "$out/api"
-done; done; done
+done
+  for how in open close; do
+    [ $how = open ] && h=() || h=(-H "Connection: close")
+    wrk -t2 -c32 -d3s --latency ${h[@]+"${h[@]}"} "${api[$over]}/v1/health" > "$out/w"
+    echo "$over health-$how $(awk '/Requests\/sec/{r=$2} END{print r, 0}' "$out/w")" >> "$out/api"
+  done
+done; done
 
 mid() { sort -g | sed -n 2p; } # of three
 echo "| $(nproc) cores, median of 3 rounds | http | https |"
@@ -54,9 +60,10 @@ for size in 4096 262144; do for q in p50 p95; do
     echo -n " $(jq -r "select(.over==\"$over\" and .size==$size) | .$q / 1000" "$out/s3" | mid | xargs printf %.2f) |"
   done; echo
 done; done
-for how in post close; do
-  [ $how = post ] && w="connections kept open" || w="a new connection per call"
-  echo -n "| API calls/s, 32 callers, $w |"
+for how in post close health-open health-close; do
+  case $how in *close) w="a new connection each" ;; *) w="connections kept open" ;; esac
+  case $how in health*) c="requests that reach no cell" ;; *) c="calls to one cell" ;; esac
+  echo -n "| API, $c, per second, 32 callers, $w |"
   for over in http https; do
     echo -n " $(awk -v o=$over -v h=$how '$1==o && $2==h {print $3}' "$out/api" | mid | xargs printf %.0f) |"
   done; echo

@@ -103,7 +103,8 @@ Off until configured ([docs/tls.md](docs/tls.md)); then:
   certificate has been checked (trusted, valid now, right name). No switch
   turns the check off and nothing falls back to plain HTTP.
 - TLS 1.2 / 1.3 through rustls; hybrid post-quantum key exchange
-  (X25519MLKEM768) where the peer supports it.
+  (X25519MLKEM768) where the peer supports it, P-384 before the 256-bit
+  curves where it does not.
 - Clients are identified by the bearer token, not by certificates.
 
 Saves sent to a second machine are always encrypted (ChaCha20-Poly1305),
