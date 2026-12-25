@@ -273,6 +273,10 @@ pub struct Effect {
     #[serde(default)]
     pub due_ms: u64,
     pub wish: Wish,
+    /// In a cluster: incarnation of the lease under which this node has the
+    /// cell that asked. (Not saved: another node's is another.)
+    #[serde(skip)]
+    pub inc: u64,
 }
 
 /// A message as a kit cell receives it (envelope payload; the envelope kind
@@ -300,6 +304,19 @@ pub struct Msg {
     pub oneway: bool,
     #[serde(default)]
     pub news: News,
+    /// In a cluster: which cell sent it, and which attempt this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Fence>,
+}
+
+/// An attempt `n` to deliver a message of the cell `tag`, made by the node
+/// that had it under incarnation `inc` of its lease. What a receiver keeps of
+/// it: earlier ones than this, by (`inc`, `n`), are refused.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Fence {
+    pub tag: String,
+    pub inc: u64,
+    pub n: u64,
 }
 
 /// What the runner tells a cell about deliveries it remembers.
@@ -312,6 +329,14 @@ pub struct News {
     /// runs, only `.1` can still come again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<(String, Vec<String>)>,
+    /// In a cluster: these are done for good, and this was the last attempt
+    /// (`inc`, `n`) to deliver them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done: Vec<(String, u64, u64)>,
+    /// In a cluster: of all deliveries of the cell `.0`, now in incarnation
+    /// `.1`, only `.2` can still come again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<(String, u64, Vec<String>)>,
 }
 
 /// A kit cell's answer.
@@ -322,6 +347,9 @@ pub enum Answer {
     /// The outcome of an effect will answer (addressed to the message's `rid`).
     #[serde(rename = "later")]
     Later,
+    /// It came to nothing. Only kept for whoever asks again (in a cluster).
+    #[serde(rename = "f")]
+    Failed(KitError),
 }
 
 /// Why a message or an outside call failed. Travels as the turn's error text.
@@ -367,13 +395,22 @@ impl KitError {
             serde_json::to_string(&self).unwrap_or_default()
         ))
     }
+    /// What a kit cell said, if this is from one.
+    pub fn said(e: &sieveplate_core::CellError) -> Option<Self> {
+        match e {
+            sieveplate_core::CellError::Other(s) => {
+                serde_json::from_str(s.strip_prefix(PREFIX)?).ok()
+            }
+            _ => None,
+        }
+    }
     pub fn from_cell_error(e: sieveplate_core::CellError) -> Self {
         use sieveplate_core::CellError as C;
+        if let Some(k) = Self::said(&e) {
+            return k;
+        }
         match e {
-            C::Other(s) => s
-                .strip_prefix(PREFIX)
-                .and_then(|j| serde_json::from_str(j).ok())
-                .unwrap_or_else(|| KitError::new(Code::Failed, s)),
+            C::Other(s) => KitError::new(Code::Failed, s),
             C::Timeout(ms) => KitError::new(Code::Timeout, format!("no answer after {ms} ms")),
             C::Overloaded { .. } | C::VatClosed(_) => {
                 KitError::new(Code::Unavailable, e.to_string())

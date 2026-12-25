@@ -29,7 +29,7 @@ use sieveplate_store::session::{lease_state, random_id};
 use sieveplate_store::{LeaseManager, ObjectStore, PutCond};
 use tokio::sync::oneshot;
 
-use crate::cluster::ClusterNode;
+use crate::cluster::{ClusterNode, PeerService};
 use crate::host::Host;
 use crate::objtier::cell_id;
 
@@ -114,6 +114,8 @@ fn open<'a>(key: &str, what: &[u8], sealed: &'a [u8]) -> Option<(&'a [u8], &'a [
 const REQUEST: &[u8] = b"sieve-mail-1";
 /// The other thing nodes tell each other this way: [`crate::balance`].
 pub(crate) const MOVES: &[u8] = b"sieve-moves-1";
+/// What whoever runs the nodes has them ask each other.
+pub(crate) const ASK: &[u8] = b"sieve-ask-1";
 
 /// What an answer is sealed as: it belongs to one request.
 fn answer_to(request_mac: &[u8]) -> Vec<u8> {
@@ -161,6 +163,7 @@ pub(crate) struct Mail {
     leases: Arc<LeaseManager>,
     node: OnceLock<Weak<ClusterNode>>,
     carrier: OnceLock<(String, Arc<dyn PeerCarrier>)>,
+    service: OnceLock<Arc<dyn PeerService>>,
     boxes: Mutex<Boxes>,
     /// Cells with something that is not saved yet, and when we save them.
     unsaved: Mutex<HashMap<String, Instant>>,
@@ -194,6 +197,7 @@ impl Mail {
             leases,
             node: OnceLock::new(),
             carrier: OnceLock::new(),
+            service: OnceLock::new(),
             boxes: Mutex::default(),
             unsaved: Mutex::default(),
             peers: Mutex::default(),
@@ -622,6 +626,10 @@ impl Mail {
 
     // ---- receiving ----
 
+    pub fn answer_with(&self, service: Arc<dyn PeerService>) {
+        let _ = self.service.set(service);
+    }
+
     /// Publish where this node takes messages, under a new key.
     pub async fn serve_peers(
         &self,
@@ -653,6 +661,10 @@ impl Mail {
         let (key, _) = self.carrier.get()?;
         if let Some((mac, body)) = open(key, MOVES, sealed) {
             let answer = node.answer_ask(body).await?;
+            return Some(seal(key, &answer_to(mac), &answer));
+        }
+        if let Some((mac, body)) = open(key, ASK, sealed) {
+            let answer = self.service.get()?.answer(body).await;
             return Some(seal(key, &answer_to(mac), &answer));
         }
         let (mac, body) = open(key, REQUEST, sealed)?;

@@ -92,6 +92,8 @@ pub struct ClusterNode {
     scan: Mutex<ScanState>,
     pub(crate) moves: Moves,
     guests: Arc<Guests>,
+    arrivals: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Arrival>>>,
+    idle: Mutex<Option<IdleRule>>,
     /// Background tasks that end with this node.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
@@ -128,6 +130,40 @@ struct ScanState {
     reread: HashSet<(String, String)>,
     /// The last scan found every node alive and no cell without an owner.
     calm: bool,
+}
+
+/// How long [`ClusterNode::call`] waits for a turn.
+const CALL_LIMIT: Duration = Duration::from_secs(5);
+
+/// See [`ClusterNode::set_idle_policy`].
+pub type IdleRule = Arc<dyn Fn(&str, &str) -> Option<u64> + Send + Sync>;
+
+/// A cell that a node has started to serve ([`ClusterNode::arrivals`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Arrival {
+    pub vat: String,
+    pub cell: String,
+    /// Of the lease it is served under.
+    pub incarnation: u64,
+}
+
+/// See [`ClusterNode::hold`].
+pub struct CellHold {
+    node: Arc<ClusterNode>,
+    id: String,
+}
+
+impl Drop for CellHold {
+    fn drop(&mut self) {
+        self.node.moves.let_go(&self.id);
+    }
+}
+
+/// Answers questions of other nodes ([`ClusterNode::ask`]).
+#[async_trait::async_trait]
+pub trait PeerService: Send + Sync {
+    async fn answer(&self, question: &[u8]) -> Vec<u8>;
 }
 
 /// Node liveness record of builds before node sessions. Nothing writes it any
@@ -261,6 +297,8 @@ impl ClusterNode {
             scan: Mutex::new(ScanState::default()),
             moves: Moves::default(),
             guests,
+            arrivals: Mutex::new(None),
+            idle: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
         }
     }
@@ -285,6 +323,51 @@ impl ClusterNode {
     /// [`ClusterNode::session`].
     pub fn leases(&self) -> &LeaseManager {
         &self.leases
+    }
+
+    /// From now on, every cell that this node starts to serve from a saved
+    /// state: after its owner died, left or gave it away. For whatever is
+    /// kept beside a cell in memory and has to be built up again. (A second
+    /// call replaces the first receiver.)
+    pub fn arrivals(&self) -> tokio::sync::mpsc::UnboundedReceiver<Arrival> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *lock(&self.arrivals) = Some(tx);
+        rx
+    }
+
+    /// Keep a cell from being given to a node that has fewer
+    /// ([`ClusterNode::start_balancing`]) for as long as the result lives:
+    /// something is going on outside that should not be done twice. `None`
+    /// if this node does not serve the cell. It does not keep the cell here
+    /// if the node dies, leaves, or loses its session.
+    pub async fn hold(self: &Arc<Self>, vat: &str, name: &str) -> Option<CellHold> {
+        let id = cell_id(vat, name);
+        // (A move that is under way has this lock.)
+        let _shared = self.cell_lock(&id).read_owned().await;
+        self.incarnation(vat, name)?;
+        self.moves.hold(&id);
+        Some(CellHold {
+            node: self.clone(),
+            id,
+        })
+    }
+
+    /// How long a cell (`vat`, `name`) that comes here from another node may
+    /// be idle before it is put to sleep, in ms. That is not saved with it.
+    pub fn set_idle_policy(&self, idle: IdleRule) {
+        *lock(&self.idle) = Some(idle);
+    }
+
+    /// Ask another node of the cluster something, over the same sealed way
+    /// as messages between cells. What becomes of it is up to the
+    /// [`PeerService`] there. `Ok(None)`: that node has given no address.
+    pub async fn ask(&self, node: &str, question: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        self.mail.exchange(node, crate::mail::ASK, question).await
+    }
+
+    /// Answer what other nodes [`ClusterNode::ask`].
+    pub fn answer_with(&self, service: Arc<dyn PeerService>) {
+        self.mail.answer_with(service);
     }
 
     /// This node's session: the one claim behind all of its cells.
@@ -449,10 +532,10 @@ impl ClusterNode {
         }
     }
 
-    /// Like [`ClusterNode::route`], with the lease read off the async
-    /// workers: a node cut off from the bucket would otherwise block all of
+    /// Like [`ClusterNode::route`], but waits for a cell that is on its way
+    /// here, and reads the lease off the async workers: a node cut off from the bucket would otherwise block all of
     /// them on requests for cells it no longer has.
-    async fn route_async(&self, vat: &str, name: &str) -> Route {
+    pub async fn find(&self, vat: &str, name: &str) -> Route {
         if self.is_dead() {
             return Route::Unowned;
         }
@@ -488,16 +571,22 @@ impl ClusterNode {
         kind: &str,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, CellError> {
-        match self.route_async(vat, name).await {
+        self.call_within(vat, name, kind, payload, CALL_LIMIT).await
+    }
+
+    async fn call_within(
+        &self,
+        vat: &str,
+        name: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        limit: Duration,
+    ) -> Result<Vec<u8>, CellError> {
+        match self.find(vat, name).await {
             Route::Local => {
                 self.host
                     .fabric
-                    .call(
-                        Port::new(&self.host.host, vat, name),
-                        kind,
-                        payload,
-                        Duration::from_secs(5),
-                    )
+                    .call(Port::new(&self.host.host, vat, name), kind, payload, limit)
                     .await
             }
             Route::Redirect(h) => Err(CellError::Other(format!("redirect:{h}"))),
@@ -522,19 +611,35 @@ impl ClusterNode {
         kind: &str,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, CellError> {
+        self.call_durable_within(vat, name, kind, payload, CALL_LIMIT)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// [`ClusterNode::call_durable`] for turns that take longer: `limit` is
+    /// how long to wait for the turn, without the save. Also returns the
+    /// lease incarnation of the copy that ran it.
+    pub async fn call_durable_within(
+        &self,
+        vat: &str,
+        name: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        limit: Duration,
+    ) -> Result<(Vec<u8>, u64), CellError> {
         let id = cell_id(vat, name);
         let shared = self.cell_lock(&id).read_owned().await;
         // Whose copy the turn is about to change: a save of any other copy
         // would not contain it.
         let owner = self.incarnation(vat, name);
-        let reply = self.call(vat, name, kind, payload).await?;
+        let reply = self.call_within(vat, name, kind, payload, limit).await?;
         let Some(inc) = owner else {
             return Err(CellError::Other(format!(
                 "lost ownership of {id} before ack"
             )));
         };
         self.save_turn(shared, vat, name, &id, inc).await?;
-        Ok(reply)
+        Ok((reply, inc))
     }
 
     /// Save a cell after a turn it ran under `shared` as copy `inc`. Returns
@@ -676,6 +781,44 @@ impl ClusterNode {
         let id = cell_id(&spec.vat, &spec.name);
         let _g = self.cell_lock(&id).write_owned().await;
         let (lease, _) = self.claim_async(&id, None).await.map_err(fence_err)?;
+        self.create_locked(spec, id, lease).await
+    }
+
+    /// Have this node serve a cell that nobody has: from its last save if
+    /// there is one, or as a new cell. Which of the two is decided under the
+    /// cell's lease, so of several nodes that try this at once one gets it,
+    /// and no saved state is ever replaced by a new cell. Tries once; an
+    /// error means that somebody else has it, or that the store did not
+    /// answer. Returns the lease incarnation, and whether the cell is new.
+    pub async fn adopt_or_create(&self, spec: &CellSpec) -> Result<(u64, bool), CellError> {
+        let spec = &crate::guest::in_a_vat(spec)?;
+        self.guests.check(&spec.template).await?;
+        let id = cell_id(&spec.vat, &spec.name);
+        let _g = self.cell_lock(&id).write_owned().await;
+        if let Some(inc) = self.incarnation(&spec.vat, &spec.name) {
+            return Ok((inc, false));
+        }
+        let (lease, saved) = self.claim_async(&id, None).await.map_err(fence_err)?;
+        if saved.is_some() {
+            return Ok((self.finish_adopt(lease, saved).await?, false));
+        }
+        let (inc, back) = (lease.incarnation, lease.clone());
+        if let Err(e) = self.create_locked(spec, id.clone(), lease).await {
+            // Nobody has heard of it yet.
+            self.stop_owning(&id);
+            self.drop_copy(&spec.vat, &spec.name).await;
+            self.release_async(back).await;
+            return Err(e);
+        }
+        Ok((inc, true))
+    }
+
+    async fn create_locked(
+        &self,
+        spec: &CellSpec,
+        id: String,
+        lease: BoundLease,
+    ) -> Result<(), CellError> {
         self.host
             .vat_handle(&spec.vat)?
             .set_post(&spec.name, Post::new(lease.incarnation));
@@ -756,6 +899,14 @@ impl ClusterNode {
                 lock(&self.owned).insert(id.clone(), lease);
                 self.moves.arrived(&id);
                 self.mail.saved(&id, &post);
+                if let (Some(tx), Some((vat, name))) = (&*lock(&self.arrivals), id.split_once('/'))
+                {
+                    let _ = tx.send(Arrival {
+                        vat: vat.to_string(),
+                        cell: name.to_string(),
+                        incarnation: inc,
+                    });
+                }
                 Ok(inc)
             }
             r => {
@@ -813,8 +964,9 @@ impl ClusterNode {
             self.host.destroy_cell(&vat, &name).await?;
         }
         self.host.vat_handle(&vat)?.set_post(&name, post.clone());
+        let idle = lock(&self.idle).clone().and_then(|f| f(&vat, &name));
         self.stale.lock().unwrap().remove(&(vat, name));
-        self.host.import_cell(export).await?;
+        self.host.import_with(export, idle).await?;
         Ok(post)
     }
 

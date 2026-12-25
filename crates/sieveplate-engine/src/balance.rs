@@ -64,6 +64,8 @@ pub(crate) struct Moves {
     /// Cells on their way here. Whoever holds one of them in here holds its
     /// cell lock as well.
     incoming: Mutex<HashSet<String>>,
+    /// Cells that are to stay for now, and how many reasons there are.
+    held: Mutex<HashMap<String, usize>>,
     /// Held while cells are given away: one taker at a time.
     giving: tokio::sync::Mutex<()>,
     /// No node is asked before then, and how long the next pause will be.
@@ -164,6 +166,25 @@ impl Moves {
     pub fn is_incoming(&self, id: &str) -> bool {
         let i = lock(&self.incoming);
         !i.is_empty() && i.contains(id)
+    }
+
+    /// (Under the cell's lock, shared: a move in progress has it alone.)
+    pub fn hold(&self, id: &str) {
+        *lock(&self.held).entry(id.to_string()).or_default() += 1;
+    }
+
+    pub fn let_go(&self, id: &str) {
+        let mut h = lock(&self.held);
+        if let Some(n) = h.get_mut(id) {
+            *n -= 1;
+            if *n == 0 {
+                h.remove(id);
+            }
+        }
+    }
+
+    fn is_held(&self, id: &str) -> bool {
+        lock(&self.held).contains_key(id)
     }
 
     /// The cell is this node's (again).
@@ -459,6 +480,7 @@ impl ClusterNode {
         let mut ids: Vec<(usize, String)> = self
             .owned_ids(&ask.scope)
             .into_iter()
+            .filter(|id| !self.moves.is_held(id))
             .map(|id| (takeover_rank(&nodes, &ask.from_node, &id), id))
             .collect();
         ids.sort();
@@ -496,7 +518,7 @@ impl ClusterNode {
         let Some(lease) = self.valid_lease(id) else {
             return false;
         };
-        if self.moves.is_closing() {
+        if self.moves.is_closing() || self.moves.is_held(id) {
             return false;
         }
         let Ok((bytes, _)) = self.export_bytes(vat, name).await else {

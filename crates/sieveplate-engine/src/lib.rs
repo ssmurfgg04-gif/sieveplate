@@ -25,7 +25,10 @@ pub mod wasm_cell;
 pub mod wasm_replay;
 
 pub use balance::MoveStats;
-pub use cluster::{handoff, wake_placed, ClusterNode, HandoffOutcome, PlacementPolicy, Route};
+pub use cluster::{
+    handoff, wake_placed, Arrival, CellHold, ClusterNode, HandoffOutcome, IdleRule, PeerService,
+    PlacementPolicy, Route,
+};
 pub use compaction::{CompactionPlan, CompactionReport};
 pub use facets::{FacetClone, FacetMember};
 pub use host::{

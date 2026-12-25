@@ -17,9 +17,11 @@ from app import Account, Agent, Batches, Snoop, app
 from sieveplate import App, Cell, CellError, Refused, connect, message
 
 
-@pytest.fixture(scope="module")
-def run():
-    with app.running("--turn-timeout-ms", "1500") as client:
+@pytest.fixture(scope="module", params=["alone", "in a cluster"])
+def run(request, tmp_path_factory):
+    store = f"fs:{tmp_path_factory.mktemp('store')}"
+    cluster = [] if request.param == "alone" else ["--cluster", store, "--node", "m1"]
+    with app.running("--turn-timeout-ms", "1500", *cluster) as client:
         yield client
 
 

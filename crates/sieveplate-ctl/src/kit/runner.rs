@@ -15,6 +15,10 @@
 //!   no such memory, so after a crash it can run twice; it gets the same
 //!   `call_id` both times.
 //! - Messages from one cell to another arrive in the order they were sent.
+//!
+//! In a cluster of kit nodes the same holds, with the changes in
+//! [`super::net`]: each node's runner carries out what the cells asked for
+//! that are on that node.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,14 +31,16 @@ use sieveplate_engine::{CapSpec, CellSpec, Host, Isolation};
 use tokio::sync::{mpsc, oneshot};
 
 use super::cell::{
-    cell_name, vat_of, Shared, INDEX, INDEX_VATS, KIT_CELL, KIT_INDEX, RUNNER, RUNNER_VAT,
-    VERB_DONE, VERB_OPEN,
+    cell_name, cluster_name, tag, vat_of, Shared, Tick, INDEX, INDEX_VATS, KIT_CELL, KIT_INDEX,
+    RUNNER, RUNNER_VAT, VERB_DONE, VERB_OPEN,
 };
-use super::proto::{raw, Answer, Code, Effect, KitError, Msg, News, Op};
+use super::net::Net;
+use super::proto::{raw, Answer, Code, Effect, Fence, KitError, Msg, News, Op};
 use super::worker::{lock, Outside};
 
-type Outcome = Result<Box<RawValue>, KitError>;
-type Tick = (String, oneshot::Sender<bool>);
+pub type Outcome = Result<Box<RawValue>, KitError>;
+/// An effect to tick off, and who hears whether that is saved.
+type Ticking = (Tick, oneshot::Sender<bool>);
 
 /// How long a cell waits for another cell's promised answer.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -44,19 +50,27 @@ const SOON: Duration = Duration::from_secs(60);
 const STOP_GRACE: Duration = Duration::from_secs(10);
 /// Tries for a message whose worker process keeps dying.
 const CRASH_TRIES: u32 = 3;
+/// In a cluster: when a cell asks again for an answer that has not come, at
+/// first and at most.
+const ASK_AGAIN: Duration = Duration::from_secs(5);
+const ASK_AGAIN_MAX: Duration = Duration::from_secs(60);
 
 pub struct Runner {
     host: Arc<Host>,
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
+    pub(super) net: Option<Net>,
     outside: Outside,
     known: tokio::sync::Mutex<HashSet<String>>,
     waiters: Mutex<HashMap<String, oneshot::Sender<Outcome>>>,
-    active: Mutex<HashSet<String>>,
+    /// Effects under way: id, and the incarnation of the cell that asked.
+    active: Mutex<HashSet<(String, u64)>>,
+    /// Of those, messages that have arrived and will be answered later.
+    arrived: Mutex<HashSet<(String, u64)>>,
     /// Undelivered messages per (from, to).
     lanes: Mutex<HashMap<(String, String), VecDeque<Effect>>>,
     /// Effects to tick off, per cell that asked. An entry exists while
     /// someone is at it, so what comes in meanwhile is one more write.
-    ticks: Mutex<HashMap<String, Vec<Tick>>>,
+    ticks: Mutex<HashMap<String, Vec<Ticking>>>,
     /// Per `Type/key`: deliveries an earlier run may have made and this one
     /// may make again.
     left: Mutex<HashMap<String, Vec<String>>>,
@@ -70,14 +84,16 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub fn new(host: Arc<Host>, shared: Arc<Shared>, outside: Outside) -> Self {
+    pub fn new(host: Arc<Host>, shared: Arc<Shared>, outside: Outside, net: Option<Net>) -> Self {
         Runner {
             host,
             shared,
+            net,
             outside,
             known: Default::default(),
             waiters: Default::default(),
             active: Default::default(),
+            arrived: Default::default(),
             lanes: Default::default(),
             ticks: Default::default(),
             left: Default::default(),
@@ -92,7 +108,10 @@ impl Runner {
         Port::new(&self.host.host, vat, cell)
     }
 
-    fn spawn(self: &Arc<Self>, f: impl std::future::Future<Output = ()> + Send + 'static) {
+    pub(super) fn spawn(
+        self: &Arc<Self>,
+        f: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
         let mut t = lock(&self.tasks);
         while t.try_join_next().is_some() {}
         if !self.closed.load(Ordering::SeqCst) {
@@ -150,7 +169,7 @@ impl Runner {
             lock(&self.left).entry(to).or_default().push(eid);
         }
         // All at once: one may be waiting for the outcome of another.
-        self.begin(left);
+        self.begin(left, 0);
         let me = self.clone();
         self.spawn(async move { me.mailbox(rx).await });
         Ok(n)
@@ -162,20 +181,25 @@ impl Runner {
                 // A notice of an earlier run, repeated by the relay: `recover`
                 // has read what is still open from the cells themselves.
                 Ok(l) if l.iter().any(|e| !e.eid.starts_with(&self.shared.boot)) => {}
-                Ok(l) => self.begin(l),
+                Ok(l) => self.begin(l, 0),
                 Err(e) => tracing::error!(error = %e, "unreadable effects"),
             }
         }
     }
 
-    /// Start every effect that is not under way yet.
-    fn begin(self: &Arc<Self>, list: Vec<Effect>) {
+    /// Start every effect that is not under way yet. `inc`: under which
+    /// incarnation this node has the cell that asked, in a cluster.
+    pub(super) fn begin(self: &Arc<Self>, list: Vec<Effect>, inc: u64) {
         let fresh: Vec<Effect> = {
             let mut a = lock(&self.active);
             list.into_iter()
-                .filter(|e| a.insert(e.eid.clone()))
+                .map(|e| Effect { inc, ..e })
+                .filter(|e| a.insert((e.eid.clone(), inc)))
                 .collect()
         };
+        if let Some(net) = &self.net {
+            fresh.iter().for_each(|e| net.begun(e));
+        }
         // Everyone who waits is registered before anything moves: an answer
         // can come from a later entry of the same list.
         let mut waits: HashMap<String, oneshot::Receiver<Outcome>> = fresh
@@ -191,33 +215,94 @@ impl Runner {
                     if let Some(rx) = wait {
                         let (me, e) = (self.clone(), e.clone());
                         self.spawn(async move {
-                            let out = match tokio::time::timeout(CALL_TIMEOUT, rx).await {
-                                Ok(Ok(o)) => o,
-                                Ok(Err(_)) => return, // shutting down
-                                Err(_) => Err(KitError::new(
-                                    Code::Timeout,
-                                    format!("no answer from {}", e.wish.to),
-                                )),
-                            };
-                            me.finish(e, out).await;
+                            match me.answer_of(&e, rx).await {
+                                Some(out) => me.finish(e, out).await,
+                                None => me.drop_effect(&e),
+                            }
                         });
                     }
                     self.enqueue(e);
                 }
                 Op::Run => self.spawn(async move {
+                    // Not to be done twice: the cell stays here meanwhile.
+                    let hold = match &me.net {
+                        Some(net) => match net.hold(&e).await {
+                            Some(h) => Some(h),
+                            None => return me.drop_effect(&e),
+                        },
+                        None => None,
+                    };
                     me.running.fetch_add(1, Ordering::SeqCst);
                     let out = me.outside.run(&e.wish.to, &e.wish.args, &e.eid).await;
                     me.finish(e, out).await;
                     me.running.fetch_sub(1, Ordering::SeqCst);
+                    drop(hold);
                 }),
                 Op::After => self.spawn(async move {
                     let now = sieveplate_core::now_ms() as u64;
                     tokio::time::sleep(Duration::from_millis(e.due_ms.saturating_sub(now))).await;
-                    let out = me.deliver(&e, &e.src, &e.wish.kind, None).await;
+                    let out = me.deliver(&e, &e.src, &e.wish.kind, false).await;
+                    if out.is_err() && !me.owns(&e) {
+                        return me.drop_effect(&e);
+                    }
                     me.report(&e, &e.src, &e.wish.kind, &out);
                     me.settle(e.rid.as_deref(), &out);
-                    me.done(&e, out.is_ok()).await;
+                    me.done(&e, out.is_ok(), out.err().map(Err)).await;
                 }),
+            }
+        }
+    }
+
+    /// In a cluster: is this node still the one to carry out `e`?
+    fn owns(&self, e: &Effect) -> bool {
+        self.net.as_ref().is_none_or(|n| n.owns(e))
+    }
+
+    /// The cell that asked for `e` has gone to another node, and `e` with it.
+    fn drop_effect(&self, e: &Effect) {
+        let k = (e.eid.clone(), e.inc);
+        lock(&self.arrived).remove(&k);
+        if let Some(net) = &self.net {
+            net.dropped(e);
+        }
+        lock(&self.active).remove(&k);
+    }
+
+    /// Wait for the answer to message `e`. `None`: no use any more.
+    async fn answer_of(
+        self: &Arc<Self>,
+        e: &Effect,
+        mut rx: oneshot::Receiver<Outcome>,
+    ) -> Option<Outcome> {
+        let late = || KitError::new(Code::Timeout, format!("no answer from {}", e.wish.to));
+        if self.net.is_none() {
+            return match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+                Ok(o) => o.ok(), // not Ok: shutting down
+                Err(_) => Some(Err(late())),
+            };
+        }
+        let started = std::time::Instant::now();
+        let mut wait = ASK_AGAIN;
+        loop {
+            if let Ok(o) = tokio::time::timeout(wait, &mut rx).await {
+                return o.ok();
+            }
+            if !self.owns(e) {
+                return None;
+            }
+            if started.elapsed() > CALL_TIMEOUT {
+                return Some(Err(late()));
+            }
+            // The answer may have got lost with a node, or have gone to the
+            // one that had this cell before. (Not before the message itself
+            // has had its turn: it would overtake others.)
+            if lock(&self.arrived).contains(&(e.eid.clone(), e.inc)) {
+                match self.deliver(e, &e.wish.to, &e.wish.kind, true).await {
+                    Ok(Answer::Final(v)) => return Some(Ok(v)),
+                    Ok(_) => {}
+                    Err(err) => return Some(Err(err)),
+                }
+                wait = (wait * 2).min(ASK_AGAIN_MAX);
             }
         }
     }
@@ -233,18 +318,33 @@ impl Runner {
         lock(&self.waiters).remove(rid);
     }
 
-    fn resolve(&self, rid: &str, out: Outcome) {
-        if let Some(tx) = lock(&self.waiters).remove(rid) {
-            let _ = tx.send(out);
+    fn resolve(self: &Arc<Self>, rid: &str, out: Outcome) {
+        let out = match self.resolve_local(rid, out) {
+            Some(out) if self.net.is_some() => out,
+            _ => return,
+        };
+        self.resolve_away(rid, out);
+    }
+
+    /// Hands `out` back if nobody here waits for it.
+    pub(super) fn resolve_local(&self, rid: &str, out: Outcome) -> Option<Outcome> {
+        let eid = rid.split_once("@@").map_or(rid, |(e, _)| e);
+        match lock(&self.waiters).remove(eid) {
+            Some(tx) => {
+                let _ = tx.send(out);
+                None
+            }
+            None => Some(out),
         }
     }
 
     /// Pass a finished step on to whoever waits for the whole chain.
-    fn settle(&self, rid: Option<&str>, out: &Result<Answer, KitError>) {
+    fn settle(self: &Arc<Self>, rid: Option<&str>, out: &Result<Answer, KitError>) {
         let Some(rid) = rid else { return };
         match out {
             Ok(Answer::Final(v)) => self.resolve(rid, Ok(v.clone())),
             Ok(Answer::Later) => {}
+            Ok(Answer::Failed(e)) => self.resolve(rid, Err(e.clone())),
             Err(e) => self.resolve(rid, Err(e.clone())),
         }
     }
@@ -276,15 +376,26 @@ impl Runner {
                 let e = next;
                 if e.wants_answer() {
                     // The answer (now or later) goes to the waiting task.
-                    let out = me.deliver(&e, &e.wish.to, &e.wish.kind, Some(&e.eid)).await;
-                    me.settle(Some(&e.eid), &out);
+                    let out = me.deliver(&e, &e.wish.to, &e.wish.kind, true).await;
+                    match &out {
+                        // (Whoever waits notices that the cell has gone.)
+                        Err(_) if !me.owns(&e) => {}
+                        Ok(Answer::Later) if me.net.is_some() => {
+                            lock(&me.arrived).insert((e.eid.clone(), e.inc));
+                        }
+                        _ => me.settle(Some(&e.eid), &out),
+                    }
                 } else {
-                    let out = me.deliver(&e, &e.wish.to, &e.wish.kind, None).await;
+                    let out = me.deliver(&e, &e.wish.to, &e.wish.kind, false).await;
+                    if out.is_err() && !me.owns(&e) {
+                        me.drop_effect(&e);
+                        continue;
+                    }
                     me.report(&e, &e.wish.to, &e.wish.kind, &out);
                     let closed = out.is_ok() && e.wish.to == e.src;
                     // The next one need not wait for this.
                     let me2 = me.clone();
-                    me.spawn(async move { me2.done(&e, closed).await });
+                    me.spawn(async move { me2.done(&e, closed, None).await });
                 }
             }
         });
@@ -304,31 +415,50 @@ impl Runner {
         e: &Effect,
         to: &str,
         kind: &str,
-        rid: Option<&str>,
+        answer: bool,
     ) -> Result<Answer, KitError> {
         let m = Msg {
             args: e.wish.args.clone(),
             kwargs: e.wish.kwargs.clone(),
             caller: e.caller.clone(),
-            rid: match rid {
-                Some(r) => Some(r.to_string()),
-                None if e.wish.op == Op::After => e.rid.clone(),
-                None => None,
+            rid: match e.wish.op {
+                _ if answer => Some(self.rid_of(e)),
+                Op::After => e.rid.clone(),
+                _ => None,
             },
             eid: Some(e.eid.clone()),
             closes: (to == e.src).then(|| e.eid.clone()),
             internal: to == e.caller,
             oneway: false,
             news: News::default(),
+            from: self.fence(e),
         };
-        self.insist(to, kind, &m).await
+        self.insist(e, to, kind, &m).await
     }
 
-    /// Send until the cell took it or refused it.
-    async fn insist(self: &Arc<Self>, to: &str, kind: &str, m: &Msg) -> Result<Answer, KitError> {
+    fn fence(&self, e: &Effect) -> Option<Fence> {
+        self.net.as_ref().map(|_| Fence {
+            tag: tag(&e.eid).to_string(),
+            inc: e.inc,
+            n: 0,
+        })
+    }
+
+    /// Send until the cell took it or refused it, or `e`, whose message it
+    /// is, has gone to another node.
+    async fn insist(
+        self: &Arc<Self>,
+        e: &Effect,
+        to: &str,
+        kind: &str,
+        m: &Msg,
+    ) -> Result<Answer, KitError> {
         let mut crashes = 0;
         let mut wait = Duration::from_millis(100);
         loop {
+            if !self.owns(e) {
+                return Err(KitError::new(Code::Unavailable, "the cell has moved"));
+            }
             let r = self.send(to, kind, m).await;
             match &r {
                 Err(e) if e.code == Code::Crashed => {
@@ -357,6 +487,10 @@ impl Runner {
             .cells
             .get(ty)
             .ok_or_else(|| KitError::new(Code::Unknown, format!("no cell type {ty}")))?;
+        if self.net.is_some() {
+            cluster_name(ty, key)?;
+            return self.send_net(to, kind, m, spec_.sleep_after_ms).await;
+        }
         let name = cell_name(ty, key)?;
         let vat = vat_of(&name);
         {
@@ -412,7 +546,7 @@ impl Runner {
         match lock(&self.settled).get_mut(to) {
             Some(l) => News {
                 settled: std::mem::take(l),
-                left: None,
+                ..Default::default()
             },
             None => News {
                 settled: Vec::new(),
@@ -420,6 +554,7 @@ impl Runner {
                     format!("{}-", self.shared.boot),
                     lock(&self.left).get(to).cloned().unwrap_or_default(),
                 )),
+                ..Default::default()
             },
         }
     }
@@ -450,28 +585,48 @@ impl Runner {
                     internal: true,
                     oneway: false,
                     news: News::default(),
+                    from: self.fence(&e),
                 };
-                let r = self.insist(&e.src, h, &m).await;
+                let r = self.insist(&e, &e.src, h, &m).await;
+                if r.is_err() && !self.owns(&e) {
+                    return self.drop_effect(&e);
+                }
                 self.report(&e, &e.src, h, &r);
                 self.settle(e.rid.as_deref(), &r);
-                self.done(&e, r.is_ok()).await;
+                self.done(&e, r.is_ok(), r.err().map(Err)).await;
             }
             None => {
                 if let (Err(err), None) = (&out, &e.rid) {
                     tracing::warn!("{who}, asked by {}, failed: {err}", e.src);
                 }
                 if let Some(rid) = &e.rid {
-                    self.resolve(rid, out);
+                    self.resolve(rid, out.clone());
                 }
-                self.done(&e, false).await;
+                self.done(&e, false, Some(out)).await;
             }
         }
     }
 
     /// The effect is done. `closed`: its cell has saved that already, with
-    /// the message that brought the outcome.
-    async fn done(&self, e: &Effect, closed: bool) {
-        if !closed && !self.tick(e).await {
+    /// the message that brought the outcome. `outcome`: what the caller at
+    /// the start of the chain got, if this was the last of it.
+    async fn done(self: &Arc<Self>, e: &Effect, closed: bool, outcome: Option<Outcome>) {
+        let k = (e.eid.clone(), e.inc);
+        if let Some(net) = &self.net {
+            let mut wait = Duration::from_millis(100);
+            while !closed && !self.tick(e, outcome.clone()).await {
+                if !self.owns(e) {
+                    return self.drop_effect(e);
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(5));
+            }
+            net.done(e);
+            lock(&self.arrived).remove(&k);
+            lock(&self.active).remove(&k);
+            return;
+        }
+        if !closed && !self.tick(e, None).await {
             return;
         }
         {
@@ -482,22 +637,28 @@ impl Runner {
                 }
             }
         }
-        lock(&self.active).remove(&e.eid);
+        lock(&self.active).remove(&k);
     }
 
     /// Have `e` ticked off by the cell that asked. Whoever finds nobody at
     /// it does it for all who come meanwhile, a list at a time.
-    async fn tick(&self, e: &Effect) -> bool {
-        let name = e
-            .src
-            .split_once('/')
-            .and_then(|(t, k)| cell_name(t, k).ok());
+    async fn tick(self: &Arc<Self>, e: &Effect, outcome: Option<Outcome>) -> bool {
+        let name = e.src.split_once('/').and_then(|(t, k)| match self.net {
+            Some(_) => cluster_name(t, k).ok(),
+            None => cell_name(t, k).ok(),
+        });
         let Some(name) = name else { return false };
         let (tx, rx) = oneshot::channel();
         let mine = {
             let mut t = lock(&self.ticks);
             let first = !t.contains_key(&name);
-            t.entry(name.clone()).or_default().push((e.eid.clone(), tx));
+            let outcome = e.rid.clone().zip(outcome).map(|(rid, o)| {
+                let a = o.map_or_else(Answer::Failed, Answer::Final);
+                (rid, a)
+            });
+            let eid = e.eid.clone();
+            let tick = Tick { eid, outcome };
+            t.entry(name.clone()).or_default().push((tick, tx));
             first
         };
         if mine {
@@ -506,7 +667,7 @@ impl Runner {
         rx.await.unwrap_or(false)
     }
 
-    async fn tick_off(&self, name: &str) {
+    async fn tick_off(self: &Arc<Self>, name: &str) {
         loop {
             let batch = {
                 let mut t = lock(&self.ticks);
@@ -517,8 +678,16 @@ impl Runner {
                 }
                 l
             };
-            let (eids, waiting): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-            let list = serde_json::to_vec(&eids).unwrap_or_default();
+            let (ticks, waiting): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+            let list = serde_json::to_vec(&ticks).unwrap_or_default();
+            if self.net.is_some() {
+                let ok = self.tick_here(name, list).await;
+                for tx in waiting {
+                    let _ = tx.send(ok);
+                }
+                continue;
+            }
+            let eids: Vec<_> = ticks.into_iter().map(|t| t.eid).collect();
             let cell = self.port(&vat_of(name), name);
             let r = self.host.fabric.call(cell, VERB_DONE, list, SOON).await;
             if let Err(err) = &r {
@@ -549,7 +718,7 @@ impl Runner {
 
 impl Effect {
     /// The messages this effect can lead to: `(Type/key, id)`.
-    fn deliveries(&self) -> Vec<(String, String)> {
+    pub(super) fn deliveries(&self) -> Vec<(String, String)> {
         let mut l = match self.wish.op {
             Op::Message => vec![(self.wish.to.clone(), self.eid.clone())],
             Op::After => vec![(self.src.clone(), self.eid.clone())],
@@ -567,7 +736,7 @@ impl Effect {
     }
 }
 
-fn spec(
+pub(super) fn spec(
     name: &str,
     vat: &str,
     template: &str,

@@ -176,7 +176,7 @@ fn cluster_node_name(c: &sieveplate_sysdef::ClusterCfg) -> Result<String> {
 
 /// `SIEVE_REBALANCE`: does this node take a share of the others' cells, and
 /// give them some of its own?
-fn rebalance_on() -> Result<bool> {
+pub fn rebalance_on() -> Result<bool> {
     match std::env::var("SIEVE_REBALANCE").as_deref().map(str::trim) {
         Err(_) | Ok("") | Ok("on") => Ok(true),
         Ok("off") => Ok(false),
@@ -222,7 +222,7 @@ fn cell_spec(c: &sieveplate_sysdef::CellCfg) -> Result<sieveplate_engine::CellSp
 /// Block until the shared store answers. Nodes started together with
 /// their bucket (docker compose, a reboot of the whole rack) would
 /// otherwise boot against a store they cannot read yet.
-async fn wait_for_bucket(bucket: &Arc<dyn sieveplate_store::ObjectStore>) {
+pub async fn wait_for_bucket(bucket: &Arc<dyn sieveplate_store::ObjectStore>) {
     let mut wait = std::time::Duration::from_millis(200);
     let mut logged = false;
     loop {
@@ -243,6 +243,25 @@ async fn wait_for_bucket(bucket: &Arc<dyn sieveplate_store::ObjectStore>) {
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(std::time::Duration::from_secs(5));
+    }
+}
+
+/// The store may still be starting (nodes and bucket brought up together):
+/// retry opening it for a minute before giving up.
+pub async fn open_shared_store(spec: &str) -> Result<Arc<dyn sieveplate_store::ObjectStore>> {
+    let mut tries = 0u32;
+    loop {
+        match sieveplate_store::open_bucket_spec(spec) {
+            Ok(b) => return Ok(b),
+            Err(e) if tries < 30 => {
+                if tries == 0 {
+                    eprintln!("sieve: waiting for the shared store: {e}");
+                }
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            Err(e) => return Err(anyhow!("{e}")),
+        }
     }
 }
 
@@ -376,22 +395,9 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         // Cluster mode: cells live in the shared store, not this host's
         // log. Local recovery is skipped: resurrecting a cell another node
         // now owns would serve stale state.
-        // The store may still be starting (nodes and bucket brought up
-        // together): retry opening it for a minute before giving up.
-        let mut tries = 0u32;
-        let bucket = loop {
-            match sieveplate_store::open_bucket_spec(&cc.bucket) {
-                Ok(b) => break b,
-                Err(e) if tries < 30 => {
-                    if tries == 0 {
-                        eprintln!("sieve: waiting for the shared store: {e}");
-                    }
-                    tries += 1;
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
-                Err(e) => return Err(anyhow!("[cluster] bucket: {e}")),
-            }
-        };
+        let bucket = open_shared_store(&cc.bucket)
+            .await
+            .map_err(|e| anyhow!("[cluster] bucket: {e}"))?;
         let ttl = std::time::Duration::from_millis(cc.lease_ttl_ms);
         let node = Arc::new(sieveplate_engine::ClusterNode::with_saving(
             host.clone(),

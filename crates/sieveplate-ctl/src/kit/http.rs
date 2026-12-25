@@ -6,6 +6,7 @@
 //! POST /v1/cells/{Type}/{key}/{message}?oneway=1  202 once the message is on disk
 //! GET  /v1/app                                    what the app declares
 //! GET  /v1/health                                 200 (no token needed)
+//! POST /v1/peer                                   from other nodes of its cluster, sealed
 //! ```
 //!
 //! With `SIEVE_API_TOKEN` set every request needs it as a bearer token, and
@@ -25,7 +26,7 @@ use serde_json::value::RawValue;
 
 use super::proto::{raw, Answer, Code, KitError, Manifest, Msg};
 use super::runner::Runner;
-use crate::api::{reply, same};
+use crate::api::{reply, same, MAX_PEER_BODY, PEER_PATH};
 
 const MAX_BODY: usize = 4 << 20;
 
@@ -169,6 +170,16 @@ impl Server {
             let body = serde_json::to_vec(&self.app).unwrap_or_default();
             return reply(StatusCode::OK, body, "application/json");
         }
+        if let (PEER_PATH, Some(net)) = (path.as_str(), &self.runner.net) {
+            let b = Limited::new(req.into_body(), MAX_PEER_BODY).collect().await;
+            return match b {
+                Ok(b) => match net.node.take_mail(&b.to_bytes()).await {
+                    Some(a) => reply(StatusCode::OK, a, "application/octet-stream"),
+                    None => fail_as(StatusCode::FORBIDDEN, "forbidden", "not from this cluster"),
+                },
+                Err(_) => fail_as(StatusCode::PAYLOAD_TOO_LARGE, "invalid", "too large"),
+            };
+        }
         let parts: Option<Vec<String>> = path
             .trim_start_matches('/')
             .split('/')
@@ -216,6 +227,7 @@ impl Server {
                 internal: false,
                 oneway: true,
                 news: Default::default(),
+                from: None,
             };
             return match self.runner.send(&to, kind, &m).await {
                 Ok(_) => reply(StatusCode::ACCEPTED, "{}", "application/json"),
@@ -241,7 +253,11 @@ impl Server {
         args: Box<RawValue>,
         kwargs: Option<Box<RawValue>>,
     ) -> Result<Box<RawValue>, KitError> {
-        let rid = format!("c-{:x}", sieveplate_core::ids::next_id());
+        let mut rid = format!("c-{:x}", sieveplate_core::ids::next_id());
+        if let Some(net) = &self.runner.net {
+            // Any node may have the answer in the end.
+            rid = format!("{rid}@{}", net.node.id);
+        }
         let answer = self.runner.wait_for(&rid);
         // Whatever happens (also a client that hangs up), stop waiting.
         struct Forget<'a>(&'a Runner, &'a str);
@@ -261,9 +277,11 @@ impl Server {
             internal: false,
             oneway: false,
             news: Default::default(),
+            from: None,
         };
         match self.runner.send(to, kind, &m).await? {
             Answer::Final(v) => Ok(v),
+            Answer::Failed(e) => Err(e),
             Answer::Later => match tokio::time::timeout(self.answer_timeout, answer).await {
                 Ok(Ok(out)) => out,
                 Ok(Err(_)) => Err(KitError::new(Code::Unavailable, "shutting down")),

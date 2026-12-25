@@ -26,7 +26,8 @@ use sieveplate_core::{
 use sieveplate_fabric::Fabric;
 
 use super::proto::{
-    null, Answer, CellType, Code, Effect, FromWorker, KitError, Msg, News, Op, ToWorker, Wish,
+    null, raw, Answer, CellType, Code, Effect, Fence, FromWorker, KitError, Msg, News, Op,
+    ToWorker, Wish,
 };
 use super::worker::{lock, CellPool};
 
@@ -40,6 +41,8 @@ pub const INDEX: &str = "index";
 /// list its open effects, tick a list of them off.
 pub const VERB_OPEN: &str = "kit.open";
 pub const VERB_DONE: &str = "kit.done";
+/// In a cluster: does nothing. Its answer tells how far the turns have got.
+pub const VERB_SYNC: &str = "kit.sync";
 pub const RUNNER_VAT: &str = "kitrun";
 pub const RUNNER: &str = "runner";
 /// Largest state a cell may hold, as JSON.
@@ -49,12 +52,22 @@ const MAX_EFFECTS: usize = 256;
 
 /// A cell's name in the runtime: `Type.key`, the key percent-encoded.
 pub fn cell_name(ty: &str, key: &str) -> Result<String, KitError> {
+    encoded(ty, key, b"-_@+:.", '%')
+}
+
+/// The same in a cluster, where names are part of keys in the shared store.
+/// Those allow fewer characters.
+pub fn cluster_name(ty: &str, key: &str) -> Result<String, KitError> {
+    encoded(ty, key, b"-_", '~')
+}
+
+fn encoded(ty: &str, key: &str, plain: &[u8], esc: char) -> Result<String, KitError> {
     let mut s = format!("{ty}.");
     for b in key.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_@+:.".contains(&b) {
+        if b.is_ascii_alphanumeric() || plain.contains(&b) {
             s.push(b as char);
         } else {
-            s.push_str(&format!("%{b:02X}"));
+            s.push_str(&format!("{esc}{b:02X}"));
         }
     }
     if key.is_empty() || s.len() > sieveplate_core::MAX_NAME_LEN {
@@ -66,13 +79,14 @@ pub fn cell_name(ty: &str, key: &str) -> Result<String, KitError> {
     Ok(s)
 }
 
-/// Undo [`cell_name`].
+/// Undo [`cell_name`] or [`cluster_name`]: neither lets the other's escape
+/// character through.
 pub fn parse_name(name: &str) -> Option<(String, String)> {
     let (ty, enc) = name.split_once('.')?;
     let mut out = Vec::with_capacity(enc.len());
     let mut b = enc.bytes();
     while let Some(c) = b.next() {
-        if c == b'%' {
+        if matches!(c, b'%' | b'~') {
             let h = [b.next()?, b.next()?];
             out.push(u8::from_str_radix(std::str::from_utf8(&h).ok()?, 16).ok()?);
         } else {
@@ -90,6 +104,37 @@ fn spread(s: &str, n: usize) -> usize {
     });
     // The low bits of FNV-1a are its weakest: fold the high ones in.
     ((h ^ (h >> 32)) % n as u64) as usize
+}
+
+/// In a cluster the id of an effect begins with this and a dot. It tells the
+/// cell it comes from, `src` being its `Type/key`.
+fn tag_of(src: &str) -> String {
+    let h = src.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{h:016x}")
+}
+
+pub fn tag(eid: &str) -> &str {
+    eid.split_once('.').map_or("", |(t, _)| t)
+}
+
+/// What a kit cell answers in a cluster.
+#[derive(Serialize, Deserialize)]
+pub struct Ran {
+    /// Number of the last turn that asked for something, up to this one.
+    pub n: u64,
+    #[serde(rename = "a")]
+    pub answer: Box<RawValue>,
+}
+
+/// An effect to tick off.
+#[derive(Serialize, Deserialize)]
+pub struct Tick {
+    pub eid: String,
+    /// The message (its id) that waited for this effect, and how it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<(String, Answer)>,
 }
 
 pub fn vat_of(name: &str) -> String {
@@ -113,7 +158,15 @@ struct Saved {
     /// Asked for and not done yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     open: Vec<Effect>,
+    /// In a cluster: deliveries that come too late to be told from new ones,
+    /// per sending cell, and when that was last heard of (ms).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fences: Vec<(Fence, u64)>,
 }
+
+/// A delivery that took longer than this will not come any more: the nodes
+/// wait a minute or two for each other.
+const FENCE_LASTS_MS: u64 = 3_600_000;
 
 /// One exact change to a [`Saved`]. A turn is saved as its list of changes,
 /// not as the whole cell: a long state, or a long list of open effects,
@@ -127,6 +180,8 @@ enum Change {
     SeenSet(usize, Answer),
     OpenAdd(usize, Box<Effect>),
     OpenDel(usize),
+    FenceAdd(usize, Fence, u64),
+    FenceDel(usize),
 }
 
 impl Saved {
@@ -171,6 +226,14 @@ impl Saved {
             }
             Change::OpenDel(i) if i < self.open.len() => {
                 Change::OpenAdd(i, Box::new(self.open.remove(i)))
+            }
+            Change::FenceAdd(i, f, at) if i <= self.fences.len() => {
+                self.fences.insert(i, (f, at));
+                Change::FenceDel(i)
+            }
+            Change::FenceDel(i) if i < self.fences.len() => {
+                let (f, at) = self.fences.remove(i);
+                Change::FenceAdd(i, f, at)
             }
             _ => return Err(bad()),
         })
@@ -222,6 +285,58 @@ impl Book {
             }
         }
         Ok(())
+    }
+
+    /// [`Book::forget`] for what a cluster node tells. What is forgotten is
+    /// refused from then on.
+    fn forget_remote(&mut self, news: &News, now: u64) -> Result<(), CellError> {
+        for (eid, inc, n) in &news.done {
+            self.fence(tag(eid), *inc, n + 1, now)?;
+            if let Some(i) = self.saved.seen.iter().position(|(e, _)| e == eid) {
+                self.change(Change::SeenDel(i))?;
+            }
+        }
+        if let Some((from, inc, open)) = &news.open {
+            let old = |e: &str| tag(e) == from && !open.iter().any(|o| o == e);
+            let mut some = false;
+            while let Some(i) = self.saved.seen.iter().position(|(e, _)| old(e)) {
+                self.change(Change::SeenDel(i))?;
+                some = true;
+            }
+            if some {
+                self.fence(from, *inc, 0, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fence(&mut self, tag: &str, inc: u64, n: u64, now: u64) -> Result<(), CellError> {
+        let old = |l: &[(Fence, u64)]| l.iter().position(|(_, at)| at + FENCE_LASTS_MS < now);
+        while let Some(i) = old(&self.saved.fences) {
+            self.change(Change::FenceDel(i))?;
+        }
+        let mut new = Fence {
+            tag: tag.to_string(),
+            inc,
+            n,
+        };
+        if let Some(i) = self.saved.fences.iter().position(|(f, _)| f.tag == tag) {
+            let f = &self.saved.fences[i].0;
+            if (f.inc, f.n) > (inc, n) {
+                (new.inc, new.n) = (f.inc, f.n);
+            }
+            self.change(Change::FenceDel(i))?;
+        }
+        let end = self.saved.fences.len();
+        self.change(Change::FenceAdd(end, new, now))
+    }
+
+    /// Does this attempt come after its delivery has been forgotten?
+    fn too_late(&self, from: &Fence) -> bool {
+        self.saved
+            .fences
+            .iter()
+            .any(|(f, _)| f.tag == from.tag && (from.inc, from.n) < (f.inc, f.n))
     }
 
     /// Tick an effect off.
@@ -338,11 +453,21 @@ pub struct Shared {
     pub boot: String,
     /// Cells known to be in the index.
     pub indexed: Mutex<HashSet<String>>,
+    /// In a cluster there is no index and no notice to the runner: a turn's
+    /// effects wait here for the runner, which hears with the answer to
+    /// which turn's save they belong.
+    pub cluster: bool,
+    pub asked: super::net::Asked,
 }
 
 impl Shared {
-    fn new_eid(&self) -> String {
-        format!("{}-{:x}", self.boot, sieveplate_core::ids::next_id())
+    fn new_eid(&self, src: &str) -> String {
+        let id = format!("{}-{:x}", self.boot, sieveplate_core::ids::next_id());
+        if self.cluster {
+            format!("{}.{id}", tag_of(src))
+        } else {
+            id
+        }
     }
 
     /// Enter `name` in the index; on disk when this returns.
@@ -367,21 +492,32 @@ impl Shared {
 pub struct KitCell {
     host: Arc<Shared>,
     book: Book,
+    /// Once it has run a turn.
+    name: String,
+    /// In a cluster: number of its last turn that asked for something.
+    asked: u64,
 }
 
 impl KitCell {
     async fn message(&mut self, env: &Envelope, ctx: &mut TurnCtx<'_>) -> Result<Answer, KitError> {
         let msg: Msg = serde_json::from_slice(&env.payload)
             .map_err(|e| KitError::new(Code::Invalid, format!("bad message: {e}")))?;
-        self.book
-            .forget(&msg.news)
-            .map_err(KitError::from_cell_error)?;
+        let now = sieveplate_core::now_ms() as u64;
+        if self.host.cluster {
+            self.book.forget_remote(&msg.news, now)
+        } else {
+            self.book.forget(&msg.news)
+        }
+        .map_err(KitError::from_cell_error)?;
         if let Some(eid) = &msg.eid {
             if let Some((_, a)) = self.book.saved.seen.iter().find(|(e, _)| e == eid) {
                 return Ok(a.clone());
             }
+            if msg.from.as_ref().is_some_and(|f| self.book.too_late(f)) {
+                return Err(KitError::new(Code::Unavailable, "an attempt long given up"));
+            }
         }
-        let name = ctx.self_port().cell.to_string();
+        let name = self.name.clone();
         let (ty, key) = parse_name(&name)
             .ok_or_else(|| KitError::new(Code::Unknown, format!("bad cell name {name}")))?;
         let kind = env.kind.as_str();
@@ -406,7 +542,8 @@ impl KitCell {
         let src = format!("{ty}/{key}");
         if msg.oneway {
             let e = Effect {
-                eid: self.host.new_eid(),
+                eid: self.host.new_eid(&src),
+                inc: 0,
                 src: src.clone(),
                 caller: msg.caller,
                 rid: None,
@@ -463,12 +600,12 @@ impl KitCell {
             return Err(KitError::new(Code::Failed, "bad list of effects"));
         }
 
-        let now = sieveplate_core::now_ms() as u64;
         let mut effects = Vec::with_capacity(wishes.len());
         for (i, w) in wishes.into_iter().enumerate() {
             allowed(&self.host.pool.app().cells, &ty, spec, &src, &w)?;
             effects.push(Effect {
-                eid: self.host.new_eid(),
+                eid: self.host.new_eid(&src),
+                inc: 0,
                 src: src.clone(),
                 caller: src.clone(),
                 rid: (later == Some(i)).then(|| msg.rid.clone()).flatten(),
@@ -501,13 +638,35 @@ impl KitCell {
         // This message finished what an earlier one promised: from now on a
         // redelivery of that one gets the real answer.
         if let (Some(rid), Answer::Final(_)) = (&msg.rid, &answer) {
-            if let Some(i) = self.book.saved.seen.iter().position(|(e, _)| e == rid) {
-                self.book
-                    .change(Change::SeenSet(i, answer.clone()))
-                    .map_err(keep)?;
-            }
+            self.answered(rid, answer.clone()).map_err(keep)?;
         }
         Ok(answer)
+    }
+
+    /// The message that `rid` stands for has its real answer now.
+    fn answered(&mut self, rid: &str, a: Answer) -> Result<(), CellError> {
+        // (In a cluster, `rid` also says where it goes.)
+        let eid = rid.split_once("@@").map_or(rid, |(e, _)| e);
+        match self.book.saved.seen.iter().position(|(e, _)| e == eid) {
+            Some(i) => self.book.change(Change::SeenSet(i, a)),
+            None => Ok(()),
+        }
+    }
+
+    fn ran(&self, answer: Box<RawValue>) -> Ran {
+        Ran {
+            n: self.asked,
+            answer,
+        }
+    }
+
+    /// The state is one from before the last turn: nor has that asked for
+    /// anything.
+    fn undone(&self) {
+        if self.host.cluster && !self.name.is_empty() {
+            let open = self.book.saved.open.iter().map(|e| &*e.eid).collect();
+            self.host.asked.undone(&self.name, &open);
+        }
     }
 
     /// Keep `effects` with the state and tell the runner, who hears of them
@@ -518,11 +677,17 @@ impl KitCell {
         effects: Vec<Effect>,
         ctx: &mut TurnCtx<'_>,
     ) -> Result<(), KitError> {
-        self.host.index(name).await?;
-        let payload =
-            serde_json::to_vec(&effects).map_err(|e| KitError::new(Code::Failed, e.to_string()))?;
-        ctx.send(&format!("{RUNNER_VAT}/{RUNNER}"), "go", payload)
-            .map_err(KitError::from_cell_error)?;
+        if self.host.cluster {
+            self.asked = self.host.asked.next();
+            let all = effects.iter().map(|e| (self.asked, e.clone()));
+            self.host.asked.of(name).extend(all);
+        } else {
+            self.host.index(name).await?;
+            let payload = serde_json::to_vec(&effects)
+                .map_err(|e| KitError::new(Code::Failed, e.to_string()))?;
+            ctx.send(&format!("{RUNNER_VAT}/{RUNNER}"), "go", payload)
+                .map_err(KitError::from_cell_error)?;
+        }
         for e in effects {
             let end = self.book.saved.open.len();
             self.book
@@ -592,8 +757,14 @@ fn allowed(
 #[async_trait]
 impl Cell for KitCell {
     async fn handle(&mut self, env: &Envelope, ctx: &mut TurnCtx<'_>) -> Result<(), CellError> {
+        if self.name.is_empty() {
+            self.name = ctx.self_port().cell.to_string();
+        }
+        let json = |v: serde_json::Result<Vec<u8>>| v.map_err(|e| CellError::Other(e.to_string()));
         match env.kind.as_str() {
             VERB_OPEN => {
+                // (All that has been asked for is in there.)
+                self.host.asked.of(&self.name).clear();
                 ctx.set_reply(
                     serde_json::to_vec(&self.book.saved.open)
                         .map_err(|e| CellError::Other(e.to_string()))?,
@@ -601,9 +772,22 @@ impl Cell for KitCell {
                 return Ok(());
             }
             VERB_DONE => {
-                let l: Vec<String> = serde_json::from_slice(&env.payload)
+                let l: Vec<Tick> = serde_json::from_slice(&env.payload)
                     .map_err(|e| CellError::Other(format!("bad list: {e}")))?;
-                return l.iter().try_for_each(|eid| self.book.close(eid));
+                for t in l {
+                    self.book.close(&t.eid)?;
+                    if let Some((rid, a)) = t.outcome {
+                        self.answered(&rid, a)?;
+                    }
+                }
+                if self.host.cluster {
+                    ctx.set_reply(json(serde_json::to_vec(&self.ran(null())))?);
+                }
+                return Ok(());
+            }
+            VERB_SYNC => {
+                ctx.set_reply(json(serde_json::to_vec(&self.ran(null())))?);
+                return Ok(());
             }
             _ => {}
         }
@@ -611,7 +795,11 @@ impl Cell for KitCell {
             .message(env, ctx)
             .await
             .map_err(KitError::into_cell_error)?;
-        ctx.set_reply(serde_json::to_vec(&a).map_err(|e| CellError::Other(e.to_string()))?);
+        ctx.set_reply(json(if self.host.cluster {
+            serde_json::to_vec(&self.ran(raw(&a)))
+        } else {
+            serde_json::to_vec(&a)
+        })?);
         Ok(())
     }
 
@@ -623,6 +811,7 @@ impl Cell for KitCell {
         let saved = serde_json::from_slice(data)
             .map_err(|e| CellError::Store(format!("kit cell state: {e}")))?;
         self.book = Book { saved, track: None };
+        self.undone();
         Ok(())
     }
 
@@ -640,7 +829,9 @@ impl Cell for KitCell {
     }
 
     fn apply_delta(&mut self, delta: &[u8]) -> Result<(), CellError> {
-        self.book.apply_delta(delta)
+        self.book.apply_delta(delta)?;
+        self.undone();
+        Ok(())
     }
 }
 
@@ -651,6 +842,8 @@ impl CellFactory for KitCellFactory {
         Ok(Box::new(KitCell {
             host: self.0.clone(),
             book: Book::default(),
+            name: String::new(),
+            asked: 0,
         }))
     }
     fn descriptor(&self) -> String {
@@ -762,9 +955,12 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for k in ["alice", "a@b.com", "../x", "naïve key/1", "%41", "."] {
+        for k in ["alice", "a@b.com", "../x", "naïve key/1", "%41", ".", "~41"] {
             let n = cell_name("Agent", k).unwrap();
             assert!(sieveplate_core::validate_name("cell", &n).is_ok(), "{n}");
+            assert_eq!(parse_name(&n).unwrap(), ("Agent".into(), k.to_string()));
+            let n = cluster_name("Agent", k).unwrap();
+            assert!(sieveplate_store::objstore::validate_key(&n).is_ok(), "{n}");
             assert_eq!(parse_name(&n).unwrap(), ("Agent".into(), k.to_string()));
         }
         assert!(cell_name("Agent", "").is_err());
@@ -793,6 +989,7 @@ mod tests {
         b.forget(&News {
             settled: vec!["2-c".into(), "9-z".into()],
             left: Some(("2-".into(), vec!["1-b".into()])),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(left(&b), ["1-b", "2-d"]);
@@ -853,6 +1050,7 @@ mod tests {
             rid: None,
             due_ms: i,
             wish: wish(Op::Message, "B/b", "go"),
+            inc: 0,
         };
         let mut x = 7u64; // xorshift: the same run every time
         let mut rnd = |n: u64| {

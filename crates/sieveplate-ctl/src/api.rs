@@ -48,15 +48,18 @@ pub struct ClusterCtx {
 }
 
 /// Where a node takes the messages of other nodes' cells.
-const PEER_PATH: &str = "/v1/peer";
+pub const PEER_PATH: &str = "/v1/peer";
 /// Largest batch of them accepted: one message can be as large as the
 /// API's largest body, whatever that is set to.
-const MAX_PEER_BODY: usize = 64 << 20;
+pub const MAX_PEER_BODY: usize = 64 << 20;
 
 /// Brings messages for other nodes' cells to those nodes' APIs.
 pub struct HttpCarrier {
     agent: ureq::Agent,
     token: Option<String>,
+    /// Instead of the agent's own.
+    timeout: Option<Duration>,
+    max_answer: u64,
 }
 
 impl HttpCarrier {
@@ -69,6 +72,17 @@ impl HttpCarrier {
                 .redirects(0)
                 .build(),
             token: token.map(|t| String::from_utf8_lossy(t).into_owned()),
+            timeout: None,
+            max_answer: 1 << 20,
+        }
+    }
+
+    /// For questions that take the other node longer, or have long answers.
+    pub fn patient(self, timeout: Duration, max_answer: u64) -> Self {
+        Self {
+            timeout: Some(timeout),
+            max_answer,
+            ..self
         }
     }
 }
@@ -83,11 +97,19 @@ impl sieveplate_engine::PeerCarrier for HttpCarrier {
         if let Some(t) = &self.token {
             req = req.set("authorization", &format!("Bearer {t}"));
         }
+        if let Some(t) = self.timeout {
+            req = req.timeout(t);
+        }
+        let max = self.max_answer;
         tokio::task::spawn_blocking(move || {
-            let resp = req.send_bytes(&body).map_err(|e| e.to_string())?;
+            use ureq::ErrorKind::{ConnectionFailed, Dns};
+            let resp = req.send_bytes(&body).map_err(|e| match e.kind() {
+                ConnectionFailed | Dns => format!("{NOT_SENT}{e}"),
+                _ => e.to_string(),
+            })?;
             let mut out = Vec::new();
             // An answer is a few bytes, or an error text.
-            std::io::Read::take(resp.into_reader(), 1 << 20)
+            std::io::Read::take(resp.into_reader(), max)
                 .read_to_end(&mut out)
                 .map_err(|e| e.to_string())?;
             Ok(out)
@@ -96,6 +118,9 @@ impl sieveplate_engine::PeerCarrier for HttpCarrier {
         .map_err(|e| e.to_string())?
     }
 }
+
+/// Begins the error of a request that never reached the other node.
+pub const NOT_SENT: &str = "not sent: ";
 
 /// Bucket key under which a node advertises its API URL.
 pub fn api_url_key(node: &str) -> String {
