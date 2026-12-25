@@ -248,13 +248,10 @@ pub fn apply_self(_policy: &SandboxPolicy) -> Result<SandboxReport, SandboxError
 /// Address space of this process, in bytes. 0 if it cannot be read.
 #[cfg(target_os = "linux")]
 fn mapped_bytes() -> u64 {
-    let pages = std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| s.split(' ').next()?.parse::<u64>().ok())
-        .unwrap_or(0);
-    // SAFETY: no arguments to get wrong.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    pages.saturating_mul(u64::try_from(page).unwrap_or(4096))
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let size = status.lines().find_map(|l| l.strip_prefix("VmSize:"));
+    let kib = size.and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
+    kib.unwrap_or(0).saturating_mul(1024)
 }
 
 /// Apply the sandbox to the CURRENT process. Order matters:
