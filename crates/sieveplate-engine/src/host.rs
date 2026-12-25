@@ -279,11 +279,18 @@ pub struct Host {
     gc_candidates: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
-/// On-disk data format this build writes and the newest it can read.
-/// Bump it whenever a change makes data unreadable to the previous
-/// release, and keep reading every older format (the upgrade gate,
-/// `scripts/upgrade-check.sh`, tests the last releases' data in CI).
-pub const DATA_FORMAT: u32 = 2;
+/// The newest on-disk data format this build reads. Bump it whenever a
+/// change makes data unreadable to the previous release, and keep reading
+/// every older format (the upgrade gate, `scripts/upgrade-check.sh`, tests
+/// the last releases' data in CI).
+///
+/// Format 3 has states of process and WebAssembly cells stored as what
+/// changed (`sieveplate_store::patchchain`). A directory is marked with it
+/// just before the first of those is written, so one that never holds any
+/// can still be opened by a build that reads up to format 2.
+pub const DATA_FORMAT: u32 = 3;
+/// What a new directory is marked with.
+const FIRST_FORMAT: u32 = 2;
 
 /// `<root>/FORMAT`: which data format a directory holds and which build
 /// wrote it last.
@@ -300,8 +307,8 @@ pub struct DataFormat {
 /// older, and readable).
 pub fn check_data_format(root: &Path) -> Result<(), CellError> {
     let path = root.join("FORMAT");
-    let here = DataFormat {
-        format: DATA_FORMAT,
+    let mut here = DataFormat {
+        format: FIRST_FORMAT,
         written_by: env!("CARGO_PKG_VERSION").to_string(),
     };
     match std::fs::read(&path) {
@@ -323,6 +330,7 @@ pub fn check_data_format(root: &Path) -> Result<(), CellError> {
                     here.written_by
                 )));
             }
+            here.format = here.format.max(found.format);
             if found == here {
                 return Ok(());
             }
@@ -331,13 +339,50 @@ pub fn check_data_format(root: &Path) -> Result<(), CellError> {
         Err(e) => return Err(e.into()),
     }
     std::fs::create_dir_all(root)?;
+    mark_data_format(root, &here)
+}
+
+fn mark_data_format(root: &Path, format: &DataFormat) -> Result<(), CellError> {
+    use std::io::Write as _;
     let tmp = root.join("FORMAT.tmp");
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec(&here).map_err(|e| CellError::Store(e.to_string()))?,
-    )?;
-    std::fs::rename(&tmp, &path)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(&serde_json::to_vec(format).map_err(|e| CellError::Store(e.to_string()))?)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, root.join("FORMAT"))?;
+    std::fs::File::open(root)?.sync_all()?;
     Ok(())
+}
+
+/// Lets states be stored as what changed, once the directory is marked so
+/// that an older build leaves it alone.
+pub(crate) struct ChangesAllowed {
+    root: PathBuf,
+    marked: Mutex<bool>,
+}
+
+impl ChangesAllowed {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.into(),
+            marked: Mutex::new(false),
+        }
+    }
+
+    /// May a state be stored as what changed? Marks the directory first.
+    pub(crate) fn yes(&self) -> bool {
+        let mut marked = self.marked.lock().unwrap_or_else(|p| p.into_inner());
+        if !*marked {
+            let format = DataFormat {
+                format: DATA_FORMAT,
+                written_by: env!("CARGO_PKG_VERSION").to_string(),
+            };
+            match mark_data_format(&self.root, &format) {
+                Ok(()) => *marked = true,
+                Err(e) => tracing::warn!(error = %e, "data format not marked: states stay whole"),
+            }
+        }
+        *marked
+    }
 }
 
 impl Host {
@@ -436,6 +481,8 @@ impl Host {
             .clone()
             .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sieve")));
         let procs = Arc::new(ProcCellManager::new(Arc::clone(&store), worker_exe));
+        let changes = Arc::new(ChangesAllowed::new(&root));
+        procs.set_changes(Arc::clone(&changes));
         #[cfg(feature = "wasm")]
         let wasms = {
             let w = Arc::new(WasmCellManager::new(
@@ -445,6 +492,7 @@ impl Host {
             ));
             w.set_log(Arc::clone(&log));
             w.set_relay(&relay);
+            w.set_changes(changes);
             w
         };
         procs.set_log(Arc::clone(&log));
@@ -1261,8 +1309,7 @@ impl Host {
         let state = match snap {
             Some(h) => Some((
                 h.to_string(),
-                self.store
-                    .get(h)
+                sieveplate_store::read_state(&self.store, h)
                     .map_err(|e| RecoverOov::Failed(e.to_string()))?
                     .ok_or(RecoverOov::MissingSnapshot)?,
             )),
@@ -1285,13 +1332,13 @@ impl Host {
                 #[cfg(feature = "wasm")]
                 {
                     self.wasms
-                        .create(
+                        .create_at(
                             &self.fabric,
                             spec.name.clone(),
                             spec.vat.clone(),
                             spec.template.clone(),
                             caps,
-                            state.map(|(_, b)| b),
+                            state.map(|(h, b)| (b, Some(h))),
                         )
                         .await
                         .map(|_| ())

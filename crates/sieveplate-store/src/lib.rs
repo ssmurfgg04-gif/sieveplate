@@ -24,6 +24,7 @@ pub mod failpoint;
 pub mod fencing;
 pub mod gcroots;
 pub mod objstore;
+pub mod patchchain;
 pub mod quorum;
 pub mod replica_journal;
 pub mod replog;
@@ -53,6 +54,7 @@ pub use eventlog::{
 };
 pub use fencing::{CheckpointStore, FenceError, Held, LeaseConfig, LeaseManager};
 pub use objstore::{FsBucket, MemBucket, ObjError, ObjectStore, PutCond, S3Bucket, S3Config};
+pub use patchchain::{read_state, StoredState};
 pub use quorum::{FaultMode, FaultyBucket, QuorumConfig, QuorumStore};
 pub use replog::{LogEntry, LogError, LogLeader, QuorumLog};
 

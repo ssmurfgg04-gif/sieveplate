@@ -86,6 +86,7 @@ jobs:
                 restart) set -- restart "$D" 100000 ;;
               esac
               /tmp/$v "$@" 2>>out/$v.err | sed "s/^RESULT /$v /" | tee -a out/ab.log
+              [ "${PIPESTATUS[0]}" = 0 ] || { tail -20 out/$v.err; exit 1; }
             done
           done
       - name: summary (median of the rounds)

@@ -195,7 +195,13 @@ impl CellTable {
                 "cell.snapshot" | "cell.restore" | "cell.migrate_in" | "cell.pstate" => {
                     let h = attr(r, "hash").or_else(|| attr(r, "snap"));
                     if let (Some(e), Some(h)) = (self.cells.get_mut(&k), h) {
-                        if !h.is_empty() {
+                        // Asked for a snapshot, a process or WebAssembly cell
+                        // has written its own `cell.pstate`; this record can
+                        // come after those of later turns.
+                        let late = r.kind == "cell.snapshot"
+                            && e.spec.cellspec.is_some()
+                            && e.snap.is_some();
+                        if !h.is_empty() && !late {
                             e.snap = Some(h.to_string());
                             if r.kind != "cell.pstate" && !e.spec.caps.is_empty() {
                                 self.snap_caps.insert(h.to_string(), e.spec.caps.clone());

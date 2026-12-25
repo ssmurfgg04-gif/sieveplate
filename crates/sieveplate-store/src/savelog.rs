@@ -534,7 +534,7 @@ impl SaveLog {
     /// Committed saves to be written to ordinary checkpoints: of cells not
     /// saved again for `quiet_for`, and of large ones saved so often that
     /// their patches pile up. Those that have waited longest first.
-    pub fn to_fold(&mut self, quiet_for: Duration, max: usize) -> Vec<Fold> {
+    pub fn due_folds(&mut self, quiet_for: Duration, max: usize) -> Vec<Fold> {
         self.limit_resting();
         let due = |e: &&Entry| !e.chain.is_empty() && (e.hot() || e.touched.elapsed() >= quiet_for);
         let mut v: Vec<&Entry> = self.cells.values().filter(due).collect();
@@ -739,7 +739,7 @@ mod tests {
                 }
                 if roll(2) == 0 {
                     let quiet = Duration::from_secs(if roll(2) == 0 { 0 } else { 100 });
-                    for f in log.to_fold(quiet, 3) {
+                    for f in log.due_folds(quiet, 3) {
                         // A checkpoint write replaces what is there.
                         let have = ckpt.get(&f.save.id).map(|c| c.0);
                         assert!(f.history.steps(have).is_some(), "seed {seed}");

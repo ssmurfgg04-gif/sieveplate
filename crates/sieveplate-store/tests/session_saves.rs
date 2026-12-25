@@ -167,7 +167,7 @@ fn a_save_of_a_large_state_writes_what_changed() {
     let c = cfg(3000, 50);
     let a = node(&b, "a", c);
     let l = a.claim("v/x").unwrap();
-    let mut put = |v: u64| {
+    let put = |v: u64| {
         let s = a
             .number(&l.sid, vec![(l.id.clone(), l.incarnation, state(v))])
             .unwrap();

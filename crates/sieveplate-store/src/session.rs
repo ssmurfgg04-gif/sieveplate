@@ -1261,7 +1261,7 @@ impl NodeSession {
             let mut s = lock(&self.saves);
             let idle = s.last_batch.is_none_or(|t| t.elapsed() >= self.cfg.ttl);
             let quiet_for = if idle { Duration::ZERO } else { COLD_AFTER };
-            (s.sid.clone(), s.log.to_fold(quiet_for, 256))
+            (s.sid.clone(), s.log.due_folds(quiet_for, 256))
         };
         let Some(sid) = sid else { return 0 };
         let done = parallel(&todo, FOLD_PARALLEL / 2, |v| {

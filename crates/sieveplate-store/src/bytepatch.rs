@@ -39,16 +39,15 @@ fn mix(a: u64, b: u64) -> u64 {
 }
 
 /// A fast 64-bit checksum.
-fn checksum(b: &[u8]) -> u64 {
+pub fn checksum(b: &[u8]) -> u64 {
     let mut h = K;
-    let mut blocks = b.chunks_exact(64);
-    for c in &mut blocks {
+    let (blocks, rest) = b.as_chunks::<64>();
+    for c in blocks {
         for (i, h) in h.iter_mut().enumerate() {
             *h = mix(word(c, i * 16) ^ *h, word(c, i * 16 + 8) ^ K[i]).wrapping_add(K[0]);
         }
     }
     let mut last = [0u8; 64];
-    let rest = blocks.remainder();
     last[..rest.len()].copy_from_slice(rest);
     let mut out = b.len() as u64;
     for (i, h) in h.iter().enumerate() {
@@ -243,6 +242,12 @@ pub fn diff(old: &[u8], new: &[u8], limit: usize) -> Option<Vec<u8>> {
     }
     out.op(&new[lit..nend], old.len() - tail, tail);
     (out.b.len() <= limit).then_some(out.b)
+}
+
+/// Length of the state a patch leads to.
+pub fn new_len(patch: &[u8]) -> Option<usize> {
+    let len = patch.first_chunk::<8>()?;
+    usize::try_from(u64::from_le_bytes(*len)).ok()
 }
 
 fn bad(why: &str) -> StoreError {

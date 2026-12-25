@@ -158,7 +158,7 @@ async fn process(dir: &Path, sieve: PathBuf) {
             let (c, h) = (call(put(&format!("hot{}", i % 8), &small)), &h);
             async move {
                 c.await;
-                h.procs.snapshot("v0", "kv").await.unwrap();
+                h.procs.wake(&h.fabric, "v0", "kv").await.unwrap();
             }
         })
         .await;
@@ -172,7 +172,7 @@ async fn process(dir: &Path, sieve: PathBuf) {
         while let Some(r) = js.join_next().await {
             r.unwrap();
         }
-        h.procs.snapshot("v0", "kv").await.unwrap();
+        h.procs.wake(&h.fabric, "v0", "kv").await.unwrap();
         let each = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
         report("process-burst", size, vec![each; n]);
         h.shutdown().await;
