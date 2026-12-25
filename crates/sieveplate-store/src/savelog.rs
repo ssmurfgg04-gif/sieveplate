@@ -266,7 +266,7 @@ const MAX_PACKS: usize = 16;
 /// finds few cells to fold.
 pub(crate) const COLD_AFTER: Duration = Duration::from_secs(3);
 /// A smaller state is always saved whole.
-const PATCH_FROM: usize = 1024;
+const PATCH_FROM: usize = 4096;
 /// A larger state that is saved all the time is folded once its patches add
 /// up to an eighth of it (but no less than this, and no more than that).
 const HOT_FOLD: (usize, usize) = (16 * 1024, 256 * 1024);

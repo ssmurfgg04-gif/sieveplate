@@ -60,6 +60,9 @@ The full model: [SECURITY.md](../SECURITY.md).
 - **Replies, and calls waiting for an answer**, live in memory only.
 - **Repeats are recognised within limits.** A vat remembers the last 100,000
   message keys. A message sent again after more than that is applied again.
+- **Process cells answer before their save is on disk**, unless the turn also
+  sent a message. If the cell's process or the host dies in that moment, a
+  change that was already answered is lost.
 - **Whole-state saves.** Rust cells without `take_delta` still write their whole
   state with every durable message on one machine. `builtin:kv`, the kits,
   process and WebAssembly cells, and cells in a cluster write what changed.
