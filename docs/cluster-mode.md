@@ -61,6 +61,7 @@ same moment, the cells wait for the second one's disk to come back.
 | A call reaches another node | `307 Temporary Redirect` to the owner's `SIEVE_API_URL` (most HTTP clients follow it, body included). Clients drop the `Authorization` header when the redirect goes to another host or port, so send the token again: `curl --location-trusted`, or follow the `Location` yourself. |
 | A cell is being taken over | `503` with `Retry-After: 1`. |
 | A node is killed or cut off | Its one claim lapses after `lease_ttl_ms`; after `loss_hold_ms` more another node ends it for good, and the remaining nodes share its cells out, each starting from the last acknowledged state. A cut-off node stops serving before that (safety margin), so two nodes never serve one cell. |
+| A node joins | It asks the node with the most cells for some, up to 16 at a time, until every node has its share. A cell that moves finishes its calls first; whoever calls it meanwhile waits, or is sent on (307), and gets an answer. |
 | A node restarts after a crash | It ends its own earlier claim at once and takes part again; no waiting. |
 | A node stops (Ctrl-C or SIGTERM) | Last checkpoint of each cell, leases released, node marked gone: the others take over within a scan (about 0.1 s in tests). |
 
@@ -73,6 +74,31 @@ Measured on GitHub runners (simulated multi-host, see
 [multi-node-results.md](multi-node-results.md)): zero acknowledged writes
 lost and zero duplicates across kills, silent partitions and
 store-only partitions, at 3, 5 and 8 nodes.
+
+## Sharing cells out
+
+Whenever a node has fewer cells than its share (all cells divided by the
+number of nodes, give or take one), it takes some from the node with the most.
+So a new machine gets work as soon as it is up, a restarted one gets its part
+back, and if one node was first at the start and claimed everything, that
+evens out too.
+
+- A move follows the same rules as any change of owner: the cell's last state
+  goes to the shared store, its claim is released, and the new node takes the
+  claim before it serves the cell. A machine that dies half way leaves the
+  cell with its old owner, or free for the next one to take.
+- Cells only ever go from a node above the average to one below it, so they do
+  not wander back and forth. Nothing moves while a node is being taken over.
+- A node that cannot start a cell it was given (its data directory lacks the
+  module, say) hands it back, logs a warning, and asks again later and later.
+- `SIEVE_REBALANCE=off` keeps a node out of it: it neither takes nor gives. It
+  still takes over from nodes that die. A node without `SIEVE_API_URL` is out
+  as well, because the others cannot reach it.
+- What is counted is **cells, not how busy they are**. A few busy cells on one
+  node stay there as long as the numbers are even.
+
+`sieveplate_cluster_owned_cells`, `..._cells_moved_in_total` and
+`..._cells_moved_out_total` in the [metrics](deploy.md) show it at work.
 
 ## Messages between cells
 
@@ -100,9 +126,8 @@ messages to another are applied in the order they were sent.
 
 ## Limits
 
-- Cells are placed by whichever node claims them first; there is no
-  rebalancing yet when a node joins (new nodes take cells only on
-  failover).
+- Cells are shared out by number, not by load, and a single cell always runs
+  on one node: more machines do not make one busy cell faster.
 - Senses (`[[sense]]`) feed cells owned by the node they run on.
 - Thread cells only: `sieve run` refuses process and WebAssembly cells.
 - Every write saves the whole state of the cell: keep per-cell state small,

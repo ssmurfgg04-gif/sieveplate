@@ -302,13 +302,20 @@ fn owners(nodes: &[&Node], i: usize) -> Vec<u16> {
         .collect()
 }
 
-/// Wait until exactly one node serves cell `i`, failing at once if two
-/// ever do. Zero owners for a moment is allowed: on a slow runner a lease
-/// can lapse and the cell is re-adopted.
+/// Wait until exactly one node serves cell `i`, failing if two do. Zero
+/// owners for a moment is allowed: on a slow runner a lease can lapse and
+/// the cell is re-adopted. (The nodes are asked one after the other, and a
+/// cell may move to a node with fewer meanwhile: two that answer in one
+/// round but not in the next were never owners at the same time.)
 fn one_owner(nodes: &[&Node], i: usize) -> u16 {
     let t = Instant::now();
     loop {
-        let o = owners(nodes, i);
+        let mut o = owners(nodes, i);
+        for _ in 0..3 {
+            if o.len() > 1 {
+                o = owners(nodes, i);
+            }
+        }
         assert!(o.len() <= 1, "cell c{i} served by {o:?}");
         if o.len() == 1 {
             return o[0];
@@ -399,4 +406,66 @@ fn three_nodes_one_owner_each_failover_and_restart() {
             "c{i} after full restart"
         );
     }
+}
+
+fn metric(n: &Node, name: &str) -> u64 {
+    let mut s = TcpStream::connect(("127.0.0.1", n.port)).unwrap();
+    write!(
+        s,
+        "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut b = String::new();
+    s.read_to_string(&mut b).unwrap();
+    b.lines()
+        .find_map(|l| l.strip_prefix(name)?.trim().parse::<f64>().ok())
+        .unwrap_or_else(|| panic!("no {name} in {b}")) as u64
+}
+
+/// One `sieve run` node has every cell; two more join, and each ends up
+/// with its share. Writes go on meanwhile and every one is there.
+#[test]
+fn joining_nodes_take_their_share() {
+    let dir = std::env::temp_dir().join(format!("sp-cluster-join-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bucket = dir.join("bucket");
+    let mut nodes = vec![start(&dir, &bucket, "n0")];
+    let owned = |n: &Node| metric(n, "sieveplate_cluster_owned_cells ");
+    assert_eq!(owned(&nodes[0]), CELLS as u64);
+    let mut rounds = 0u64;
+    for name in ["n1", "n2"] {
+        nodes.push(start(&dir, &bucket, name));
+        let share = (CELLS / nodes.len()) as u64;
+        let t = Instant::now();
+        while nodes.iter().any(|n| owned(n) != share) {
+            assert!(
+                t.elapsed() < Duration::from_secs(40),
+                "shares: {:?}",
+                nodes.iter().map(owned).collect::<Vec<_>>()
+            );
+            rounds += 1;
+            for i in 0..CELLS {
+                add(nodes[i % nodes.len()].port, i);
+            }
+        }
+        eprintln!(
+            "{} nodes with {share} cells each after {:?}",
+            nodes.len(),
+            t.elapsed()
+        );
+    }
+    let moved: u64 = nodes
+        .iter()
+        .map(|n| metric(n, "sieveplate_cluster_cells_moved_in_total "))
+        .sum();
+    assert!(moved >= 5, "{moved} cells moved");
+    for i in 0..CELLS {
+        one_owner(&alive(&nodes), i);
+        assert_eq!(
+            get(nodes[1].port, i, Duration::from_secs(20)),
+            rounds,
+            "c{i}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

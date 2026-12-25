@@ -28,6 +28,12 @@
 //! and the node after it, its replica, at the same moment; five seconds
 //! later the replica starts again on its old disk, and every acknowledged
 //! write must be there.
+//! `join` kills nobody: all cells start on all nodes but the last, which
+//! joins once the load runs, and takes its share ([`ClusterNode::start_balancing`]).
+//! Reported: how long until the shares are even (and until the first cell
+//! came), and how long the cells that moved kept their writers waiting.
+//! `join-kill-giver` and `join-kill-joiner` SIGKILL a node that gives cells
+//! away, or the one that joins, while they move.
 //! Nodes can run in their own network namespaces: `SIEVE_NODE_ADDRS`
 //! (one IP per node) and `SIEVE_NODE_WRAP` (`ip netns exec sv{i}`).
 //! `SIEVE_OLD_NODE_EXE` runs every second node from another build (a
@@ -158,7 +164,7 @@ fn scan_every(ttl: u64, hold: u64) -> Duration {
     Duration::from_millis((ttl.min(hold) / 5).clamp(20, 500))
 }
 
-fn cell_name(prefix: &str, node: usize, j: usize) -> String {
+pub(crate) fn cell_name(prefix: &str, node: usize, j: usize) -> String {
     format!("{prefix}-n{node}-c{j}")
 }
 
@@ -254,6 +260,11 @@ pub fn node(a: &[String]) -> anyhow::Result<()> {
         let scope = format!("{VAT}/{prefix}-");
         let _fo = node.start_failover(&scope, scan_every(ttl, hold), 32);
         let listener = TcpListener::bind((bind_ip.as_str(), port)).await?;
+        if std::env::var_os("SIEVE_VALIDATE_BALANCE").is_some() {
+            node.serve_peers(&format!("{bind_ip}:{port}"), Arc::new(LineCarrier))
+                .await?;
+            node.start_balancing(&scope);
+        }
         println!("READY {ncells}");
         use std::io::Write;
         std::io::stdout().flush()?;
@@ -278,6 +289,30 @@ fn refusal(e: &CellError) -> Option<String> {
     }
 }
 
+/// Nodes reach each other over the same line protocol: `PEER <hex>`.
+struct LineCarrier;
+
+#[async_trait::async_trait]
+impl sieveplate_engine::PeerCarrier for LineCarrier {
+    async fn carry(&self, url: &str, body: Vec<u8>) -> Result<Vec<u8>, String> {
+        let ask = async {
+            let s = TcpStream::connect(url).await?;
+            s.set_nodelay(true)?;
+            let (r, mut w) = s.into_split();
+            w.write_all(format!("PEER {}\n", hex::encode(&body)).as_bytes())
+                .await?;
+            let mut line = String::new();
+            TBufReader::new(r).read_line(&mut line).await?;
+            Ok::<_, std::io::Error>(line)
+        };
+        let line = tokio::time::timeout(Duration::from_secs(20), ask)
+            .await
+            .map_err(|_| "no answer".to_string())?
+            .map_err(|e| e.to_string())?;
+        hex::decode(line.trim().strip_prefix("PEER ").ok_or("refused")?).map_err(|e| e.to_string())
+    }
+}
+
 async fn serve(node: Arc<ClusterNode>, sock: TcpStream, ops: Arc<OpCounts>) -> anyhow::Result<()> {
     sock.set_nodelay(true)?;
     let (r, mut w) = sock.into_split();
@@ -299,6 +334,14 @@ async fn serve(node: Arc<ClusterNode>, sock: TcpStream, ops: Arc<OpCounts>) -> a
                 Ok(_) => "ERR short reply".into(),
                 Err(e) => refusal(&e).unwrap_or_else(|| format!("ERR {e}")),
             },
+            "PEER" => match hex::decode(cell) {
+                Ok(b) => match node.take_mail(&b).await {
+                    Some(a) => format!("PEER {}", hex::encode(a)),
+                    None => "ERR not from a node of this cluster".into(),
+                },
+                Err(e) => format!("ERR {e}"),
+            },
+            "OWNED" => format!("OWNED {}", node.owned_count()),
             "STATS" => format!(
                 "STATS {} {} {} {}",
                 ops.get.load(Ordering::Relaxed),
@@ -319,28 +362,28 @@ async fn serve(node: Arc<ClusterNode>, sock: TcpStream, ops: Arc<OpCounts>) -> a
 // ---------------------------------------------------------------------
 
 #[derive(Default)]
-struct CellStat {
-    acked: u64,
-    uncertain: u64,
+pub(crate) struct CellStat {
+    pub acked: u64,
+    pub uncertain: u64,
     /// First acknowledged write after the kill (ms after the kill).
-    recovered_ms: Option<f64>,
+    pub recovered_ms: Option<f64>,
     /// Longest gap between two acknowledged writes, whole run (ms).
-    max_gap_ms: f64,
+    pub max_gap_ms: f64,
     last_ok: Option<Instant>,
 }
 
-struct Shared {
-    stats: Mutex<HashMap<String, CellStat>>,
-    owner: Mutex<HashMap<String, usize>>,
-    kill_at: Mutex<Option<Instant>>,
-    stop: AtomicBool,
-    acks: AtomicU64,
+pub(crate) struct Shared {
+    pub stats: Mutex<HashMap<String, CellStat>>,
+    pub owner: Mutex<HashMap<String, usize>>,
+    pub kill_at: Mutex<Option<Instant>>,
+    pub stop: AtomicBool,
+    pub acks: AtomicU64,
     /// (time since start, ack latency us) of acked writes.
-    lat: Mutex<Vec<(f64, f64)>>,
-    t0: Instant,
+    pub lat: Mutex<Vec<(f64, f64)>>,
+    pub t0: Instant,
 }
 
-enum Reply {
+pub(crate) enum Reply {
     Line(String),
     /// Could not connect or send: nothing was applied.
     NotSent,
@@ -348,11 +391,11 @@ enum Reply {
     Lost,
 }
 
-struct Conn {
-    nodes: usize,
-    base_port: u16,
-    ips: Vec<String>,
-    conns: HashMap<
+pub(crate) struct Conn {
+    pub nodes: usize,
+    pub base_port: u16,
+    pub ips: Vec<String>,
+    pub conns: HashMap<
         usize,
         (
             TBufReader<tokio::net::tcp::OwnedReadHalf>,
@@ -362,7 +405,7 @@ struct Conn {
 }
 
 impl Conn {
-    async fn req(&mut self, node: usize, line: &str) -> Reply {
+    pub async fn req(&mut self, node: usize, line: &str) -> Reply {
         if !self.conns.contains_key(&node) {
             let addr = (self.ips[node].as_str(), self.base_port + node as u16);
             match tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr)).await {
@@ -399,7 +442,7 @@ fn node_index(h: &str) -> Option<usize> {
 /// `stays_up`: a victim that clients still reach, and its cells: those count
 /// as back only once another node serves them (the victim may go on serving
 /// them until its claim runs out).
-async fn writer(
+pub(crate) async fn writer(
     sh: Arc<Shared>,
     cells: Vec<String>,
     nodes: usize,
@@ -495,7 +538,12 @@ async fn writer(
 }
 
 /// Read a counter back, following redirects (up to `wait`).
-async fn read_back(c: &mut Conn, cell: &str, guess: usize, wait: Duration) -> Option<u64> {
+pub(crate) async fn read_back(
+    c: &mut Conn,
+    cell: &str,
+    guess: usize,
+    wait: Duration,
+) -> Option<u64> {
     let t = Instant::now();
     let mut node = guess;
     while t.elapsed() < wait {
@@ -515,7 +563,7 @@ async fn read_back(c: &mut Conn, cell: &str, guess: usize, wait: Duration) -> Op
     None
 }
 
-struct Nodes(Vec<Option<Child>>);
+pub(crate) struct Nodes(pub Vec<Option<Child>>);
 impl Drop for Nodes {
     fn drop(&mut self) {
         for c in self.0.iter_mut().flatten() {
@@ -539,6 +587,11 @@ pub fn drive(a: &[String]) -> anyhow::Result<()> {
     // taken over, then SIGCONT (a zombie that must be fenced out);
     // partition / bucket-partition: see the module docs.
     let mode = a.get(9).cloned().unwrap_or_else(|| "kill".into());
+    if mode.starts_with("join") {
+        return crate::joining::drive(
+            &spec, trials, ttl, hold, per_node, nwriters, load_s, nodes, base, &mode,
+        );
+    }
     if ![
         "kill",
         "kill-pair",

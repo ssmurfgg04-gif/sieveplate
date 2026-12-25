@@ -107,6 +107,7 @@ pub(crate) struct WireLease {
     pub incarnation: u64,
     pub expires_wall_ms: u64,
     pub released: bool,
+    /// Of a released lease: the node expected to claim it next, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,6 +333,22 @@ impl LeaseManager {
         Ok(self
             .read(id)?
             .and_then(|(r, _)| (!r.released && r.expires_wall_ms > wall_ms()).then_some(r.holder)))
+    }
+
+    /// Whom to ask for `id`: its owner or, for the moment between two owners,
+    /// the node that is about to claim it ([`crate::session::NodeSession::release_to`]).
+    pub fn owner_or_next(&self, id: &str) -> Result<Option<String>, FenceError> {
+        let Some((r, _)) = read_wire(self.store.as_ref(), id)? else {
+            return Ok(None);
+        };
+        if r.released {
+            return Ok(r.node);
+        }
+        let (holder, expires) = match r.bound() {
+            Some((node, sid)) => (node.to_string(), self.sessions.expiry(node, sid)?),
+            None => (r.node.unwrap_or(r.holder), r.expires_wall_ms),
+        };
+        Ok((expires > wall_ms()).then_some(holder))
     }
 
     fn write(

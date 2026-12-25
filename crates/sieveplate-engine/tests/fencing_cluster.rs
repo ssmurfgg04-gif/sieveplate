@@ -342,11 +342,27 @@ async fn handoff_crash_at_every_step_survivor_recovers_with_zero_loss() {
     }
 }
 
-/// A bucket that takes a third of a TTL and more to answer every call is slow, not lost:
-/// the node never stops serving.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_slow_bucket_does_not_interrupt_ownership() {
-    let _g = SERIAL.lock().await;
+/// How long this machine kept a thread from running that only wanted to wait
+/// 10 ms, in all (what a busy machine adds to any wait is not counted).
+fn stalled(stop: Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<Duration> {
+    let step = Duration::from_millis(10);
+    std::thread::spawn(move || {
+        let mut sum = Duration::ZERO;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let t = std::time::Instant::now();
+            std::thread::sleep(step);
+            let late = t.elapsed().saturating_sub(step);
+            if late > step {
+                sum += late;
+            }
+        }
+        sum
+    })
+}
+
+/// Serves for 9 s on a bucket that takes 1.4 s to answer every call, or
+/// lapses after the time returned.
+async fn on_a_slow_bucket(name: &str) -> Option<Duration> {
     let cfg = LeaseConfig {
         ttl: Duration::from_millis(4000),
         loss_hold: Duration::from_millis(100),
@@ -357,18 +373,45 @@ async fn a_slow_bucket_does_not_interrupt_ownership() {
         7,
     ));
     let b: Arc<dyn ObjectStore> = fb.clone();
-    let n = Arc::new(ClusterNode::new(host("hS", &tmp("r-s")), b, cfg));
+    let n = Arc::new(ClusterNode::new(host(name, &tmp(name)), b, cfg));
     n.create(&kv("slow")).await.unwrap();
     let _task = n.start_renewal();
     // Two calls fit into a claim with 0.8 s to spare; two calls and a pause
     // of a third of a TTL do not.
     fb.set_delay(Duration::from_millis(1400));
     let t = std::time::Instant::now();
-    while t.elapsed() < Duration::from_secs(9) {
-        assert!(n.serves("core", "slow"), "lapsed after {:?}", t.elapsed());
+    let mut lapsed = None;
+    while lapsed.is_none() && t.elapsed() < Duration::from_secs(9) {
+        if !n.serves("core", "slow") {
+            lapsed = Some(t.elapsed());
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     n.host.shutdown().await;
+    lapsed
+}
+
+/// A bucket that takes a third of a TTL and more to answer every call is slow, not lost:
+/// the node never stops serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_bucket_does_not_interrupt_ownership() {
+    let _g = SERIAL.lock().await;
+    for attempt in 0..5 {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = stalled(stop.clone());
+        let lapsed = on_a_slow_bucket(&format!("r-s{attempt}")).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let stall = watch.join().unwrap();
+        let Some(after) = lapsed else { return };
+        // A machine that stood still for as long as a claim has to spare
+        // says nothing about the node: try again.
+        assert!(
+            stall > Duration::from_millis(400),
+            "lapsed after {after:?}; the machine stood still for {stall:?}"
+        );
+        eprintln!("the machine stood still for {stall:?}: once more");
+    }
+    panic!("no quiet 9 s on this machine in 5 attempts");
 }
 
 /// A node keeps its leases only while something renews them. With the
