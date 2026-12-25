@@ -541,8 +541,10 @@ async fn a_node_that_cannot_run_the_cells_stops_asking() {
     })
     .await;
     stop(&load, js).await;
-    // Back at once, not after a claim's time.
-    assert!(*load.worst.lock().unwrap() < TTL, "{:?}", load.worst);
+    // Handed back, which takes a fraction of a second: had nobody said so,
+    // their old owner would have waited for 2 s to look after them.
+    let worst = *load.worst.lock().unwrap();
+    assert!(worst < Duration::from_secs(2), "{worst:?}");
     check(&load, &[first], &cells).await;
 }
 
