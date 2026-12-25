@@ -56,6 +56,7 @@ fn stored(h: &Host) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "process cells need Linux")]
 async fn a_process_cell_writes_what_changed_and_loses_nothing() {
     let root = dir("proc");
     let mut h = start(&root);
