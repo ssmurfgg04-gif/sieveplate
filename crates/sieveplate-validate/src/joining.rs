@@ -145,8 +145,9 @@ pub fn drive(
             let mut c = conn();
 
             // The join.
+            let mut usual = Vec::new();
             for s in sh.stats.lock().unwrap().values_mut() {
-                s.max_gap_ms = 0.0;
+                usual.push(std::mem::take(&mut s.max_gap_ms));
             }
             let acks0 = sh.acks.load(Ordering::Relaxed);
             let t = Instant::now();
@@ -246,6 +247,7 @@ pub fn drive(
                     "moved": moved.len(),
                     "moved_wait_p50_ms": pct(&mut moved, 0.5), "moved_wait_p99_ms": pct(&mut moved, 0.99),
                     "stayed_wait_p50_ms": pct(&mut stayed, 0.5), "stayed_wait_p99_ms": pct(&mut stayed, 0.99),
+                    "before_wait_p50_ms": pct(&mut usual, 0.5), "before_wait_p99_ms": pct(&mut usual, 0.99),
                     "writes_s_before": before, "writes_s_moving": while_moving, "writes_s_after": after,
                     "all_cells_back_ms": back.map(ms),
                     "acked": acked, "uncertain": unsure, "acked_lost": loss, "duplicates": dup,

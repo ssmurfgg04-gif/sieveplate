@@ -28,8 +28,9 @@ def most(rs, f):
 
 print("| nodes | store | build | cells | mode | process up ms | first cell ms | even ms (median / worst) |"
       " cells moved | wait of a moved cell p50 / p99 ms | of one that stayed p50 / p99 ms |"
+      " usual pause before that p50 / p99 ms |"
       " writes/s before | while moving | after | all cells back after the kill ms | acked | lost | dup | served twice |")
-print("|" + "---|" * 19)
+print("|" + "---|" * 20)
 bad = []
 for (mode, cells, build), rs in rows.items():
     tot = {f: sum(r[f] for r in rs) for f in ("acked", "acked_lost", "duplicates", "served_twice")}
@@ -38,6 +39,7 @@ for (mode, cells, build), rs in rows.items():
         med(rs, "first_cell_ms"), med(rs, "even_ms") + " / " + most(rs, "even_ms"), med(rs, "moved"),
         med(rs, "moved_wait_p50_ms") + " / " + med(rs, "moved_wait_p99_ms"),
         med(rs, "stayed_wait_p50_ms") + " / " + med(rs, "stayed_wait_p99_ms"),
+        med(rs, "before_wait_p50_ms") + " / " + med(rs, "before_wait_p99_ms"),
         med(rs, "writes_s_before"), med(rs, "writes_s_moving"), med(rs, "writes_s_after"),
         med(rs, "all_cells_back_ms"), f"{tot['acked']:,}", str(tot["acked_lost"]),
         str(tot["duplicates"]), str(tot["served_twice"]),
