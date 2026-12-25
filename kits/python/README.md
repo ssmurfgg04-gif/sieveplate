@@ -4,9 +4,26 @@ Cells for AI agents and other things that must not lose or corrupt their
 work. A cell is a class with state. Each message to it either succeeds and is
 on disk, or fails and never happened.
 
-```bash
+## Install
+
+<!-- When 0.1.0 is on PyPI, replace this section with:
 pip install sieveplate        # Linux or macOS, Python 3.10+; no Rust needed
+-->
+Not on PyPI yet, so for now you build it from source. That takes Linux or
+macOS, Python 3.10+, git, a C compiler and [Rust](https://rustup.rs):
+
+```bash
+# the sieve program, which runs your cells; the slow part, a few minutes
+cargo install --locked --no-default-features \
+  --git https://github.com/ssmurfgg04-gif/sieveplate sieveplate-ctl
+# the Python package
+pip install "sieveplate @ git+https://github.com/ssmurfgg04-gif/sieveplate#subdirectory=kits/python"
 ```
+
+`cargo install sieveplate-ctl` without `--git` gets 1.0.0 from crates.io,
+which is older than the kits and cannot run them.
+
+## Quick start
 
 Save this as `app.py`:
 
