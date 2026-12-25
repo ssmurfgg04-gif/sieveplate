@@ -238,9 +238,14 @@ async fn cluster(dir: &Path, bucket: Option<&str>) {
             let s = spec("v0", &name, "builtin:kv", &[], Isolation::Thread);
             n.create(&s).await.unwrap();
             for i in 0..100 {
-                n.call("v0", &name, "put", put(&format!("fill{i:03}"), &text(size / 100, i)))
-                    .await
-                    .unwrap();
+                n.call(
+                    "v0",
+                    &name,
+                    "put",
+                    put(&format!("fill{i:03}"), &text(size / 100, i)),
+                )
+                .await
+                .unwrap();
             }
             n.call_durable("v0", &name, "put", put("a", "b"))
                 .await
@@ -500,7 +505,7 @@ async fn main() {
         "chain" => chain(&dir, arg(0).unwrap_or("5").parse().unwrap()).await,
         "takeover" => {
             let ms = |i: usize, d| arg(i).unwrap_or(d).parse().unwrap();
-            takeover(&dir, ms(0, "3000"), ms(1, "3000"), ms(2, "300")).await
+            takeover(&dir, ms(0, "3000"), ms(1, "0"), ms(2, "300")).await
         }
         "restart" => restart(&dir, arg(0).unwrap_or("100000").parse().unwrap()).await,
         c => panic!("no case {c}"),

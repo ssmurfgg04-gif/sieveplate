@@ -439,14 +439,16 @@ impl SessionDirectory {
     /// the first of
     ///
     /// - this node has seen the same record for as long as its owner trusts
-    ///   it. The owner counts from before it sent the record, so it has
-    ///   stopped by then, whatever its clock or ours says.
-    /// - the record's expiry has passed, and the loss hold after it.
+    ///   it, and the loss hold after that. The owner counts from before it
+    ///   sent the record, so it has stopped by then, whatever its clock or
+    ///   ours says.
+    /// - the record's expiry has passed, and the loss hold after it (which
+    ///   makes up for clocks that differ).
     fn lapse(&self, key: &str, st: &Stored) -> Option<Duration> {
         let trusted = match st.rec.ttl_ms {
             // (Of a build that did not say.)
             0 => Duration::MAX,
-            ms => Duration::from_millis(ms),
+            ms => Duration::from_millis(ms).saturating_add(self.cfg.loss_hold),
         };
         let mut left = self.unchanged.watch(key, &st.etag, trusted);
         if st.rec.expires_wall_ms > wall_ms() {
@@ -455,7 +457,7 @@ impl SessionDirectory {
                 return None;
             }
         } else {
-            left = left.min(self.watch.watch(key, &st.etag, self.cfg.loss_hold));
+            left = left.min(self.watch.watch(key, &st.etag, self.cfg.hold_by_clock()));
         }
         if left.is_zero() {
             if let Some(s) = lock(&self.seen).get_mut(key) {
@@ -1451,7 +1453,7 @@ impl NodeSession {
             Some((r, etag)) if !r.released && r.node.is_none() && r.holder == self.node => {
                 (r.incarnation + 1, PutCond::IfMatch(etag.clone()))
             }
-            _ => match claim_check(id, cur, &self.watch, &self.dir, self.cfg.loss_hold)? {
+            _ => match claim_check(id, cur, &self.watch, &self.dir, self.cfg.hold_by_clock())? {
                 Claimable::Absent => (1, PutCond::IfAbsent),
                 Claimable::Yes { incarnation, etag } => (incarnation + 1, PutCond::IfMatch(etag)),
             },

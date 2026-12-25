@@ -111,6 +111,56 @@ fn a_slow_holder_that_renews_within_the_hold_keeps_its_cells() {
     assert!(matches!(n.claim("v/x"), Err(FenceError::LossHold { .. })));
 }
 
+/// Without a hold, a claim is over once it has been seen unchanged for a
+/// whole TTL: soon if somebody has been watching, and never while its owner
+/// may still act on it.
+#[test]
+fn without_a_hold_a_whole_ttl_without_renewal_ends_a_claim() {
+    let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
+    let c = cfg(1000, 0);
+    let a = node(&b, "a", c);
+    let watcher = SessionDirectory::new(b.clone(), "w", c);
+    let l = a.claim("v/x").unwrap();
+    let key = ("a".to_string(), l.sid.to_string());
+    let phase = || {
+        let all = watcher.refresh().unwrap();
+        let of_a = all.into_iter().find(|(n, _, _)| n == "a");
+        of_a.map(|(_, _, p)| p).unwrap()
+    };
+    let mut sent = Instant::now();
+    for _ in 0..8 {
+        assert_eq!(phase(), SessionPhase::Live);
+        watcher.watch_closely(std::slice::from_ref(&key));
+        std::thread::sleep(Duration::from_millis(250));
+        sent = Instant::now();
+        a.renew().unwrap();
+    }
+    // Silent from here on.
+    let over = loop {
+        let p = phase();
+        if matches!(&p, SessionPhase::Lapsed { hold_left, .. } if hold_left.is_zero()) {
+            break sent.elapsed();
+        }
+        assert!(watcher.end("a", &l.sid).is_err(), "{p:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!a.is_valid(&l.sid), "its owner still acts on it");
+    assert!(over >= c.ttl, "{over:?}");
+    // (It was read every sixth of a TTL.)
+    assert!(over < Duration::from_millis(1600), "{over:?}");
+    watcher.end("a", &l.sid).unwrap();
+    assert!(matches!(a.renew(), Err(FenceError::Lost { .. })));
+
+    // A node that has only just come has to see that itself.
+    let l = a.claim("v/y").unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    let n = node(&b, "n", c);
+    let t = Instant::now();
+    claim_within(&n, "v/y", Duration::from_secs(5));
+    assert!(t.elapsed() >= Duration::from_millis(990));
+    assert!(!a.is_valid(&l.sid));
+}
+
 #[test]
 fn a_restarted_node_takes_its_cells_back_at_once_and_leaving_frees_them() {
     let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
@@ -191,10 +241,20 @@ fn timed_leases_are_honored_and_taken_over() {
 /// incarnations only grow.
 #[test]
 fn never_two_owners_under_faults_freezes_and_cuts() {
+    never_two_owners(cfg(120, 60));
+}
+
+/// The same with no hold, where a claim ends as soon as it has been seen
+/// unchanged for a TTL.
+#[test]
+fn never_two_owners_without_a_hold() {
+    never_two_owners(cfg(120, 0));
+}
+
+fn never_two_owners(c: LeaseConfig) {
     const NODES: usize = 5;
     const CELLS: usize = 12;
     let shared: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
-    let c = cfg(120, 60);
     let stop = Arc::new(AtomicBool::new(false));
     let takeovers = Arc::new(AtomicU64::new(0));
     type Table = Arc<Mutex<HashMap<String, BoundLease>>>;

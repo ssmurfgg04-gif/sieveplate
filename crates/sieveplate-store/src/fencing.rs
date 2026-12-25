@@ -72,10 +72,25 @@ pub fn wall_ms() -> u64 {
 #[derive(Debug, Clone, Copy)]
 pub struct LeaseConfig {
     pub ttl: Duration,
-    /// Confirmed-loss hold before taking over an expired lease.
+    /// Confirmed-loss hold before taking over an expired lease: a holder
+    /// that was only slow and renews within it keeps the lease. Zero: no
+    /// longer than it takes to be sure that the holder has stopped, which is
+    /// a whole TTL without a renewal, as seen by the node that takes over.
     pub loss_hold: Duration,
     /// Subtracted from the holder's own monotonic deadline (clock skew).
     pub safety_margin: Duration,
+}
+
+impl LeaseConfig {
+    /// The hold after an expiry read off the wall clock. It has to make up
+    /// for clocks that differ, so there always is one.
+    pub(crate) fn hold_by_clock(&self) -> Duration {
+        if self.loss_hold.is_zero() {
+            self.ttl
+        } else {
+            self.loss_hold
+        }
+    }
 }
 
 impl Default for LeaseConfig {
@@ -377,7 +392,13 @@ impl LeaseManager {
                 return self.write(id, inc, PutCond::IfMatch(etag.clone()), started);
             }
         }
-        match claim_check(id, cur, &self.suspects, &self.sessions, self.cfg.loss_hold)? {
+        match claim_check(
+            id,
+            cur,
+            &self.suspects,
+            &self.sessions,
+            self.cfg.hold_by_clock(),
+        )? {
             Claimable::Absent => self.write(id, 1, PutCond::IfAbsent, started),
             Claimable::Yes { incarnation, etag } => {
                 let r = self.write(id, incarnation + 1, PutCond::IfMatch(etag), started);

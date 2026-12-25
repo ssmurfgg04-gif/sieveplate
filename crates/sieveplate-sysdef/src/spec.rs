@@ -96,9 +96,8 @@ pub struct ClusterCfg {
     /// Lease time-to-live: how long a silent owner keeps its cells.
     #[serde(default = "default_lease_ttl_ms")]
     pub lease_ttl_ms: u64,
-    /// Extra wait after a lease lapses before another node may claim it,
-    /// unless that node has seen the claim unchanged for a whole
-    /// `lease_ttl_ms` by then (its owner has stopped for sure).
+    /// Extra wait after a lease lapses before another node may claim it. 0:
+    /// no longer than it takes to be sure that the owner has stopped.
     #[serde(default = "default_loss_hold_ms")]
     pub loss_hold_ms: u64,
 }
@@ -107,7 +106,7 @@ fn default_lease_ttl_ms() -> u64 {
     3000
 }
 fn default_loss_hold_ms() -> u64 {
-    3000
+    0
 }
 
 impl ClusterCfg {
