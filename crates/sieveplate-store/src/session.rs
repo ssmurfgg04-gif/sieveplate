@@ -72,6 +72,9 @@ pub struct SessionRecord {
     /// answer can tell whether it landed.
     pub rev: u64,
     pub expires_wall_ms: u64,
+    /// How long the owner trusts this record after sending it, at most.
+    #[serde(default)]
+    pub ttl_ms: u64,
     pub state: SessionState,
     /// Identifies one logical write across its retries.
     #[serde(default)]
@@ -231,8 +234,12 @@ struct Seen {
     gone: bool,
     /// Gone, and what it left in the bucket was cleaned up.
     swept: bool,
-    /// Expiry last read. A live session is not read again before then.
+    /// Expiry last read. A live session is not read again before then,
+    /// unless this node watches it closely.
     until_ms: u64,
+    read_at: Instant,
+    /// Its loss was confirmed at the last read.
+    lapsed: bool,
     listener: Option<ReplicaListener>,
 }
 
@@ -277,6 +284,10 @@ pub struct SessionDirectory {
     /// sessions of that name are its own past ones.
     is_node: AtomicBool,
     watch: LossWatch,
+    /// How long each record has not changed.
+    unchanged: LossWatch,
+    /// Sessions read more often than others.
+    close: Mutex<HashSet<String>>,
     seen: Mutex<HashMap<String, Seen>>,
     last_list: Mutex<Option<Instant>>,
     /// Keys in the last listing.
@@ -316,6 +327,8 @@ impl SessionDirectory {
             cfg,
             is_node: AtomicBool::new(false),
             watch: LossWatch::default(),
+            unchanged: LossWatch::default(),
+            close: Mutex::default(),
             seen: Mutex::new(HashMap::new()),
             last_list: Mutex::new(None),
             listed: Mutex::new(HashSet::new()),
@@ -355,12 +368,15 @@ impl SessionDirectory {
                 gone,
                 swept: false,
                 until_ms,
+                read_at: Instant::now(),
+                lapsed: false,
                 listener,
             },
         );
         drop(s);
         if gone {
             self.watch.forget(key);
+            self.unchanged.forget(key);
             self.replica_wait.forget(key);
             lock(&self.waiting).remove(key);
         }
@@ -418,6 +434,44 @@ impl SessionDirectory {
         }
     }
 
+    /// Has the owner of this live record, just read, lost it? `None`: no
+    /// sign of that. Otherwise what is left of the wait until that is sure:
+    /// the first of
+    ///
+    /// - this node has seen the same record for as long as its owner trusts
+    ///   it. The owner counts from before it sent the record, so it has
+    ///   stopped by then, whatever its clock or ours says.
+    /// - the record's expiry has passed, and the loss hold after it.
+    fn lapse(&self, key: &str, st: &Stored) -> Option<Duration> {
+        let trusted = match st.rec.ttl_ms {
+            // (Of a build that did not say.)
+            0 => Duration::MAX,
+            ms => Duration::from_millis(ms),
+        };
+        let mut left = self.unchanged.watch(key, &st.etag, trusted);
+        if st.rec.expires_wall_ms > wall_ms() {
+            self.watch.forget(key);
+            if !left.is_zero() {
+                return None;
+            }
+        } else {
+            left = left.min(self.watch.watch(key, &st.etag, self.cfg.loss_hold));
+        }
+        if left.is_zero() {
+            if let Some(s) = lock(&self.seen).get_mut(key) {
+                s.lapsed = true;
+            }
+        }
+        Some(left)
+    }
+
+    /// Read these sessions (node, sid) more often than once per TTL, so that
+    /// their loss is noticed as soon as it can be: a read of each every sixth
+    /// of a TTL.
+    pub fn watch_closely(&self, sessions: &[(String, String)]) {
+        *lock(&self.close) = sessions.iter().map(|(n, s)| session_key(n, s)).collect();
+    }
+
     /// Other live nodes that take saves, as last seen.
     pub fn replica_peers(&self) -> Vec<ReplicaPeer> {
         let now = wall_ms();
@@ -471,7 +525,7 @@ impl SessionDirectory {
             if s.gone {
                 return Ok(());
             }
-            if !own_past && s.until_ms > wall_ms() {
+            if !own_past && s.until_ms > wall_ms() && !s.lapsed {
                 return Err(refuse_live(s.until_ms));
             }
         }
@@ -494,11 +548,9 @@ impl SessionDirectory {
         };
         if st.rec.state == SessionState::Live {
             if !own_past {
-                if st.rec.expires_wall_ms > wall_ms() {
-                    self.watch.forget(&key);
+                let Some(left) = self.lapse(&key, &st) else {
                     return Err(refuse_live(st.rec.expires_wall_ms));
-                }
-                let left = self.watch.watch(&key, &st.etag, self.cfg.loss_hold);
+                };
                 if !left.is_zero() {
                     return Err(FenceError::LossHold {
                         id: key,
@@ -675,7 +727,8 @@ impl SessionDirectory {
     /// Bring the view up to date: list the sessions (at most every quarter
     /// TTL), and read those whose last known expiry has passed. A cluster of
     /// N nodes costs each node about N reads per TTL, however many cells it
-    /// has. Starts the loss hold of every session found expired.
+    /// has (and more for those it watches closely). Starts the loss hold of
+    /// every session found expired.
     pub fn refresh(&self) -> Result<Vec<(String, String, SessionPhase)>, FenceError> {
         let list_now = {
             let mut l = lock(&self.last_list);
@@ -699,6 +752,8 @@ impl SessionDirectory {
                     gone: false,
                     swept: false,
                     until_ms: 0,
+                    read_at: Instant::now(),
+                    lapsed: false,
                     listener: None,
                 });
             }
@@ -726,21 +781,22 @@ impl SessionDirectory {
                 Some(s) if s.rec.state == SessionState::Fenced => SessionPhase::Fenced {
                     replica: s.rec.replica.map(|r| r.node),
                 },
-                Some(s) if s.rec.expires_wall_ms > now => {
-                    self.watch.forget(key);
-                    SessionPhase::Live
-                }
-                Some(s) => SessionPhase::Lapsed {
-                    hold_left: self.watch.watch(key, &s.etag, self.cfg.loss_hold),
-                    replica: s.rec.replica.map(|r| r.node),
+                Some(s) => match self.lapse(key, &s) {
+                    None => SessionPhase::Live,
+                    Some(hold_left) => SessionPhase::Lapsed {
+                        hold_left,
+                        replica: s.rec.replica.map(|r| r.node),
+                    },
                 },
             })
         };
         // At most one read per session, several at once: a loaded bucket
         // may need 100 ms for each, and all of it adds to takeover time.
-        let (reads, rest): (Vec<_>, Vec<_>) = known
-            .into_iter()
-            .partition(|(_, s)| !s.gone && s.until_ms <= now);
+        let close = lock(&self.close).clone();
+        let (reads, rest): (Vec<_>, Vec<_>) = known.into_iter().partition(|(k, s)| {
+            let often = || s.read_at.elapsed() >= self.cfg.ttl / 6 && close.contains(k);
+            !s.gone && (s.until_ms <= now || s.lapsed || often())
+        });
         let phases = parallel(&reads, 8, phase);
         Ok(rest
             .iter()
@@ -970,6 +1026,7 @@ impl NodeSession {
             sid: sid.to_string(),
             rev,
             expires_wall_ms: wall_ms() + self.cfg.ttl.as_millis() as u64,
+            ttl_ms: self.cfg.ttl.as_millis() as u64,
             state: SessionState::Live,
             op: random_id(),
             packs: Vec::new(),

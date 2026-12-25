@@ -387,7 +387,7 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         cluster_tasks.push(node.start_renewal());
         let mine = cluster_boot(&node, &specs).await;
         let scan = std::time::Duration::from_millis(
-            (cc.lease_ttl_ms.min(cc.loss_hold_ms) / 5).clamp(20, 500),
+            (cc.lease_ttl_ms.min(cc.loss_hold_ms) / 10).clamp(20, 500),
         );
         cluster_tasks.push(node.start_failover("", scan, 16));
         // Advertise where clients reach this node (redirect target).

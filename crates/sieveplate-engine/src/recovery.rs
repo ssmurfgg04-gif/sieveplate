@@ -122,11 +122,11 @@ fn attr<'a>(r: &'a EventRecord, k: &str) -> Option<&'a str> {
 impl CellTable {
     /// Apply records in order on top of this table.
     pub fn apply(&mut self, records: &[EventRecord]) {
-        // Batched audit-only turn records expand to synthetic `turn.ok`
-        // records; they carry no `snap`, so they never move a snapshot
-        // pointer, exactly as their unbatched forms did not.
-        let expanded = sieveplate_store::expand_turn_batches(records);
-        for r in &expanded {
+        for r in records {
+            // Audit-only turns, which name no snapshot.
+            if r.kind == sieveplate_store::TURN_BATCH_KIND {
+                continue;
+            }
             if r.kind == "cell.create_batch" {
                 // One record for a whole create_many batch: `specs` is a
                 // JSON array of StoredSpec objects, one per cell, exactly

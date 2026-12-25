@@ -170,6 +170,23 @@ pub(super) fn next_frame(bytes: &[u8], pos: usize) -> Result<Option<(Frame<'_>, 
 }
 
 /// Decode a format-2 record. `None` = structurally invalid.
+/// `hex::encode`, without going character by character: a start of the host
+/// does it twice for every record of the log.
+fn to_hex(h: &[u8; 32]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, b) in h.iter().enumerate() {
+        out[2 * i] = DIGITS[usize::from(b >> 4)];
+        out[2 * i + 1] = DIGITS[usize::from(b & 15)];
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The sequence number alone.
+pub(super) fn bin_seq(rec: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(rec.get(5..13)?.try_into().ok()?))
+}
+
 pub(super) fn decode_bin(rec: &[u8]) -> Option<(EventRecord, [u8; 32], [u8; 32])> {
     let len = u32::from_le_bytes(rec.get(1..5)?.try_into().ok()?) as usize;
     let body = rec.get(5..5 + len)?;
@@ -203,8 +220,8 @@ pub(super) fn decode_bin(rec: &[u8]) -> Option<(EventRecord, [u8; 32], [u8; 32])
             ts_ms: ts as u128,
             kind,
             attrs,
-            prev: hex::encode(prev),
-            hash: hex::encode(stored),
+            prev: to_hex(&prev),
+            hash: to_hex(&stored),
         },
         prev,
         stored,

@@ -578,8 +578,25 @@ enum SideRequest {
         to: String,
         through: u64,
     },
+    /// [`VatHandle::recover_stubs`]
+    RecoverStubs {
+        stubs: Vec<RecoveredStub>,
+        reply: oneshot::Sender<Vec<Result<(), CellError>>>,
+    },
 }
 type SideQueue = Arc<std::sync::Mutex<Vec<SideRequest>>>;
+
+/// A sleeping cell to register again after a restart
+/// ([`VatHandle::recover_stubs`]).
+#[derive(Debug, Clone)]
+pub struct RecoveredStub {
+    pub name: String,
+    pub template: String,
+    pub caps: CapTable,
+    pub policy: SleepPolicy,
+    /// Hash of its last committed snapshot.
+    pub snapshot: String,
+}
 
 /// Handle to a running vat.
 #[derive(Clone)]
@@ -639,6 +656,17 @@ impl VatHandle {
     pub async fn export_posts(&self, names: Vec<String>) -> Result<Vec<CellStatePost>, CellError> {
         let (reply, rx) = oneshot::channel();
         self.aside(SideRequest::Export { names, reply });
+        self.serve_side(rx).await
+    }
+
+    /// [`VatCtrl::RecoverStub`] for many cells in one step. One result per
+    /// cell, in order.
+    pub async fn recover_stubs(
+        &self,
+        stubs: Vec<RecoveredStub>,
+    ) -> Result<Vec<Result<(), CellError>>, CellError> {
+        let (reply, rx) = oneshot::channel();
+        self.aside(SideRequest::RecoverStubs { stubs, reply });
         self.serve_side(rx).await
     }
 
