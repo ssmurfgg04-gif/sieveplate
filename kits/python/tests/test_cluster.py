@@ -5,6 +5,7 @@ import random
 import signal
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -24,11 +25,13 @@ class Machines:
     def __init__(self, tmp_path):
         self.dir, self.n, self.all = tmp_path, 0, []
         self.lock = threading.Lock()
+        s3 = os.environ.get("KIT_CLUSTER")  # e.g. s3:kits
+        self.store = f"{s3}-{uuid.uuid4().hex}" if s3 else f"fs:{tmp_path / 'store'}"
 
     def start(self, times=FAST):
         self.n += 1
         name = f"m{self.n}"
-        cluster = ["--cluster", f"fs:{self.dir / 'store'}", "--node", name]
+        cluster = ["--cluster", self.store, "--node", name]
         host = app.running(*cluster, *times, data=str(self.dir / name))
         client = host.__enter__()
         client.host = host

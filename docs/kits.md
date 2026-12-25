@@ -55,8 +55,8 @@ row on Linux and macOS, including a host killed with SIGKILL under load.
   written to disk, but the handler gets all of it with every message. Keep big
   things elsewhere and their address in the cell.
 - **One message at a time from one cell to another**, each saved before the
-  next: a few hundred a second per pair of cells. Different cells run side by
-  side.
+  next: a few hundred a second per pair of cells, fewer in a cluster. Different
+  cells run side by side.
 
 ## Several machines
 
@@ -87,7 +87,8 @@ those cells had asked for.
 - `SIEVE_API_TOKEN` has to be the same on all of them.
 - Every message is saved in the shared store before it is answered, and
   messages between cells of different machines cross the network, so each takes
-  longer than on one machine, though many share one save.
+  longer than on one machine, though many share one save
+  ([numbers](multi-node-results.md#language-kits-in-a-cluster)).
 - While a dead machine's cells have no owner, messages to them wait up to 45
   seconds and then fail with `unavailable`. A client that was connected to the
   dead machine has to ask another one; a message without an answer may have
