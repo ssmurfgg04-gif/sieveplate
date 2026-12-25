@@ -118,6 +118,55 @@ jobs:
           name: fix-ab-saved-sends
           path: out/
 
+  cell-mail:
+    name: sends of process, wasm and cluster cells (7 interleaved runs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build both trees (same bench file)
+        run: |
+          B="--release -p sieveplate-engine --features wasm --example cell_mail_bench"
+          C="--release -p sieveplate-ctl --bin sieve"
+          cargo build $B && cargo build $C
+          cp target/release/examples/cell_mail_bench /tmp/after && cp target/release/sieve /tmp/after-sieve
+          git worktree add /tmp/before-src "$BASE"
+          cp crates/sieveplate-engine/examples/cell_mail_bench.rs /tmp/before-src/crates/sieveplate-engine/examples/
+          cd /tmp/before-src && export CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before
+          cargo build $B && cargo build $C
+          cp $CARGO_TARGET_DIR/release/examples/cell_mail_bench /tmp/before && cp $CARGO_TARGET_DIR/release/sieve /tmp/before-sieve
+      - name: run
+        run: |
+          mkdir -p out; nproc | tee out/nproc.txt; df -T /tmp | tee out/fs.txt
+          for i in 1 2 3 4 5 6 7; do
+            for v in before after; do
+              /tmp/$v /tmp/cm-$v /tmp/$v-sieve examples/cells/replay-kit.wasm 2>>out/$v.err | sed "s/^RESULT /$v /" | tee -a out/ab.log
+            done
+          done
+      - name: summary (median of 7)
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, statistics, collections
+          rows = collections.defaultdict(list)
+          for line in open("out/ab.log"):
+              who, js = line.split(" ", 1)
+              j = json.loads(js)
+              rows[j["case"], who].append(j["per_s"])
+          print("| case | before/s | after/s | change |")
+          print("|---|---|---|---|")
+          for c in dict.fromkeys(c for c, _ in rows):
+              b, a = (statistics.median(rows[c, w]) for w in ("before", "after"))
+              print(f"| {c} | {b:,.0f} | {a:,.0f} | {100*(a/b-1):+.0f}% |")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: fix-ab-cell-mail
+          path: out/
+
   storage:
     name: event log and storage bench (5 interleaved runs)
     runs-on: ubuntu-latest

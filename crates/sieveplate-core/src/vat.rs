@@ -47,6 +47,7 @@ use crate::envelope::Envelope;
 use crate::error::CellError;
 use crate::metrics::Metrics;
 use crate::port::{Name, Port};
+use crate::post::{Post, PostKey, Seen, Verdict};
 use crate::promise::Promises;
 use crate::relay::{OutboxItem, OutboxRelay, SendOrigin, Unsettled};
 use crate::route::{Receipts, Route};
@@ -294,6 +295,11 @@ struct PendingTurn {
     /// Chain position before this turn staged (restored on rollback).
     prev_chain: Option<Box<ChainPos>>,
     durable: Vec<Envelope>,
+    /// Sends for the cell's [`Post`], once the turn is committed.
+    posted: Vec<Envelope>,
+    /// If the message came from a post: its stream, and what had been read
+    /// of that before.
+    read: Option<(String, Option<Seen>)>,
     snap: Hash,
     oseq: u64,
     attrs: Vec<(String, String)>,
@@ -551,21 +557,36 @@ pub struct VatStatus {
     pub sleeping: Vec<String>,
 }
 
-/// Requests of [`VatHandle::export_states`]. They travel beside the mailbox
-/// because [`VatCtrl`] is an exhaustive public enum: another variant would
-/// break code that matches on it.
-struct ExportRequest {
-    names: Vec<String>,
-    reply: oneshot::Sender<Vec<CellState>>,
+/// A cell's state and its [`Post`], if it has one.
+pub type CellStatePost = (CellState, Option<Post>);
+
+/// Requests that travel beside the mailbox because [`VatCtrl`] is an
+/// exhaustive public enum: another variant would break code that matches
+/// on it. Any control step serves them first, in order.
+enum SideRequest {
+    /// [`VatHandle::export_posts`]
+    Export {
+        names: Vec<String>,
+        reply: oneshot::Sender<Vec<CellStatePost>>,
+    },
+    /// [`VatHandle::set_post`]
+    SetPost { name: String, post: Post },
+    /// [`VatHandle::settle_post`]
+    SettlePost {
+        name: String,
+        birth: u64,
+        to: String,
+        through: u64,
+    },
 }
-type ExportQueue = Arc<std::sync::Mutex<Vec<ExportRequest>>>;
+type SideQueue = Arc<std::sync::Mutex<Vec<SideRequest>>>;
 
 /// Handle to a running vat.
 #[derive(Clone)]
 pub struct VatHandle {
     pub name: String,
     tx: mpsc::Sender<VatInput>,
-    exports: ExportQueue,
+    side: SideQueue,
     task: std::sync::Arc<tokio::task::JoinHandle<()>>,
 }
 
@@ -609,12 +630,46 @@ impl VatHandle {
     /// runs in between) and handed over in memory: nothing is written to
     /// the local content store. One result per name, in order.
     pub async fn export_states(&self, names: Vec<String>) -> Result<Vec<CellState>, CellError> {
+        let v = self.export_posts(names).await?;
+        Ok(v.into_iter().map(|(state, _)| state).collect())
+    }
+
+    /// [`Self::export_states`], with each cell's [`Post`] as of that moment.
+    pub async fn export_posts(&self, names: Vec<String>) -> Result<Vec<CellStatePost>, CellError> {
+        let (reply, rx) = oneshot::channel();
+        self.aside(SideRequest::Export { names, reply });
+        self.serve_side(rx).await
+    }
+
+    /// Give a cell a [`Post`]: from now on, what it sends to other cells
+    /// waits there for whoever keeps the cell. Call it before the cell is
+    /// made or imported; the post goes when the cell is destroyed.
+    pub fn set_post(&self, name: &str, post: Post) {
+        self.aside(SideRequest::SetPost {
+            name: name.to_string(),
+            post,
+        });
+    }
+
+    /// The receiver `to` (its key in the sender's [`Post::out`]) has saved
+    /// every message up to number `through`: they leave the post of `name`
+    /// with its next export.
+    pub fn settle_post(&self, name: &str, birth: u64, to: &str, through: u64) {
+        self.aside(SideRequest::SettlePost {
+            name: name.to_string(),
+            birth,
+            to: to.to_string(),
+            through,
+        });
+    }
+
+    fn aside(&self, r: SideRequest) {
+        self.side.lock().unwrap_or_else(|p| p.into_inner()).push(r);
+    }
+
+    /// Have the vat serve the side queue, and take the answer from `rx`.
+    async fn serve_side<T>(&self, mut rx: oneshot::Receiver<T>) -> Result<T, CellError> {
         let closed = || CellError::VatClosed(self.name.clone());
-        let (reply, mut rx) = oneshot::channel();
-        self.exports
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(ExportRequest { names, reply });
         // Any control step serves the queue first; waking nobody does
         // nothing else. Its answer also tells whether the vat is alive.
         let (bell, rung) = oneshot::channel();
@@ -662,8 +717,10 @@ pub struct VatDeps {
 struct Vat {
     host: String,
     name: String,
-    exports: ExportQueue,
+    side: SideQueue,
     entries: FastMap<String, VatEntry>,
+    /// The mail of the cells that have a post (cluster mode), awake or not.
+    posts: FastMap<String, Post>,
     store: Arc<ContentStore>,
     log: Arc<EventLog>,
     /// Host-wide group committer shared with the store's other vats.
@@ -727,9 +784,10 @@ struct Vat {
 /// Spawn a vat as a tokio task; returns its handle.
 pub fn spawn(deps: VatDeps) -> VatHandle {
     let (tx, rx) = mpsc::channel(deps.mailbox_capacity);
-    let exports = ExportQueue::default();
+    let side = SideQueue::default();
     let vat = Vat {
-        exports: exports.clone(),
+        side: side.clone(),
+        posts: FastMap::default(),
         host: deps.host,
         name: deps.name.clone(),
         entries: FastMap::default(),
@@ -769,7 +827,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
     VatHandle {
         name: deps.name,
         tx,
-        exports,
+        side,
         task,
     }
 }

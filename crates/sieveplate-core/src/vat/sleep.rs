@@ -211,6 +211,7 @@ impl Vat {
         let mut results = Vec::with_capacity(names.len());
         let mut removed: Vec<String> = Vec::new();
         for name in names {
+            self.posts.remove(name);
             if self.entries.remove(name).is_some() {
                 removed.push(name.clone());
                 results.push(Ok(()));

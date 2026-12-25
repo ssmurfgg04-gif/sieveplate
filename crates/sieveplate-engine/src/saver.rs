@@ -16,14 +16,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sieveplate_core::CellError;
+use sieveplate_core::{CellError, Post};
 use sieveplate_store::savelog::Save;
 use sieveplate_store::session::{BoundLease, NodeSession, ReplicaChange};
 use sieveplate_store::FenceError;
 use tokio::sync::oneshot;
 
 use crate::host::Host;
-use crate::objtier::{cell_id, encode_export, fence_err};
+use crate::mail::Mail;
+use crate::objtier::{cell_id, fence_err};
 use crate::replica_net::ReplicaLink;
 
 /// When a durable call is acknowledged.
@@ -180,7 +181,7 @@ struct Waiter {
     vat: String,
     name: String,
     incarnation: u64,
-    done: oneshot::Sender<Result<(), SaveError>>,
+    done: oneshot::Sender<Result<Arc<Post>, SaveError>>,
 }
 
 /// Wait this long before looking for a replica again after losing one.
@@ -200,6 +201,7 @@ pub(crate) struct Saver {
     host: Arc<Host>,
     session: Arc<NodeSession>,
     owned: Arc<Mutex<HashMap<String, BoundLease>>>,
+    mail: Arc<Mail>,
     opts: SaveOptions,
     waiting: Mutex<Vec<Waiter>>,
     /// Held by the batch under way.
@@ -228,12 +230,14 @@ impl Saver {
         host: Arc<Host>,
         session: Arc<NodeSession>,
         owned: Arc<Mutex<HashMap<String, BoundLease>>>,
+        mail: Arc<Mail>,
         opts: SaveOptions,
     ) -> Self {
         Self {
             host,
             session,
             owned,
+            mail,
             opts,
             waiting: Mutex::new(Vec::new()),
             turn: Arc::new(tokio::sync::Mutex::new(())),
@@ -255,13 +259,14 @@ impl Saver {
     }
 
     /// Save the current state of a cell this node owns under `incarnation`
-    /// (which includes every turn that finished before this call).
+    /// (which includes every turn that finished before this call). Returns
+    /// the cell's post as saved.
     pub async fn save(
         self: &Arc<Self>,
         vat: &str,
         name: &str,
         incarnation: u64,
-    ) -> Result<(), SaveError> {
+    ) -> Result<Arc<Post>, SaveError> {
         let (done, mut answer) = oneshot::channel();
         lock(&self.waiting).push(Waiter {
             vat: vat.to_string(),
@@ -309,6 +314,7 @@ impl Saver {
         let sid = self.session.sid();
         let mut waiters = Vec::new();
         let mut states = Vec::new();
+        let mut posts = Vec::new();
         for (vat, by_name) in cells {
             let names: Vec<String> = by_name.keys().cloned().collect();
             let leases: Vec<Option<BoundLease>> = {
@@ -318,7 +324,10 @@ impl Saver {
                     .map(|n| owned.get(&cell_id(&vat, n)).cloned())
                     .collect()
             };
-            let exports = self.host.export_states(&vat, names.clone()).await;
+            for n in &names {
+                self.mail.exporting(&cell_id(&vat, n));
+            }
+            let exports = self.host.export_saved(&vat, names.clone()).await;
             let mut exports: Vec<Option<_>> = match exports {
                 Ok(v) => v.into_iter().map(Some).collect(),
                 Err(e) => {
@@ -349,10 +358,9 @@ impl Saver {
                 let bytes = exports
                     .get_mut(i)
                     .and_then(Option::take)
-                    .unwrap_or_else(|| Err(CellError::NotFound(id.clone())))
-                    .and_then(|e| encode_export(&e));
+                    .unwrap_or_else(|| Err(CellError::NotFound(id.clone())));
                 match bytes {
-                    Ok(b) => {
+                    Ok((b, post)) => {
                         // A turn that ran on an earlier copy of the cell is
                         // not in this one.
                         let (now, before): (Vec<_>, Vec<_>) = ws
@@ -363,8 +371,10 @@ impl Saver {
                             let _ = w.done.send(Err(SaveError::Session(m)));
                         }
                         if !now.is_empty() {
-                            states.push((id, lease.incarnation, b));
-                            waiters.extend(now);
+                            states.push((id.clone(), lease.incarnation, b));
+                            let post = Arc::new(post);
+                            waiters.extend(now.into_iter().map(|w| (w, post.clone())));
+                            posts.push((id, post));
                         }
                     }
                     Err(e) => {
@@ -385,12 +395,16 @@ impl Saver {
         };
         let n = self.batches.fetch_add(1, Ordering::Relaxed);
         if r.is_ok() {
+            // What the cells have sent up to this save may leave.
+            for (id, post) in &posts {
+                self.mail.saved(id, post);
+            }
             self.calls
                 .fetch_add(waiters.len() as u64, Ordering::Relaxed);
         }
         let r = r.map_err(|e| SaveError::Session(fence_err(e).to_string()));
-        for w in waiters {
-            let _ = w.done.send(r.clone());
+        for (w, post) in waiters {
+            let _ = w.done.send(r.clone().map(|()| post));
         }
         if n.is_multiple_of(8) {
             let session = self.session.clone();

@@ -8,12 +8,12 @@ impl Vat {
     // -----------------------------------------------------------------
     /// Returns true when the vat should exit.
     pub(super) async fn handle_ctrl(&mut self, c: VatCtrl) -> bool {
-        let exports = {
-            let mut q = self.exports.lock().unwrap_or_else(|p| p.into_inner());
+        let side = {
+            let mut q = self.side.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::take(&mut *q)
         };
-        for ExportRequest { names, reply } in exports {
-            let _ = reply.send(names.iter().map(|n| self.export_with_state(n)).collect());
+        for r in side {
+            self.serve_aside(r);
         }
         match c {
             VatCtrl::Inject {
@@ -296,6 +296,7 @@ impl Vat {
             }
             VatCtrl::Destroy { name, reply } => {
                 let gone = self.entries.remove(&name).is_some();
+                self.posts.remove(&name);
                 let _ = reply.send(if gone {
                     Ok(())
                 } else {
@@ -358,6 +359,28 @@ impl Vat {
             VatCtrl::Shutdown { reply } => {
                 self.shutdown_ack = Some(reply);
                 true
+            }
+        }
+    }
+
+    fn serve_aside(&mut self, r: SideRequest) {
+        match r {
+            SideRequest::Export { names, reply } => {
+                let export = |n: &String| (self.export_with_state(n), self.posts.get(n).cloned());
+                let _ = reply.send(names.iter().map(export).collect());
+            }
+            SideRequest::SetPost { name, post } => {
+                self.posts.insert(name, post);
+            }
+            SideRequest::SettlePost {
+                name,
+                birth,
+                to,
+                through,
+            } => {
+                if let Some(p) = self.posts.get_mut(&name).filter(|p| p.birth == birth) {
+                    p.settle(&to, through);
+                }
             }
         }
     }

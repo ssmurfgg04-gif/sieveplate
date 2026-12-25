@@ -10,6 +10,7 @@
 //! - [`cell::Cell`] / [`cell::TurnCtx`] — the actor trait and turn context
 //! - [`vat`] — the transactional vat event loop + sleeping actors
 //! - [`cap`] — capability tables (mint / attenuate / revoke)
+//! - [`post`] — messages between cells that move from host to host
 //! - [`promise`] — promise pipelining primitives (L6)
 //! - [`route`] — the delivery abstraction implemented by the fabric
 //! - [`metrics`] — counters + latency summaries (Phase 5 observability)
@@ -23,6 +24,7 @@ pub mod ids;
 pub mod metrics;
 pub mod mvcc;
 pub mod port;
+pub mod post;
 pub mod promise;
 pub mod relay;
 pub mod route;
@@ -41,6 +43,7 @@ pub use envelope::{Envelope, PromiseId, MAX_HOPS};
 pub use error::CellError;
 pub use metrics::{Metrics, MetricsSnapshot, Summary};
 pub use port::{parse_port, validate_name, Name, Port, MAX_NAME_LEN};
+pub use post::{Post, PostItem, PostKey};
 pub use promise::{Continuation, Promises};
 pub use relay::{OutboxItem, OutboxRelay, SendOrigin, Unsettled};
 pub use route::{Receipts, Route};

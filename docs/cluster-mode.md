@@ -74,17 +74,36 @@ Measured on GitHub runners (simulated multi-host, see
 lost and zero duplicates across kills, silent partitions and
 store-only partitions, at 3, 5 and 8 nodes.
 
+## Messages between cells
+
+A cell of a cluster can send to any other cell of it (`ctx.send`, with a
+capability as always), wherever that one runs at the moment. A message is
+saved together with the sender's new state and leaves only once that save is
+acknowledged. It is settled when the receiver's state, with the message
+applied, is saved too. If a node dies in between, the next owner of the
+sender sends again, and the receiver (or its next owner) drops what it had
+already applied. So no message is lost or applied twice, and one cell's
+messages to another are applied in the order they were sent.
+
+- Nodes hand each other messages at `SIEVE_API_URL` (`POST /v1/peer`,
+  sealed with a key each node publishes in the bucket), so the nodes must be
+  able to reach each other there. A node without that variable cannot
+  exchange messages with others; they wait.
+- Each hop costs one save, like a client's write. Many messages share one.
+- `sieveplate_cluster_undelivered_messages` in the
+  [metrics](deploy.md) counts what is still under way.
+- A message whose handler fails, or whose receiver is unknown for a minute,
+  is given up. A cell with 10,000 undelivered messages fails further turns
+  that send, until some arrive.
+- Replies and piped calls live in memory, and a message to a host outside
+  the cluster counts as delivered when the link has taken it.
+
 ## Limits
 
 - Cells are placed by whichever node claims them first; there is no
   rebalancing yet when a node joins (new nodes take cells only on
   failover).
 - Senses (`[[sense]]`) feed cells owned by the node they run on.
-- The cells of a cluster do not message each other safely. What a cell
-  sends is kept on the disk of the node it runs on, not in the store, and
-  only the cell a client called is saved before the reply. If that node
-  dies, a message on its way to another cell, or applied there and not yet
-  saved, is lost. Let clients call each cell they need changed.
 - Thread cells only: `sieve run` refuses process and WebAssembly cells.
 - Every write saves the whole state of the cell: keep per-cell state small,
   or use read kinds for reads. Cells written together share one store write

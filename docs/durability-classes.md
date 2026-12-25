@@ -13,8 +13,8 @@ Per-send durability is not offered: the class is a property of the cell.
 
 ## Messages between cells
 
-What a `durable` cell sends (`ctx.send`) is committed together with its
-state, in an outbox. A message leaves the outbox when its **receiver** is
+What a `durable` cell sends (`ctx.send`, or `send` without `reply_to` from
+a process or wasm cell) is committed together with its state, in an outbox. A message leaves the outbox when its **receiver** is
 done with it: when the receiver's own turn is committed, or its handler
 refused the message (failed). Until then a crash of either side leads to a
 redelivery, and a message that had been applied after all is recognised by
@@ -39,13 +39,20 @@ Details worth knowing:
   is sent again only after its receiver's vat has applied 100,000 others
   would be applied again.
 - Order is kept per sender in normal running, not across a redelivery.
-- Not covered: messages sent *by* `fast`, process and wasm cells (they have
-  no outbox; a crash right after the turn can lose them), replies and
-  piped calls (they live in memory, like the caller waiting for them), and
-  a cell that moves to another node in [cluster mode](cluster-mode.md).
+- A process or wasm cell's messages leave after its state is saved, and so
+  does its reply if the turn sent any. If the save fails, nothing leaves and
+  the turn is undone.
+- In [cluster mode](cluster-mode.md#messages-between-cells) the messages are
+  saved with the cell in the shared store, so they also survive the loss of
+  the whole machine.
+- Not covered: messages sent by `fast` cells (they have no outbox; a crash
+  right after the turn can lose them), and replies, piped calls and sends
+  with `reply_to` (they live in memory, like the caller waiting for them).
 
 Tested with `kill -9`, cut links and failing disks:
-`crates/sieveplate-ctl/tests/saved_sends.rs`.
+`crates/sieveplate-ctl/tests/saved_sends.rs`; with whole nodes killed:
+`crates/sieveplate-engine/tests/cluster_mail.rs` and
+`crates/sieveplate-ctl/tests/cluster_run.rs`.
 
 ## Measured tradeoff
 

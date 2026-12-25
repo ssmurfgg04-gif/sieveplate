@@ -83,11 +83,12 @@ fn continuation_authorized(caps: &CapTable, cont: &sieveplate_core::Continuation
     caps.grants(&cont.to, bit)
 }
 
-/// Marks the pings that frame a committed send, so that they are never
-/// taken for (or answer) a wake probe's promise.
+/// Marks the pings that frame a message, so that they are never taken for
+/// (or answer) a wake probe's promise.
 const FRAME: u64 = 1 << 63;
 
-/// A committed send a worker is busy with.
+/// A message a worker is busy with whose turn has to be told from the next:
+/// a committed send, or any message to a cell that may send itself.
 struct Framed {
     env: Envelope,
     begin: u64,
@@ -96,9 +97,13 @@ struct Framed {
     begun: bool,
     /// Its state change is durable, under its key.
     saved: bool,
+    /// What the turn sends, and its reply if there is any: they leave once
+    /// they are committed together with the state.
+    sends: Vec<Envelope>,
+    reply: Option<Envelope>,
 }
 
-/// The committed sends one worker process has been given, oldest first;
+/// The framed messages one worker process has been given, oldest first;
 /// `None` once the worker is gone and they have been handed back.
 type InWorker = Arc<Mutex<Option<VecDeque<Framed>>>>;
 
@@ -121,6 +126,8 @@ pub struct ProcCell {
     owed: Mutex<std::collections::HashSet<u64>>,
     /// Of the worker now running.
     in_worker: Mutex<InWorker>,
+    /// It may send: its sends are committed with the state they come from.
+    may_send: bool,
 }
 
 impl ProcCell {
@@ -321,13 +328,94 @@ impl ProcCellManager {
         }
     }
 
-    /// Durably record that `cell`'s committed state is now `hash`, reached
-    /// by applying the message `key` (if that was a committed send).
+    /// Commit the turn the worker is at: its new state (`None`: unchanged)
+    /// and what it sends become durable together, then the sends and the
+    /// reply leave. `false`: it could not be made durable, and nothing of
+    /// it has left.
+    async fn commit_turn(
+        &self,
+        cell: &ProcCell,
+        in_worker: &InWorker,
+        state: Option<Vec<u8>>,
+        fabric: &sieveplate_fabric::Fabric,
+    ) -> bool {
+        let (key, sends, reply) = {
+            let mut q = lock(in_worker);
+            match q.as_mut().and_then(|q| q.front_mut()).filter(|f| f.begun) {
+                Some(f) => (
+                    f.env.dedup.clone(),
+                    std::mem::take(&mut f.sends),
+                    f.reply.take(),
+                ),
+                None => (None, Vec::new(), None),
+            }
+        };
+        let matters = key.is_some() || !sends.is_empty();
+        let relay = self.relay.get().and_then(std::sync::Weak::upgrade);
+        let staged = match &relay {
+            Some(r) if !sends.is_empty() => r.stage(sends).map(Some),
+            // (Nothing is held back without a relay.)
+            _ => Ok(None),
+        };
+        // Commit-pointer discipline: state_hash advances only after the
+        // bytes are fsynced, so a respawn always restores the last DURABLE
+        // state. Failures keep the previous hash and are surfaced, never
+        // swallowed.
+        let stored = staged.and_then(|staged| {
+            let h = state.map(|s| self.store.put_deferred(&s)).transpose()?;
+            self.store.flush()?;
+            Ok((h, staged))
+        });
+        let mut saved = false;
+        match stored {
+            Ok((h, staged)) => {
+                let attrs = staged.as_ref().map_or(&[][..], |s| &s.attrs);
+                saved = Self::log_state(
+                    &self.log.get().cloned(),
+                    cell,
+                    h.as_deref(),
+                    key.as_deref(),
+                    attrs,
+                );
+                if h.is_some() && (saved || !matters) {
+                    *lock(&cell.state_hash) = h;
+                }
+                if saved {
+                    if let Some(f) = lock(in_worker).as_mut().and_then(|q| q.front_mut()) {
+                        f.saved = true;
+                    }
+                    if let (Some(r), Some(staged)) = (&relay, staged) {
+                        r.release(staged).await;
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(
+                cell = %cell.full_name(),
+                error = %e,
+                "process-cell persistence failed; keeping last durable state"
+            ),
+        }
+        let ok = saved || !matters;
+        if let Some(rep) = reply {
+            let rep = if ok {
+                rep
+            } else {
+                failure_reply(rep.id, "turn not committed (durable persist failed)")
+            };
+            let _ = fabric.deliver(rep).await;
+        }
+        ok
+    }
+
+    /// Durably record what a turn of `cell` committed: its state (`None`:
+    /// unchanged), the message `key` it applied (if that was a committed
+    /// send) and what `more` says.
     fn log_state(
         log: &Option<Arc<LogGate>>,
         cell: &ProcCell,
-        hash: &str,
+        hash: Option<&str>,
         key: Option<&str>,
+        more: &[(String, String)],
     ) -> bool {
         let mut logged = false;
         if let Some(g) = log {
@@ -335,11 +423,14 @@ impl ProcCellManager {
                 let mut attrs = vec![
                     ("vat".into(), cell.vat.clone()),
                     ("cell".into(), cell.name.clone()),
-                    ("snap".into(), hash.to_string()),
                 ];
+                if let Some(h) = hash {
+                    attrs.push(("snap".into(), h.to_string()));
+                }
                 if let Some(k) = key {
                     attrs.push(("dk".into(), k.to_string()));
                 }
+                attrs.extend(more.iter().cloned());
                 logged = l
                     .append("cell.pstate", attrs)
                     .and_then(|_| l.flush())
@@ -478,6 +569,7 @@ impl ProcCellManager {
             req_counter: AtomicU64::new(1),
             owed: Mutex::new(Default::default()),
             in_worker: Mutex::default(),
+            may_send: self.relay.get().is_some() && caps.iter().any(|c| c.rights.has(Rights::SEND)),
         });
 
         // Spawn the jailed worker (pooled when warm; Init handshake inside).
@@ -539,13 +631,18 @@ impl ProcCellManager {
                 if let Some(pid) = env.reply_to {
                     cell2.owe(pid);
                 }
-                if env.dedup.is_some() && !is_ping {
+                if (env.dedup.is_some() || cell2.may_send) && !is_ping {
                     if let Ok(tx) = cell2.stdin_sender() {
                         let n = FRAME | cell2.req_counter.fetch_add(2, Ordering::SeqCst);
                         let in_worker = Arc::clone(&lock(&cell2.in_worker));
                         let given = match &mut *lock(&in_worker) {
                             // Sent again while the worker is still at it.
-                            Some(q) if q.iter().any(|f| f.env.dedup == env.dedup) => continue,
+                            Some(q)
+                                if env.dedup.is_some()
+                                    && q.iter().any(|f| f.env.dedup == env.dedup) =>
+                            {
+                                continue
+                            }
                             Some(q) => {
                                 q.push_back(Framed {
                                     env: env.clone(),
@@ -553,6 +650,8 @@ impl ProcCellManager {
                                     end: n + 1,
                                     begun: false,
                                     saved: false,
+                                    sends: Vec::new(),
+                                    reply: None,
                                 });
                                 true
                             }
@@ -560,6 +659,11 @@ impl ProcCellManager {
                         };
                         if !given {
                             manager.worker_lost(&env);
+                            if let Some(pid) = env.reply_to {
+                                let _ = fabric2
+                                    .deliver(failure_reply(pid, "worker not running"))
+                                    .await;
+                            }
                             continue;
                         }
                         // A send that fails: the worker is gone, and its
@@ -674,6 +778,30 @@ impl ProcCellManager {
                             );
                             continue;
                         }
+                        // Only this side names places in an outbox.
+                        let mut env = env;
+                        env.dedup = None;
+                        if cell.may_send {
+                            let mut q = lock(&in_worker);
+                            let at = q.as_mut().and_then(|q| q.front_mut()).filter(|f| f.begun);
+                            match at {
+                                Some(f) if env.kind == Envelope::KIND_REPLY => {
+                                    // It says that the turn is done, which
+                                    // includes what it sends.
+                                    if !f.sends.is_empty() {
+                                        f.reply = Some(env);
+                                        continue;
+                                    }
+                                }
+                                // (A call goes out at once: whoever waits
+                                // for its answer is gone after a crash.)
+                                Some(f) if env.reply_to.is_none() => {
+                                    f.sends.push(env);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         let _ = fabric.deliver(env).await;
                     }
                     WorkerToParent::Pipe { pid, cont } => {
@@ -694,52 +822,18 @@ impl ProcCellManager {
                         }
                     }
                     WorkerToParent::Persist { state } => {
-                        let key = lock(&in_worker)
-                            .as_ref()
-                            .and_then(|q| q.front())
-                            .filter(|f| f.begun)
-                            .and_then(|f| f.env.dedup.clone());
-                        let mut saved = false;
-                        // Commit-pointer discipline: state_hash advances only
-                        // after the bytes are fsynced, so a respawn always
-                        // restores the last DURABLE state. Failures keep the
-                        // previous hash and are surfaced, never swallowed.
-                        match store.put_deferred(&state) {
-                            Ok(h) => match store.flush() {
-                                Ok(_) => {
-                                    saved =
-                                        ProcCellManager::log_state(&log, &cell, &h, key.as_deref());
-                                    *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
-                                        Some(h);
-                                }
-                                Err(e) => tracing::warn!(
-                                    cell = %cell.full_name(),
-                                    error = %e,
-                                    "process-cell persistence flush failed; keeping last durable hash"
-                                ),
-                            },
-                            Err(e) => tracing::warn!(
-                                cell = %cell.full_name(),
-                                error = %e,
-                                "process-cell persistence failed; keeping last durable hash"
-                            ),
-                        }
-                        if key.is_some() {
-                            if saved {
-                                let mut q = lock(&in_worker);
-                                if let Some(f) = q.as_mut().and_then(|q| q.front_mut()) {
-                                    f.saved = true;
-                                }
-                            } else {
-                                // The worker's memory is ahead of what is
-                                // durable. Undo the turn: the next worker
-                                // starts from the last durable state, and
-                                // the message is delivered again.
-                                if let Some(p) = lock(&cell.proc).take() {
-                                    p.kill();
-                                }
-                                break;
+                        if !manager
+                            .commit_turn(&cell, &in_worker, Some(state), &fabric)
+                            .await
+                        {
+                            // The worker's memory is ahead of what is
+                            // durable. Undo the turn: the next worker starts
+                            // from the last durable state, and a committed
+                            // send is delivered again.
+                            if let Some(p) = lock(&cell.proc).take() {
+                                p.kill();
                             }
+                            break;
                         }
                     }
                     WorkerToParent::Snapshot { req_id, state } => {
@@ -760,7 +854,7 @@ impl ProcCellManager {
                             .and_then(|h| store.flush().map(|_| h))
                         {
                             Ok(h) => {
-                                ProcCellManager::log_state(&log, &cell, &h, None);
+                                ProcCellManager::log_state(&log, &cell, Some(&h), None, &[]);
                                 *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(h);
                                 if let Some(tx) = waiter {
@@ -784,6 +878,17 @@ impl ProcCellManager {
                     }
                     WorkerToParent::Ready { .. } => {}
                     WorkerToParent::Pong { pid } if pid & FRAME != 0 => {
+                        // A turn that sends without changing the state.
+                        let sends = lock(&in_worker)
+                            .as_ref()
+                            .and_then(|q| q.front())
+                            .is_some_and(|f| f.begun && f.end == pid && !f.sends.is_empty());
+                        if sends && !manager.commit_turn(&cell, &in_worker, None, &fabric).await {
+                            if let Some(p) = lock(&cell.proc).take() {
+                                p.kill();
+                            }
+                            break;
+                        }
                         let done = {
                             let mut g = lock(&in_worker);
                             let q = g.get_or_insert_default();
@@ -809,6 +914,14 @@ impl ProcCellManager {
             // The worker is gone; what it had not finished is still owed.
             let left = lock(&in_worker).take();
             for f in left.into_iter().flatten() {
+                if let Some(rep) = f.reply {
+                    let _ = fabric
+                        .deliver(failure_reply(
+                            rep.id,
+                            "worker ended before the turn was saved",
+                        ))
+                        .await;
+                }
                 if f.saved {
                     manager.relay(&f.env, |r| r.settle_out_of_vat(&f.env));
                 } else {
@@ -961,6 +1074,7 @@ mod cap_gate_tests {
             req_counter: AtomicU64::new(1),
             owed: Mutex::new(Default::default()),
             in_worker: Mutex::default(),
+            may_send: false,
         };
         assert!(!cell.settle_owed(7), "never delivered: forged");
         cell.owe(7);

@@ -49,7 +49,8 @@ impl Cell for Numberer {
     }
 }
 
-/// `put` appends the number after `delay`; `all` replies with the list;
+/// `put` (or `add`) appends the number after `delay`, `note` the number
+/// after it (its sender counts from 0); `all` replies with the list;
 /// `fail` numbers in `refuse` make the handler fail.
 struct Ledger {
     got: Vec<u64>,
@@ -60,11 +61,11 @@ struct Ledger {
 #[async_trait::async_trait]
 impl Cell for Ledger {
     async fn handle(&mut self, env: &Envelope, ctx: &mut TurnCtx<'_>) -> Result<(), CellError> {
-        if env.kind == "put" {
+        if env.kind != "all" {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
-            let n = num(&env.payload);
+            let n = num(&env.payload) + u64::from(env.kind == "note");
             if self.refuse.contains(&n) {
                 return Err(CellError::Other(format!("number {n} refused")));
             }
@@ -567,6 +568,52 @@ async fn a_flapping_link_loses_and_doubles_nothing() {
 
 const CHILD_ROOT: &str = "SP_SAVED_SENDS_CHILD";
 const CHILD_KIND: &str = "SP_SAVED_SENDS_RECEIVER";
+const CHILD_SENDER: &str = "SP_SAVED_SENDS_SENDER";
+
+/// The sender under test in the kill -9 runs. Each numbers its messages
+/// (its state is how many it has sent).
+fn sender(kind: &str) -> CellSpec {
+    let (template, isolation) = match kind {
+        "thread" => ("t:numberer", Isolation::Thread),
+        "process" => ("builtin:sender", Isolation::Process),
+        "wasm" => ("wasm:replay-kit.wasm", Isolation::Wasm),
+        "replay" => ("wasm:replay-kit.wasm#deterministic", Isolation::Wasm),
+        o => panic!("sender '{o}'"),
+    };
+    spec("one", "from", template, &["a/two/to"], isolation)
+}
+
+/// How many messages the sender has sent.
+async fn sent_so_far(h: &Host, kind: &str) -> u64 {
+    let verb = match kind {
+        "thread" => "last",
+        "process" => "sent",
+        _ => "get",
+    };
+    num(&ask(h, "one", "from", verb, 0).await.unwrap())
+}
+
+/// Have the sender send its next five messages.
+async fn send_five(h: &Host, kind: &str, sent: &mut u64) {
+    if kind == "thread" {
+        ask(h, "one", "from", "go", 5).await.unwrap();
+        *sent += 5;
+        return;
+    }
+    for _ in 0..5 {
+        let mut p = b"a/two/to".to_vec();
+        if kind == "process" {
+            p.push(b'\n');
+            p.extend((*sent + 1).to_le_bytes());
+        }
+        let to = Port::new(h.host.as_str(), "one", "from");
+        h.fabric
+            .call(to, "send", p, Duration::from_secs(30))
+            .await
+            .unwrap();
+        *sent += 1;
+    }
+}
 
 /// The receiver under test in the kill -9 runs.
 fn receiver(kind: &str) -> (CellSpec, &'static str) {
@@ -610,15 +657,9 @@ async fn child_process() {
         return;
     };
     let kind = std::env::var(CHILD_KIND).unwrap();
+    let from = std::env::var(CHILD_SENDER).unwrap();
     let (h, have) = kill_node(Path::new(&root), &kind).boot().await;
-    let from = spec(
-        "one",
-        "from",
-        "t:numberer",
-        &["a/two/to"],
-        Isolation::Thread,
-    );
-    for s in [receiver(&kind).0, from] {
+    for s in [receiver(&kind).0, sender(&from)] {
         if !have.contains(&format!("{}/{}", s.vat, s.name)) {
             h.create_cell(&s).await.unwrap();
         }
@@ -626,8 +667,9 @@ async fn child_process() {
     std::fs::write(Path::new(&root).join("ready"), b"").unwrap();
     // About as fast as the receiver, so that it always has a backlog.
     let pause = if kind == "thread" { 10 } else { 40 };
+    let mut sent = sent_so_far(&h, &from).await;
     loop {
-        ask(&h, "one", "from", "go", 5).await.unwrap();
+        send_five(&h, &from, &mut sent).await;
         tokio::time::sleep(Duration::from_millis(pause)).await;
     }
 }
@@ -640,8 +682,8 @@ impl Drop for Reap {
     }
 }
 
-async fn kill_nine(kind: &str) {
-    let base = Node::new(&format!("kill-{kind}"), "a");
+async fn kill_nine(from: &str, kind: &str) {
+    let base = Node::new(&format!("kill-{from}-{kind}"), "a");
     std::fs::create_dir_all(base.root.join("modules")).unwrap();
     for m in ["counter.wasm", "replay-kit.wasm"] {
         std::fs::copy(
@@ -658,6 +700,7 @@ async fn kill_nine(kind: &str) {
                 .args(["--exact", "child_process", "--nocapture"])
                 .env(CHILD_ROOT, &base.root)
                 .env(CHILD_KIND, kind)
+                .env(CHILD_SENDER, from)
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -676,7 +719,7 @@ async fn kill_nine(kind: &str) {
         ..kill_node(&base.root, kind)
     };
     let h = node.start().await;
-    let sent = num(&ask(&h, "one", "from", "last", 0).await.unwrap());
+    let sent = sent_so_far(&h, from).await;
     let mut got = Vec::new();
     let mut sum = 0;
     if kind == "thread" {
@@ -690,6 +733,13 @@ async fn kill_nine(kind: &str) {
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
         sum = num(&ask(&h, "two", "to", "get", 0).await.unwrap());
+    }
+    // A message that was applied before the crash, but not ticked off, comes
+    // again. If its cell is not back yet, that takes a few tries, which can
+    // be further apart than the pause above.
+    let t0 = Instant::now();
+    while unsettled(&h) > 0 && t0.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let left = unsettled(&h);
     // Before any assert: a wasm cell's pump would keep a failed test alive.
@@ -711,23 +761,41 @@ async fn kill_nine(kind: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_nine_thread_receiver() {
-    kill_nine("thread").await;
+    kill_nine("thread", "thread").await;
 }
 
 #[cfg(target_os = "linux")] // process cells and their sandbox need Linux
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_nine_process_receiver() {
-    kill_nine("process").await;
+    kill_nine("thread", "process").await;
 }
 
 #[cfg(feature = "wasm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_nine_wasm_receiver() {
-    kill_nine("wasm").await;
+    kill_nine("thread", "wasm").await;
 }
 
 #[cfg(feature = "wasm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_nine_replay_receiver() {
-    kill_nine("replay").await;
+    kill_nine("thread", "replay").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kill_nine_process_sender() {
+    kill_nine("process", "thread").await;
+}
+
+#[cfg(feature = "wasm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kill_nine_wasm_sender() {
+    kill_nine("wasm", "thread").await;
+}
+
+#[cfg(feature = "wasm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kill_nine_replay_sender() {
+    kill_nine("replay", "thread").await;
 }

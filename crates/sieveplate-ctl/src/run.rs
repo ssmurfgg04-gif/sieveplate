@@ -338,6 +338,8 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
     let specs: Vec<sieveplate_engine::CellSpec> =
         spec.cells.iter().map(cell_spec).collect::<Result<_>>()?;
     let mut cluster = None;
+    // Where clients, and the other nodes, reach this one.
+    let mut api_url = None;
     let mut cluster_tasks = Vec::new();
     if let Some(cc) = &spec.cluster {
         // A cluster cell's state is saved from, and handed to, a vat.
@@ -393,7 +395,8 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| cc.api_url.clone());
-        if let Some(u) = url {
+        if let Some(u) = &url {
+            let u = u.clone();
             let (b, k) = (bucket.clone(), crate::api::api_url_key(&node.id));
             tokio::task::spawn_blocking(move || {
                 b.put(&k, u.as_bytes(), sieveplate_store::PutCond::None)
@@ -407,6 +410,7 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             specs.len()
         );
         cluster = Some(crate::api::ClusterCtx { node, bucket });
+        api_url = url;
     }
     let recovered = if cluster.is_some() {
         sieveplate_engine::RecoveryReport::default()
@@ -557,7 +561,8 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             }
             let cfg = &cfg;
             let token = crate::api::token_from_env(cfg)?;
-            Some(
+            let carrier = crate::api::HttpCarrier::new(token.as_deref());
+            let api = Some(
                 crate::api::serve(
                     cfg.clone(),
                     host.host.clone(),
@@ -577,6 +582,10 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                                     n.owned_count()
                                 ));
                                 let s = n.save_stats();
+                                t.push_str(&format!(
+                                    "# TYPE sieveplate_cluster_undelivered_messages gauge\nsieveplate_cluster_undelivered_messages {}\n",
+                                    n.undelivered()
+                                ));
                                 for (k, v) in [
                                     ("saved_calls", s.calls),
                                     ("save_batches", s.batches),
@@ -593,7 +602,16 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
                     },
                 )
                 .await?,
-            )
+            );
+            // Open for clients, so open for the other nodes' messages.
+            match (&cluster, &api_url) {
+                (Some(c), Some(u)) => c.node.serve_peers(u, Arc::new(carrier)).await?,
+                (Some(_), None) => tracing::warn!(
+                    "cluster: without SIEVE_API_URL, other nodes cannot bring messages for this node's cells; they wait"
+                ),
+                _ => {}
+            }
+            api
         }
         None => None,
     };

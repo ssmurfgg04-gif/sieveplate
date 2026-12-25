@@ -42,7 +42,7 @@ use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::WasiCtxBuilder;
 
-use crate::relay::RelayService;
+use crate::relay::{RelayService, StagedSends};
 use crate::wasm_replay::TurnFailure;
 
 /// Everything known about one wasm-backed cell.
@@ -409,7 +409,7 @@ impl WasmCellManager {
                 if manager.relay_for(&env).is_some_and(|r| r.is_repeat(&env)) {
                     continue;
                 }
-                let res = manager.run_turn(&cell2, &env);
+                let res = manager.run_turn(fabric2.host(), &cell2, &env);
                 if let Some(relay) = manager.relay_for(&env) {
                     // A caller is told that its call failed; a plain send
                     // that could not be saved is still owed to the cell.
@@ -421,7 +421,13 @@ impl WasmCellManager {
                     }
                 }
                 match res.map_err(TurnFailure::reason) {
-                    Ok(messages) => {
+                    Ok((messages, staged)) => {
+                        if let (Some(s), Some(relay)) = (
+                            staged,
+                            manager.relay.get().and_then(std::sync::Weak::upgrade),
+                        ) {
+                            tokio::spawn(async move { relay.release(s).await });
+                        }
                         // SA-11: a guest may answer only the promise of the
                         // envelope it is handling, and only once.
                         let messages =
@@ -468,33 +474,79 @@ impl WasmCellManager {
         Ok(cell)
     }
 
+    /// Take the plain sends out of a successful turn's messages and put them
+    /// in the outbox, to be committed with the turn. (Calls stay: whoever
+    /// waits for their answer is gone after a crash.) `None`: no sends.
+    fn stage_sends(
+        &self,
+        host: &str,
+        cell: &WasmCell,
+        messages: &mut Vec<GuestMessage>,
+    ) -> Result<Option<StagedSends>, TurnFailure> {
+        let Some(relay) = self.relay.get().and_then(std::sync::Weak::upgrade) else {
+            return Ok(None);
+        };
+        if messages.iter().any(|m| matches!(m, GuestMessage::Error(_))) {
+            return Ok(None);
+        }
+        let self_port = Port::new(host, cell.vat.clone(), cell.name.clone());
+        let mut sends = Vec::new();
+        messages.retain_mut(|m| match m {
+            GuestMessage::Send {
+                to,
+                kind,
+                payload,
+                reply_to: None,
+            } => {
+                let env = Envelope::new(to.clone(), kind, std::mem::take(payload));
+                sends.extend(authorized(cell, &self_port, env));
+                false
+            }
+            _ => true,
+        });
+        if sends.is_empty() {
+            return Ok(None);
+        }
+        relay
+            .stage(sends)
+            .map(Some)
+            .map_err(|e| TurnFailure::NotSaved(format!("turn not committed (outbox): {e}")))
+    }
+
     /// Execute one turn synchronously (runs on the blocking pool). Returns
     /// the guest's messages for delivery ONLY if the turn fully committed —
-    /// including the fsync of the new snapshot (see the commit boundary
-    /// below); otherwise `Err` and the pump fails the caller's promise.
+    /// including the fsync of the new snapshot and of what it sends (see the
+    /// commit boundary below); otherwise `Err` and the pump fails the
+    /// caller's promise.
     fn run_turn(
         &self,
+        host: &str,
         cell: &Arc<WasmCell>,
         env: &Envelope,
-    ) -> Result<Vec<GuestMessage>, TurnFailure> {
+    ) -> Result<TurnOutput, TurnFailure> {
         let turn_started = std::time::Instant::now();
         self.metrics
             .inc(sieveplate_core::metrics::Ctr::MessagesIn, 1);
         if let Some(rc) = &cell.replay {
             // Log-first: input appended + flushed before outputs escape.
-            let lines = rc.turn_keyed(turn_json(env)?, env.dedup.as_deref())?;
+            let mut messages = Vec::new();
+            let mut staged = None;
+            rc.turn_keyed(turn_json(env)?, env.dedup.as_deref(), &mut |lines| {
+                messages = parse_guest_lines(cell, lines.iter().map(String::as_str));
+                staged = self.stage_sends(host, cell, &mut messages)?;
+                let Some(s) = &staged else {
+                    return Ok(Vec::new());
+                };
+                if s.flush {
+                    cell.store.flush().map_err(|e| {
+                        TurnFailure::NotSaved(format!("turn not committed (outbox flush): {e}"))
+                    })?;
+                }
+                Ok(s.attrs.clone())
+            })?;
             self.metrics
                 .record_us("turn_us", turn_started.elapsed().as_micros() as u64);
-            let mut messages = Vec::new();
-            for line in &lines {
-                match parse_guest_line(line) {
-                    Ok(m) => messages.push(m),
-                    Err(e) => {
-                        tracing::warn!(cell = %cell.full_name(), line, error = %e, "bad guest line")
-                    }
-                }
-            }
-            return Ok(messages);
+            return Ok((messages, staged));
         }
         let runtime = cell
             .runtime
@@ -542,18 +594,8 @@ impl WasmCellManager {
 
         // Parse the guest's stdout: one JSON object per line.
         let out = stdout.contents().to_vec();
-        let mut messages = Vec::new();
-        for line in String::from_utf8_lossy(&out).lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            match parse_guest_line(line) {
-                Ok(msg) => messages.push(msg),
-                Err(e) => {
-                    tracing::warn!(cell = %cell.full_name(), line, error = %e, "bad guest line")
-                }
-            }
-        }
+        let out = String::from_utf8_lossy(&out);
+        let mut messages = parse_guest_lines(cell, out.lines().filter(|l| !l.trim().is_empty()));
 
         self.metrics
             .record_us("turn_us", turn_started.elapsed().as_micros() as u64);
@@ -569,19 +611,27 @@ impl WasmCellManager {
         // failure is an unreferenced orphan GC will reap (last_snapshot is
         // never advanced to it).
         let errored = messages.iter().any(|m| matches!(m, GuestMessage::Error(_)));
-        if !errored && cell.state_file().exists() {
-            let committed = std::fs::read(cell.state_file())
-                .map_err(|e| format!("state harvest: {e}"))
-                .and_then(|state| {
-                    cell.store
-                        .put_deferred(&state)
-                        .map_err(|e| format!("snapshot persist: {e}"))
-                        .and_then(|h| {
+        // What the turn sends is part of it: written with the snapshot, named
+        // by the same record, and delivered only after both are durable.
+        let staged = self.stage_sends(host, cell, &mut messages)?;
+        let has_state = !errored && cell.state_file().exists();
+        if has_state || staged.is_some() {
+            let committed = has_state
+                .then(|| {
+                    std::fs::read(cell.state_file())
+                        .map_err(|e| format!("state harvest: {e}"))
+                        .and_then(|state| {
                             cell.store
-                                .flush()
-                                .map(|_| h)
-                                .map_err(|e| format!("snapshot flush: {e}"))
+                                .put_deferred(&state)
+                                .map_err(|e| format!("snapshot persist: {e}"))
                         })
+                })
+                .transpose()
+                .and_then(|h| {
+                    cell.store
+                        .flush()
+                        .map(|_| h)
+                        .map_err(|e| format!("snapshot flush: {e}"))
                 });
             match committed {
                 Ok(h) => {
@@ -593,10 +643,15 @@ impl WasmCellManager {
                         let mut attrs = vec![
                             ("vat".into(), cell.vat.clone()),
                             ("cell".into(), cell.name.clone()),
-                            ("snap".into(), h.clone()),
                         ];
+                        if let Some(h) = &h {
+                            attrs.push(("snap".into(), h.clone()));
+                        }
                         if let Some(k) = &env.dedup {
                             attrs.push(("dk".into(), k.clone()));
+                        }
+                        if let Some(s) = &staged {
+                            attrs.extend(s.attrs.iter().cloned());
                         }
                         l.append("cell.pstate", attrs)
                             .and_then(|_| l.flush())
@@ -606,7 +661,9 @@ impl WasmCellManager {
                                 ))
                             })?;
                     }
-                    *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
+                    if h.is_some() {
+                        *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = h;
+                    }
                 }
                 Err(reason) => {
                     return Err(TurnFailure::NotSaved(format!(
@@ -616,10 +673,10 @@ impl WasmCellManager {
             }
         }
 
-        // Every envelope the guest emitted flows back through the pump's
+        // Every other message of the guest flows back through the pump's
         // caller with the parent cap check (apply_messages). Replies that
         // reference the incoming envelope's promise are addressed by id.
-        Ok(messages)
+        Ok((messages, staged))
     }
 
     /// Snapshot: the cell's persisted state hash (turns persist on
@@ -797,6 +854,10 @@ fn turn_json(env: &Envelope) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// What a committed turn leaves to do: the messages to pass on now, and the
+/// sends that were committed with it.
+type TurnOutput = (Vec<GuestMessage>, Option<StagedSends>);
+
 /// Messages a guest may produce in one turn (ABI v1).
 enum GuestMessage {
     /// Resolve the referenced promise with a payload.
@@ -840,6 +901,21 @@ fn parse_guest_line(line: &str) -> Result<GuestMessage, String> {
     }
 }
 
+fn parse_guest_lines<'a>(
+    cell: &WasmCell,
+    lines: impl Iterator<Item = &'a str>,
+) -> Vec<GuestMessage> {
+    lines
+        .filter_map(|line| {
+            parse_guest_line(line)
+                .map_err(|e| {
+                    tracing::warn!(cell = %cell.full_name(), line, error = %e, "bad guest line")
+                })
+                .ok()
+        })
+        .collect()
+}
+
 /// `host/vat/cell` or `vat/cell` (host defaults to the local host).
 fn parse_loose_port(s: &str) -> Result<Port, String> {
     let segs: Vec<&str> = s.split('/').filter(|x| !x.is_empty()).collect();
@@ -848,6 +924,26 @@ fn parse_loose_port(s: &str) -> Result<Port, String> {
         2 => Ok(Port::new("", segs[0], segs[1])),
         _ => Err(format!("'{s}' is not a port path")),
     }
+}
+
+/// Stamp the cell as the sender of `env`, then check it against the
+/// parent-side capability table: the guest's view is advisory.
+fn authorized(cell: &WasmCell, self_port: &Port, mut env: Envelope) -> Option<Envelope> {
+    env.from = Some(self_port.clone());
+    let bit = if env.reply_to.is_some() {
+        Rights::CALL
+    } else {
+        Rights::SEND
+    };
+    if Envelope::is_reserved_kind(&env.kind) || !cell.caps.grants(&env.to, bit) {
+        tracing::warn!(
+            cell = %cell.full_name(),
+            to = %env.to.to_path(),
+            "wasm envelope denied by capability table"
+        );
+        return None;
+    }
+    Some(env)
 }
 
 fn apply_messages(
@@ -875,23 +971,10 @@ fn apply_messages(
                 reply_to,
             } => {
                 let mut env = Envelope::new(to, kind, payload);
-                // Stamp the cell as sender, then re-check the parent-side
-                // capability table: the guest's view is advisory.
-                env.from = Some(self_port.clone());
                 env.reply_to = reply_to;
-                let bit = if reply_to.is_some() {
-                    Rights::CALL
-                } else {
-                    Rights::SEND
-                };
-                if Envelope::is_reserved_kind(&env.kind) || !cell.caps.grants(&env.to, bit) {
-                    tracing::warn!(
-                        cell = %cell.full_name(),
-                        to = %env.to.to_path(),
-                        "wasm envelope denied by capability table"
-                    );
+                let Some(env) = authorized(cell, &self_port, env) else {
                     continue;
-                }
+                };
                 let rt = fabric.clone();
                 tokio::spawn(async move {
                     let _ = rt.deliver(env).await;

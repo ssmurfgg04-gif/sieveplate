@@ -997,28 +997,42 @@ fn legacy_single_file_log_migrates_in_place() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Cross-vat group commit: concurrent flushes from many vat shards are
-/// answered by shared coordinator rounds, not one fsync round each.
+/// Cross-vat group commit: flushes from many vat shards that arrive while
+/// a round runs are answered by shared coordinator rounds, not one fsync
+/// round each. (The test holds the round itself: left alone, a thread that
+/// finds no round running syncs on its own, and how often that happens
+/// depends on the machine.)
 #[test]
 fn concurrent_vat_flushes_share_fsync_rounds() {
     let dir = tdir("group");
     let log = EventLog::open(dir.join("events.jsonl")).unwrap();
-    // a slow "device": each round waits 3 ms before draining requests
-    log.set_fsync_round_delay(std::time::Duration::from_millis(3));
+    // each coordinator round waits 30 ms before draining its requests
+    log.set_fsync_round_delay(std::time::Duration::from_millis(30));
     const VATS: usize = 8;
     const TURNS: usize = 25;
     let handles: Vec<EventLog> = (0..VATS)
         .map(|v| log.for_shard(&format!("v{v}")).unwrap())
         .collect();
+    let ready = std::sync::Barrier::new(VATS + 1);
     std::thread::scope(|sc| {
         for h in &handles {
+            let ready = &ready;
             sc.spawn(move || {
                 for t in 0..TURNS {
                     h.append("turn.ok", vec![("t".into(), t.to_string())])
                         .unwrap();
+                    ready.wait(); // everyone is back from the last turn
+                    ready.wait(); // the round is taken
                     h.flush().unwrap();
                 }
             });
+        }
+        for _ in 0..TURNS {
+            ready.wait();
+            let round = log.inner.stats.round.lock();
+            ready.wait();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(round);
         }
     });
     let st = log.fsync_stats();

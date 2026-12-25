@@ -4,7 +4,7 @@
 //! trusts its caller completely. Several readers depend on old records:
 //!
 //! - cell recovery replays from the newest `cells.checkpoint`;
-//! - the outbox relay re-queues `turn.ok` outboxes that have no
+//! - the outbox relay re-queues committed outboxes that have no
 //!   `outbox.del` mark for every envelope (unacked sends);
 //! - 2PC participants journal `tx.prepared` until `tx.done`/`tx.abort`;
 //! - the outbox `oseq` watermark and the receiver dedup keys (`dk`) are
@@ -43,6 +43,29 @@ fn dedup_owner(r: &EventRecord) -> Option<&str> {
         k if k == REC_INPUT => Some(OUT_OF_VAT),
         _ => None,
     }
+}
+
+/// Where the messages of an outbox are.
+pub(crate) enum Sends<'a> {
+    /// In this object of the content store.
+    Stored(&'a str),
+    /// In the record itself (base64), if they are few and small.
+    Here(&'a str),
+}
+
+/// Whose outbox a record commits messages to, with the messages and the
+/// sequence number: a vat's, or the one that process and wasm cells share.
+pub(crate) fn outbox_of(r: &EventRecord) -> Option<(&str, Sends<'_>, u64)> {
+    let owner = match r.kind.as_str() {
+        "turn.ok" => attr(r, "vat")?,
+        "cell.pstate" => OUT_OF_VAT,
+        k if k == REC_INPUT => OUT_OF_VAT,
+        _ => return None,
+    };
+    let sends = attr(r, "outbox")
+        .map(Sends::Stored)
+        .or_else(|| attr(r, "sends").map(Sends::Here))?;
+    Some((owner, sends, attr(r, "oseq")?.parse().ok()?))
 }
 
 /// Receiver dedup memory carried per vat (matches the boot seed cap).
@@ -92,19 +115,6 @@ pub fn unacked_outboxes(records: &[EventRecord]) -> BTreeMap<(String, u64), u64>
     let expanded = sieveplate_store::expand_turn_batches(records);
     for r in &expanded {
         match r.kind.as_str() {
-            "turn.ok" => {
-                if let (Some(vat), Some(_), Some(oseq)) = (
-                    attr(r, "vat"),
-                    attr(r, "outbox"),
-                    attr(r, "oseq").and_then(|v| v.parse::<u64>().ok()),
-                ) {
-                    // Missing/garbled `n` counts as "unknown" = never acked.
-                    let n = attr(r, "n")
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .unwrap_or(u32::MAX);
-                    outbox.insert((vat.to_string(), oseq), (r.seq, n));
-                }
-            }
             "outbox.del" => {
                 if let (Some(vat), Some(oseq), Some(idx)) = (
                     attr(r, "vat"),
@@ -117,7 +127,15 @@ pub fn unacked_outboxes(records: &[EventRecord]) -> BTreeMap<(String, u64), u64>
                         .insert(idx);
                 }
             }
-            _ => {}
+            _ => {
+                if let Some((owner, _, oseq)) = outbox_of(r) {
+                    // Missing/garbled `n` counts as "unknown" = never acked.
+                    let n = attr(r, "n")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(u32::MAX);
+                    outbox.insert((owner.to_string(), oseq), (r.seq, n));
+                }
+            }
         }
     }
     outbox
@@ -166,11 +184,7 @@ pub fn plan(
         // in-memory pending whose turn.ok we cannot see: keep everything
         let seq = expanded
             .iter()
-            .find(|r| {
-                r.kind == "turn.ok"
-                    && attr(r, "vat") == Some(vat.as_str())
-                    && attr(r, "oseq") == Some(oseq.to_string().as_str())
-            })
+            .find(|r| outbox_of(r).is_some_and(|(v, _, s)| v == vat && s == *oseq))
             .map(|r| r.seq)
             .unwrap_or(first_seq);
         if oldest_send.as_ref().is_none_or(|(s, _, _)| seq < *s) {
@@ -295,18 +309,17 @@ pub fn dedup_keys(records: &[EventRecord], store: &ContentStore, vat: &str) -> V
     keys
 }
 
-/// Highest durable outbox `oseq` per vat (from `turn.ok` and carried
-/// `outbox.watermark` records).
+/// Highest durable outbox `oseq` per vat (from the records that commit an
+/// outbox and carried `outbox.watermark` records).
 pub fn outbox_watermarks(records: &[EventRecord]) -> BTreeMap<String, u64> {
     let mut out: BTreeMap<String, u64> = BTreeMap::new();
     for r in records {
-        if r.kind != "turn.ok" && r.kind != KIND_OUTBOX_WATERMARK {
-            continue;
-        }
-        if let (Some(vat), Some(oseq)) = (
-            attr(r, "vat"),
-            attr(r, "oseq").and_then(|v| v.parse::<u64>().ok()),
-        ) {
+        let mark = match r.kind.as_str() {
+            KIND_OUTBOX_WATERMARK => (|| Some((attr(r, "vat")?, attr(r, "oseq")?.parse().ok()?)))(),
+            _ => outbox_of(r).map(|(owner, _, oseq)| (owner, oseq)),
+        };
+        if let Some((vat, oseq)) = mark {
+            let oseq: u64 = oseq;
             let slot = out.entry(vat.to_string()).or_insert(0);
             *slot = (*slot).max(oseq);
         }
