@@ -100,6 +100,28 @@ evens out too.
 `sieveplate_cluster_owned_cells`, `..._cells_moved_in_total` and
 `..._cells_moved_out_total` in the [metrics](deploy.md) show it at work.
 
+## Process and WebAssembly cells
+
+They run in a cluster like any other cell: saved with every write, shared out,
+and taken over when their node dies, with the messages they send. The sandbox
+and the permissions are the same as on one machine.
+
+- **Every node needs what it runs.** A `wasm:<file>` module has to be in each
+  node's module directory (`SIEVE_WASM_MODULE_DIRS`, or `<root>/modules`), and
+  a process cell's template in each node's `sieve`. A node that lacks one says
+  so at start; one that is offered such a cell by another gives it back.
+- **A slow one holds up its vat**, that is, the cells that share its `vat`
+  name on that node, because its state is saved together with theirs. Give
+  slow cells a `vat` of their own. A process that takes longer than 30 seconds
+  over one message is ended and the message fails; a module runs until its
+  fuel is used up.
+- A process starts with its cell's first message on a node and ends after
+  `sleep_after_ms` without one, if that is set.
+- A module keeps only `/state/state.bin` between messages, and cannot pass on
+  its caller's promise (a `send` with a `reply_to`). `#deterministic` modules
+  run with the same restrictions as elsewhere, but their state is saved with
+  each write instead of being replayed from the log.
+
 ## Messages between cells
 
 A cell of a cluster can send to any other cell of it (`ctx.send`, with a
@@ -129,7 +151,6 @@ messages to another are applied in the order they were sent.
 - Cells are shared out by number, not by load, and a single cell always runs
   on one node: more machines do not make one busy cell faster.
 - Senses (`[[sense]]`) feed cells owned by the node they run on.
-- Thread cells only: `sieve run` refuses process and WebAssembly cells.
 - Every write saves the whole state of the cell: keep per-cell state small,
   or use read kinds for reads. Cells written together share one store write
   (up to 64 KiB in total; two writes above that).
