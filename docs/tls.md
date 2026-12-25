@@ -112,7 +112,26 @@ three-node example into one that uses HTTPS everywhere.
 
 ## What it costs
 
-@@COST@@
+On a 4-core GitHub runner, everything on that one machine, median of three
+rounds ([run](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51756274893),
+`scripts/tls-cost.sh`):
+
+| | http | https |
+|---|---|---|
+| Save a cell of 4 KiB to MinIO, median | 3.96 ms | 4.01 ms |
+| Save a cell of 256 KiB to MinIO, median | 10.41 ms | 10.44 ms |
+| API requests per second that reach no cell, connections kept open | 155,705 | 131,152 |
+| The same with a new connection for each request | 29,796 | 3,362 |
+
+- Saves cost the same: the connections to the storage stay open.
+- Calls that reach a cell are limited by the cell and the disk (1,000 to 3,500
+  a second for one cell there), not by HTTPS.
+- **New connections are what costs.** Keep them open. The client measured here
+  cannot do the post-quantum exchange, which is the slow case: it needs a
+  second round trip and P-384.
+- The program is about 3 MB larger (the one in the kits for Linux on x86-64:
+  13.4 to 16.6 MB).
+- Plain HTTP costs what it did.
 
 ## What is tested
 

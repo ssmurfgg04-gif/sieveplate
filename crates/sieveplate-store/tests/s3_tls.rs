@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -213,12 +213,31 @@ fn no_silent_fallback_to_plain_http() {
     assert_eq!(b.get("k").unwrap().unwrap().0, b"v");
 }
 
+/// Hangs up after so many answers, without announcing it.
+struct HangUp<S>(S, usize);
+impl<S: Read> Read for HangUp<S> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        if self.1 == 0 {
+            return Ok(0);
+        }
+        self.0.read(b)
+    }
+}
+impl<S: Write> Write for HangUp<S> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.1 -= 1;
+        self.0.flush()
+    }
+}
+
 #[test]
-fn a_closed_or_restarted_connection_is_replaced() {
+fn a_connection_closed_while_unused_is_replaced() {
     let ca = authority("ours");
     let caf = file("closed", &ca.pem());
     let pair = cert(&ca, "localhost", NOW);
-    // Closes every connection after one answer, without saying so in it.
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let (c, k) = (PathBuf::from("cert"), PathBuf::from("key"));
@@ -226,46 +245,35 @@ fn a_closed_or_restarted_connection_is_replaced() {
         sieveplate_store::tls::server_config((&c, pair.0.as_bytes()), (&k, pair.1.as_bytes()))
             .unwrap(),
     );
+    let closed = Arc::new(AtomicUsize::new(0));
+    let closed2 = closed.clone();
     std::thread::spawn(move || {
         let map = Mutex::new(HashMap::new());
         for c in l.incoming().flatten() {
             let conn = rustls::ServerConnection::new(cfg.clone()).unwrap();
-            one_answer(rustls::StreamOwned::new(conn, c), &map);
+            let mut s = rustls::StreamOwned::new(conn, c);
+            // What opening a bucket asks, then one request each.
+            let answers = if closed2.load(Ordering::SeqCst) == 0 {
+                4
+            } else {
+                1
+            };
+            talk(HangUp(&mut s, answers), &Seen::default(), &map);
+            s.conn.send_close_notify();
+            let _ = s.flush();
+            drop(s);
+            closed2.fetch_add(1, Ordering::SeqCst);
         }
     });
     let b = open(format!("https://localhost:{port}"), Some(&caf)).unwrap();
     for i in 0..5 {
-        // The close arrives a moment after the answer.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        while closed.load(Ordering::SeqCst) <= i {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // A PUT is not repeated once it was sent, so it must not go out on
+        // the connection that was closed.
         b.put(&format!("k{i}"), b"v", PutCond::IfAbsent).unwrap();
     }
-}
-
-fn one_answer(
-    mut s: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
-    map: &Mutex<HashMap<String, Vec<u8>>>,
-) {
-    struct Once<'a, S>(&'a mut S, bool);
-    impl<S: Read> Read for Once<'_, S> {
-        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            if self.1 {
-                return Ok(0);
-            }
-            self.0.read(b)
-        }
-    }
-    impl<S: Write> Write for Once<'_, S> {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.write(b)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.1 = true;
-            self.0.flush()
-        }
-    }
-    talk(Once(&mut s, false), &Seen::default(), map);
-    s.conn.send_close_notify();
-    let _ = s.flush();
 }
 
 #[test]
