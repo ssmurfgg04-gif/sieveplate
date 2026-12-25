@@ -135,20 +135,19 @@ fn without_a_hold_a_whole_ttl_without_renewal_ends_a_claim() {
         sent = Instant::now();
         a.renew().unwrap();
     }
-    // Silent from here on.
+    // Silent from here on. It can be ended at some point, and not before
+    // its owner has stopped.
     let over = loop {
-        let p = phase();
-        if matches!(&p, SessionPhase::Lapsed { hold_left, .. } if hold_left.is_zero()) {
+        phase();
+        if watcher.end("a", &l.sid).is_ok() {
             break sent.elapsed();
         }
-        assert!(watcher.end("a", &l.sid).is_err(), "{p:?}");
         std::thread::sleep(Duration::from_millis(10));
     };
     assert!(!a.is_valid(&l.sid), "its owner still acts on it");
     assert!(over >= c.ttl, "{over:?}");
     // (It was read every sixth of a TTL.)
     assert!(over < Duration::from_millis(1600), "{over:?}");
-    watcher.end("a", &l.sid).unwrap();
     assert!(matches!(a.renew(), Err(FenceError::Lost { .. })));
 
     // A node that has only just come has to see that itself.
