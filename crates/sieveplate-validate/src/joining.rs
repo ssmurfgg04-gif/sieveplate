@@ -62,6 +62,13 @@ pub fn drive(
     for trial in 0..trials {
         let prefix = format!("j{}t{trial}", sieveplate_store::fencing::wall_ms());
         let port0 = base + (trial as u16 % 50) * 10;
+        // Every trial starts on an empty bucket: this one ends by killing all
+        // nodes at once, and what that leaves behind is work for the next.
+        let bucket = &bucket
+            .split(',')
+            .map(|b| format!("{b}t{trial}"))
+            .collect::<Vec<_>>()
+            .join(",");
         let start = |i: usize, cells: usize| -> anyhow::Result<Child> {
             let mut argv = crate::netns::wrap_cmd(i);
             argv.push(exe.clone());

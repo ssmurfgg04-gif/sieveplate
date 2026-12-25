@@ -946,9 +946,10 @@ impl ClusterNode {
                 SessionPhase::Live if mine => ending.push((node, s, None)),
                 SessionPhase::Live => live.push(node),
                 SessionPhase::Lapsed { hold_left, replica } => {
-                    all_well = false;
                     if mine || hold_left.is_zero() {
                         ending.push((node, s, replica));
+                    } else {
+                        all_well = false;
                     }
                 }
                 SessionPhase::Fenced { replica } => ending.push((node, s, replica)),
@@ -960,7 +961,6 @@ impl ClusterNode {
         // One node ends a session and moves its last saves into the
         // ordinary checkpoints; the others step in if that one does not.
         let mut ended_all = true;
-        all_well &= ending.is_empty();
         for (node, s, replica) in ending {
             let key = format!("session/{node}/{s}");
             let rank = if node == self.id || replica.as_deref() == Some(self.id.as_str()) {
@@ -972,6 +972,11 @@ impl ClusterNode {
                 .free_since
                 .entry(key.clone())
                 .or_insert(now);
+            // Cells whose last saves are nowhere to be found (their node and
+            // its replica are gone) may stay out for good. The others need
+            // not wait for that to share the work.
+            let stuck = replica.is_some() && now.duration_since(since) >= self.ttl * 5;
+            all_well &= stuck;
             if now.duration_since(since) < self.ttl / 2 * rank {
                 continue;
             }

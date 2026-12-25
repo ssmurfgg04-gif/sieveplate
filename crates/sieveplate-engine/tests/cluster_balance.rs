@@ -11,6 +11,7 @@ use sieveplate_core::{BoxedCell, Cell, CellError, CellFactory, Envelope, TurnCtx
 use sieveplate_engine::{
     CapSpec, CellSpec, ClusterNode, Host, HostConfig, Isolation, PeerCarrier, Route,
 };
+use sieveplate_store::session::{NodeSession, ReplicaChange, SessionDirectory};
 use sieveplate_store::{FaultyBucket, LeaseConfig, MemBucket, ObjectStore};
 
 const TTL: Duration = Duration::from_millis(900);
@@ -461,6 +462,44 @@ async fn cells_that_moved_are_found_when_their_new_owner_dies() {
     assert!(took < TTL * 5, "took {took:?}");
     let all = Load::default();
     check(&all, &two, &cells).await;
+}
+
+/// Two machines die that had each other's last saves. Their cells wait for
+/// one of them to come back; the other cells are shared out all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cells_that_cannot_come_back_do_not_stop_the_sharing() {
+    let b: Arc<dyn ObjectStore> = Arc::new(MemBucket::new());
+    let net = Arc::new(Net::default());
+    let cfg = LeaseConfig {
+        ttl: TTL,
+        loss_hold: Duration::from_millis(300),
+        safety_margin: Duration::from_millis(90),
+    };
+    // A session with saves that only a replica holds, which nobody has.
+    let dir = Arc::new(SessionDirectory::new(b.clone(), "lost", cfg));
+    let lost = NodeSession::new(b.clone(), "lost", cfg, dir);
+    lost.renew().unwrap();
+    let sid = lost.sid().unwrap();
+    lost.commit(
+        &sid,
+        &[],
+        ReplicaChange::Set {
+            node: "gone".into(),
+            journal: "j".into(),
+        },
+    )
+    .unwrap();
+    drop(lost);
+    let first = join(&net, "a", &b).await;
+    let cells = ring(12);
+    create(&first, &cells).await;
+    tokio::time::sleep(TTL * 2).await;
+    let second = join(&net, "b", &b).await;
+    let both = vec![first, second];
+    wait_for("even shares", Duration::from_secs(20), || even(&both, 12)).await;
+    // The lost ones are still waited for.
+    assert!(b.list("session/lost/").unwrap().len() == 1);
+    check(&Load::default(), &both, &cells).await;
 }
 
 /// A node that cannot run the cells it asked for gives them back, and does
