@@ -121,6 +121,10 @@ fn member(spec: &str, lazy: bool) -> Result<Arc<dyn ObjectStore>, ObjError> {
             inner: Mutex::new((None, None)),
         };
         if let Err(e) = l.bucket() {
+            // Not down: it cannot be used as it is set up.
+            if matches!(e, ObjError::Unsupported(_)) {
+                return Err(e);
+            }
             eprintln!("quorum member {spec} down at open ({e}); will retry on use");
         }
         Ok(Arc::new(l))

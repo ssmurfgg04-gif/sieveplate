@@ -625,13 +625,13 @@ impl S3Bucket {
         ca_file: Option<&Path>,
     ) -> Result<Self, ObjError> {
         let at = Endpoint::parse(&cfg.endpoint)?;
-        let tls = match at.tls {
-            true => Some(
-                crate::tls::client_config(ca_file)
-                    .map_err(|e| ObjError::Unsupported(format!("SIEVE_S3_CA_FILE: {e}")))?,
-            ),
-            false => None,
-        };
+        let tls =
+            match at.tls {
+                true => Some(crate::tls::client_config(ca_file).map_err(|e| {
+                    ObjError::Unsupported(format!("S3 certificate authorities: {e}"))
+                })?),
+                false => None,
+            };
         let prefix = prefix.trim_matches('/').to_string();
         let b = Self {
             cfg,
