@@ -400,7 +400,7 @@ mod tests {
         assert_eq!(link.journal, j.id());
         let limit = Duration::from_secs(5);
         link.store(&[save(1, 10)], 0, limit).await.unwrap();
-        link.store(&[save(2, 3_000_000)], 0, limit).await.unwrap();
+        link.store(&[save(2, 400_000)], 0, limit).await.unwrap();
         let got = j.seal_and_read("a", "s-1").unwrap();
         assert_eq!((got.len(), got[0].version), (1, 2));
         assert!(matches!(

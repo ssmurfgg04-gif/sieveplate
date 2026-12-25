@@ -279,3 +279,10 @@ fn a_bad_authority_file_is_an_error() {
     let e = open("https://localhost:1".into(), Some(&gone));
     assert!(matches!(e, Err(ObjError::Unsupported(_))));
 }
+
+/// `S3Bucket` could cross `catch_unwind` in 1.0.0.
+#[test]
+fn still_unwind_safe() {
+    fn is<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    is::<S3Bucket>();
+}

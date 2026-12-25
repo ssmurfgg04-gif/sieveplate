@@ -20,7 +20,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -376,8 +377,9 @@ fn s3_io_timeout() -> Duration {
 pub struct S3Bucket {
     cfg: S3Config,
     at: Endpoint,
-    /// Set for `https://` endpoints.
-    tls: Option<Arc<rustls::ClientConfig>>,
+    /// Set for `https://` endpoints. Never changes, so a panic elsewhere
+    /// cannot leave it half done.
+    tls: Option<AssertUnwindSafe<Arc<rustls::ClientConfig>>>,
     /// Key prefix so several test suites can share one bucket.
     prefix: String,
     /// Open connections nobody is using.
@@ -632,6 +634,7 @@ impl S3Bucket {
                 })?),
                 false => None,
             };
+        let tls = tls.map(AssertUnwindSafe);
         let prefix = prefix.trim_matches('/').to_string();
         let b = Self {
             cfg,
@@ -804,12 +807,28 @@ impl S3Bucket {
             }
         }
         let hostport = &self.at.hostport;
-        let addr =
+        let addrs: Vec<SocketAddr> =
             std::net::ToSocketAddrs::to_socket_addrs(&(self.at.host.as_str(), self.at.port))?
-                .next()
-                .ok_or_else(|| ObjError::Io(format!("cannot resolve {hostport}")))?;
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .map_err(|e| ObjError::Io(format!("connect {hostport}: {e}")))?;
+                .collect();
+        // The first IPv6 and the first IPv4 address: a server often listens
+        // on one of the two only. Not more, or an endpoint with many
+        // addresses that is cut off would hold a lease renewal for long.
+        let first = |v4: bool| addrs.iter().find(|a| a.is_ipv4() == v4);
+        let v4_first = addrs.first().is_some_and(|a| a.is_ipv4());
+        let mut last = ObjError::Io(format!("cannot resolve {hostport}"));
+        let mut open = None;
+        for a in [first(v4_first), first(!v4_first)].into_iter().flatten() {
+            match TcpStream::connect_timeout(a, Duration::from_secs(2)) {
+                Ok(s) => {
+                    open = Some(s);
+                    break;
+                }
+                Err(e) => last = ObjError::Io(format!("connect {hostport}: {e}")),
+            }
+        }
+        let Some(mut s) = open else {
+            return Err(last);
+        };
         // Idle limit per read/write call (data that keeps flowing is never
         // cut). It was 30 s on reads and unbounded on writes: a request
         // caught by a network partition then held lease renewals and
@@ -826,7 +845,7 @@ impl S3Bucket {
         let mut hello = || -> io::Result<_> {
             let name = ServerName::try_from(self.at.host.clone()).map_err(io::Error::other)?;
             let mut c =
-                rustls::ClientConnection::new(tls.clone(), name).map_err(io::Error::other)?;
+                rustls::ClientConnection::new(tls.0.clone(), name).map_err(io::Error::other)?;
             while c.is_handshaking() {
                 c.complete_io(&mut s)?;
             }
