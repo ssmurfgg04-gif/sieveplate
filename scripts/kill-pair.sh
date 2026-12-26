@@ -66,7 +66,7 @@ run() { # label bin mode cells_per_node [NAME=value ...]
   port=$((port + 50))
 }
 mkdir -p logs
-end=$((SECONDS + 3000))
+end=$((SECONDS + 720))
 k=0
 while [ $SECONDS -lt $end ]; do
   k=$((k + 1)); port=$((7400 + k % 400 * 50 % 20000))
@@ -74,6 +74,8 @@ while [ $SECONDS -lt $end ]; do
   if as_root SIEVE_SAVE_ACK=second-machine RUST_LOG=warn,sieveplate_engine::cluster=debug,sieveplate_engine::saver=debug \
       "$PWD/bin/$BIN" failover "$B" 3 3000 3000 16 48 10 3 $port kill-pair > logs/$k.out 2> logs/$k.err; then
     echo "ok $k $(grep -o '"all_cells_back_ms":[0-9]*' logs/$k.out | tr '\n' ' ')" >> results.txt
+    grep -a "cells wait\|LOSS\|DUP" logs/$k.err | sed "s/^/  /" | tee -a waited.txt || true
+    grep -a RESULT logs/$k.out | grep -o '"[a-z_]*\(loss\|dup\|lost\)[a-z_]*":[0-9]*\|"acked[a-z_]*":[0-9]*' | tr '\n' ' '; echo
     rm -f logs/$k.err
   else
     echo "FAIL $k $(grep -a "^Error" logs/$k.err)" | tee -a results.txt
