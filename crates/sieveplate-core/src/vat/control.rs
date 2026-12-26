@@ -63,25 +63,13 @@ impl Vat {
                 snapshot,
                 reply,
             } => {
-                let res = match (self.entries.contains_key(&name), hex_to_bytes32(&snapshot)) {
-                    (true, _) => Err(CellError::Store(format!("cell {name} already present"))),
-                    (false, None) => Err(CellError::Store(format!(
-                        "invalid snapshot hash {snapshot}"
-                    ))),
-                    (false, Some(snap)) => {
-                        self.entries.insert(
-                            name,
-                            VatEntry::Stub(CellStub {
-                                template,
-                                caps: std::sync::Arc::new(caps),
-                                policy,
-                                snapshot: snap,
-                                last_activity: Instant::now(),
-                            }),
-                        );
-                        Ok(())
-                    }
-                };
+                let res = self.recover_stub(RecoveredStub {
+                    name,
+                    template,
+                    caps,
+                    policy,
+                    snapshot,
+                });
                 let _ = reply.send(res);
                 false
             }
@@ -316,11 +304,35 @@ impl Vat {
         }
     }
 
+    fn recover_stub(&mut self, s: RecoveredStub) -> Result<(), CellError> {
+        if self.entries.contains_key(&s.name) {
+            let e = format!("cell {} already present", s.name);
+            return Err(CellError::Store(e));
+        }
+        let snapshot = hex_to_bytes32(&s.snapshot)
+            .ok_or_else(|| CellError::Store(format!("invalid snapshot hash {}", s.snapshot)))?;
+        self.entries.insert(
+            s.name,
+            VatEntry::Stub(CellStub {
+                template: s.template,
+                caps: std::sync::Arc::new(s.caps),
+                policy: s.policy,
+                snapshot,
+                last_activity: Instant::now(),
+            }),
+        );
+        Ok(())
+    }
+
     fn serve_aside(&mut self, r: SideRequest) {
         match r {
             SideRequest::Export { names, reply } => {
                 let export = |n: &String| (self.export_with_state(n), self.posts.get(n).cloned());
                 let _ = reply.send(names.iter().map(export).collect());
+            }
+            SideRequest::RecoverStubs { stubs, reply } => {
+                let done = stubs.into_iter().map(|s| self.recover_stub(s)).collect();
+                let _ = reply.send(done);
             }
             SideRequest::SetPost { name, post } => {
                 self.posts.insert(name, post);

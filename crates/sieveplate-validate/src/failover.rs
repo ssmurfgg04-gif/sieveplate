@@ -155,7 +155,8 @@ fn lease_cfg(ttl_ms: u64, hold_ms: u64) -> LeaseConfig {
 }
 
 fn scan_every(ttl: u64, hold: u64) -> Duration {
-    Duration::from_millis((ttl.min(hold) / 5).clamp(20, 500))
+    let wait = if hold == 0 { ttl } else { ttl.min(hold) };
+    Duration::from_millis((wait / 5).clamp(20, 500))
 }
 
 fn cell_name(prefix: &str, node: usize, j: usize) -> String {
@@ -495,12 +496,21 @@ async fn writer(
 }
 
 /// Read a counter back, following redirects (up to `wait`).
-async fn read_back(c: &mut Conn, cell: &str, guess: usize, wait: Duration) -> Option<u64> {
+async fn read_back(c: &mut Conn, cell: &str, guess: usize, wait: Duration) -> Result<u64, String> {
     let t = Instant::now();
     let mut node = guess;
+    // What each node says last.
+    let mut said: Vec<String> = vec![String::new(); c.nodes];
     while t.elapsed() < wait {
-        match c.req(node, &format!("GET {cell}")).await {
-            Reply::Line(l) if l.starts_with("VAL ") => return l[4..].trim().parse().ok(),
+        let r = c.req(node, &format!("GET {cell}")).await;
+        said[node] = match &r {
+            Reply::Line(l) => l.trim().to_string(),
+            _ => "no answer".into(),
+        };
+        match r {
+            Reply::Line(l) if l.starts_with("VAL ") => {
+                return l[4..].trim().parse().map_err(|_| l.clone())
+            }
             Reply::Line(l) if l.starts_with("REDIRECT ") => {
                 if let Some(n) = node_index(&l[9..]).filter(|n| *n < c.nodes) {
                     node = n;
@@ -512,7 +522,7 @@ async fn read_back(c: &mut Conn, cell: &str, guess: usize, wait: Duration) -> Op
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    None
+    Err(format!("{cell}: last answers {said:?}"))
 }
 
 struct Nodes(Vec<Option<Child>>);
@@ -965,7 +975,7 @@ async fn run_trial(
         let guess = sh.owner.lock().unwrap()[cell];
         let v = read_back(&mut c, cell, guess, Duration::from_secs(30))
             .await
-            .ok_or_else(|| anyhow!("could not read back {cell}"))?;
+            .map_err(|e| anyhow!("could not read back {e}"))?;
         let st = sh.stats.lock().unwrap();
         let s = &st[cell];
         acked += s.acked;

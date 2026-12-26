@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sieveplate_store::replica_journal::ReplicaJournal;
+use sieveplate_store::savelog::{Part, Save};
 use sieveplate_store::session::{
     BoundLease, NodeSession, ReplicaChange, SessionDirectory, SessionPhase,
 };
@@ -33,15 +34,29 @@ fn mem() -> Arc<dyn ObjectStore> {
     Arc::new(MemBucket::new())
 }
 
-/// A state: the value, padded to `len`.
+/// A state: the value, padded to `len`. A large one differs in a few places
+/// from that of the value before, and now and then everywhere.
 fn state(v: u64, len: usize) -> Vec<u8> {
-    let mut b = vec![v as u8; len.max(8)];
+    let len = len.max(8);
+    let pad = |i: usize| ((i as u64 * 31 / 7) ^ (v / 9)) as u8;
+    let mut b: Vec<u8> = (0..len).map(pad).collect();
     b[..8].copy_from_slice(&v.to_le_bytes());
+    if len > 1000 {
+        let at = (v as usize * 97) % (len - 20);
+        b[at.max(8)..at.max(8) + 12].fill(v as u8);
+    }
     b
 }
 
+/// The value of a state, which has to be right down to the last byte.
 fn value(b: &[u8]) -> u64 {
-    u64::from_le_bytes(b[..8].try_into().unwrap())
+    let v = u64::from_le_bytes(b[..8].try_into().unwrap());
+    assert!(b == state(v, b.len()), "a damaged state at {v}");
+    v
+}
+
+fn parts(saves: &[Save]) -> Vec<Part> {
+    saves.iter().map(Save::part).collect()
 }
 
 fn save(n: &NodeSession, l: &BoundLease, v: u64, len: usize) -> Result<(), FenceError> {
@@ -108,6 +123,96 @@ fn a_batch_is_one_write_and_survives_the_node() {
         }
         assert!(b.list("pack/").unwrap().is_empty(), "packs left behind");
     }
+}
+
+/// Counts the bytes written, by the first part of the key.
+struct Written(Arc<dyn ObjectStore>, Mutex<HashMap<String, usize>>);
+impl ObjectStore for Written {
+    fn put(&self, k: &str, b: &[u8], c: sieveplate_store::PutCond) -> ObjResult<String> {
+        let kind = k.split('/').next().unwrap().to_string();
+        *self.1.lock().unwrap().entry(kind).or_default() += b.len();
+        self.0.put(k, b, c)
+    }
+    fn get(&self, k: &str) -> ObjResult<Option<(Vec<u8>, String)>> {
+        self.0.get(k)
+    }
+    fn delete(&self, k: &str) -> ObjResult<()> {
+        self.0.delete(k)
+    }
+    fn list(&self, p: &str) -> ObjResult<Vec<String>> {
+        self.0.list(p)
+    }
+    fn kind(&self) -> &'static str {
+        self.0.kind()
+    }
+    fn durability_boundary(&self) -> &'static str {
+        self.0.durability_boundary()
+    }
+}
+
+/// A large state is written once. After that a save costs what changed, also
+/// if the cell rests in between, and nothing piles up in the bucket.
+#[test]
+fn a_save_of_a_large_state_writes_what_changed() {
+    const LEN: usize = 1 << 20;
+    // A state of its own: one entry more each time.
+    let state = |v: u64| {
+        let mut b: Vec<u8> = (0..LEN).map(|i| (i * 31 / 7) as u8).collect();
+        b[..8].copy_from_slice(&v.to_le_bytes());
+        b.extend((0..v * 100).map(|i| (i / 100) as u8));
+        b
+    };
+    let w = Arc::new(Written(mem(), Mutex::default()));
+    let b: Arc<dyn ObjectStore> = w.clone();
+    let c = cfg(3000, 50);
+    let a = node(&b, "a", c);
+    let l = a.claim("v/x").unwrap();
+    let put = |v: u64| {
+        let s = a
+            .number(&l.sid, vec![(l.id.clone(), l.incarnation, state(v))])
+            .unwrap();
+        a.commit(&l.sid, &s, ReplicaChange::Keep).unwrap();
+    };
+    put(1);
+    a.settle(&l).unwrap();
+    let total = || w.1.lock().unwrap().values().sum::<usize>();
+    let first = total();
+    assert!((LEN..3 * LEN).contains(&first), "{first}");
+    for v in 2..=200u64 {
+        put(v);
+        if v % 10 == 0 {
+            // A pause: into the ordinary checkpoint.
+            a.settle(&l).unwrap();
+        }
+        if v % 8 == 0 {
+            a.fold();
+        }
+    }
+    let ck = CheckpointStore::new(b.clone());
+    assert!(ck.get("v/x").unwrap().unwrap().2 == state(200));
+    let more = total() - first;
+    // (Every 16th checkpoint in a row is a whole one again.)
+    assert!(more < 4 * LEN, "{more} bytes for 199 small saves");
+    let left = b.list("ckpt/v/x/").unwrap().len();
+    assert!(left <= 18, "{left} objects left");
+    for v in 201..=205u64 {
+        put(v);
+    }
+    // The node dies: its last saves are patches on that checkpoint.
+    drop(a);
+    let n = node(&b, "n", c);
+    let end = Instant::now() + Duration::from_secs(10);
+    let got = loop {
+        if let Ok(l) = n.claim("v/x") {
+            break ck.fence_and_get("v/x", l.incarnation).unwrap().unwrap();
+        }
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(got == state(205));
+    // Deleting it leaves nothing but the record that it is gone.
+    ck.delete("v/x", 2).unwrap();
+    assert_eq!(b.list("ckpt/v/x/").unwrap(), ["ckpt/v/x/meta"]);
 }
 
 /// A pack is kept while any save in it is current, so the log can still name
@@ -217,7 +322,7 @@ fn only_the_named_replica_can_complete_a_dead_nodes_saves() {
     let s = a
         .number(&l.sid, vec![("v/x".into(), l.incarnation, state(2, 16))])
         .unwrap();
-    j.append("a", &l.sid, &s, 0).unwrap();
+    j.append("a", &l.sid, &parts(&s), 0).unwrap();
     a.replicated(&l.sid, s);
     assert!(a.has_unsent());
     drop(a);
@@ -437,6 +542,7 @@ fn no_acknowledged_save_is_lost_or_applied_twice() {
                             let (l, v) = &mine[k];
                             truth[*k].lock().unwrap().1 += 1;
                             let len = if big { 40_000 } else { 24 };
+                            let len = if *k % 4 == 0 { 20_000 } else { len };
                             (l.id.clone(), l.incarnation, state(v + 1, len))
                         })
                         .collect();
@@ -447,7 +553,7 @@ fn no_acknowledged_save_is_lost_or_applied_twice() {
                     };
                     let ok = if replicated && s.replica().is_some() {
                         let through = s.sent_through().min(saves[0].version - 1);
-                        match journals[peer].append(&name, &sid, &saves, through) {
+                        match journals[peer].append(&name, &sid, &parts(&saves), through) {
                             // The answer from the replica can get lost too.
                             Ok(()) if roll(12) != 0 => {
                                 s.replicated(&sid, saves);

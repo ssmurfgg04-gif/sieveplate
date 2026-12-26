@@ -335,13 +335,12 @@ impl Vat {
                 Some(VatEntry::Live(e)) => e,
                 _ => unreachable!("live entry invariant"),
             };
-            // Rollback point: a full pre-turn snapshot, or — for durable
-            // cells with incremental state — change tracking from the
-            // current state (no whole-state serialization on the durable
-            // path). The policy is read once here: the handler cannot
-            // change it.
+            // Rollback point: a full pre-turn snapshot, or — for cells with
+            // incremental state — change tracking from the current state (no
+            // whole-state serialization on the turn path). The policy is
+            // read once here: the handler cannot change it.
             let (persist_on_turn, audit) = (entry.policy.persist_on_turn, entry.policy.audit);
-            let rp = if persist_on_turn && entry.cell.delta_begin() {
+            let rp = if entry.cell.delta_begin() {
                 RollbackPoint::Tracked
             } else {
                 let snap = entry.cell.snapshot();

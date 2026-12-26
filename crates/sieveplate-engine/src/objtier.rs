@@ -245,7 +245,7 @@ pub async fn restore_host_from_bucket(
     // Saves a node had acknowledged but not yet folded into the ordinary
     // checkpoints.
     let logged: std::collections::HashMap<String, sieveplate_store::savelog::Save> =
-        sieveplate_store::session::logged_saves(bucket.as_ref())
+        sieveplate_store::session::logged_saves(&bucket)
             .map_err(fence_err)?
             .into_iter()
             .map(|s| (s.id.clone(), s))
@@ -255,21 +255,13 @@ pub async fn restore_host_from_bucket(
         let Some((inc, _, bytes)) = ckpts.get(&id).map_err(fence_err)? else {
             continue;
         };
+        // (Only those newer than the checkpoint, within one incarnation.)
         let bytes = match logged.get(&id) {
-            Some(s) if s.incarnation >= inc => {
-                let meta = ckpts.meta(&id).map_err(fence_err)?;
-                let newer = meta.is_some_and(|(m, _)| {
-                    CheckpointStore::holds_save(&m, s.incarnation, s.version + 1)
-                });
-                if newer {
-                    bytes
-                } else {
-                    s.bytes.to_vec()
-                }
-            }
+            Some(s) if s.incarnation >= inc => s.bytes.to_vec(),
             _ => bytes,
         };
-        let export = decode_export(&bytes)?;
+        let mut export = decode_export(&bytes)?;
+        export.hash_state()?;
         host.import_cell(export).await?;
         out.push(id);
     }

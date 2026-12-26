@@ -77,6 +77,14 @@ for mode in pause partition bucket-partition; do
   run "second machine" validate $mode 16 $second
 done
 run "second machine" validate kill-pair 16 $second
+# With the claims `sieve run` has if the spec says nothing (sysdef/spec.rs).
+(
+  ttl=3000 hold=0
+  for mode in kill pause partition bucket-partition; do
+    run "default claims" validate $mode 16
+  done
+)
+port=$((port + 200)) # (taken in the subshell)
 if [ "$N" = 3 ]; then
   # Node 1 still runs 1.0.0; every node is killed once.
   run "upgrading" validate kill 16 "SIEVE_OLD_NODE_EXE=$PWD/bin/validate-base"

@@ -13,6 +13,7 @@
 //! Performance targets from the 2026 spec: cell creation/wake in the
 //! sub-millisecond range in-process; scale-to-zero < 10 ms.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,18 +25,18 @@ use crate::migration::MigrationRegistry;
 use crate::proc_cell::ProcCellManager;
 use crate::relay::RelayService;
 use crate::replication::ReplicationLedger;
-use crate::timer_service::TimerService;
+use crate::timer_service::{SystemClock, TimerFence, TimerService};
 #[cfg(feature = "wasm")]
 use crate::wasm_cell::WasmCellManager;
 use sieveplate_cells::builtin_registry;
 use sieveplate_core::{
     parse_port, spawn_vat, Cap, CapTable, CellError, DurableTimer, Envelope, Metrics, OutboxRelay,
-    Port, Promises, Rights, TimerQueue, Transaction, TransactionCoordinator,
+    Port, Promises, RecoveredStub, Rights, TimerQueue, Transaction, TransactionCoordinator,
     TransactionParticipant, TransactionPhase, VatCtrl, VatDeps, VatHandle, VatStatus,
 };
 use sieveplate_fabric::Fabric;
 use sieveplate_jail::SandboxPolicy;
-use sieveplate_store::{ContentStore, EventLog, Hash};
+use sieveplate_store::{ContentStore, EventLog, EventRecord, Hash};
 
 /// Cell isolation mode. `thread` (default): classic in-vat actor.
 /// `process`: a jailed OS process (seccomp + Landlock + mediated pipe).
@@ -111,6 +112,16 @@ pub struct CellExport {
     pub cell: sieveplate_core::VatCellExport,
     /// Snapshot bytes; the CAS hash (`cell.snapshot_hash`) must verify.
     pub bytes: Vec<u8>,
+}
+
+impl CellExport {
+    /// Fill in the hash of the state, if it was left out.
+    pub(crate) fn hash_state(&mut self) -> Result<(), CellError> {
+        if self.cell.snapshot_hash.is_empty() {
+            self.cell.snapshot_hash = sieveplate_store::snapshot_hash(&self.bytes)?;
+        }
+        Ok(())
+    }
 }
 
 /// Host configuration.
@@ -267,13 +278,21 @@ pub struct Host {
     /// Objects found unreachable by the last GC pass; a later pass deletes
     /// only objects still unreachable then (see `gc_pass`).
     gc_candidates: Arc<Mutex<std::collections::HashSet<String>>>,
+    boot_table: Arc<BootTable>,
 }
 
-/// On-disk data format this build writes and the newest it can read.
-/// Bump it whenever a change makes data unreadable to the previous
-/// release, and keep reading every older format (the upgrade gate,
-/// `scripts/upgrade-check.sh`, tests the last releases' data in CI).
-pub const DATA_FORMAT: u32 = 2;
+/// The newest on-disk data format this build reads. Bump it whenever a
+/// change makes data unreadable to the previous release, and keep reading
+/// every older format (the upgrade gate, `scripts/upgrade-check.sh`, tests
+/// the last releases' data in CI).
+///
+/// Format 3 has states of process and WebAssembly cells stored as what
+/// changed (`sieveplate_store::patchchain`). A directory is marked with it
+/// just before the first of those is written, so one that never holds any
+/// can still be opened by a build that reads up to format 2.
+pub const DATA_FORMAT: u32 = 3;
+/// What a new directory is marked with.
+const FIRST_FORMAT: u32 = 2;
 
 /// `<root>/FORMAT`: which data format a directory holds and which build
 /// wrote it last.
@@ -290,8 +309,8 @@ pub struct DataFormat {
 /// older, and readable).
 pub fn check_data_format(root: &Path) -> Result<(), CellError> {
     let path = root.join("FORMAT");
-    let here = DataFormat {
-        format: DATA_FORMAT,
+    let mut here = DataFormat {
+        format: FIRST_FORMAT,
         written_by: env!("CARGO_PKG_VERSION").to_string(),
     };
     match std::fs::read(&path) {
@@ -313,6 +332,7 @@ pub fn check_data_format(root: &Path) -> Result<(), CellError> {
                     here.written_by
                 )));
             }
+            here.format = here.format.max(found.format);
             if found == here {
                 return Ok(());
             }
@@ -321,13 +341,50 @@ pub fn check_data_format(root: &Path) -> Result<(), CellError> {
         Err(e) => return Err(e.into()),
     }
     std::fs::create_dir_all(root)?;
+    mark_data_format(root, &here)
+}
+
+fn mark_data_format(root: &Path, format: &DataFormat) -> Result<(), CellError> {
+    use std::io::Write as _;
     let tmp = root.join("FORMAT.tmp");
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec(&here).map_err(|e| CellError::Store(e.to_string()))?,
-    )?;
-    std::fs::rename(&tmp, &path)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(&serde_json::to_vec(format).map_err(|e| CellError::Store(e.to_string()))?)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, root.join("FORMAT"))?;
+    std::fs::File::open(root)?.sync_all()?;
     Ok(())
+}
+
+/// Lets states be stored as what changed, once the directory is marked so
+/// that an older build leaves it alone.
+pub(crate) struct ChangesAllowed {
+    root: PathBuf,
+    marked: Mutex<bool>,
+}
+
+impl ChangesAllowed {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.into(),
+            marked: Mutex::new(false),
+        }
+    }
+
+    /// May a state be stored as what changed? Marks the directory first.
+    pub(crate) fn yes(&self) -> bool {
+        let mut marked = self.marked.lock().unwrap_or_else(|p| p.into_inner());
+        if !*marked {
+            let format = DataFormat {
+                format: DATA_FORMAT,
+                written_by: env!("CARGO_PKG_VERSION").to_string(),
+            };
+            match mark_data_format(&self.root, &format) {
+                Ok(()) => *marked = true,
+                Err(e) => tracing::warn!(error = %e, "data format not marked: states stay whole"),
+            }
+        }
+        *marked
+    }
 }
 
 impl Host {
@@ -358,7 +415,22 @@ impl Host {
             Arc::new(fabric.clone()),
             Arc::clone(&metrics),
         );
-        let outbox_seq = relay.recover()?;
+        // The log is read once, for all that has to be known from it.
+        let records = log.records()?;
+        let outbox_seq = relay.recover_from(&records)?;
+        let mut dedup_seeds: HashMap<&str, Vec<String>> = std::thread::scope(|sc| {
+            let of_vat = |v| {
+                let (records, store) = (&records, &store);
+                sc.spawn(move || crate::compaction::dedup_keys(records, store, v))
+            };
+            let started: Vec<_> = cfg.vats.iter().map(|v| (v.as_str(), of_vat(v))).collect();
+            let done = started.into_iter().map(|(v, t)| (v, t.join()));
+            done.map(|(v, keys)| (v, keys.unwrap_or_default()))
+                .collect()
+        });
+        let mut timer_fence = TimerFence::default();
+        records.iter().for_each(|r| timer_fence.see(r));
+        let boot_table = BootTable::start(records, &store);
         {
             // Weak: links outlive a crashed host's log handle otherwise.
             let relay = Arc::downgrade(&relay);
@@ -407,7 +479,7 @@ impl Host {
                 relay: Some(Arc::clone(&relay) as Arc<dyn OutboxRelay>),
                 outbox_seq_start: outbox_seq.get(name).copied().unwrap_or(0),
                 tx_oracle: Some(Arc::clone(&oracle)),
-                dedup_seed: dedup_seed(&log, &store, name),
+                dedup_seed: dedup_seeds.remove(name.as_str()).unwrap_or_default(),
             });
             fabric.attach_local_vat(name, handle.sender());
             vats.push((name.clone(), handle));
@@ -426,6 +498,8 @@ impl Host {
             .clone()
             .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sieve")));
         let procs = Arc::new(ProcCellManager::new(Arc::clone(&store), worker_exe));
+        let changes = Arc::new(ChangesAllowed::new(&root));
+        procs.set_changes(Arc::clone(&changes));
         #[cfg(feature = "wasm")]
         let wasms = {
             let w = Arc::new(WasmCellManager::new(
@@ -435,6 +509,7 @@ impl Host {
             ));
             w.set_log(Arc::clone(&log));
             w.set_relay(&relay);
+            w.set_changes(changes);
             w
         };
         procs.set_log(Arc::clone(&log));
@@ -486,12 +561,14 @@ impl Host {
         // Durable timer firing: the queue survived on disk; this re-arms
         // it (timers scheduled before a restart fire after it) and fires
         // due deadlines at-least-once.
-        let timer_service = TimerService::new(
+        let timer_service = TimerService::with_fence(
             cfg.host.clone(),
             Arc::clone(&timers),
             Arc::new(fabric.clone()),
             Arc::clone(&log),
             Arc::clone(&metrics),
+            Arc::new(SystemClock::default()),
+            timer_fence,
         );
         timer_service.go();
 
@@ -536,6 +613,7 @@ impl Host {
             compactor: Mutex::new(None),
             gc_worker: Mutex::new(None),
             gc_candidates: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            boot_table,
         })
     }
 
@@ -959,6 +1037,34 @@ impl Host {
         );
     }
 
+    /// [`Self::cell_table`], from what the start of this host has read of
+    /// the log, if that is still there.
+    async fn table_at_boot(&self) -> Result<crate::recovery::CellTable, CellError> {
+        let Some((next, made)) = self.boot_table.take() else {
+            return self.cell_table();
+        };
+        let (log, store) = (Arc::clone(&self.log), Arc::clone(&self.store));
+        let table = tokio::task::spawn_blocking(move || {
+            let mut table = made
+                .join()
+                .map_err(|_| CellError::Other("reading the cell table failed".into()))??;
+            let since = log.records_since(next)?;
+            if since
+                .iter()
+                .any(|r| r.kind == crate::recovery::KIND_CHECKPOINT)
+            {
+                return crate::recovery::table_from_records(&since, &store);
+            }
+            table.apply(&since);
+            Ok(table)
+        });
+        match table.await {
+            Ok(Ok(t)) => Ok(t),
+            // As if it had never been made.
+            _ => self.cell_table(),
+        }
+    }
+
     /// Current cell table as replayed from the log (latest checkpoint, if
     /// any, plus everything after it).
     pub fn cell_table(&self) -> Result<crate::recovery::CellTable, CellError> {
@@ -1272,8 +1378,7 @@ impl Host {
         let state = match snap {
             Some(h) => Some((
                 h.to_string(),
-                self.store
-                    .get(h)
+                sieveplate_store::read_state(&self.store, h)
                     .map_err(|e| RecoverOov::Failed(e.to_string()))?
                     .ok_or(RecoverOov::MissingSnapshot)?,
             )),
@@ -1296,13 +1401,13 @@ impl Host {
                 #[cfg(feature = "wasm")]
                 {
                     self.wasms
-                        .create(
+                        .create_at(
                             &self.fabric,
                             spec.name.clone(),
                             spec.vat.clone(),
                             spec.template.clone(),
                             caps,
-                            state.map(|(_, b)| b),
+                            state.map(|(h, b)| (b, Some(h))),
                         )
                         .await
                         .map(|_| ())
@@ -1473,13 +1578,67 @@ impl Host {
         }
     }
 
+    /// Register the sleeping cells of one vat, if their snapshots are there.
+    async fn recover_asleep(
+        &self,
+        vat: &str,
+        cells: Vec<(String, RecoveredStub)>,
+        rep: &mut crate::recovery::RecoveryReport,
+    ) -> Result<(), CellError> {
+        let store = Arc::clone(&self.store);
+        let (here, gone): (Vec<_>, Vec<_>) = tokio::task::spawn_blocking(move || {
+            // One look on the disk each: several at a time.
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+            let each = cells.len().div_ceil(workers).max(1);
+            let there: Vec<bool> = std::thread::scope(|sc| {
+                let look = |c: &[(String, RecoveredStub)]| {
+                    c.iter()
+                        .map(|(_, s)| store.has(&s.snapshot))
+                        .collect::<Vec<bool>>()
+                };
+                let started: Vec<_> = (cells.chunks(each))
+                    .map(|c| sc.spawn(move || look(c)))
+                    .collect();
+                let done = started
+                    .into_iter()
+                    .flat_map(|t| t.join().unwrap_or_default());
+                done.collect()
+            });
+            let known = there.into_iter().chain(std::iter::repeat(false));
+            cells.into_iter().zip(known).partition(|(_, there)| *there)
+        })
+        .await
+        .map_err(|e| CellError::Other(format!("recovery: {e}")))?;
+        rep.missing_snapshot
+            .extend(gone.into_iter().map(|((k, _), _)| k));
+        let (keys, stubs): (Vec<String>, Vec<RecoveredStub>) =
+            here.into_iter().map(|(c, _)| c).unzip();
+        let done = match self.vat_handle(vat)?.recover_stubs(stubs).await {
+            Ok(d) => d,
+            Err(e) => {
+                let e = e.to_string();
+                rep.failed.extend(keys.into_iter().map(|k| (k, e.clone())));
+                return Ok(());
+            }
+        };
+        for (k, r) in keys.into_iter().zip(done) {
+            match r {
+                Ok(()) => rep.recovered.push(k),
+                Err(e) => rep.failed.push((k, e.to_string())),
+            }
+        }
+        Ok(())
+    }
+
     /// Restart recovery: re-register every thread cell that existed when
     /// the previous run stopped (or crashed), at its last committed
     /// snapshot. Call once, right after [`Host::start`] and before creating
     /// cells; cells already present are reported as failed, not replaced.
     pub async fn recover_cells(&self) -> Result<crate::recovery::RecoveryReport, CellError> {
-        let table = self.cell_table()?;
+        let table = self.table_at_boot().await?;
         let mut rep = crate::recovery::RecoveryReport::default();
+        // Sleeping cells are only registered: many at a time.
+        let mut asleep: BTreeMap<String, Vec<(String, RecoveredStub)>> = BTreeMap::new();
         for (k, e) in table.cells {
             let spec = e.spec;
             let fail = |rep: &mut crate::recovery::RecoveryReport, why: String| {
@@ -1517,33 +1676,19 @@ impl Host {
                 audit: spec.audit,
                 ..Default::default()
             };
-            let (tx, rx) = oneshot::channel();
             match e.snap {
-                Some(h) => {
-                    if !self.store.has(&h) {
-                        rep.missing_snapshot.push(k);
-                        continue;
-                    }
-                    let sent = vat
-                        .ctrl(VatCtrl::RecoverStub {
-                            name: spec.name.clone(),
-                            template: spec.template.clone(),
-                            caps,
-                            policy,
-                            snapshot: h,
-                            reply: tx,
-                        })
-                        .await;
-                    match sent {
-                        Ok(()) => match rx.await {
-                            Ok(Ok(())) => rep.recovered.push(k),
-                            Ok(Err(err)) => fail(&mut rep, err.to_string()),
-                            Err(_) => fail(&mut rep, "vat closed".into()),
-                        },
-                        Err(err) => fail(&mut rep, err.to_string()),
-                    }
+                Some(snapshot) => {
+                    let stub = RecoveredStub {
+                        name: spec.name,
+                        template: spec.template,
+                        caps,
+                        policy,
+                        snapshot,
+                    };
+                    asleep.entry(spec.vat).or_default().push((k, stub));
                 }
                 None => {
+                    let (tx, rx) = oneshot::channel();
                     let cell = match self.registry.build(&spec.template) {
                         Ok(c) => c,
                         Err(err) => {
@@ -1572,6 +1717,9 @@ impl Host {
                     }
                 }
             }
+        }
+        for (vat, cells) in asleep {
+            self.recover_asleep(&vat, cells, &mut rep).await?;
         }
         self.recover_prepared(&table.prepared, &table.prepared_coord, &mut rep)
             .await;
@@ -1625,30 +1773,40 @@ impl Host {
             .await?
             .into_iter()
             .map(|r| {
-                r.map(|(cell, bytes)| CellExport {
+                let (cell, bytes) = r?;
+                let mut e = CellExport {
                     vat: vat.to_string(),
                     cell,
                     bytes,
-                })
+                };
+                e.hash_state()?;
+                Ok(e)
             })
             .collect())
     }
 
     /// [`Self::export_states`], each in the form a cluster saves it in:
-    /// with the cell's post, which is also returned.
+    /// with the cell's post, which is also returned. Without `hashed` the
+    /// state's hash is left out: the save log has checksums of its own, and
+    /// for a large state the hash takes longer than all the rest.
     pub(crate) async fn export_saved(
         &self,
         vat: &str,
         names: Vec<String>,
+        hashed: bool,
     ) -> Result<Vec<Result<(Vec<u8>, sieveplate_core::Post), CellError>>, CellError> {
         let cells = self.vat_handle(vat)?.export_posts(names).await?;
         let one = |(state, post): (Result<_, CellError>, Option<sieveplate_core::Post>)| {
             let (cell, bytes) = state?;
-            let mut b = crate::objtier::encode_export(&CellExport {
+            let mut e = CellExport {
                 vat: vat.to_string(),
                 cell,
                 bytes,
-            })?;
+            };
+            if hashed {
+                e.hash_state()?;
+            }
+            let mut b = crate::objtier::encode_export(&e)?;
             let t = crate::mail::Trailer {
                 host: self.host.clone(),
                 post: post.unwrap_or_default(),
@@ -2207,6 +2365,7 @@ impl Host {
     /// with `drain_on_shutdown = false` vats are aborted mid-turn — the
     /// crash semantics the adversarial tests rely on.
     pub async fn shutdown(&self) {
+        self.boot_table.end();
         self.stop_gc();
         self.stop_auto_compaction();
         self.stop_scrubber();
@@ -2402,9 +2561,57 @@ fn gc_pass(
     Ok((removed, freed))
 }
 
-fn dedup_seed(log: &EventLog, store: &ContentStore, vat: &str) -> Vec<String> {
-    let records = log.records().unwrap_or_default();
-    crate::compaction::dedup_keys(&records, store, vat)
+/// The cell table of the log as it was when the host started, made in the
+/// background from the records that had to be read anyway. Kept for the
+/// [`Host::recover_cells`] that usually follows at once.
+struct BootTable(Mutex<Option<(u64, TableThread)>>);
+
+type TableThread = std::thread::JoinHandle<Result<crate::recovery::CellTable, CellError>>;
+
+impl BootTable {
+    /// Given up after this long, as it can be large.
+    const KEPT: Duration = Duration::from_secs(60);
+
+    fn start(records: Vec<EventRecord>, store: &Arc<ContentStore>) -> Arc<Self> {
+        let next = records.last().map_or(0, |r| r.seq + 1);
+        let store = Arc::clone(store);
+        let made = std::thread::Builder::new()
+            .name("sieve-boot-table".into())
+            .spawn(move || {
+                let table = crate::recovery::table_from_records(&records, &store);
+                // Nobody has to wait until all of it is freed.
+                std::thread::spawn(move || drop(records));
+                table
+            })
+            .ok();
+        let me = Arc::new(Self(Mutex::new(made.map(|t| (next, t)))));
+        let kept = Arc::downgrade(&me);
+        tokio::spawn(async move {
+            tokio::time::sleep(Self::KEPT).await;
+            if let Some(t) = kept.upgrade() {
+                drop(t.take());
+            }
+        });
+        me
+    }
+
+    /// End it, so that it does not hold on to the store.
+    fn end(&self) {
+        if let Some((_, t)) = self.take() {
+            let _ = t.join();
+        }
+    }
+
+    /// The table, and from which record on it knows nothing.
+    fn take(&self) -> Option<(u64, TableThread)> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+}
+
+impl Drop for BootTable {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 /// A thread cell's `cell.spec` JSON, encoded in per-thread scratch buffers

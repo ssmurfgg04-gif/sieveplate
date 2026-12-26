@@ -20,6 +20,7 @@
 ## Benchmarks and evidence
 - [Benchmark history](benchmark-history.md)
 - [Several machines, simulated](multi-node-results.md)
+- [Saves, messages and recovery, before and after](feel-2026-12-25.md) (Dec 25)
 - [Against Kameo, Ractor, Actix and Orleans](../comparisons/actors/RESULTS.md)
 - [Final benchmark report](FINAL-BENCHMARK-REPORT.md)
 - [The audit's slow spots, before and after](audit-2026-12-26.md) (Dec 26)

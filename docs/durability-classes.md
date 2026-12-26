@@ -137,3 +137,24 @@ of 3 interleaved rounds), durable small kv put vs state size:
 
 YCSB single-cell durable: A 78->1,229 ops/s, B 79->2,253, C 79->2,260,
 F 53->1,334. Recovery cost now includes replaying at most 64 deltas.
+
+## States saved as what changed
+
+Cells whose state is opaque bytes to the host (process and WebAssembly cells,
+and every cell in cluster mode) are saved as a list of the bytes that differ
+from the save before, when their state is larger than 4 KiB (16 KiB in a
+cluster) and that list is smaller than half of it:
+
+- **On one machine** the state is a chain of links in the blob store
+  (`sieveplate_store::patchchain`). After 64 links, or once the links add up
+  to more than the state itself, it is written whole again. Every link holds the
+  checksum of the state it leads to, and that is checked on reading.
+- **In a cluster** the changes go into the node's save log, and the same
+  chain goes into the cell's checkpoint in the store.
+- **A process cell's worker** sends its host only what a turn changed.
+- `fsck`, `gc`, `scrub` and `backup` follow the links.
+
+A data directory that holds such a state is marked data format 3 the moment
+the first one is written, see [upgrades](upgrades.md#data-format-marker).
+
+Numbers: [saves, messages and recovery](feel-2026-12-25.md).

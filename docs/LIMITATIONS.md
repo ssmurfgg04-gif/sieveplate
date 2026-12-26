@@ -25,11 +25,10 @@ fixed are in [limitations-history.md](limitations-history.md).
   to balance it.
 - **Rust cells only.** Process and WebAssembly cells, and the Python and
   TypeScript kits, cannot join a cluster.
-- **Failover takes at least the claim plus the hold.** That is 10 seconds with
-  the defaults (5 + 5) and 2 seconds at the shortest settings measured with
-  one store. A machine that is frozen, not dead, is noticed only by these
-  timeouts.
-- **Every write saves the whole cell**, so large cells are slow in a cluster.
+- **Failover takes at least the claim**, 3 seconds with the defaults. A machine
+  that is frozen, not dead, is noticed only by this timeout, and one that
+  freezes for longer than it loses its cells.
+- **A cell that changes most of a large state at once** still saves all of it.
 - **Quorum stores** have a fixed set of buckets, and do not survive a bucket
   that goes back to older data.
 - **Second-machine saves** (off by default) can lose about the last 0.2
@@ -65,10 +64,14 @@ The full model: [SECURITY.md](../SECURITY.md).
   can undo it. Batches within one vat do wait.
 - **Repeats are recognised within limits.** A vat remembers the last 100,000
   message keys. A message sent again after more than that is applied again.
-- **Whole-state saves.** `builtin:kv` and the kits write just what changed. For
-  other cells the host writes only the 1 KiB pieces that changed, but it still
-  asks the cell for its whole state after every durable message, and writes a
-  list of all the pieces (about 7% of the state).
+- **Process cells answer before their save is on disk**, unless the turn also
+  sent a message. If the cell's process or the host dies in that moment, a
+  change that was already answered is lost.
+- **Whole-state saves.** `builtin:kv`, the kits, process and WebAssembly cells,
+  and cells in a cluster write what changed. For Rust cells without
+  `take_delta` on one machine the host writes only the 1 KiB pieces that
+  changed, but it still asks the cell for its whole state after every durable
+  message, and writes a list of all the pieces (about 7% of the state).
 
 ## Speed and size
 
@@ -79,13 +82,13 @@ The full model: [SECURITY.md](../SECURITY.md).
   ([tables](benchmarks-standard-2026-12-15.md), Dec 17).
 - **Disk sync sets the pace of durable writes**, and 2 vats can be slower than
   1 at 16 senders, because one vat batches better.
-- **Waking many cells from disk at once takes time.** With 1 million cells of 1
-  to 16 KiB on one event loop, 1,000 wakes took 1.9 seconds and 10,000 took
-  15.3. Of 100,000 at once, 24,028 were refused as `Overloaded`, as intended
-  ([run](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51721829884),
-  Dec 25). An event loop (vat) wakes its cells one after another.
-- **Memory is not all handed back.** After destroying every cell, a process
-  kept 74 to 89% of its peak memory (Dec 16, up to 25 million cells).
+- **Waking many cells from disk at once takes time.** With 200,000 cells of 1
+  to 16 KiB on one event loop, 1,000 wakes took 0.15 seconds, 10,000 took 1.0
+  and 50,000 took 3.9 ([measured](audit-2026-12-26.md#waking-many-cells), Dec
+  26). Messages that find no room in the queue in time are refused as
+  `Overloaded`.
+- **Not all memory is handed back.** After destroying 5 million cells a process
+  kept 197 MB of a peak of 2,573 MB (Dec 26).
 - **Replay cells recover slowly**: 4.1 seconds for 1,000 messages since the
   last checkpoint of a 1 MiB cell.
 

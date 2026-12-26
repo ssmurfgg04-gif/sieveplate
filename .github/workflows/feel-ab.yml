@@ -1,0 +1,100 @@
+# The waits a user feels, before and after, on one runner per job: saving a
+# cell with a lot of state (in a process, in WebAssembly, in a cluster),
+# one message passed on through a cluster, a dead node's cells coming back,
+# and a restart with 100,000 cells. Both trees build the same bench file
+# (crates/sieveplate-engine/examples/feel_bench.rs) and take turns.
+name: feel-ab
+
+on:
+  push:
+    branches: ["feel-ab-*"]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "commit to compare against"
+        default: "683f32d"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: feel-ab-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE: ${{ inputs.base || '683f32d' }}
+
+jobs:
+  ab:
+    name: ${{ matrix.case }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { case: process, rounds: 3 }
+          - { case: wasm, rounds: 3 }
+          - { case: cluster, rounds: 3 }
+          - { case: cluster-s3, rounds: 3 }
+          - { case: chain, rounds: 3 }
+          - { case: takeover, rounds: 1 }
+          - { case: restart, rounds: 2 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build both trees (same bench file)
+        run: |
+          B="--release -p sieveplate-engine --features wasm --example feel_bench"
+          C="--release -p sieveplate-ctl --bin sieve"
+          cargo build $B && cargo build $C
+          cp target/release/examples/feel_bench /tmp/after && cp target/release/sieve /tmp/after-sieve
+          git worktree add /tmp/before-src "$BASE"
+          cp crates/sieveplate-engine/examples/feel_bench.rs /tmp/before-src/crates/sieveplate-engine/examples/
+          cd /tmp/before-src && export CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before
+          cargo build $B && cargo build $C
+          cp $CARGO_TARGET_DIR/release/examples/feel_bench /tmp/before && cp $CARGO_TARGET_DIR/release/sieve /tmp/before-sieve
+      - name: object store
+        if: matrix.case == 'cluster-s3'
+        run: ./scripts/minio.sh 9000
+      - name: run
+        env:
+          CASE: ${{ matrix.case }}
+          ROUNDS: ${{ matrix.rounds }}
+        run: |
+          mkdir -p out; { nproc; grep -m1 'model name' /proc/cpuinfo; df -T "$PWD" | tail -1; } | tee out/machine.txt
+          for i in $(seq "$ROUNDS"); do
+            for v in before after; do
+              D="$PWD/bench-disk/$v"; mkdir -p bench-disk
+              case $CASE in
+                process) set -- process "$D" /tmp/$v-sieve ;;
+                wasm) set -- wasm "$D" examples/cells/replay-kit.wasm ;;
+                cluster) set -- cluster "$D" ;;
+                cluster-s3)
+                  export SIEVE_S3_ENDPOINT=http://127.0.0.1:9000 SIEVE_S3_BUCKET=sieve
+                  export SIEVE_S3_ACCESS_KEY=minioadmin SIEVE_S3_SECRET_KEY=minioadmin
+                  set -- cluster "$D" "s3:$v-$i" ;;
+                chain) set -- chain "$D" 5 ;;
+                takeover)
+                  # The claim settings `sieve run` has in each tree.
+                  src=$PWD; [ $v = after ] || src=/tmp/before-src
+                  ms() { grep -A1 "fn default_$1_ms" "$src/crates/sieveplate-sysdef/src/spec.rs" | tail -1 | tr -dc 0-9; }
+                  scan=500; grep -q '(wait / 10)' "$src/crates/sieveplate-ctl/src/run.rs" && scan=$(($(ms lease_ttl) / 10))
+                  set -- takeover "$D" "$(ms lease_ttl)" "$(ms loss_hold)" $scan ;;
+                restart) set -- restart "$D" 100000 ;;
+              esac
+              /tmp/$v "$@" 2>>out/$v.err | sed "s/^RESULT /$v /" | tee -a out/ab.log
+              [ "${PIPESTATUS[0]}" = 0 ] || { tail -20 out/$v.err; exit 1; }
+            done
+          done
+      - name: summary (median of the rounds)
+        if: always()
+        run: python3 scripts/feel-summary.py out/ab.log | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: feel-ab-${{ matrix.case }}
+          path: out/

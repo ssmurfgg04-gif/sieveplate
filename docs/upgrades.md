@@ -21,7 +21,10 @@ How this is held to:
 ## Data format marker
 
 Each data directory holds `FORMAT` (`{"format": 2, "written_by": "0.1.1"}`),
-written on start. A build that finds a **newer** format than it reads
+written on start. Format 3 adds process and WebAssembly states larger than
+4 KiB that are saved as [what changed](durability-classes.md#states-saved-as-what-changed).
+A directory is only marked 3 once it holds one of those, so without such
+cells you can still go back to 1.0.0. A build that finds a **newer** format than it reads
 refuses to start, says which version wrote the data, and changes nothing:
 
 ```text
@@ -54,6 +57,10 @@ only safe between nodes newer than 1.0.0: a message to a cell on a 1.0.0
 node waits until that node is upgraded or its cell moves, and a cell that a
 1.0.0 node takes over loses the messages it had not delivered yet, as every
 cell did before, and forgets which ones it has applied.
+
+If the spec does not set `lease_ttl_ms` and `loss_hold_ms`, 1.0.0 nodes use
+its longer defaults until they are upgraded too. Nodes with different
+settings are safe together.
 
 ## Going back (downgrade)
 

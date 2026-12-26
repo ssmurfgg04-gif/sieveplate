@@ -412,9 +412,12 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         wait_for_bucket(&bucket).await;
         cluster_tasks.push(node.start_renewal());
         let mine = cluster_boot(&node, &specs).await;
-        let scan = std::time::Duration::from_millis(
-            (cc.lease_ttl_ms.min(cc.loss_hold_ms) / 5).clamp(20, 500),
-        );
+        // How exactly the end of a lost node's claim is met.
+        let wait = match cc.loss_hold_ms {
+            0 => cc.lease_ttl_ms,
+            hold => hold.min(cc.lease_ttl_ms),
+        };
+        let scan = std::time::Duration::from_millis((wait / 10).clamp(20, 500));
         cluster_tasks.push(node.start_failover("", scan, 16));
         if let Some(u) = &api_url {
             let u = u.clone();
