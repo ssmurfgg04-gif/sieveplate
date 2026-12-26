@@ -40,9 +40,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - {name: old, ref: 855a7ae5}
-          - {name: main, ref: 7632e6a8}
-          - {name: new, ref: b6eb5af0}
+          - {name: old, ref: 855a7aedca006f3431b569f9300d9c14cbe3be9f}
+          - {name: main, ref: 7632e6a88fcf396f4da724f3513818ce07e3022f}
+          - {name: new, ref: b6eb5af1d2c2a3bc31a3c5e584919f47001d7f9a}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
