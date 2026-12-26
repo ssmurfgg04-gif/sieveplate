@@ -80,8 +80,9 @@ The full model: [SECURITY.md](../SECURITY.md).
   ([tables](../comparisons/actors/RESULTS.md)). With its log on, Akka was up to
   38 times faster on the Savina suite
   ([tables](benchmarks-standard-2026-12-15.md), Dec 17).
-- **Disk sync sets the pace of durable writes**, and 2 vats can be slower than
-  1 at 16 senders, because one vat batches better.
+- **Disk sync sets the pace of durable writes**, and with few senders 2 vats
+  can be slower than 1, because one vat batches better
+  ([measured](audit-2026-12-26.md#the-event-log-shared-by-many-vats)).
 - **Waking many cells from disk at once takes time.** With 200,000 cells of 1
   to 16 KiB on one event loop, 1,000 wakes took 0.15 seconds, 10,000 took 1.0
   and 50,000 took 3.9 ([measured](audit-2026-12-26.md#waking-many-cells), Dec

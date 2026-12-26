@@ -118,3 +118,7 @@ on the same host, were never reported to the caller, who waited out its time
 limit; a sleeping cell whose state could not be read when it was woken was
 gone until the next restart; and a restart undid an undecided transaction even if it could not save
 the decision to abort (`lost_failures.rs`).
+The audit's five slow spots, Dec 26: whole-state saves, the transaction ledger,
+waking many cells and memory after destroying cells are fixed; the event log
+was not what held durable messages up, answers written to disk were
+([causes and numbers](audit-2026-12-26.md)).
