@@ -83,11 +83,10 @@ The full model: [SECURITY.md](../SECURITY.md).
 - **Disk sync sets the pace of durable writes**, and with few senders 2 vats
   can be slower than 1, because one vat batches better
   ([measured](audit-2026-12-26.md#the-event-log-shared-by-many-vats)).
-- **Waking many cells from disk at once takes time.** With 200,000 cells of 1
-  to 16 KiB on one event loop, 1,000 wakes took 0.15 seconds, 10,000 took 1.0
-  and 50,000 took 3.9 ([measured](audit-2026-12-26.md#waking-many-cells), Dec
-  26). Messages that find no room in the queue in time are refused as
-  `Overloaded`.
+- **Waking many cells from disk at once takes time.** 10,000 wakes on one event
+  loop took 1.0 seconds on a fast disk and 4.2 on a slow one. More than
+  65,536 messages waiting for one loop are refused as `Overloaded`, as intended
+  ([measured](audit-2026-12-26.md#waking-many-cells), Dec 26).
 - **Not all memory is handed back.** After destroying 5 million cells a process
   kept 197 MB of a peak of 2,573 MB (Dec 26).
 - **Replay cells recover slowly**: 4.1 seconds for 1,000 messages since the
