@@ -59,12 +59,14 @@ jobs:
       - name: run
         env:
           CASE: ${{ matrix.case }}
-          ROUNDS: ${{ fromJSON('{"storm":2, "state":3, "ledger":3, "turns":7, "memory":1, "cells":5}')[matrix.case] }}
+          ROUNDS: ${{ fromJSON('{"storm":2, "state":3, "ledger":3, "turns":40, "memory":1, "cells":5}')[matrix.case] }}
         run: |
           mkdir -p out bench-disk
           { nproc; grep -m1 'model name' /proc/cpuinfo; df -T "$PWD" | tail -1; } | tee out/machine.txt
           for i in $(seq "$ROUNDS"); do
-            for v in before after; do
+            # (Taking turns at going first: the disk is slower for the second.)
+            if [ $((i % 2)) = 1 ]; then order="before after"; else order="after before"; fi
+            for v in $order; do
               D="$PWD/bench-disk/$v"
               case $CASE in
                 memory)
