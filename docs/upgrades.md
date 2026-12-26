@@ -49,6 +49,12 @@ node waits until that node is upgraded or its cell moves, and a cell that a
 1.0.0 node takes over loses the messages it had not delivered yet, as every
 cell did before, and forgets which ones it has applied.
 
+The coordinator's transaction ledger (`transactions.json`) is added to instead
+of rewritten since then. It is still one JSON list, and 1.0.0 reads it: the
+last entry of a transaction counts. Only a save that a crash cut off is
+something 1.0.0 does not understand; start the newer version once and let it
+save a transaction before you go back.
+
 ## Going back (downgrade)
 
 Older builds are not guaranteed to read newer data (v0.1.1 cannot read

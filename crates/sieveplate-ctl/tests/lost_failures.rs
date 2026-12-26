@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use sieveplate_core::{Envelope, Port, TransactionParticipant, TransactionPhase};
 use sieveplate_engine::{CellSpec, Host, HostConfig, Isolation};
+use sieveplate_store::failpoint;
 
 /// Longer than anything here takes; a caller that is told nothing waits it
 /// out, and the tests check that none does.
@@ -135,8 +136,8 @@ async fn work_is_not_undone_before_the_abort_is_on_disk() {
     let tx = prepared(&h).await;
     stop(h).await;
 
-    let in_the_way = dir.join("transactions.json.tmp");
-    std::fs::create_dir(&in_the_way).unwrap();
+    let ledger = format!("ledger:{}", dir.join("transactions.json").display());
+    failpoint::arm(&ledger, failpoint::FailAction::Always);
     let h = host("a", &dir);
     let rep = h.recover_cells().await.unwrap();
     assert_eq!(rep.tx_aborted.len(), 0, "{rep:?}");
@@ -150,7 +151,7 @@ async fn work_is_not_undone_before_the_abort_is_on_disk() {
     assert_eq!(count(&h, "buyer").await, 3);
     stop(h).await;
 
-    std::fs::remove_dir(&in_the_way).unwrap();
+    failpoint::disarm(&ledger);
     let h = host("a", &dir);
     let rep = h.recover_cells().await.unwrap();
     assert!(rep.is_clean(), "{rep:?}");
