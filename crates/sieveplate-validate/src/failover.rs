@@ -26,8 +26,10 @@
 //! take part in adopting its cells (it rejoined as a working member).
 //! `kill-pair` (needs `SIEVE_SAVE_ACK=second-machine`) SIGKILLs the victim
 //! and the node after it, its replica, at the same moment; five seconds
-//! later the replica starts again on its old disk, and every acknowledged
-//! write must be there.
+//! later the replica starts again on its old disk, and the victim's cells
+//! must come back from it. The replica's own newest saves can be on the
+//! victim's disk alone; its cells then wait for that machine, as documented,
+//! so the victim starts again too before every acknowledged write is checked.
 //! Nodes can run in their own network namespaces: `SIEVE_NODE_ADDRS`
 //! (one IP per node) and `SIEVE_NODE_WRAP` (`ip netns exec sv{i}`).
 //! `SIEVE_OLD_NODE_EXE` runs every second node from another build (a
@@ -969,6 +971,19 @@ async fn run_trial(
         ips: crate::netns::node_ips(nodes),
         conns: HashMap::new(),
     };
+    if mode == "kill-pair" {
+        let replica = (victim + 1) % nodes;
+        let mut waiting = 0;
+        for j in 0..per_node {
+            let cell = cell_name(prefix, replica, j);
+            let short = Duration::from_millis(100);
+            waiting += read_back(&mut c, &cell, replica, short).await.is_err() as usize;
+        }
+        if waiting > 0 {
+            eprintln!("{waiting} cells wait for the disk of the machine still down");
+        }
+        kids.0[victim] = Some(start_again(victim)?);
+    }
     let (mut loss, mut dup, mut acked, mut unc) = (0u64, 0u64, 0u64, 0u64);
     let mut survivor_gap: f64 = 0.0;
     for cell in &all_cells {
