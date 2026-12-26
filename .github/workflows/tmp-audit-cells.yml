@@ -1,0 +1,18 @@
+name: tmp-audit-cells
+on:
+  push:
+    branches: ["tmp/audit-cells"]
+permissions:
+  contents: read
+jobs:
+  cells:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/rust-setup
+      - run: cargo build --release -p sieveplate-validate --features cells
+      - run: |
+          sudo mkdir -p /mnt/c && sudo chown $USER /mnt/c
+          ./target/release/sieveplate-validate cells /mnt/c 1000000
+          grep -m1 "model name" /proc/cpuinfo
