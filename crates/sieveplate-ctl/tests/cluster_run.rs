@@ -109,15 +109,17 @@ fn http(port: u16, path: &str, body: &[u8]) -> (u16, Option<String>, Vec<u8>) {
         return (0, None, Vec::new());
     };
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    write!(
-        s,
+    let head = format!(
         "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    )
-    .unwrap();
-    s.write_all(body).unwrap();
+    );
+    // The tests kill nodes while others talk to them: a request that cannot
+    // be written got no answer, like one that is not answered.
+    let sent = s
+        .write_all(head.as_bytes())
+        .and_then(|()| s.write_all(body));
     let mut raw = Vec::new();
-    if s.read_to_end(&mut raw).is_err() || raw.is_empty() {
+    if sent.is_err() || s.read_to_end(&mut raw).is_err() || raw.is_empty() {
         return (0, None, Vec::new());
     }
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
