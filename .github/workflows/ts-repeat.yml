@@ -1,0 +1,28 @@
+name: ts-repeat
+on: { push: { branches: ["flake/ts-cluster"] } }
+permissions: { contents: read }
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy: { fail-fast: false, matrix: { ref: [new, old] } }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { fetch-depth: 0 }
+      - uses: ./.github/actions/rust-setup
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: "24" }
+      - run: |
+          [ ${{ matrix.ref }} = new ] || git checkout -q b6eb5af1d2c2a3bc31a3c5e584919f47001d7f9a -- crates
+          cargo build --release -p sieveplate-ctl
+      - working-directory: kits/typescript
+        run: |
+          export SIEVE_BIN=$GITHUB_WORKSPACE/target/release/sieve
+          npm ci --ignore-scripts >/dev/null
+          mkdir /tmp/o
+          one() { timeout -k 2 60 node --test --test-name-pattern="machines of a cluster" test/kit.test.ts > /tmp/o/$1 2>&1 || { mv /tmp/o/$1 /tmp/o/bad.$1; }; }
+          export -f one
+          seq 400 | xargs -P 4 -I{} bash -c 'one {}'
+          echo "RESULT ${{ matrix.ref }} runs=400 failed=$(ls /tmp/o | grep -c bad) ended-own=$(grep -l 'ended by another' /tmp/o/* | wc -l)"
+          for f in $(ls /tmp/o/bad.* 2>/dev/null | head -3); do echo "== $f"; grep -vE "^#" $f | head -30 | cut -c1-250; done
+          for i in $(seq 10); do node --test "test/*.test.ts" 2>&1 | grep -E "^(ℹ|#) (pass|fail)" | tr '\n' ' '; done; echo
