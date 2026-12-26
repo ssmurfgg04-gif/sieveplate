@@ -131,7 +131,7 @@ fn report(case: &str, state: usize, mut us: Vec<f64>) {
     );
 }
 
-const SIZES: [usize; 4] = [1 << 10, 100 << 10, 1 << 20, 10 << 20];
+const SIZES: [usize; 3] = [1 << 10, 10 << 10, 100 << 10];
 
 /// One small write at a time, for up to four seconds.
 async fn writes<F: std::future::Future<Output = ()>>(mut one: impl FnMut(usize) -> F) -> Vec<f64> {

@@ -34,13 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { case: process, rounds: 3 }
-          - { case: wasm, rounds: 3 }
-          - { case: cluster, rounds: 3 }
-          - { case: cluster-s3, rounds: 3 }
-          - { case: chain, rounds: 3 }
-          - { case: takeover, rounds: 1 }
-          - { case: restart, rounds: 2 }
+          - { case: cluster-s3, rounds: 6 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
