@@ -697,6 +697,9 @@ impl Fabric {
 
     fn handle_disconnect(&self, host: &str) {
         let self_host = self.inner.host.clone();
+        // Mesh withdrawal: forget everything that routed via `host`, before
+        // any caller hears of it and may try again.
+        let withdrawn = self.inner.mesh.remove_peer(host);
         let mut inflight = self
             .inner
             .inflight
@@ -729,9 +732,7 @@ impl Fabric {
             }
         }
         drop(inflight);
-        // Mesh withdrawal: forget everything that routed via `host`, then
-        // poison those destinations to the surviving peers.
-        let withdrawn = self.inner.mesh.remove_peer(host);
+        // Poison the withdrawn destinations to the surviving peers.
         if !withdrawn.is_empty() {
             self.spawn_announce(Some(withdrawn));
         }

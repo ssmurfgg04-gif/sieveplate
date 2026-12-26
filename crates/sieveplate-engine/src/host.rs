@@ -788,12 +788,11 @@ impl Host {
         // Decision: durable in the ledger before participants learn of it.
         let committed = {
             let mut coord = self.transactions.lock().unwrap_or_else(|p| p.into_inner());
-            coord.prepare(&tx.id)?;
             let epoch = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos() as u64;
-            coord.commit(&tx.id, epoch)?
+            coord.commit_prepared(&tx.id, epoch)?
         };
         // Apply the decision (best-effort; see the crash-semantics note).
         for p in &committed.participants {

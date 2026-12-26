@@ -1,6 +1,7 @@
 //! The vat's transactional turn: run, stage, group-commit and roll back turns (split out of `vat.rs`, review N6).
 
 use super::*;
+use sieveplate_store::StoredChunks;
 
 impl Vat {
     // -----------------------------------------------------------------
@@ -78,14 +79,27 @@ impl Vat {
     /// Runs and empties `batch` (the caller keeps the buffer).
     pub(super) async fn process_batch(&mut self, batch: &mut Vec<Envelope>) {
         let mut tb = std::mem::take(&mut self.tb_spare);
-        for env in batch.drain(..) {
+        // Sleeping cells are woken together, if there is a reason to look
+        // for them: the batch before this one, or a turn of this one, had to
+        // wake a cell. Cells that are awake pay nothing for it.
+        let mut looked = std::mem::take(&mut self.woke);
+        if looked {
+            self.wake_ahead(batch).await;
+        }
+        let mut left = batch.drain(..);
+        while let Some(env) = left.next() {
             if is_special(&env) {
                 self.commit_group(&mut tb).await;
                 self.special_turn(env).await;
             } else {
                 self.run_turn(env, &mut tb).await;
             }
+            if self.woke && !looked {
+                looked = true;
+                self.wake_ahead(left.as_slice()).await;
+            }
         }
+        drop(left);
         // Same-vat sends released by the turns above (and by earlier
         // batches), in release order, bounded per batch. A durable turn's
         // sends are only released after its group commit, so commit before
@@ -474,6 +488,10 @@ impl Vat {
                         env.dedup.as_deref(),
                         redo,
                         rebase,
+                        match &rollback_point {
+                            RollbackPoint::Full(Ok(before)) => Some(before),
+                            _ => None,
+                        },
                     );
                     match staged {
                         Err(e) => {
@@ -614,6 +632,7 @@ impl Vat {
         dedup_key: Option<&str>,
         redo: Option<Vec<u8>>,
         rebase: bool,
+        before: Option<&Vec<u8>>,
     ) -> Result<StagedTurn, CellError> {
         let prev_chain = self
             .live_entry(cname)
@@ -622,11 +641,11 @@ impl Vat {
             .clone();
         // Delta link when the cell tracks its changes and the chain is
         // within budget; otherwise a full checkpoint (as before).
-        let link = match (&redo, &prev_chain) {
+        let link = match (&redo, prev_chain.as_deref()) {
             // Read-only / no-op turn: the state is unchanged, so the turn
             // commits the current chain head again (no new object at all).
-            (Some(redo), Some(c)) if redo.is_empty() => Some((None, c.clone())),
-            (Some(redo), Some(c))
+            (Some(redo), Some(Saved::Delta(c))) if redo.is_empty() => Some((None, c.clone())),
+            (Some(redo), Some(Saved::Delta(c)))
                 if c.dseq < DELTA_MAX_LINKS
                     && c.chain_bytes + redo.len() as u64
                         <= (c.state_len / 2).max(DELTA_MIN_BUDGET) =>
@@ -645,13 +664,13 @@ impl Vat {
                     .inc(crate::metrics::Ctr::DeltaBytes, redo.len() as u64);
                 Some((
                     Some(dh),
-                    Box::new(ChainPos {
+                    ChainPos {
                         base: c.base.clone(),
                         head: hh,
                         dseq: c.dseq + 1,
                         chain_bytes: c.chain_bytes + redo.len() as u64,
                         state_len: c.state_len,
-                    }),
+                    },
                 ))
             }
             _ => None,
@@ -666,41 +685,63 @@ impl Vat {
                     }
                     attrs.push(("dseq".to_string(), pos.dseq.to_string()));
                 }
-                (pos.head.clone(), Some(pos), attrs)
+                (pos.head.clone(), Some(Saved::Delta(pos)), attrs)
             }
             None => {
-                let bytes = {
-                    let e = self
-                        .live_entry(cname)
-                        .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
-                    e.cell.snapshot()?
-                };
+                let e = self
+                    .live_entry(cname)
+                    .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
+                let bytes = e.cell.snapshot()?;
                 self.metrics
                     .bump("state_bytes_serialized", bytes.len() as u64);
-                let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
-                    .map_err(CellError::from)?;
-                let pos = (redo.is_some() || rebase).then(|| {
-                    Box::new(ChainPos {
+                if redo.is_some() || rebase {
+                    let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
+                        .map_err(CellError::from)?;
+                    self.metrics.count("delta_checkpoints");
+                    let pos = ChainPos {
                         base: h.clone(),
                         head: h.clone(),
                         dseq: 0,
                         chain_bytes: 0,
                         state_len: bytes.len() as u64,
-                    })
-                });
-                if pos.is_some() {
-                    self.metrics.count("delta_checkpoints");
+                    };
+                    (h, Some(Saved::Delta(pos)), Vec::new())
+                } else {
+                    // The state as a whole; only the chunks of it that this
+                    // turn changed are written.
+                    let old = before.map(Vec::as_slice).unwrap_or_default();
+                    let found;
+                    let stored = match prev_chain.as_deref() {
+                        Some(Saved::Chunks(c)) => Some(c),
+                        // First durable turn since it was woken.
+                        _ => {
+                            let large = old.len() > sieveplate_store::SNAPSHOT_CHUNK_THRESHOLD;
+                            let last = e.last_snapshot.as_ref().filter(|_| large);
+                            let last = last.map(bytes_to_hex);
+                            found = last.and_then(|h| StoredChunks::find(&self.store, &h, old));
+                            found.as_ref()
+                        }
+                    };
+                    let (h, chunks) = match stored {
+                        Some(c) => c.put_next(&self.store, old, &bytes),
+                        None => StoredChunks::put(&self.store, &bytes),
+                    }
+                    .map_err(CellError::from)?;
+                    (h, chunks.map(Saved::Chunks), Vec::new())
                 }
-                (h, pos, Vec::new())
             }
         };
         // Transactional outbox: serialize the delivery set into its own
         // content-addressed object so the snapshot and the outgoing
         // messages reach disk in ONE store flush (one fsync batch), and the
         // `turn.ok` record pins the outbox by hash. Empty turns skip the
-        // object entirely — the no-send hot path pays nothing.
+        // object entirely — the no-send hot path pays nothing. So does a
+        // turn that only answers a caller on this host: the caller waits in
+        // memory, and after a crash nobody is left to get the answer.
+        let only_answers_here = matches!(durable,
+            [e] if e.kind == Envelope::KIND_REPLY && e.to.host == self.host);
         let mut outbox_attr: Option<(String, u64, usize)> = None;
-        if !durable.is_empty() {
+        if !durable.is_empty() && !only_answers_here {
             let payload = bincode::serialize(durable)
                 .map_err(|e| CellError::Store(format!("outbox encode failed: {e}")))?;
             let oh = self.store.put_deferred(&payload).map_err(CellError::from)?;
@@ -730,7 +771,7 @@ impl Vat {
         // later turn of the same batch links onto this one. A failed group
         // commit puts `prev_chain` back.
         if let Some(VatEntry::Live(e)) = self.entries.get_mut(cname) {
-            e.chain = new_chain;
+            e.chain = new_chain.map(Box::new);
         }
         Ok((h, oseq, attrs, prev_chain))
     }
@@ -790,6 +831,7 @@ impl Vat {
             }
             Ok(()) => {
                 self.metrics.inc(crate::metrics::Ctr::GroupCommits, 1);
+                self.answered = pending.len();
                 self.metrics
                     .bump("group_commit_turns", pending.len() as u64);
                 for mut p in pending {
@@ -873,14 +915,16 @@ impl Vat {
         self.metrics.sample(crate::metrics::Ser::TurnUs, elapsed_us);
     }
 
-    /// Hand one item of a committed outbox to the fabric.
+    /// Hand one item of a committed outbox to the fabric. `oseq` 0: an answer
+    /// that was not worth a place in the outbox (see `stage_turn`), so there
+    /// is nothing to mark and nothing to retry.
     async fn deliver_committed(&mut self, item: Envelope, oseq: u64, idx: u32) {
         // Who marks it delivered: its receiver, unless nobody will (a reply
         // has no key, an older host gives no receipts).
         let keyed = item.dedup.is_some();
         let here = item.to.host == self.host;
         let receipt = keyed && !here && self.fabric.receipts(&item.to.host) != Receipts::Never;
-        let mark_now = !keyed || !(here || receipt);
+        let mark_now = oseq > 0 && (!keyed || !(here || receipt));
         let item = match self.fabric.deliver_now(item) {
             None => {
                 self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
@@ -891,7 +935,7 @@ impl Vat {
             }
             Some(item) => item,
         };
-        let kept = self.relay.is_some().then(|| OutboxItem {
+        let kept = (oseq > 0 && self.relay.is_some()).then(|| OutboxItem {
             vat: self.name.clone(),
             oseq,
             idx,

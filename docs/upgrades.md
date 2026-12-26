@@ -36,6 +36,12 @@ before the upgrade. The data was not changed.
 Directories from before the marker (v0.1.0, v0.1.1) are format 2 or older
 and are read as usual.
 
+The coordinator's transaction ledger (`transactions.json`) is added to instead
+of rewritten since 1.0.0. It is still one JSON list, and 1.0.0 reads it: the
+last entry of a transaction counts. Only a save that a crash cut off is
+something 1.0.0 does not understand; start the newer version once and let it
+save a transaction before you go back.
+
 ## Linked hosts of different versions
 
 Hosts linked with `[network]` can be upgraded one by one. After 1.0.0, a

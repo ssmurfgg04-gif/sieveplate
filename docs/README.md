@@ -23,6 +23,7 @@
 - [Saves, messages and recovery, before and after](feel-2026-12-25.md) (Dec 25)
 - [Against Kameo, Ractor, Actix and Orleans](../comparisons/actors/RESULTS.md)
 - [Final benchmark report](FINAL-BENCHMARK-REPORT.md)
+- [The audit's slow spots, before and after](audit-2026-12-26.md) (Dec 26)
 - [Benchmark standard](benchmarks-standard-2026-12-15.md)
 - [Benchmark sprint 2026-12-15](benchmark-sprint-2026-12-15/)
 - [Device fleet results (2026-12-17)](benchmark-sprint-2026-12-15/H-device-fleet-2026-12-17.md)
