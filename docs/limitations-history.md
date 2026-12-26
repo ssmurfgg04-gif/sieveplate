@@ -106,3 +106,14 @@ answers the read), so the "Fsync-lie detection: proven for CAS" line above
 no longer applies; fsync lies stay undetectable in software and are covered
 only by the dm-flakey power-loss runs. Measured cost of all fixes: none;
 durable turns +2–23%, sleep rate ~2x (`docs/benchmarks-review-fixes-2026-12-21.md`).
+Update, Dec 26 (outside code audit of `004ac28`): six bugs fixed, each with a
+test that failed before. A two-phase abort whose undo failed was answered "ok"
+when retried. A commit, prepare, begin or abort that could not be written to
+the transaction ledger stayed in memory, so a retry was acknowledged without a
+save. Batch creates and destroys reported success when their log record could
+not be written. Promises without a waiter stayed in memory for good. A
+follow-up message that could not be delivered left its promise pending. Found
+on the way: a call that failed on another host, and a refused transaction step
+on the same host, were never reported to the caller, who waited out its time
+limit; and a restart undid an undecided transaction even if it could not save
+the decision to abort (`lost_failures.rs`).

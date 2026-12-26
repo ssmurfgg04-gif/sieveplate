@@ -1416,3 +1416,174 @@ async fn audit_none_wakes_leave_no_wake_record() {
         .collect();
     assert_eq!(wakes, vec!["loud".to_string()]);
 }
+
+// ---------------------------------------------------------------------
+// A failed disk write is reported, never hidden (audit of 26 Dec 2026).
+// ---------------------------------------------------------------------
+
+impl TestVat {
+    /// Send `kind` to a cell and wait for the answer or the failure.
+    async fn ask(&self, cell: &str, kind: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+        let pid = self.promises.mint();
+        let env = Envelope::new(Port::new("h", "v", cell), kind, payload)
+            .with_from(Port::new("h", "", ""))
+            .with_reply_to(pid);
+        let answer = self.promises.waiter(pid);
+        self.handle.send_env(env).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), answer)
+            .await
+            .expect("neither an answer nor a failure came back")
+            .unwrap()
+    }
+
+    async fn snapshot_hash(&self, cell: &str) -> String {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.handle
+            .ctrl(VatCtrl::Snapshot {
+                name: cell.into(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap()
+    }
+
+    fn batch_cell(&self, name: &str) -> InjectCell {
+        InjectCell {
+            name: name.into(),
+            template: "test:mirror".into(),
+            cell: Box::new(MirrorCell {
+                n: 0,
+                mirror: Arc::clone(&self.mirror),
+            }),
+            caps: CapTable::default(),
+            policy: SleepPolicy::default(),
+            restart: RestartPolicy::default(),
+            spec: String::new(),
+        }
+    }
+
+    async fn create_many(&self, names: &[&str]) -> Vec<Result<(), CellError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.handle
+            .ctrl(VatCtrl::CreateMany {
+                cells: names.iter().map(|n| self.batch_cell(n)).collect(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    }
+
+    async fn destroy_many(&self, names: &[&str]) -> Vec<Result<(), CellError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.handle
+            .ctrl(VatCtrl::DestroyMany {
+                names: names.iter().map(|n| n.to_string()).collect(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    }
+}
+
+/// `ctr` at 1 is the rollback point, `ctr` at 2 the work, tx `t1` prepared.
+async fn prepared_vat() -> TestVat {
+    let tv = TestVat::new();
+    tv.inject().await;
+    tv.ask("ctr", "inc", vec![]).await.unwrap();
+    let base = tv.snapshot_hash("ctr").await;
+    tv.ask("ctr", "inc", vec![]).await.unwrap();
+    let ok = tv
+        .ask(
+            "ctr",
+            Envelope::KIND_TX_PREPARE,
+            format!("t1\n{base}").into_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok, b"ok");
+    tv
+}
+
+/// An undo that fails for a moment is still owed: the retry does it, and
+/// does not answer "ok" for work it never undid.
+#[tokio::test]
+async fn abort_retried_after_a_failed_undo_undoes_the_work() {
+    let tv = prepared_vat().await;
+    let away = tv.dir.join("store-away");
+    std::fs::rename(&tv.store_root, &away).unwrap();
+    std::fs::write(&tv.store_root, b"not-a-dir").unwrap();
+    let first = tv.ask("ctr", Envelope::KIND_TX_ABORT, b"t1".to_vec()).await;
+    assert!(first.unwrap_err().contains("tx undo failed"));
+
+    std::fs::remove_file(&tv.store_root).unwrap();
+    std::fs::rename(&away, &tv.store_root).unwrap();
+    let retry = tv.ask("ctr", Envelope::KIND_TX_ABORT, b"t1".to_vec()).await;
+    assert_eq!(retry.unwrap(), b"ok");
+    assert_eq!(tv.mirror.load(Ordering::SeqCst), 1, "the work is undone");
+}
+
+/// The undo is not on disk while its log record is not: no retry says "ok".
+#[tokio::test]
+async fn abort_never_answers_ok_when_its_record_cannot_be_saved() {
+    let tv = prepared_vat().await;
+    tv.log.inject_sync_faults(1);
+    for _ in 0..2 {
+        let r = tv.ask("ctr", Envelope::KIND_TX_ABORT, b"t1".to_vec()).await;
+        assert!(r.is_err(), "answered {r:?} without a saved undo");
+    }
+}
+
+/// A refused control message fails its caller at once, naming the reason
+/// (it used to carry an id nobody waited for, so the caller timed out).
+#[tokio::test]
+async fn a_refused_prepare_fails_its_caller() {
+    let tv = TestVat::new();
+    let r = tv
+        .ask("ghost", Envelope::KIND_TX_PREPARE, b"t1\nx".to_vec())
+        .await;
+    assert!(r.unwrap_err().contains("unknown cell 'ghost'"));
+}
+
+/// Cells of a batch whose record cannot be saved are not created.
+#[tokio::test]
+async fn batch_create_that_cannot_be_logged_creates_nothing() {
+    for fault in [EventLog::inject_write_faults, EventLog::inject_sync_faults] {
+        let tv = TestVat::new();
+        fault(&tv.log, 1);
+        let res = tv.create_many(&["a", "b"]).await;
+        assert!(res.iter().all(|r| r.is_err()), "{res:?}");
+        let st = tv.status().await;
+        assert!(st.active.is_empty() && st.sleeping.is_empty(), "{st:?}");
+        // The log has failed for good; the next batch is refused as well.
+        assert!(tv.create_many(&["c"]).await[0].is_err());
+    }
+}
+
+/// Cells of a batch whose removal cannot be saved stay, and say so.
+#[tokio::test]
+async fn batch_destroy_that_cannot_be_logged_keeps_the_cells() {
+    for fault in [EventLog::inject_write_faults, EventLog::inject_sync_faults] {
+        let tv = TestVat::new();
+        assert!(tv.create_many(&["a", "b"]).await.iter().all(|r| r.is_ok()));
+        fault(&tv.log, 1);
+        let res = tv.destroy_many(&["a", "ghost", "b"]).await;
+        assert!(matches!(res[0], Err(CellError::Store(_))), "{res:?}");
+        assert!(matches!(res[1], Err(CellError::NotFound(_))), "{res:?}");
+        assert!(matches!(res[2], Err(CellError::Store(_))), "{res:?}");
+        assert_eq!(tv.status().await.active.len(), 2);
+    }
+}
+
+/// A batch that names a cell twice still destroys it once.
+#[tokio::test]
+async fn batch_destroy_reports_a_repeated_name_as_missing() {
+    let tv = TestVat::new();
+    tv.create_many(&["a"]).await;
+    let res = tv.destroy_many(&["a", "a"]).await;
+    assert!(res[0].is_ok());
+    assert!(matches!(res[1], Err(CellError::NotFound(_))), "{res:?}");
+    assert!(tv.status().await.active.is_empty());
+}

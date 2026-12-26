@@ -528,12 +528,22 @@ pub(crate) async fn pump<R>(
                     }
                     continue;
                 }
+                let caller = env.reply_to.zip(env.from.clone());
                 if let Err(e) = fabric.deliver(env).await {
                     tracing::warn!(
                         error = %e,
                         peer = %peer_name,
                         "inbound envelope delivery failed"
                     );
+                    if let Some((pid, from)) = caller {
+                        // A call: its promise, on its host, has to fail.
+                        let mut fault =
+                            Envelope::new(from, Envelope::KIND_FAULT, e.to_string().into_bytes());
+                        fault.id = pid;
+                        if let Ok(bytes) = frame(&fault) {
+                            let _ = tx.send(bytes).await;
+                        }
+                    }
                 }
             }
             Ok(None) => {

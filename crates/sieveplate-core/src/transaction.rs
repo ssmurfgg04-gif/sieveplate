@@ -136,30 +136,26 @@ impl TransactionCoordinator {
             prepare_epoch: 1,
             commit_epoch: None,
         };
-        self.transactions.insert(id, tx.clone());
-        self.persist()?;
-        Ok(tx)
+        self.save(tx)
     }
 
     pub fn prepare(&mut self, id: &str) -> Result<Transaction, CellError> {
-        let tx = self.get_mut(id)?;
+        let mut tx = self.require(id)?;
         match tx.phase {
             TransactionPhase::Preparing => tx.phase = TransactionPhase::Prepared,
-            TransactionPhase::Prepared | TransactionPhase::Committed => {}
+            TransactionPhase::Prepared | TransactionPhase::Committed => return Ok(tx),
             TransactionPhase::Aborted => {
                 return Err(CellError::Other(format!("transaction {id} was aborted")))
             }
         }
-        let snapshot = tx.clone();
-        self.persist()?;
-        Ok(snapshot)
+        self.save(tx)
     }
 
     pub fn commit(&mut self, id: &str, epoch: u64) -> Result<Transaction, CellError> {
-        let tx = self.get_mut(id)?;
+        let mut tx = self.require(id)?;
         match tx.phase {
             TransactionPhase::Prepared => {}
-            TransactionPhase::Committed => return Ok(tx.clone()),
+            TransactionPhase::Committed => return Ok(tx),
             TransactionPhase::Preparing => {
                 return Err(CellError::Other(format!(
                     "transaction {id} has not completed prepare"
@@ -171,22 +167,22 @@ impl TransactionCoordinator {
         }
         tx.phase = TransactionPhase::Committed;
         tx.commit_epoch = Some(epoch);
-        let snapshot = tx.clone();
-        self.persist()?;
-        Ok(snapshot)
+        self.save(tx)
     }
 
     pub fn abort(&mut self, id: &str) -> Result<Transaction, CellError> {
-        let tx = self.get_mut(id)?;
-        if tx.phase == TransactionPhase::Committed {
-            return Err(CellError::Other(format!(
-                "transaction {id} is already committed"
-            )));
+        let mut tx = self.require(id)?;
+        match tx.phase {
+            TransactionPhase::Aborted => return Ok(tx),
+            TransactionPhase::Committed => {
+                return Err(CellError::Other(format!(
+                    "transaction {id} is already committed"
+                )))
+            }
+            TransactionPhase::Preparing | TransactionPhase::Prepared => {}
         }
         tx.phase = TransactionPhase::Aborted;
-        let snapshot = tx.clone();
-        self.persist()?;
-        Ok(snapshot)
+        self.save(tx)
     }
 
     pub fn get(&self, id: &str) -> Option<Transaction> {
@@ -206,10 +202,29 @@ impl TransactionCoordinator {
             .collect()
     }
 
-    fn get_mut(&mut self, id: &str) -> Result<&mut Transaction, CellError> {
-        self.transactions
-            .get_mut(id)
+    fn require(&self, id: &str) -> Result<Transaction, CellError> {
+        self.get(id)
             .ok_or_else(|| CellError::NotFound(format!("transaction {id}")))
+    }
+
+    /// Make `tx` the recorded state of its transaction: on disk first, and
+    /// in memory only if that worked, so nothing is ever answered from a
+    /// decision that a restart would not find.
+    ///
+    /// After an error the disk may hold either state (the last step, the
+    /// directory's fsync, can fail with the new file in place). That is
+    /// safe: nobody has been told of the change, and the next successful
+    /// save, of a retry or of any other transaction, settles it.
+    fn save(&mut self, tx: Transaction) -> Result<Transaction, CellError> {
+        let before = self.transactions.insert(tx.id.clone(), tx.clone());
+        if let Err(e) = self.persist() {
+            match before {
+                Some(old) => self.transactions.insert(old.id.clone(), old),
+                None => self.transactions.remove(&tx.id),
+            };
+            return Err(e);
+        }
+        Ok(tx)
     }
 
     fn persist(&self) -> Result<(), CellError> {
@@ -292,5 +307,70 @@ mod tests {
             .unwrap();
         coordinator.abort(&tx.id).unwrap();
         assert!(coordinator.commit(&tx.id, 1).is_err());
+    }
+
+    /// A coordinator on a fresh ledger with one prepared transaction.
+    fn prepared(name: &str) -> (PathBuf, TransactionCoordinator, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-tx-{name}-{}-{}",
+            std::process::id(),
+            crate::ids::next_id()
+        ));
+        let path = dir.join("transactions.json");
+        let mut c = TransactionCoordinator::open(&path).unwrap();
+        let tx = c.begin("k", vec![participant()]).unwrap();
+        c.prepare(&tx.id).unwrap();
+        (path, c, tx.id)
+    }
+
+    fn participant() -> TransactionParticipant {
+        TransactionParticipant {
+            port: "h/core/cell".into(),
+            rollback_hash: "a".repeat(64),
+        }
+    }
+
+    /// Make every write of the ledger fail until [`heal`].
+    fn break_disk(path: &Path) {
+        fs::create_dir(path.with_extension("json.tmp")).unwrap();
+    }
+
+    fn heal(path: &Path) {
+        fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+    }
+
+    /// A commit that is not on disk is no commit, however often it is asked.
+    #[test]
+    fn a_commit_that_cannot_be_saved_is_not_acknowledged_by_a_retry() {
+        let (path, mut c, id) = prepared("commit");
+        break_disk(&path);
+        assert!(c.commit(&id, 1).is_err());
+        assert!(c.commit(&id, 1).is_err(), "acknowledged without a save");
+        assert_eq!(c.get(&id).unwrap().phase, TransactionPhase::Prepared);
+        heal(&path);
+        assert_eq!(c.commit(&id, 1).unwrap().phase, TransactionPhase::Committed);
+        let again = TransactionCoordinator::open(&path).unwrap();
+        assert_eq!(again.get(&id).unwrap().phase, TransactionPhase::Committed);
+    }
+
+    /// The same for the other three transitions.
+    #[test]
+    fn begin_prepare_and_abort_change_nothing_when_they_cannot_be_saved() {
+        let (path, mut c, id) = prepared("others");
+        let second = c.begin("k2", vec![participant()]).unwrap();
+        break_disk(&path);
+        assert!(c.begin("k3", vec![participant()]).is_err());
+        assert!(c.begin("k3", vec![participant()]).is_err());
+        assert!(c.prepare(&second.id).is_err());
+        assert_eq!(
+            c.get(&second.id).unwrap().phase,
+            TransactionPhase::Preparing
+        );
+        assert!(c.abort(&id).is_err());
+        assert_eq!(c.get(&id).unwrap().phase, TransactionPhase::Prepared);
+        heal(&path);
+        assert_eq!(c.abort(&id).unwrap().phase, TransactionPhase::Aborted);
+        let again = TransactionCoordinator::open(&path).unwrap();
+        assert_eq!(again.get(&id).unwrap().phase, TransactionPhase::Aborted);
     }
 }

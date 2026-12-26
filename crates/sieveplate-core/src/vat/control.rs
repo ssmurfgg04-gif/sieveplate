@@ -385,6 +385,9 @@ impl Vat {
         }
     }
 
+    /// The failure of `cause`, for whoever sent it. It carries the id of
+    /// the promise the sender waits on, as a reply would: that is what
+    /// fails the call there.
     pub(super) fn fault_env(&self, cause: &Envelope, reason: String) -> Envelope {
         let mut env = Envelope::new(
             cause
@@ -395,6 +398,9 @@ impl Vat {
             reason.into_bytes(),
         );
         env.from = Some(Port::new(&self.host, &self.name, cause.to.cell.clone()));
+        if let Some(pid) = cause.reply_to {
+            env.id = pid;
+        }
         env
     }
 

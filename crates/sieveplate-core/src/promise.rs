@@ -35,85 +35,118 @@ pub struct Continuation {
     pub next: Option<PromiseId>,
 }
 
+/// A promise that is not settled yet.
 #[derive(Default)]
 struct Slot {
     waiter: Option<oneshot::Sender<PromiseResult>>,
     piped: Vec<Continuation>,
-    done: Option<PromiseResult>,
     /// When the slot was created (wall-clock limit, see
     /// [`Promises::expire_older_than`]).
     born: Option<std::time::Instant>,
 }
 
-impl Slot {
-    fn settle(&mut self, outcome: PromiseResult) -> Vec<Continuation> {
-        // First settlement wins (success or failure).
-        if self.done.is_none() {
-            self.done = Some(outcome);
-        }
-        if let (Some(tx), Some(done)) = (self.waiter.take(), &self.done) {
-            let _ = tx.send(done.clone());
-        }
-        // Continuations fire only on success.
-        match &self.done {
-            Some(Ok(_)) => std::mem::take(&mut self.piped),
-            _ => {
-                self.piped.clear();
-                Vec::new()
-            }
-        }
-    }
+/// Outcomes kept for late callers ([`Promises::peek`], [`Promises::pipe`],
+/// [`Promises::waiter`]), oldest dropped first. A promise leaves the live
+/// map the moment it settles, waited for or not: calls whose outcome nobody
+/// asks for (pipelined ones) used to stay there for good.
+struct Kept {
+    outcomes: FastMap<PromiseId, PromiseResult>,
+    order: std::collections::VecDeque<PromiseId>,
+    bytes: usize,
+    max: usize,
 }
-
-/// Bounded tombstone cache for settled promises: after a slot is
-/// consumed (waiter handed off), its outcome stays peekable / pipeable
-/// for late callers until evicted (FIFO, SETTLED_CAP entries). This keeps
-/// completed calls from accumulating live slots unboundedly (~250 B/call
-/// leaked before) while preserving late pipe/peek semantics.
-const SETTLED_CAP: usize = 4096;
 
 /// The registry is split into this many independently locked shards (by
 /// promise id): every call takes the lock 3–4 times (mint, waiter, resolve,
 /// cancel), and with one lock for the whole host, concurrent callers and
-/// vats queued on it. The settled cache keeps `SETTLED_CAP` entries in
-/// total, `SETTLED_CAP / SHARDS` per shard.
+/// vats queued on it. The limits below are for all shards together.
 const SHARDS: usize = 16;
-const SETTLED_CAP_PER_SHARD: usize = SETTLED_CAP / SHARDS;
+/// Outcomes kept that a waiter has already been given.
+const CLAIMED_CAP: usize = 4096;
+/// Outcomes kept that nobody has been given: whoever minted the promise may
+/// still come for them, so they last longer, and calls that are waited for
+/// do not push them out.
+const UNCLAIMED_CAP: usize = 65_536;
+/// Payload bytes kept, of each of the two kinds.
+const KEPT_BYTES: usize = 64 << 20;
 
-#[derive(Default)]
-struct State {
-    live: FastMap<PromiseId, Slot>,
-    settled: FastMap<PromiseId, PromiseResult>,
-    settled_order: std::collections::VecDeque<PromiseId>,
-}
-
-impl State {
-    fn remember_settled(&mut self, pid: PromiseId, outcome: PromiseResult) {
-        if self.settled.insert(pid, outcome).is_none() {
-            self.settled_order.push_back(pid);
-            while self.settled.len() > SETTLED_CAP_PER_SHARD {
-                if let Some(old) = self.settled_order.pop_front() {
-                    self.settled.remove(&old);
-                } else {
-                    break;
-                }
-            }
+impl Kept {
+    fn new(cap: usize) -> Self {
+        Kept {
+            outcomes: FastMap::default(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+            max: cap / SHARDS,
         }
     }
 
-    /// Settle `pid` (first settlement wins). A slot whose waiter was handed
-    /// the outcome is consumed into the settled cache, moving the outcome
-    /// instead of cloning it again. Unknown ids: `None` (foreign registry).
-    fn settle(&mut self, pid: PromiseId, outcome: PromiseResult) -> Option<Vec<Continuation>> {
-        let slot = self.live.get_mut(&pid)?;
-        let had_waiter = slot.waiter.is_some();
-        let conts = slot.settle(outcome);
-        if had_waiter {
-            if let Some(done) = self.live.remove(&pid).and_then(|s| s.done) {
-                self.remember_settled(pid, done);
+    fn size(outcome: &PromiseResult) -> usize {
+        match outcome {
+            Ok(v) => v.len(),
+            Err(e) => e.len(),
+        }
+    }
+
+    /// Keep one more; the newest always stays, whatever its size.
+    fn push(&mut self, pid: PromiseId, outcome: PromiseResult) {
+        self.bytes += Self::size(&outcome);
+        self.outcomes.insert(pid, outcome);
+        self.order.push_back(pid);
+        while self.order.len() > 1
+            && (self.order.len() > self.max || self.bytes > KEPT_BYTES / SHARDS)
+        {
+            if let Some(old) = self
+                .order
+                .pop_front()
+                .and_then(|p| self.outcomes.remove(&p))
+            {
+                self.bytes -= Self::size(&old);
             }
         }
-        Some(conts)
+    }
+}
+
+struct State {
+    live: FastMap<PromiseId, Slot>,
+    claimed: Kept,
+    unclaimed: Kept,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            live: FastMap::default(),
+            claimed: Kept::new(CLAIMED_CAP),
+            unclaimed: Kept::new(UNCLAIMED_CAP),
+        }
+    }
+}
+
+impl State {
+    /// The outcome of a settled promise, while it is kept.
+    fn outcome(&self, pid: PromiseId) -> Option<&PromiseResult> {
+        self.claimed
+            .outcomes
+            .get(&pid)
+            .or_else(|| self.unclaimed.outcomes.get(&pid))
+    }
+
+    /// Settle `pid`: hand its waiter the outcome, keep a copy for late
+    /// callers and return what was piped onto it. The caller fires that
+    /// (`Ok`) or fails it (`Err`), once the lock is gone. First settlement
+    /// wins; unknown ids (foreign registry) are ignored.
+    fn settle(&mut self, pid: PromiseId, outcome: PromiseResult) -> Vec<Continuation> {
+        let Some(slot) = self.live.remove(&pid) else {
+            return Vec::new();
+        };
+        match slot.waiter {
+            Some(tx) => {
+                let _ = tx.send(outcome.clone());
+                self.claimed.push(pid, outcome);
+            }
+            None => self.unclaimed.push(pid, outcome),
+        }
+        slot.piped
     }
 }
 
@@ -176,23 +209,20 @@ impl Promises {
     ) -> Result<Vec<Continuation>, crate::session::SessionError> {
         {
             let st = self.inner.shard(pid).lock();
-            match st.live.get(&pid) {
-                Some(slot) if slot.done.is_some() => {
-                    return Err(crate::session::SessionError::AlreadyResolved(pid))
-                }
-                Some(_) => {}
-                None if st.settled.contains_key(&pid) => {
-                    return Err(crate::session::SessionError::AlreadyResolved(pid))
-                }
-                None => return Err(crate::session::SessionError::UnknownPromise(pid)),
+            if !st.live.contains_key(&pid) {
+                return Err(if st.outcome(pid).is_some() {
+                    crate::session::SessionError::AlreadyResolved(pid)
+                } else {
+                    crate::session::SessionError::UnknownPromise(pid)
+                });
             }
         }
         Ok(self.resolve_notify(pid, payload))
     }
 
     /// Wall-clock limit: fail every still-pending promise older than
-    /// `max_age` (its waiter gets an `expired` error, continuations are
-    /// dropped). Returns the expired ids. The engine runs this
+    /// `max_age` (its waiter gets an `expired` error, and so does whatever
+    /// is piped onto it). Returns the expired ids. The engine runs this
     /// periodically (default limit 15 min).
     pub fn expire_older_than(&self, max_age: std::time::Duration) -> Vec<PromiseId> {
         let now = std::time::Instant::now();
@@ -202,7 +232,6 @@ impl Promises {
             dead.extend(
                 st.live
                     .iter()
-                    .filter(|(_, s)| s.done.is_none())
                     .filter(|(_, s)| s.born.is_some_and(|b| now.duration_since(b) >= max_age))
                     .map(|(pid, _)| *pid),
             );
@@ -221,47 +250,48 @@ impl Promises {
     pub fn waiter(&self, pid: PromiseId) -> oneshot::Receiver<PromiseResult> {
         let (tx, rx) = oneshot::channel();
         let mut st = self.inner.shard(pid).lock();
-        if let Some(slot) = st.live.get_mut(&pid) {
-            match &slot.done {
-                Some(done) => {
-                    let _ = tx.send(done.clone());
-                    if let Some(done) = st.live.remove(&pid).and_then(|s| s.done) {
-                        st.remember_settled(pid, done);
-                    }
-                }
-                None => slot.waiter = Some(tx),
-            }
+        if let Some(done) = st.outcome(pid).cloned() {
+            let _ = tx.send(done);
             return rx;
         }
-        match st.settled.get(&pid).cloned() {
-            Some(done) => {
-                let _ = tx.send(done);
-            }
-            None => {
-                st.live.entry(pid).or_default().waiter = Some(tx);
-            }
-        }
+        let slot = st.live.entry(pid).or_default();
+        // An id this registry did not mint, or one whose outcome is no
+        // longer kept: the wall-clock limit ends that wait too.
+        slot.born.get_or_insert_with(std::time::Instant::now);
+        slot.waiter = Some(tx);
         rx
     }
 
     /// Pipe a continuation onto a promise. If already resolved, the
-    /// continuation is returned to the caller for immediate delivery.
+    /// continuation is returned to the caller for immediate delivery. If
+    /// the promise has failed (or is not known), so has the continuation.
     pub fn pipe(&self, pid: PromiseId, cont: Continuation) -> Option<Continuation> {
-        let mut st = self.inner.shard(pid).lock();
-        if let Some(slot) = st.live.get_mut(&pid) {
-            return match &slot.done {
-                Some(Ok(_)) => Some(cont), // fire now
-                Some(Err(_)) => None,      // failed promise: continuation dropped
-                None => {
-                    slot.piped.push(cont);
-                    None
-                }
-            };
+        self.pipe_or_payload(pid, cont).map(|(cont, _)| cont)
+    }
+
+    /// [`Promises::pipe`], with the payload to deliver when the promise is
+    /// already resolved.
+    pub fn pipe_or_payload(
+        &self,
+        pid: PromiseId,
+        cont: Continuation,
+    ) -> Option<(Continuation, Vec<u8>)> {
+        let reason = {
+            let mut st = self.inner.shard(pid).lock();
+            if let Some(slot) = st.live.get_mut(&pid) {
+                slot.piped.push(cont);
+                return None;
+            }
+            match st.outcome(pid) {
+                Some(Ok(payload)) => return Some((cont, payload.clone())),
+                Some(Err(reason)) => reason.clone(),
+                None => format!("promise {pid} is not known here"),
+            }
+        };
+        if let Some(next) = cont.next {
+            self.resolve_fail(next, reason);
         }
-        match st.settled.get(&pid) {
-            Some(Ok(_)) => Some(cont), // settled + consumed: fire now
-            _ => None,
-        }
+        None
     }
 
     /// Resolve a promise with a payload, waking the waiter and returning
@@ -269,11 +299,7 @@ impl Promises {
     /// ids (promises minted by a *foreign* registry — e.g. a reply hopping
     /// through this host) are ignored without allocating state.
     pub fn resolve_notify(&self, pid: PromiseId, payload: Vec<u8>) -> Vec<Continuation> {
-        self.inner
-            .shard(pid)
-            .lock()
-            .settle(pid, Ok(payload))
-            .unwrap_or_default()
+        self.inner.shard(pid).lock().settle(pid, Ok(payload))
     }
 
     /// [`Promises::resolve_notify`] for a promise with nothing piped onto
@@ -291,26 +317,40 @@ impl Promises {
     }
 
     /// Fail a promise (rolled-back turn, unknown cell, ...). The waiter
-    /// receives the error; piped continuations are dropped. Unknown ids are
+    /// receives the error, and so does every promise further down the chain
+    /// piped onto it: their messages will never be sent. Unknown ids are
     /// ignored (foreign registry).
     pub fn resolve_fail(&self, pid: PromiseId, reason: String) {
-        let _ = self.inner.shard(pid).lock().settle(pid, Err(reason));
+        let piped = {
+            let mut st = self.inner.shard(pid).lock();
+            st.settle(pid, Err(reason.clone()))
+        };
+        self.fail_piped(piped, reason);
+    }
+
+    /// Fail the promises that `piped` would have resolved, and theirs.
+    fn fail_piped(&self, mut piped: Vec<Continuation>, reason: String) {
+        while let Some(next) = piped.pop().map(|c| c.next) {
+            if let Some(next) = next {
+                let mut st = self.inner.shard(next).lock();
+                piped.extend(st.settle(next, Err(reason.clone())));
+            }
+        }
     }
 
     /// Peek at a resolved promise's payload without registering a waiter.
     /// `None` for failed or pending promises.
     pub fn peek(&self, pid: PromiseId) -> Option<Vec<u8>> {
         let st = self.inner.shard(pid).lock();
-        st.live
-            .get(&pid)
-            .and_then(|s| s.done.clone())
-            .and_then(|r| r.ok())
-            .or_else(|| st.settled.get(&pid).and_then(|r| r.clone().ok()))
+        st.outcome(pid).and_then(|r| r.as_ref().ok()).cloned()
     }
 
-    /// Drop a promise (e.g. after timeout) so late continuations fail fast.
+    /// Drop a promise (e.g. after timeout). What is piped onto it fails.
     pub fn cancel(&self, pid: PromiseId) {
-        self.inner.shard(pid).lock().live.remove(&pid);
+        let slot = self.inner.shard(pid).lock().live.remove(&pid);
+        if let Some(slot) = slot {
+            self.fail_piped(slot.piped, "the call before it was given up".into());
+        }
     }
 }
 
@@ -413,5 +453,99 @@ mod tests {
         let conts = p.resolve_notify(pid, b"z".to_vec());
         assert_eq!(conts.len(), 1);
         assert_eq!(rx.await.unwrap().unwrap(), b"z");
+    }
+
+    impl Promises {
+        /// Promises held in full, and outcomes kept for late callers.
+        fn held(&self) -> (usize, usize) {
+            self.inner.shards.iter().fold((0, 0), |(l, k), s| {
+                let st = s.lock();
+                (
+                    l + st.live.len(),
+                    k + st.claimed.order.len() + st.unclaimed.order.len(),
+                )
+            })
+        }
+    }
+
+    /// Calls nobody waits for (pipelined ones) leave nothing behind but a
+    /// bounded number of outcomes.
+    #[tokio::test]
+    async fn promises_without_a_waiter_do_not_pile_up() {
+        let p = Promises::new();
+        for i in 0..200_000u32 {
+            let pid = p.mint();
+            if i % 3 == 0 {
+                p.resolve_fail(pid, "no".into());
+            } else {
+                p.resolve_notify(pid, b"v".to_vec());
+            }
+        }
+        let (live, kept) = p.held();
+        assert_eq!(live, 0);
+        assert!(kept <= 100_000, "{kept} outcomes kept");
+    }
+
+    /// Late callers of a promise that settled without a waiter find it.
+    #[tokio::test]
+    async fn an_unclaimed_outcome_is_there_for_late_callers() {
+        let p = Promises::new();
+        let ok = p.mint();
+        p.resolve_notify(ok, b"v".to_vec());
+        // Calls that do have a waiter come and go meanwhile.
+        for _ in 0..20_000 {
+            let pid = p.mint();
+            let rx = p.waiter(pid);
+            p.resolve_notify(pid, vec![]);
+            rx.await.unwrap().unwrap();
+        }
+        assert_eq!(p.peek(ok).unwrap(), b"v");
+        assert!(p.pipe(ok, cont()).is_some());
+        assert_eq!(p.waiter(ok).await.unwrap().unwrap(), b"v");
+        assert_eq!(p.waiter(ok).await.unwrap().unwrap(), b"v");
+    }
+
+    async fn in_time(rx: oneshot::Receiver<PromiseResult>) -> PromiseResult {
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .expect("the promise never settled")
+            .unwrap()
+    }
+
+    fn cont_to(next: PromiseId) -> Continuation {
+        Continuation {
+            next: Some(next),
+            ..cont()
+        }
+    }
+
+    /// A chain fails as a whole: whoever waits for its end hears of a
+    /// failure at its start.
+    #[tokio::test]
+    async fn a_failed_promise_fails_what_is_piped_onto_it() {
+        let p = Promises::new();
+        let (a, b, c) = (p.mint(), p.mint(), p.mint());
+        assert!(p.pipe(a, cont_to(b)).is_none());
+        assert!(p.pipe(b, cont_to(c)).is_none());
+        let end = p.waiter(c);
+        p.resolve_fail(a, "turn rolled back".into());
+        assert!(in_time(end).await.unwrap_err().contains("turn rolled back"));
+        // Piped onto an already failed promise: the same.
+        let late = p.mint();
+        assert!(p.pipe(a, cont_to(late)).is_none());
+        assert!(in_time(p.waiter(late)).await.is_err());
+        assert_eq!(p.held().0, 0);
+    }
+
+    /// So does cancelling it.
+    #[tokio::test]
+    async fn a_cancelled_promise_fails_what_is_piped_onto_it() {
+        let p = Promises::new();
+        let (a, b) = (p.mint(), p.mint());
+        p.pipe(a, cont_to(b));
+        let end = p.waiter(b);
+        p.cancel(a);
+        assert!(in_time(end).await.is_err());
+        assert_eq!(p.held().0, 0);
     }
 }
