@@ -1512,14 +1512,11 @@ async fn prepared_vat() -> TestVat {
 #[tokio::test]
 async fn abort_retried_after_a_failed_undo_undoes_the_work() {
     let tv = prepared_vat().await;
-    let away = tv.dir.join("store-away");
-    std::fs::rename(&tv.store_root, &away).unwrap();
-    std::fs::write(&tv.store_root, b"not-a-dir").unwrap();
+    let away = tv.break_store();
     let first = tv.ask("ctr", Envelope::KIND_TX_ABORT, b"t1".to_vec()).await;
     assert!(first.unwrap_err().contains("tx undo failed"));
 
-    std::fs::remove_file(&tv.store_root).unwrap();
-    std::fs::rename(&away, &tv.store_root).unwrap();
+    tv.heal(away);
     let retry = tv.ask("ctr", Envelope::KIND_TX_ABORT, b"t1".to_vec()).await;
     assert_eq!(retry.unwrap(), b"ok");
     assert_eq!(tv.mirror.load(Ordering::SeqCst), 1, "the work is undone");
@@ -1586,4 +1583,59 @@ async fn batch_destroy_reports_a_repeated_name_as_missing() {
     assert!(res[0].is_ok());
     assert!(matches!(res[1], Err(CellError::NotFound(_))), "{res:?}");
     assert!(tv.status().await.active.is_empty());
+}
+
+impl TestVat {
+    /// Make the store unreadable; the returned path is for [`Self::heal`].
+    fn break_store(&self) -> PathBuf {
+        let away = self.dir.join("store-away");
+        std::fs::rename(&self.store_root, &away).unwrap();
+        std::fs::write(&self.store_root, b"not-a-dir").unwrap();
+        away
+    }
+
+    fn heal(&self, away: PathBuf) {
+        std::fs::remove_file(&self.store_root).unwrap();
+        std::fs::rename(away, &self.store_root).unwrap();
+    }
+}
+
+/// A sleeping cell whose state cannot be read right now stays asleep; it
+/// used to be dropped from the vat, unknown until the next restart.
+#[tokio::test]
+async fn a_failed_wake_does_not_lose_the_cell() {
+    let tv = TestVat::new();
+    for name in ["a", "b"] {
+        tv.inject_named(name, None).await.await.unwrap().unwrap();
+        tv.ask(name, "inc", vec![]).await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let evict = VatCtrl::Evict {
+            name: name.into(),
+            reply: tx,
+        };
+        tv.handle.ctrl(evict).await.unwrap();
+        rx.await.unwrap().unwrap();
+    }
+    let wake_both = || async {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let names = vec!["a".to_string(), "b".to_string()];
+        tv.handle
+            .ctrl(VatCtrl::WakeMany { names, reply: tx })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    };
+
+    let away = tv.break_store();
+    let e = tv.ask("a", "inc", vec![]).await.unwrap_err();
+    assert!(e.contains("wake failed"), "{e}");
+    assert!(wake_both().await.iter().all(|r| r.is_err()));
+    assert_eq!(tv.status().await.sleeping.len(), 2);
+
+    tv.heal(away);
+    assert!(wake_both().await.iter().all(|r| r.is_ok()));
+    for name in ["a", "b"] {
+        let n = tv.ask(name, "inc", vec![]).await.unwrap();
+        assert_eq!(n, 2u64.to_le_bytes());
+    }
 }

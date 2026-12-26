@@ -115,5 +115,6 @@ not be written. Promises without a waiter stayed in memory for good. A
 follow-up message that could not be delivered left its promise pending. Found
 on the way: a call that failed on another host, and a refused transaction step
 on the same host, were never reported to the caller, who waited out its time
-limit; and a restart undid an undecided transaction even if it could not save
+limit; a sleeping cell whose state could not be read when it was woken was
+gone until the next restart; and a restart undid an undecided transaction even if it could not save
 the decision to abort (`lost_failures.rs`).

@@ -859,15 +859,15 @@ impl Vat {
     fn wake_if_sleeping(&mut self, cname: &str) -> Result<WakeOutcome, CellError> {
         match self.entries.get(cname) {
             Some(VatEntry::Live(_)) => return Ok(WakeOutcome::AlreadyLive),
-            Some(VatEntry::Stub(_)) => {}
+            Some(VatEntry::Stub(stub)) => {
+                // The stub stays until the cell is there: a state that
+                // cannot be read now can be read later.
+                let entry = self.rebuild_from_stub(stub)?;
+                self.entries
+                    .insert(cname.to_string(), VatEntry::Live(entry));
+            }
             None => return Ok(WakeOutcome::Unknown),
         }
-        let Some(VatEntry::Stub(stub)) = self.entries.remove(cname) else {
-            return Ok(WakeOutcome::Unknown);
-        };
-        let entry = self.rebuild_from_stub(&stub)?;
-        self.entries
-            .insert(cname.to_string(), VatEntry::Live(entry));
         self.schedule(cname);
         Ok(WakeOutcome::Woke)
     }

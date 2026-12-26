@@ -187,13 +187,11 @@ impl Vat {
                     for name in &names {
                         match self.entries.get(name) {
                             Some(VatEntry::Live(_)) => slots.push(WakeSlot::AlreadyLive),
-                            Some(VatEntry::Stub(_)) => {
-                                if let Some(VatEntry::Stub(stub)) = self.entries.remove(name) {
-                                    stub_idxs.push(slots.len());
-                                    slots.push(WakeSlot::Stub(name.clone(), stub));
-                                } else {
-                                    slots.push(WakeSlot::Unknown(name.clone()));
-                                }
+                            // The stub stays until the cell is there: one
+                            // whose state cannot be read stays asleep.
+                            Some(VatEntry::Stub(stub)) => {
+                                stub_idxs.push(slots.len());
+                                slots.push(WakeSlot::Stub(name.clone(), stub.clone()));
                             }
                             None => slots.push(WakeSlot::Unknown(name.clone())),
                         }
