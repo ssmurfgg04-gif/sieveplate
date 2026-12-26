@@ -55,7 +55,7 @@ jobs:
   hosts:
     needs: bus-setup
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -71,6 +71,8 @@ jobs:
       - name: Build the CLI
         run: cargo build --release -p sieveplate-ctl
 
+      # The three runners can start many minutes apart. A node ends as soon as
+      # it is done, so a long window costs nothing.
       - name: Run node ${{ matrix.host }} (role ${{ matrix.role }})
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,7 +93,7 @@ jobs:
             --links "${{ matrix.links }}" \
             --role ${{ matrix.role }} \
             --root ./rt-${{ matrix.host }} \
-            --window 420 \
+            --window 1080 \
             --poll-ms 3000 2>&1 | tee node-${{ matrix.host }}.log
 
       - name: Upload node log
@@ -126,6 +128,7 @@ jobs:
           echo "THREE-HOST DEMO: PASS (3 runners, no inbound ports, PQ-secure multi-hop)"
 
       - name: Close the bus issue
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
