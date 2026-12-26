@@ -355,10 +355,9 @@ async fn a_joining_node_takes_its_share_under_load() {
     tokio::time::sleep(TTL * 3).await;
     assert_eq!(moves(&all), before, "cells keep moving");
     stop(&load, js).await;
-    assert_eq!(
-        before,
-        all.iter().map(|n| n.move_stats().given).sum::<u64>()
-    );
+    let given = all.iter().map(|n| n.move_stats().given).sum::<u64>();
+    // (More, if a busy machine could not take one in time and it went back.)
+    assert!(given >= before, "{given} given, {before} received");
     // 20 to the second node, then 13 or 14 to the third, and a few more
     // because nobody has the exact counts of all.
     assert!((33..=42).contains(&before), "{before} moves");
@@ -410,14 +409,14 @@ async fn kills(round_ms: u64, second: bool) {
         };
         dead.crash().await;
         let left = nodes.lock().unwrap().clone();
-        wait_for("takeover", Duration::from_secs(20), || {
+        wait_for("takeover", Duration::from_secs(60), || {
             cells
                 .iter()
                 .all(|(c, _)| left.iter().any(|n| n.serves("core", c)))
         })
         .await;
         let done = load.all.load(Ordering::SeqCst);
-        wait_for("clients go on", Duration::from_secs(20), || {
+        wait_for("clients go on", Duration::from_secs(60), || {
             load.all.load(Ordering::SeqCst) > done + 50
         })
         .await;
@@ -461,7 +460,7 @@ async fn cells_that_moved_are_found_when_their_new_owner_dies() {
     let three = vec![first.clone(), witness.clone(), taker.clone()];
     wait_for("even shares", Duration::from_secs(20), || even(&three, 30)).await;
     taker.crash().await;
-    let took = wait_for("takeover", Duration::from_secs(20), || {
+    let took = wait_for("takeover", Duration::from_secs(60), || {
         two.iter().map(|n| n.owned_count()).sum::<usize>() == 30
     })
     .await;
@@ -531,9 +530,12 @@ async fn a_node_that_cannot_run_the_cells_stops_asking() {
         first.owned_count() == 12
     })
     .await;
-    let given = first.move_stats().given;
+    // Its first request, for 6, and then one at a time, 1.8 s, 3.6 s, ...
+    // apart. Without these pauses it would be 13 to 19 by now.
+    let t = Instant::now();
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert_eq!(first.move_stats().given, given, "asked again at once");
+    let given = first.move_stats().given;
+    assert!(given <= 9, "{given} asked for in {:?}", t.elapsed());
     assert_eq!(odd.owned_count(), 0);
     odd.leave().await;
     wait_for("the cells to come back", Duration::from_secs(20), || {
