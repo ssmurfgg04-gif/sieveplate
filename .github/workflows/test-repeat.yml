@@ -1,101 +1,30 @@
-# Runs one test binary many times, on several runners (Linux, Intel Mac and
-# Apple-chip Mac, two of each), to measure how often
-# a test fails at random (a flake). Compares the commit under test with a
-# baseline commit on the same runner, with and without CPU overload (N test
-# binaries at once on the runner's cores). Failure counts per test are
-# printed in the job log and the job summary.
-# Trigger: push to a `flake/**` branch (defaults below), or dispatch.
-
 name: test-repeat
-
 on:
   push:
     branches: ["flake/**"]
-  workflow_dispatch:
-    inputs:
-      package:
-        description: cargo package
-        default: sieveplate-store
-      test:
-        description: integration test target (tests/<name>.rs), or "lib" for the crate's unit tests
-        default: objstore_contract
-      filter:
-        description: only tests whose name contains this (empty = all)
-        default: ""
-      runs:
-        description: runs per runner, per commit, per load level
-        default: "100"
-      baseline_ref:
-        description: commit to compare against (empty = none)
-        default: 7ba4a83633f1ee90aafdc16be0c7b914eb7d9b79
-
 permissions:
   contents: read
-
 env:
-  CARGO_TERM_COLOR: always
-  PKG: ${{ github.event.inputs.package || 'sieveplate-ctl' }}
-  TEST: ${{ github.event.inputs.test || 'saved_sends' }}
-  FILTER: ${{ github.event.inputs.filter || 'kill_nine_thread_receiver' }}
-  RUNS: ${{ github.event.inputs.runs || '150' }}
-  BASE: ${{ github.event.inputs.baseline_ref || '683f32d' }}
-  # Seeded rehearsal runs per binary run (the default is 200; the
-  # 1,000-seed run is objstore-fencing's job).
-  QUORUM_SEEDS: "20"
-
+  CARGO_TERM_COLOR: never
 jobs:
   repeat:
     strategy:
       fail-fast: false
       matrix:
-        # The Intel Mac is the slowest runner and showed the quorum
-        # contention bug first (Dec 23).
-        os: [ubuntu-latest]
-        copy: [1, 2, 3]
-    name: repeat (${{ matrix.os }}, ${{ matrix.copy }})
-    runs-on: ${{ matrix.os }}
+        copy: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
       - uses: ./.github/actions/rust-setup
-      - name: build
-        run: |
-          getconf _NPROCESSORS_ONLN
-          grep -m1 'model name' /proc/cpuinfo 2>/dev/null || sysctl -n machdep.cpu.brand_string
-          build() {
-            local target=(--test "$TEST")
-            [ "$TEST" = lib ] && target=(--lib)
-            cargo test --release -p "$PKG" "${target[@]}" --no-run --message-format=json 2>/dev/null \
-              | jq -r 'select(.profile.test == true) | .executable // empty' | tail -1
-          }
-          cp "$(build)" /tmp/head-bin
-          if [ -n "$BASE" ]; then
-            git worktree add -q /tmp/base "$BASE"
-            (cd /tmp/base && cp "$(build)" /tmp/base-bin)
-          fi
-          ls -la /tmp/*-bin
-      - name: repeat
-        run: |
-          set +e
-          echo "| commit | parallel binaries | runs | failed runs | failures by test |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
-          P2=$(( $(getconf _NPROCESSORS_ONLN) * 2 ))
-          for bin in head base; do
-            [ -x "/tmp/$bin-bin" ] || continue
-            for par in 1 "$P2"; do
-              rm -rf /tmp/out && mkdir -p /tmp/out
-              start=$(date +%s)
-              seq 1 "$RUNS" | xargs -P "$par" -I{} sh -c "/tmp/$bin-bin -q $FILTER > /tmp/out/{}.log 2>&1 || touch /tmp/out/{}.fail"
-              failed=$(ls /tmp/out/*.fail 2>/dev/null | wc -l)
-              bytest=$(grep -h "panicked at" /tmp/out/*.log 2>/dev/null \
-                | sed -E "s/^thread '([^']+)'.*/\1/" | sort | uniq -c \
-                | awk '{printf "%s %s; ", $2, $1}')
-              echo "RESULT os=$RUNNER_OS-$RUNNER_ARCH commit=$bin par=$par runs=$RUNS failed=$failed secs=$(( $(date +%s) - start )) tests: ${bytest:-none}"
-              grep -h -A1 "panicked at" /tmp/out/*.log 2>/dev/null | grep -v "panicked at" \
-                | cut -c1-200 | sort | uniq -c | sort -rn | head -5
-              echo "| $bin ($RUNNER_OS $RUNNER_ARCH) | $par | $RUNS | $failed | ${bytest:-none} |" >> "$GITHUB_STEP_SUMMARY"
-            done
-          done
-          exit 0
+      - run: |
+          cargo test -p sieveplate-ctl --test saved_sends --no-run 2>&1 | tail -1
+          T=$(cargo test -p sieveplate-ctl --test saved_sends --no-run 2>&1 | grep -o "target/debug[^)]*")
+          # As the check runs it: four at a time, the heavy ones beside it.
+          for i in $(seq 1 90); do
+            for t in kill_nine_replay_sender kill_nine_replay_receiver kill_nine_process_sender kill_nine_thread_receiver kill_nine_wasm_receiver kill_nine_wasm_sender kill_nine_thread_receiver kill_nine_thread_receiver; do echo $t; done
+          done | timeout 6000 xargs -P 4 -I{} sh -c "$T --exact {} --nocapture 2>&1 | grep -a 'DBG\|GOES\|panicked\|barely\|lost' | cut -c1-6000" > out.txt || true
+          grep -c DBG out.txt
+          grep -a "DBG thread-thread" out.txt | sed 's/.*sent \([0-9]*\) .*/\1/' | sort -n | head -5
+          grep -a "DBG thread-thread" out.txt | sort -t' ' -k4 -n | head -3
+          grep -a "GOES\|panicked\|barely" out.txt | head -20 || true

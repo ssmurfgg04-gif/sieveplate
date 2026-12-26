@@ -668,8 +668,17 @@ async fn child_process() {
     // About as fast as the receiver, so that it always has a backlog.
     let pause = if kind == "thread" { 10 } else { 40 };
     let mut sent = sent_so_far(&h, &from).await;
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(Path::new(&root).join("goes"))
+        .unwrap();
+    use std::io::Write;
+    writeln!(log, "boot at {sent}").unwrap();
     loop {
+        let t = Instant::now();
         send_five(&h, &from, &mut sent).await;
+        writeln!(log, "{sent} {}", t.elapsed().as_millis()).unwrap();
         tokio::time::sleep(Duration::from_millis(pause)).await;
     }
 }
@@ -742,6 +751,23 @@ async fn kill_nine(from: &str, kind: &str) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let left = unsettled(&h);
+    let goes = std::fs::read_to_string(base.root.join("goes")).unwrap_or_default();
+    let boots: Vec<&str> = goes.lines().filter(|l| l.starts_with("boot")).collect();
+    let mut ms: Vec<u64> = goes
+        .lines()
+        .filter(|l| !l.starts_with("boot"))
+        .filter_map(|l| l.split(' ').nth(1)?.parse().ok())
+        .collect();
+    ms.sort_unstable();
+    eprintln!(
+        "DBG {from}-{kind} sent {sent} got {} max {:?} boots {boots:?} last line {:?} goes {} median {:?} slowest {:?}",
+        got.len(), got.iter().max(), goes.lines().last(), ms.len(), ms.get(ms.len() / 2), ms.last()
+    );
+    if (sent <= 20 && kind == "thread") || std::env::var("KEEP").is_ok() {
+        eprintln!("GOES {}", goes.replace('\n', ";"));
+        eprintln!("KEPT {}", base.root.display());
+        std::mem::forget(base.root.clone());
+    }
     // Before any assert: a wasm cell's pump would keep a failed test alive.
     h.shutdown().await;
     drop(h);
