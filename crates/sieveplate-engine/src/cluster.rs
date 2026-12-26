@@ -1120,11 +1120,10 @@ impl ClusterNode {
         let mut ending: Vec<(String, String, Option<String>)> = Vec::new();
         let mut others: Vec<(String, String)> = Vec::new();
         let mut look_again = None;
-        let sid = self.session.sid();
         let mut all_well = true;
         for (node, s, phase) in phases {
             let mine = node == self.id;
-            if mine && sid.as_deref() == Some(s.as_str()) {
+            if dir.is_own(&node, &s) {
                 continue;
             }
             match phase {
@@ -1366,7 +1365,7 @@ impl ClusterNode {
                 Some(LeaseState::Bound { node, sid: s }) => {
                     // Bound to the current session but not served here: being
                     // created or adopted right now, or in `loose`.
-                    if *node == self.id && sid.as_deref() == Some(s.as_str()) {
+                    if dir.is_own(node, s) {
                         false
                     } else {
                         let o = is_over(node, s);

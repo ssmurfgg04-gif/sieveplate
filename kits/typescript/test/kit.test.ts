@@ -7,12 +7,23 @@ import { after, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-import { App, CellError, Refused, connect, start } from "../src/index.ts";
-import type { ErrorCode, Running } from "../src/index.ts";
+import { App, CellError, Refused, connect, start as launch } from "../src/index.ts";
+import type { ErrorCode, Running, StartOptions } from "../src/index.ts";
 import { check } from "../src/check.ts";
 import { Account, Agent, Snoop } from "./app.ts";
 
 const APP = new URL("./app.ts", import.meta.url);
+
+// What a failed test leaves running would keep this program from ending, and
+// so from saying what failed.
+const started: Running[] = [];
+async function start(app: URL, options?: StartOptions): Promise<Running> {
+  const r = await launch(app, options);
+  started.push(r);
+  return r;
+}
+after(() => started.forEach((r) => r.process.kill("SIGKILL")));
+
 const fails = (p: Promise<unknown>, code: ErrorCode, message: RegExp) =>
   assert.rejects(p, (e: any) => {
     assert.ok(e instanceof CellError, String(e));

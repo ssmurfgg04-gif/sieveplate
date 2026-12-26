@@ -289,6 +289,8 @@ pub struct SessionDirectory {
     /// Set by [`NodeSession`]: this process *is* node `me`, so other
     /// sessions of that name are its own past ones.
     is_node: AtomicBool,
+    /// This process's own session, from before its record is written.
+    own: Mutex<Option<String>>,
     watch: LossWatch,
     /// How long each record has not changed.
     unchanged: LossWatch,
@@ -332,6 +334,7 @@ impl SessionDirectory {
             me: me.to_string(),
             cfg,
             is_node: AtomicBool::new(false),
+            own: Mutex::new(None),
             watch: LossWatch::default(),
             unchanged: LossWatch::default(),
             close: Mutex::default(),
@@ -482,6 +485,13 @@ impl SessionDirectory {
         Some(left)
     }
 
+    /// Is this the session this very process has, or is just opening? (Its
+    /// record can be read before [`NodeSession::sid`] tells.) Any other one of
+    /// its node is a past one.
+    pub fn is_own(&self, node: &str, sid: &str) -> bool {
+        node == self.me && lock(&self.own).as_deref() == Some(sid)
+    }
+
     /// Read these sessions (node, sid) more often than once per TTL, so that
     /// their loss is noticed as soon as it can be: a read of each every sixth
     /// of a TTL.
@@ -563,7 +573,8 @@ impl SessionDirectory {
     /// Ends it (once) when the loss is confirmed.
     pub fn end(&self, node: &str, sid: &str) -> Result<(), FenceError> {
         let key = session_key(node, sid);
-        let own_past = node == self.me && self.is_node.load(Ordering::Relaxed);
+        let own_past =
+            node == self.me && self.is_node.load(Ordering::Relaxed) && !self.is_own(node, sid);
         let refuse_live = |until: u64| FenceError::Held {
             id: key.clone(),
             holder: node.to_string(),
@@ -1104,6 +1115,7 @@ impl NodeSession {
         let sent = Instant::now();
         let sid: Arc<str> = Arc::from(new_sid());
         let rec = self.record(&sid, 1);
+        *lock(&self.dir.own) = Some(sid.to_string());
         // Unique id: if the outcome is unknown the next try uses a new one,
         // and a record that did land simply expires unused.
         let etag = self.put(
@@ -1153,6 +1165,7 @@ impl NodeSession {
         let mut cur = lock(&self.cur);
         if cur.as_ref().is_some_and(|c| *c.sid == *sid) {
             *cur = None;
+            *lock(&self.dir.own) = None;
         }
         FenceError::Lost { id: key }
     }
@@ -1617,6 +1630,7 @@ impl NodeSession {
             return Ok(());
         };
         // `end` treats it as a past session of this node.
+        *lock(&self.dir.own) = None;
         self.dir.end(&self.node, &c.sid)
     }
 

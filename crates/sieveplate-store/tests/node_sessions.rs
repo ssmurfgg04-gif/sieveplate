@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use sieveplate_store::session::{BoundLease, NodeSession, SessionDirectory, SessionPhase};
 use sieveplate_store::{
-    FaultMode, FaultyBucket, FenceError, LeaseConfig, LeaseManager, MemBucket, ObjectStore,
+    FaultMode, FaultyBucket, FenceError, LeaseConfig, LeaseManager, MemBucket, ObjError,
+    ObjectStore, PutCond,
 };
 
 fn cfg(ttl_ms: u64, hold_ms: u64) -> LeaseConfig {
@@ -456,4 +457,67 @@ fn a_claim_late_in_a_session_renews_it_first() {
     let l = a.claim("v/late").unwrap();
     assert!(a.valid_until().unwrap() > before, "renewed before claiming");
     assert!(a.is_valid(&l.sid));
+}
+
+/// A bucket that takes its time to say that a new object is there.
+struct SlowAnswer(MemBucket);
+
+impl ObjectStore for SlowAnswer {
+    fn put(&self, key: &str, bytes: &[u8], cond: PutCond) -> Result<String, ObjError> {
+        let new = matches!(cond, PutCond::IfAbsent);
+        let r = self.0.put(key, bytes, cond);
+        if new {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        r
+    }
+    fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, ObjError> {
+        self.0.get(key)
+    }
+    fn delete(&self, key: &str) -> Result<(), ObjError> {
+        self.0.delete(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, ObjError> {
+        self.0.list(prefix)
+    }
+    fn kind(&self) -> &'static str {
+        "slow answers"
+    }
+    fn durability_boundary(&self) -> &'static str {
+        "none"
+    }
+}
+
+/// A node ends what an earlier process of its name left behind. While its own
+/// first record is on its way it must not take that for one of those.
+#[test]
+fn a_session_that_is_being_opened_is_not_a_past_one() {
+    let c = cfg(2000, 0);
+    let b: Arc<dyn ObjectStore> = Arc::new(SlowAnswer(MemBucket::new()));
+    let left = node(&b, "a", c).renew().unwrap();
+    let a = Arc::new(node(&b, "a", c));
+    let opening = {
+        let a = a.clone();
+        std::thread::spawn(move || a.renew().unwrap())
+    };
+    let mut early = 0;
+    while !opening.is_finished() {
+        for s in b.list("session/a/").unwrap() {
+            let sid = s.rsplit('/').next().unwrap();
+            let r = a.directory().end("a", sid);
+            if *sid == *left {
+                r.unwrap();
+            } else {
+                early += 1;
+                assert!(matches!(r, Err(FenceError::Held { .. })), "{r:?}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(early > 0, "nobody looked while the record was on its way");
+    let sid = opening.join().unwrap();
+    assert_eq!(a.renew().unwrap(), sid);
+    // Leaving for good is another matter.
+    a.close().unwrap();
+    assert!(b.list("session/a/").unwrap().is_empty());
 }
