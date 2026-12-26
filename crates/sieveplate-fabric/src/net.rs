@@ -389,6 +389,29 @@ impl PeerAuth {
     }
 }
 
+/// Ends a link's writer when the task that reads the link is dropped
+/// before its time (a crash, or a panic). `Fabric::crash_links` aborts both,
+/// but a link that is only just being made may have no writer to abort yet:
+/// left alone, that writer kept the socket open and its heartbeats going, so
+/// the far end took the link for a live one and sent, and sent again, into a
+/// socket that nobody read.
+pub(crate) struct WriterGuard(Option<tokio::task::AbortHandle>);
+
+impl WriterGuard {
+    /// The reader is done: the writer sends what it still has, and ends.
+    fn finish(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        if let Some(w) = self.0.take() {
+            w.abort();
+        }
+    }
+}
+
 /// Sealed-frame pump shared by inbound and outbound links.
 ///
 /// Peers are keyed by their FABRIC host name (the name routes are
@@ -402,6 +425,7 @@ pub(crate) async fn pump<R>(
     mut rd: R,
     mut sec_rx: secure::SecureRx,
     tx: PeerTx,
+    writer: WriterGuard,
     attach_now: String,
     auth: PeerAuth,
 ) where
@@ -559,6 +583,7 @@ pub(crate) async fn pump<R>(
     // the mesh knows — but ONLY if this connection is still the current
     // one for that name (a relinked peer supersedes a dead old socket).
     fabric.peer_disconnected_conn(&peer_name, my_conn);
+    writer.finish();
 }
 
 /// Inbound: SIEVE1 responder handshake, then hello + sealed frame pump.
@@ -608,6 +633,7 @@ where
     let id_host = channel.peer.host.clone(); // authenticator name (pinning)
     let (tx, rx) = mpsc::channel::<Vec<u8>>(1024);
     let writer_task = spawn_writer(wr, rx, channel.tx, link.frame_limits.max_frame);
+    let writer = WriterGuard(Some(writer_task.abort_handle()));
     fabric.track_link(writer_task);
     tracing::info!(peer = %id_host, addr = %peer_label, "secure link established (inbound)");
 
@@ -620,7 +646,7 @@ where
     let _ = tx.send(frame(&hello)?).await;
 
     let auth = PeerAuth::new(&link, &id_host);
-    pump(fabric, rd, channel.rx, tx, id_host, auth).await;
+    pump(fabric, rd, channel.rx, tx, writer, id_host, auth).await;
     Ok(())
 }
 
@@ -731,6 +757,7 @@ where
     .await?;
     let (tx, rx) = mpsc::channel::<Vec<u8>>(1024);
     let writer_task = spawn_writer(wr, rx, channel.tx, link.frame_limits.max_frame);
+    let writer = WriterGuard(Some(writer_task.abort_handle()));
     fabric.track_link(writer_task);
     tracing::info!(peer = %alias, "secure link established (outbound)");
 
@@ -745,7 +772,15 @@ where
 
     fabric.attach_peer(&alias, tx.clone());
     let auth = PeerAuth::new(link, &channel.peer.host);
-    let reader = tokio::spawn(pump(fabric.clone(), rd, channel.rx, tx, alias, auth));
+    let reader = tokio::spawn(pump(
+        fabric.clone(),
+        rd,
+        channel.rx,
+        tx,
+        writer,
+        alias,
+        auth,
+    ));
     fabric.track_link(reader);
     Ok(())
 }
@@ -847,6 +882,55 @@ mod sa_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two hosts, "a" and "b", with their files below `root`.
+    fn pair(root: &std::path::Path) -> [(Fabric, LinkConfig); 2] {
+        ["a", "b"].map(|n| {
+            let link = LinkConfig::open(&root.join(n), n).unwrap();
+            (Fabric::new(n, Promises::new()), link)
+        })
+    }
+
+    /// Half a link is no link: when the task that reads it dies, the
+    /// writer must not go on answering for it. The far end would take its
+    /// heartbeats for a live link and send into a socket that nobody reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dead_reader_takes_its_writer_along() {
+        let root = std::env::temp_dir().join(format!(
+            "spx-net-half-{}-{}",
+            std::process::id(),
+            sieveplate_core::ids::next_id()
+        ));
+        let [(a, link_a), (b, link_b)] = pair(&root);
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let (rd, wr) = tokio::io::split(far);
+        let task = tokio::spawn(establish_inbound(
+            b.clone(),
+            rd,
+            wr,
+            link_b,
+            "a".into(),
+            None,
+        ));
+        let (rd, wr) = tokio::io::split(near);
+        establish_outbound(&a, rd, wr, "b", &link_a).await.unwrap();
+        let t0 = std::time::Instant::now();
+        while b.peers().is_empty() {
+            assert!(t0.elapsed().as_secs() < 10, "no link");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        task.abort();
+        // Longer than the idle timeout (3 s): it does not catch this one.
+        let t0 = std::time::Instant::now();
+        while !a.peers().is_empty() {
+            assert!(
+                t0.elapsed().as_secs() < 8,
+                "the dead link still looks alive"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Oversized plaintext frame headers are rejected without allocating.
     #[test]
     fn oversized_inner_frame_rejected() {
@@ -933,7 +1017,15 @@ mod sa_tests {
         .with_max_frame(1024)
         .with_max_violations(3);
         let auth = PeerAuth::new(&link, "mallory");
-        let pump_task = tokio::spawn(pump(fabric, rd, srx, tx, "mallory".into(), auth));
+        let pump_task = tokio::spawn(pump(
+            fabric,
+            rd,
+            srx,
+            tx,
+            WriterGuard(None),
+            "mallory".into(),
+            auth,
+        ));
         let mut client = client;
         // violation 1 (sender burned seq 1), then a valid frame at seq 2
         let _ = stx.seal(b"burned").unwrap();
@@ -984,7 +1076,15 @@ mod sa_tests {
         )
         .with_max_frame(1024);
         let auth = PeerAuth::new(&link, "mallory");
-        let pump_task = tokio::spawn(pump(fabric, rd, srx, tx, "mallory".into(), auth));
+        let pump_task = tokio::spawn(pump(
+            fabric,
+            rd,
+            srx,
+            tx,
+            WriterGuard(None),
+            "mallory".into(),
+            auth,
+        ));
         let mut client = client;
         write_discardable(&mut client, 4096).await;
         tokio::time::timeout(std::time::Duration::from_secs(5), pump_task)
