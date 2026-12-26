@@ -26,8 +26,10 @@
 //! take part in adopting its cells (it rejoined as a working member).
 //! `kill-pair` (needs `SIEVE_SAVE_ACK=second-machine`) SIGKILLs the victim
 //! and the node after it, its replica, at the same moment; five seconds
-//! later the replica starts again on its old disk, and every acknowledged
-//! write must be there.
+//! later the replica starts again on its old disk, and the victim's cells
+//! must come back from it. The replica's own newest saves can be on the
+//! victim's disk alone; its cells then wait for that machine, as documented,
+//! so the victim starts again too before every acknowledged write is checked.
 //! `join` kills nobody: all cells start on all nodes but the last, which
 //! joins once the load runs, and takes its share ([`ClusterNode::start_balancing`]).
 //! Reported: how long until the shares are even (and until the first cell
@@ -544,12 +546,21 @@ pub(crate) async fn read_back(
     cell: &str,
     guess: usize,
     wait: Duration,
-) -> Option<u64> {
+) -> Result<u64, String> {
     let t = Instant::now();
     let mut node = guess;
+    // What each node says last.
+    let mut said: Vec<String> = vec![String::new(); c.nodes];
     while t.elapsed() < wait {
-        match c.req(node, &format!("GET {cell}")).await {
-            Reply::Line(l) if l.starts_with("VAL ") => return l[4..].trim().parse().ok(),
+        let r = c.req(node, &format!("GET {cell}")).await;
+        said[node] = match &r {
+            Reply::Line(l) => l.trim().to_string(),
+            _ => "no answer".into(),
+        };
+        match r {
+            Reply::Line(l) if l.starts_with("VAL ") => {
+                return l[4..].trim().parse().map_err(|_| l.clone())
+            }
             Reply::Line(l) if l.starts_with("REDIRECT ") => {
                 if let Some(n) = node_index(&l[9..]).filter(|n| *n < c.nodes) {
                     node = n;
@@ -561,7 +572,7 @@ pub(crate) async fn read_back(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    None
+    Err(format!("{cell}: last answers {said:?}"))
 }
 
 pub(crate) struct Nodes(pub Vec<Option<Child>>);
@@ -1013,13 +1024,26 @@ async fn run_trial(
         ips: crate::netns::node_ips(nodes),
         conns: HashMap::new(),
     };
+    if mode == "kill-pair" {
+        let replica = (victim + 1) % nodes;
+        let mut waiting = 0;
+        for j in 0..per_node {
+            let cell = cell_name(prefix, replica, j);
+            let short = Duration::from_millis(100);
+            waiting += read_back(&mut c, &cell, replica, short).await.is_err() as usize;
+        }
+        if waiting > 0 {
+            eprintln!("{waiting} cells wait for the disk of the machine still down");
+        }
+        kids.0[victim] = Some(start_again(victim)?);
+    }
     let (mut loss, mut dup, mut acked, mut unc) = (0u64, 0u64, 0u64, 0u64);
     let mut survivor_gap: f64 = 0.0;
     for cell in &all_cells {
         let guess = sh.owner.lock().unwrap()[cell];
         let v = read_back(&mut c, cell, guess, Duration::from_secs(30))
             .await
-            .ok_or_else(|| anyhow!("could not read back {cell}"))?;
+            .map_err(|e| anyhow!("could not read back {e}"))?;
         let st = sh.stats.lock().unwrap();
         let s = &st[cell];
         acked += s.acked;

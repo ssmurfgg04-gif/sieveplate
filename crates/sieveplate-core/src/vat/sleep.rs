@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// Shrink a map that is nearly empty for its size. A hash map keeps its
+/// size when entries go, so a vat that had once held ten million cells kept
+/// their gigabytes for good. It shrinks in steps, as it had grown, so the
+/// cost per cell is the same small one, and a map whose entries come and go
+/// keeps its size.
+///
+/// `most` is how many entries its size is for, as far as is known. The map
+/// cannot be asked: its `capacity()` falls as entries are removed.
+pub(super) fn shrink_if_empty<K: Eq + std::hash::Hash, V>(
+    map: &mut FastMap<K, V>,
+    most: &mut usize,
+) {
+    if *most > (8 * map.len()).max(4 * KEEP_ROOM) {
+        *most = (2 * map.len()).max(KEEP_ROOM);
+        map.shrink_to(*most);
+    }
+}
+
 impl Vat {
     // -----------------------------------------------------------------
     // Sleeping actors: evict / wake
@@ -104,22 +122,72 @@ impl Vat {
             .unwrap_or_else(|| Err(CellError::NotFound(cname.to_string())))
     }
 
-    /// Create a batch of cells in one control step: inject every cell
-    /// (same replacement semantics as `Inject`), then append ONE
-    /// `cell.create_batch` record covering the whole set and flush it
-    /// once, before any queued turn can run. The record packs
+    /// Create a batch of cells in one control step: append ONE
+    /// `cell.create_batch` record covering the whole set, flush it once,
+    /// and only then inject every cell (same replacement semantics as
+    /// `Inject`), before any queued turn can run. The record packs
     /// `name=template` per cell (the evict/wake batch convention) and,
     /// when callers supplied recovery specs, carries them verbatim in
     /// `specs` as a JSON array so restart recovery needs no per-cell
     /// `cell.spec` records. A repeated name in the batch keeps its
     /// first position but its last template/spec (last inject wins,
     /// matching sequential `Inject`). Results are in input order.
+    ///
+    /// If the record cannot be saved no cell is created (one that a name
+    /// would have replaced stays) and every result is that error. As with
+    /// any failed fsync, the record may still have reached the disk.
     pub(super) fn create_batch(&mut self, cells: Vec<InjectCell>) -> Vec<Result<(), CellError>> {
-        let mut results = Vec::with_capacity(cells.len());
+        if cells.is_empty() {
+            return Vec::new();
+        }
         // (name, template, spec) in first-seen order, plus a name index.
-        let mut packed: Vec<(String, String, String)> = Vec::new();
-        let mut packed_idx: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
+        let mut packed: Vec<(&str, &str, &str)> = Vec::new();
+        let mut packed_idx: HashMap<&str, usize> = HashMap::new();
+        for c in &cells {
+            let entry = (c.name.as_str(), c.template.as_str(), c.spec.as_str());
+            match packed_idx.get(entry.0) {
+                Some(&i) => packed[i] = entry,
+                None => {
+                    packed_idx.insert(entry.0, packed.len());
+                    packed.push(entry);
+                }
+            }
+        }
+        let packed_cells: Vec<String> = packed
+            .iter()
+            .map(|(n, t, _)| {
+                format!(
+                    "{}={}",
+                    sieveplate_store::escape_turn_batch_value(n),
+                    sieveplate_store::escape_turn_batch_value(t)
+                )
+            })
+            .collect();
+        let n = packed.len() as u64;
+        let mut attrs = vec![
+            ("vat".into(), self.name.clone()),
+            ("n".into(), n.to_string()),
+            ("cells".into(), packed_cells.join(";")),
+        ];
+        let specs: Vec<&str> = packed.iter().map(|(_, _, s)| *s).collect();
+        let specs_nonempty = specs.iter().filter(|s| !s.is_empty()).count();
+        if specs_nonempty == specs.len() {
+            attrs.push(("specs".into(), format!("[{}]", specs.join(","))));
+        } else if specs_nonempty != 0 {
+            tracing::warn!(
+                vat = %self.name,
+                total = specs.len(),
+                specs = specs_nonempty,
+                "cell.create_batch mixed spec/non-spec cells; omitting specs (recovery will skip this batch)"
+            );
+        }
+        if let Err(msg) = self.log_batch("cell.create_batch", attrs) {
+            let failed = || Err(CellError::Store(format!("cells not created: {msg}")));
+            return cells.iter().map(|_| failed()).collect();
+        }
+        self.metrics.bump("creates", n);
+        self.metrics.count("create_batches");
+        let mut results = Vec::with_capacity(cells.len());
         for item in cells {
             let InjectCell {
                 name,
@@ -128,7 +196,7 @@ impl Vat {
                 caps,
                 policy,
                 restart,
-                spec,
+                spec: _,
             } = item;
             self.entries.remove(&name);
             self.entries.insert(
@@ -138,7 +206,7 @@ impl Vat {
                     caps,
                     policy,
                     max_restarts: restart.max_restarts,
-                    template: template.clone(),
+                    template,
                     last_snapshot: None,
                     chain: None,
                     last_activity: Instant::now(),
@@ -147,106 +215,78 @@ impl Vat {
                 }),
             );
             self.schedule(&name);
-            match packed_idx.get(&name) {
-                Some(&i) => packed[i] = (name, template, spec),
-                None => {
-                    packed_idx.insert(name.clone(), packed.len());
-                    packed.push((name, template, spec));
-                }
-            }
             results.push(Ok(()));
-        }
-        if !packed.is_empty() {
-            let packed_cells: Vec<String> = packed
-                .iter()
-                .map(|(n, t, _)| {
-                    format!(
-                        "{}={}",
-                        sieveplate_store::escape_turn_batch_value(n),
-                        sieveplate_store::escape_turn_batch_value(t)
-                    )
-                })
-                .collect();
-            let mut attrs = vec![
-                ("vat".into(), self.name.clone()),
-                ("n".into(), packed.len().to_string()),
-                ("cells".into(), packed_cells.join(";")),
-            ];
-            let specs: Vec<&str> = packed.iter().map(|(_, _, s)| s.as_str()).collect();
-            let specs_nonempty = specs.iter().filter(|s| !s.is_empty()).count();
-            if specs_nonempty == specs.len() {
-                attrs.push(("specs".into(), format!("[{}]", specs.join(","))));
-            } else if specs_nonempty != 0 {
-                tracing::warn!(
-                    vat = %self.name,
-                    total = specs.len(),
-                    specs = specs_nonempty,
-                    "cell.create_batch mixed spec/non-spec cells; omitting specs (recovery will skip this batch)"
-                );
-            }
-            if let Err(e) = self.log.append("cell.create_batch", attrs) {
-                self.metrics.count("log_flush_failed");
-                tracing::error!(error = %e, "cell.create_batch append failed (batch specs may not be durable)");
-            } else {
-                let n = packed.len() as u64;
-                self.metrics.bump("creates", n);
-                self.metrics.count("create_batches");
-                if let Err(e) = self.log.flush() {
-                    self.metrics.count("log_flush_failed");
-                    tracing::error!(
-                        error = %e,
-                        "cell.create_batch log flush failed (batch specs may not be durable)"
-                    );
-                }
-            }
         }
         results
     }
 
-    /// Destroy a batch of cells in one control step: remove every
-    /// present cell, then append ONE `cell.destroy_batch` record and
-    /// flush it once. Results are in input order; missing (or repeated)
-    /// names report `NotFound`.
+    /// Save the one record of a batch of creates or destroys. The batch is
+    /// acknowledged on the strength of it, so it has to be on disk first.
+    fn log_batch(&self, kind: &str, attrs: Vec<(String, String)>) -> Result<(), String> {
+        self.log
+            .append(kind, attrs)
+            .and_then(|_| self.log.flush())
+            .map_err(|e| {
+                self.metrics.count("log_flush_failed");
+                tracing::error!(error = %e, "{kind} not saved; the batch is refused");
+                e.to_string()
+            })
+    }
+
+    /// Destroy a batch of cells in one control step: append ONE
+    /// `cell.destroy_batch` record, flush it once, and only then remove
+    /// every present cell. Results are in input order; missing (or
+    /// repeated) names report `NotFound`.
+    ///
+    /// If the record cannot be saved the cells stay and report that error:
+    /// a removal that is not on disk would be undone by the next restart.
     pub(super) fn destroy_batch(&mut self, names: &[String]) -> Vec<Result<(), CellError>> {
-        let mut results = Vec::with_capacity(names.len());
-        let mut removed: Vec<String> = Vec::new();
-        for name in names {
-            self.posts.remove(name);
-            if self.entries.remove(name).is_some() {
-                removed.push(name.clone());
-                results.push(Ok(()));
-            } else {
-                results.push(Err(CellError::NotFound(name.clone())));
-            }
-        }
-        if !removed.is_empty() {
-            let packed_cells: Vec<String> = removed
-                .iter()
-                .map(|n| sieveplate_store::escape_turn_batch_value(n))
-                .collect();
-            let append = self.log.append(
+        let mut seen: HashSet<&str> = HashSet::new();
+        let present: Vec<bool> = names
+            .iter()
+            .map(|n| self.entries.contains_key(n) && seen.insert(n))
+            .collect();
+        let packed_cells: Vec<String> = names
+            .iter()
+            .zip(&present)
+            .filter(|(_, p)| **p)
+            .map(|(n, _)| sieveplate_store::escape_turn_batch_value(n))
+            .collect();
+        let mut saved = Ok(());
+        if !packed_cells.is_empty() {
+            let n = packed_cells.len();
+            saved = self.log_batch(
                 "cell.destroy_batch",
                 vec![
                     ("vat".into(), self.name.clone()),
-                    ("n".into(), removed.len().to_string()),
+                    ("n".into(), n.to_string()),
                     ("cells".into(), packed_cells.join(";")),
                 ],
             );
-            if let Err(e) = append {
-                self.metrics.count("log_flush_failed");
-                tracing::error!(error = %e, "cell.destroy_batch append failed (removals may not be durable)");
-            } else {
-                self.metrics.bump("destroys", removed.len() as u64);
+            if saved.is_ok() {
+                self.metrics.bump("destroys", n as u64);
                 self.metrics.count("destroy_batches");
-                if let Err(e) = self.log.flush() {
-                    self.metrics.count("log_flush_failed");
-                    tracing::error!(
-                        error = %e,
-                        "cell.destroy_batch log flush failed (removals may not be durable)"
-                    );
-                }
             }
         }
+        let before = self.entries.len();
+        let results = names
+            .iter()
+            .zip(present)
+            .map(|(name, present)| match (&saved, present) {
+                (Err(msg), true) => Err(CellError::Store(format!("cell not destroyed: {msg}"))),
+                (_, present) => {
+                    self.posts.remove(name);
+                    if present {
+                        self.entries.remove(name);
+                        self.audit_digests.remove(name);
+                        Ok(())
+                    } else {
+                        Err(CellError::NotFound(name.clone()))
+                    }
+                }
+            })
+            .collect();
+        self.give_back_room(before);
         results
     }
 
@@ -287,6 +327,12 @@ impl Vat {
                 .cell
                 .snapshot()
                 .and_then(|bytes| {
+                    if let Some(Saved::Chunks(c)) = entry.chain.as_deref() {
+                        if c.holds(&bytes) {
+                            // The last durable turn stored exactly this.
+                            return Ok(c.hash().clone());
+                        }
+                    }
                     let h = sieveplate_store::content_hash(&bytes);
                     if base_hash.as_deref() == Some(h.as_str()) {
                         // Snapshot unchanged since last persisted commit; no CAS write needed.
@@ -393,6 +439,104 @@ impl Vat {
             .collect()
     }
 
+    /// Wake the sleeping cells among the receivers of `waiting`, reading
+    /// their states several at a time: one after another, each read of a
+    /// disk is waited for by every message behind it. The turns themselves
+    /// then run one by one and in order, as always. At most a batch of
+    /// messages is looked at, so no more than that many states are in memory
+    /// for it. A cell that cannot be woken stays asleep; its own turn tries
+    /// again and reports why.
+    pub(super) async fn wake_ahead(&mut self, waiting: &[Envelope]) {
+        let mut names: HashSet<&str> = HashSet::new();
+        let mut stubs: Vec<(String, CellStub)> = Vec::new();
+        for env in waiting {
+            let name = env.to.cell.as_str();
+            if let Some(VatEntry::Stub(stub)) = self.entries.get(name) {
+                if names.insert(name) {
+                    stubs.push((name.to_string(), stub.clone()));
+                }
+            }
+        }
+        if stubs.len() < 2 {
+            return;
+        }
+        let each = stubs.len().div_ceil(WAKE_THREADS);
+        let mut readers = tokio::task::JoinSet::new();
+        while !stubs.is_empty() {
+            let part = stubs.split_off(stubs.len().saturating_sub(each));
+            let registry = Arc::clone(&self.registry);
+            let store = Arc::clone(&self.store);
+            readers.spawn_blocking(move || {
+                let rebuild = |(name, stub): (String, CellStub)| {
+                    let started = Instant::now();
+                    let cell = Self::rebuild_from_stub_parts(&registry, &store, &stub).ok()?;
+                    Some((name, cell, started.elapsed().as_micros() as u64))
+                };
+                part.into_iter().filter_map(rebuild).collect::<Vec<_>>()
+            });
+        }
+        let mut woken = Vec::new();
+        while let Some(read) = readers.join_next().await {
+            for (name, cell, us) in read.unwrap_or_default() {
+                self.entries.insert(name.clone(), VatEntry::Live(cell));
+                self.schedule(&name);
+                self.metrics.sample(crate::metrics::Ser::WakeUs, us);
+                woken.push((name, us));
+            }
+        }
+        self.woke |= !woken.is_empty();
+        self.log_wakes(woken);
+    }
+
+    /// The audit records of wakes: one for all of them. Best effort, like
+    /// every wake record; recovery never reads them.
+    pub(super) fn log_wakes(&self, woken: Vec<(String, u64)>) {
+        let audited: Vec<(String, u64)> = woken
+            .into_iter()
+            .filter(|(name, _)| self.wake_audited(name))
+            .collect();
+        let _ = match audited.as_slice() {
+            [] => return,
+            [(name, us)] => self.log.append(
+                "cell.wake",
+                vec![("cell".into(), name.clone()), ("us".into(), us.to_string())],
+            ),
+            many => self.log.append(
+                "cell.wake_batch",
+                vec![
+                    ("vat".into(), self.name.clone()),
+                    ("n".into(), many.len().to_string()),
+                    (
+                        "cells".into(),
+                        many.iter()
+                            .map(|(name, us)| {
+                                format!("{}={us}", sieveplate_store::escape_turn_batch_value(name))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(";"),
+                    ),
+                ],
+            ),
+        };
+    }
+
+    /// Cells were destroyed (`before`: how many there were): hand back the
+    /// room they took.
+    pub(super) fn give_back_room(&mut self, before: usize) {
+        self.most_entries = self.most_entries.max(before);
+        shrink_if_empty(&mut self.entries, &mut self.most_entries);
+        let cells = self.entries.len();
+        // Idle deadlines name cells that may be gone.
+        if self.deadlines.len() > (4 * cells).max(4 * KEEP_ROOM) {
+            let entries = &self.entries;
+            self.deadlines.retain(|Reverse((t, name))| {
+                matches!(entries.get(name), Some(VatEntry::Live(e)) if e.sched == Some(*t))
+            });
+            self.deadlines
+                .shrink_to((2 * self.deadlines.len()).max(KEEP_ROOM));
+        }
+    }
+
     pub(super) fn rebuild_from_stub(&self, stub: &CellStub) -> Result<CellEntry, CellError> {
         Self::rebuild_from_stub_parts(&self.registry, &self.store, stub)
     }
@@ -406,9 +550,7 @@ impl Vat {
         let restored =
             crate::cell::restore_from_store(&mut cell, store, &bytes_to_hex(&stub.snapshot))?
                 .ok_or_else(|| CellError::Store("snapshot object missing".into()))?;
-        let chain = cell
-            .supports_delta()
-            .then(|| Box::new(ChainPos::from_restored(restored)));
+        let chain = cell.supports_delta().then(|| ChainPos::restored(restored));
         Ok(CellEntry {
             chain,
             cell,
@@ -484,9 +626,7 @@ impl Vat {
                 crate::cell::restore_from_store(&mut cell, &self.store, &bytes_to_hex(h))?
             {
                 last_snapshot_new = Some(*h);
-                chain = cell
-                    .supports_delta()
-                    .then(|| Box::new(ChainPos::from_restored(r)));
+                chain = cell.supports_delta().then(|| ChainPos::restored(r));
             }
         }
         if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {

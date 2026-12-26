@@ -159,6 +159,7 @@ struct TestVat {
     promises: Promises,
     route: Arc<RecordingRoute>,
     store: Arc<ContentStore>,
+    registry: Arc<TemplateRegistry>,
     log: Arc<EventLog>,
     mirror: Arc<AtomicU64>,
     relay: Arc<RecordingRelay>,
@@ -221,7 +222,7 @@ impl TestVat {
             log: Arc::clone(&log),
             metrics: Arc::clone(&metrics),
             fabric: Arc::clone(&route) as Arc<dyn Route>,
-            registry,
+            registry: Arc::clone(&registry),
             promises: Arc::new(promises.clone()),
             mailbox_capacity: 64,
             relay: vat_relay,
@@ -235,6 +236,7 @@ impl TestVat {
             promises,
             route,
             store,
+            registry,
             log,
             mirror,
             relay,
@@ -667,6 +669,40 @@ async fn committed_outbox_is_durable_and_failed_delivery_goes_to_relay() {
     // Memory committed: the send failure is a delivery problem, not a
     // turn failure.
     assert_eq!(tv.mirror.load(Ordering::SeqCst), 1);
+}
+
+/// An answer to a caller on this host needs no place in the outbox: the
+/// caller waits in memory, so after a crash nobody is left to get it. The
+/// turn then writes one object, not two. A caller on another host may
+/// outlive us, so its answer is kept as ever.
+#[tokio::test]
+async fn an_answer_is_kept_on_disk_only_for_a_caller_on_another_host() {
+    let tv = TestVat::new();
+    tv.inject().await;
+    let pid = tv.promises.mint();
+    tv.send("inc", pid).await;
+    let r = tv.promises.waiter(pid).await.unwrap();
+    assert_eq!(r.unwrap(), 1u64.to_le_bytes().to_vec());
+
+    let far = tv.promises.mint();
+    let env = Envelope::new(Port::new("h", "v", "ctr"), "inc", Vec::new())
+        .with_from(Port::new("elsewhere", "", ""))
+        .with_reply_to(far);
+    tv.handle.send_env(env).await.unwrap();
+    let r = tv.promises.waiter(far).await.unwrap();
+    assert_eq!(r.unwrap(), 2u64.to_le_bytes().to_vec());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let recs = tv.log.records().unwrap();
+    let expanded = sieveplate_store::expand_turn_batches(&recs);
+    let has = |r: &sieveplate_store::EventRecord, k: &str| r.attrs.iter().any(|(a, _)| a == k);
+    let turns: Vec<_> = expanded.iter().filter(|r| r.kind == "turn.ok").collect();
+    assert_eq!(turns.len(), 2);
+    assert!(has(turns[0], "snap"));
+    assert!(!has(turns[0], "outbox") && !has(turns[0], "oseq"));
+    assert!(has(turns[1], "outbox") && has(turns[1], "oseq"));
+    let marks = recs.iter().filter(|r| r.kind == "outbox.del").count();
+    assert_eq!(marks, 1, "only what is in the outbox gets a mark");
 }
 
 /// The relay's boot scan reports each vat's durable outbox sequence
@@ -1434,5 +1470,408 @@ async fn questions_to_a_vat_that_is_stopped_come_back() {
         tokio::time::timeout(std::time::Duration::from_secs(10), all)
             .await
             .unwrap_or_else(|_| panic!("round {round}: still waiting for a vat that is gone"));
+    }
+}
+
+// ---------------------------------------------------------------------
+// A failed disk write is reported, never hidden (audit of 26 Dec 2026).
+// ---------------------------------------------------------------------
+
+impl TestVat {
+    /// Send `kind` to a cell and wait for the answer or the failure.
+    async fn ask(&self, cell: &str, kind: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+        let pid = self.promises.mint();
+        let env = Envelope::new(Port::new("h", "v", cell), kind, payload)
+            .with_from(Port::new("h", "", ""))
+            .with_reply_to(pid);
+        let answer = self.promises.waiter(pid);
+        self.handle.send_env(env).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), answer)
+            .await
+            .expect("neither an answer nor a failure came back")
+            .unwrap()
+    }
+
+    async fn snapshot_hash(&self, cell: &str) -> String {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.handle
+            .ctrl(VatCtrl::Snapshot {
+                name: cell.into(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap()
+    }
+
+    fn batch_cell(&self, name: &str) -> InjectCell {
+        InjectCell {
+            name: name.into(),
+            template: "test:mirror".into(),
+            cell: Box::new(MirrorCell {
+                n: 0,
+                mirror: Arc::clone(&self.mirror),
+            }),
+            caps: CapTable::default(),
+            policy: SleepPolicy::default(),
+            restart: RestartPolicy::default(),
+            spec: String::new(),
+        }
+    }
+
+    async fn create_many(&self, names: &[&str]) -> Vec<Result<(), CellError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.handle
+            .ctrl(VatCtrl::CreateMany {
+                cells: names.iter().map(|n| self.batch_cell(n)).collect(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    }
+
+    async fn destroy_many(&self, names: &[&str]) -> Vec<Result<(), CellError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.handle
+            .ctrl(VatCtrl::DestroyMany {
+                names: names.iter().map(|n| n.to_string()).collect(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    }
+}
+
+/// `ctr` at 1 is the rollback point, `ctr` at 2 the work, tx `t1` prepared.
+async fn prepared_vat() -> TestVat {
+    let tv = TestVat::new();
+    tv.inject().await;
+    tv.ask("ctr", "inc", vec![]).await.unwrap();
+    let base = tv.snapshot_hash("ctr").await;
+    tv.ask("ctr", "inc", vec![]).await.unwrap();
+    let ok = tv
+        .ask(
+            "ctr",
+            Envelope::KIND_TX_PREPARE,
+            format!("t1\n{base}").into_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok, b"ok");
+    tv
+}
+
+/// An undo that fails for a moment is still owed: the retry does it, and
+/// does not answer "ok" for work it never undid.
+#[tokio::test]
+async fn abort_retried_after_a_failed_undo_undoes_the_work() {
+    let tv = prepared_vat().await;
+    let away = tv.break_store();
+    let first = tv.ask("ctr", Envelope::KIND_TX_ABORT, b"t1".to_vec()).await;
+    assert!(first.unwrap_err().contains("tx undo failed"));
+
+    tv.heal(away);
+    let retry = tv.ask("ctr", Envelope::KIND_TX_ABORT, b"t1".to_vec()).await;
+    assert_eq!(retry.unwrap(), b"ok");
+    assert_eq!(tv.mirror.load(Ordering::SeqCst), 1, "the work is undone");
+}
+
+/// The undo is not on disk while its log record is not: no retry says "ok".
+#[tokio::test]
+async fn abort_never_answers_ok_when_its_record_cannot_be_saved() {
+    let tv = prepared_vat().await;
+    tv.log.inject_sync_faults(1);
+    for _ in 0..2 {
+        let r = tv.ask("ctr", Envelope::KIND_TX_ABORT, b"t1".to_vec()).await;
+        assert!(r.is_err(), "answered {r:?} without a saved undo");
+    }
+}
+
+/// A refused control message fails its caller at once, naming the reason
+/// (it used to carry an id nobody waited for, so the caller timed out).
+#[tokio::test]
+async fn a_refused_prepare_fails_its_caller() {
+    let tv = TestVat::new();
+    let r = tv
+        .ask("ghost", Envelope::KIND_TX_PREPARE, b"t1\nx".to_vec())
+        .await;
+    assert!(r.unwrap_err().contains("unknown cell 'ghost'"));
+}
+
+/// Cells of a batch whose record cannot be saved are not created.
+#[tokio::test]
+async fn batch_create_that_cannot_be_logged_creates_nothing() {
+    for fault in [EventLog::inject_write_faults, EventLog::inject_sync_faults] {
+        let tv = TestVat::new();
+        fault(&tv.log, 1);
+        let res = tv.create_many(&["a", "b"]).await;
+        assert!(res.iter().all(|r| r.is_err()), "{res:?}");
+        let st = tv.status().await;
+        assert!(st.active.is_empty() && st.sleeping.is_empty(), "{st:?}");
+        // The log has failed for good; the next batch is refused as well.
+        assert!(tv.create_many(&["c"]).await[0].is_err());
+    }
+}
+
+/// Cells of a batch whose removal cannot be saved stay, and say so.
+#[tokio::test]
+async fn batch_destroy_that_cannot_be_logged_keeps_the_cells() {
+    for fault in [EventLog::inject_write_faults, EventLog::inject_sync_faults] {
+        let tv = TestVat::new();
+        assert!(tv.create_many(&["a", "b"]).await.iter().all(|r| r.is_ok()));
+        fault(&tv.log, 1);
+        let res = tv.destroy_many(&["a", "ghost", "b"]).await;
+        assert!(matches!(res[0], Err(CellError::Store(_))), "{res:?}");
+        assert!(matches!(res[1], Err(CellError::NotFound(_))), "{res:?}");
+        assert!(matches!(res[2], Err(CellError::Store(_))), "{res:?}");
+        assert_eq!(tv.status().await.active.len(), 2);
+    }
+}
+
+/// A batch that names a cell twice still destroys it once.
+#[tokio::test]
+async fn batch_destroy_reports_a_repeated_name_as_missing() {
+    let tv = TestVat::new();
+    tv.create_many(&["a"]).await;
+    let res = tv.destroy_many(&["a", "a"]).await;
+    assert!(res[0].is_ok());
+    assert!(matches!(res[1], Err(CellError::NotFound(_))), "{res:?}");
+    assert!(tv.status().await.active.is_empty());
+}
+
+impl TestVat {
+    /// Make the store unreadable; the returned path is for [`Self::heal`].
+    fn break_store(&self) -> PathBuf {
+        let away = self.dir.join("store-away");
+        std::fs::rename(&self.store_root, &away).unwrap();
+        std::fs::write(&self.store_root, b"not-a-dir").unwrap();
+        away
+    }
+
+    fn heal(&self, away: PathBuf) {
+        std::fs::remove_file(&self.store_root).unwrap();
+        std::fs::rename(away, &self.store_root).unwrap();
+    }
+}
+
+/// A sleeping cell whose state cannot be read right now stays asleep; it
+/// used to be dropped from the vat, unknown until the next restart.
+#[tokio::test]
+async fn a_failed_wake_does_not_lose_the_cell() {
+    let tv = TestVat::new();
+    for name in ["a", "b"] {
+        tv.inject_named(name, None).await.await.unwrap().unwrap();
+        tv.ask(name, "inc", vec![]).await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let evict = VatCtrl::Evict {
+            name: name.into(),
+            reply: tx,
+        };
+        tv.handle.ctrl(evict).await.unwrap();
+        rx.await.unwrap().unwrap();
+    }
+    let wake_both = || async {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let names = vec!["a".to_string(), "b".to_string()];
+        tv.handle
+            .ctrl(VatCtrl::WakeMany { names, reply: tx })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    };
+
+    let away = tv.break_store();
+    let e = tv.ask("a", "inc", vec![]).await.unwrap_err();
+    assert!(e.contains("wake failed"), "{e}");
+    assert!(wake_both().await.iter().all(|r| r.is_err()));
+    assert_eq!(tv.status().await.sleeping.len(), 2);
+
+    tv.heal(away);
+    assert!(wake_both().await.iter().all(|r| r.is_ok()));
+    for name in ["a", "b"] {
+        let n = tv.ask(name, "inc", vec![]).await.unwrap();
+        assert_eq!(n, 2u64.to_le_bytes());
+    }
+}
+
+/// Messages to many sleeping cells: their states are read side by side, the
+/// turns still run in order, and one that cannot be read harms no other.
+#[tokio::test]
+async fn sleeping_cells_of_a_batch_are_woken_together() {
+    /// Counts how many cells are being built at the same time.
+    struct SlowFactory(Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicU64>);
+    impl CellFactory for SlowFactory {
+        fn build(&self) -> Result<BoxedCell, CellError> {
+            let now = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+            self.2.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            self.1.fetch_sub(1, Ordering::SeqCst);
+            MirrorFactory(Arc::clone(&self.0)).build()
+        }
+        fn descriptor(&self) -> String {
+            "slow/v1".into()
+        }
+    }
+    let tv = TestVat::new();
+    let most = Arc::new(AtomicU64::new(0));
+    let names: Vec<String> = (0..60).map(|i| format!("c{i}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    tv.create_many(&refs).await;
+    let evict = |names: Vec<String>| async {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::EvictMany { names, reply: tx })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    };
+    assert!(evict(names.clone()).await.iter().all(|r| r.is_ok()));
+    tv.registry.register(
+        "test:mirror",
+        Arc::new(SlowFactory(
+            Arc::clone(&tv.mirror),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&most),
+        )),
+    );
+    // Two messages each; the mailbox (64) fills before the vat gets to run.
+    let mut answers = Vec::new();
+    for want in 1..=2u64 {
+        for name in &names {
+            let pid = tv.promises.mint();
+            let env = Envelope::new(Port::new("h", "v", name), "inc", vec![])
+                .with_from(Port::new("h", "", ""))
+                .with_reply_to(pid);
+            answers.push((want, tv.promises.waiter(pid)));
+            tv.handle.send_env(env).await.unwrap();
+        }
+    }
+    for (want, answer) in answers {
+        assert_eq!(answer.await.unwrap().unwrap(), want.to_le_bytes());
+    }
+    let most = most.load(Ordering::SeqCst);
+    assert!(most >= 8, "at most {most} states were read at a time");
+    assert_eq!(tv.status().await.active.len(), 60);
+}
+
+/// A map that held many entries gives their room back once they are gone,
+/// and one whose entries come and go keeps its size.
+#[test]
+fn a_map_that_has_emptied_shrinks() {
+    let mut m: FastMap<u64, [u64; 23]> = FastMap::default();
+    // As full as a map of its size gets: no room is left when all are gone.
+    let n = 114_688;
+    m.extend((0..n).map(|i| (i, [i; 23])));
+    let mut most = m.len();
+    for i in 0..n {
+        assert_eq!(m.remove(&i), Some([i; 23]));
+        super::sleep::shrink_if_empty(&mut m, &mut most);
+        assert!(most <= (8 * m.len()).max(4 * KEEP_ROOM));
+        if i < n / 2 {
+            assert_eq!(most, n as usize, "too early");
+        }
+    }
+    // What it has room for now that nothing is left over from before.
+    m.shrink_to(most);
+    assert!(m.capacity() <= 4 * KEEP_ROOM, "room for {}", m.capacity());
+}
+
+/// A cell with 100 KB of state that hands it over whole: "set" changes one
+/// byte of it, "bad" changes one and fails.
+struct BigCell(Vec<u8>);
+
+#[async_trait::async_trait]
+impl Cell for BigCell {
+    async fn handle(&mut self, env: &Envelope, ctx: &mut TurnCtx<'_>) -> Result<(), CellError> {
+        if let [at, value] = env.payload[..] {
+            self.0[usize::from(at) * 390] = value;
+        }
+        if env.kind == "bad" {
+            return Err(CellError::Poison);
+        }
+        ctx.set_reply(self.0.clone());
+        Ok(())
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, CellError> {
+        Ok(self.0.clone())
+    }
+    fn restore(&mut self, data: &[u8]) -> Result<(), CellError> {
+        self.0 = data.to_vec();
+        Ok(())
+    }
+}
+
+struct BigFactory;
+impl CellFactory for BigFactory {
+    fn build(&self) -> Result<BoxedCell, CellError> {
+        let state = (0..100_000u32).map(|i| (i * 7 / 5) as u8).collect();
+        Ok(Box::new(BigCell(state)))
+    }
+    fn descriptor(&self) -> String {
+        "big/v1".into()
+    }
+}
+
+/// A durable turn of a cell with whole-state saves writes what it changed,
+/// not the state; what is saved is right through failures, sleep and wake.
+#[tokio::test]
+async fn a_whole_state_cell_saves_only_the_chunks_it_changed() {
+    let tv = TestVat::new();
+    tv.registry.register("test:big", Arc::new(BigFactory));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let inject = VatCtrl::Inject {
+        name: "big".into(),
+        template: "test:big".into(),
+        cell: BigFactory.build().unwrap(),
+        caps: CapTable::default(),
+        policy: SleepPolicy {
+            persist_on_turn: true,
+            ..Default::default()
+        },
+        restart: RestartPolicy {
+            max_restarts: 1000,
+            ..Default::default()
+        },
+        reply: tx,
+    };
+    tv.handle.ctrl(inject).await.unwrap();
+    rx.await.unwrap().unwrap();
+    let written = || tv.store.stats().unwrap().bytes;
+    let saved = || {
+        let recs = tv.log.records().unwrap();
+        let last = recs.iter().rev().find(|r| r.kind == "turn.ok").unwrap();
+        let snap = last.attrs.iter().find(|(k, _)| k == "snap").unwrap();
+        sieveplate_store::get_snapshot(&tv.store, &snap.1)
+            .unwrap()
+            .unwrap()
+    };
+    let evict = || async {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let name = "big".into();
+        let evict = VatCtrl::Evict { name, reply: tx };
+        tv.handle.ctrl(evict).await.unwrap();
+        rx.await.unwrap().unwrap()
+    };
+    tv.ask("big", "set", vec![0, 1]).await.unwrap();
+    for i in 1..20u8 {
+        let before = written();
+        let state = tv.ask("big", "set", vec![i, i + 100]).await.unwrap();
+        assert_eq!(saved(), state);
+        assert_eq!(state[usize::from(i) * 390], i + 100);
+        let new = written() - before;
+        assert!(new < 12_000, "{new} bytes written for one changed byte");
+        if i % 4 == 0 {
+            tv.ask("big", "bad", vec![200, 1]).await.unwrap_err();
+        }
+        if i % 5 == 0 {
+            // Nothing left to write when it goes to sleep.
+            let before = written();
+            let hash = evict().await;
+            assert_eq!(written(), before);
+            let asleep = sieveplate_store::get_snapshot(&tv.store, &hash);
+            assert_eq!(asleep.unwrap().unwrap(), state);
+        }
     }
 }

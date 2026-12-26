@@ -163,10 +163,9 @@ struct CellEntry {
     max_restarts: u32,
     template: String,
     last_snapshot: Option<[u8; 32]>,
-    /// Delta-chain position of the committed (or staged) state, for cells
-    /// with incremental state; `None` = the next durable turn writes a full
-    /// checkpoint.
-    chain: Option<Box<ChainPos>>,
+    /// How the committed (or staged) state is stored, for the next durable
+    /// turn to build on; `None` = that one stores the whole state.
+    chain: Option<Box<Saved>>,
     last_activity: Instant,
     fail_count: u32,
     /// The idle deadline this cell currently has queued in the vat's
@@ -175,6 +174,15 @@ struct CellEntry {
     /// invalidation), so each live cell owns at most one live heap entry
     /// and a turn never touches the heap if the cell is already queued.
     sched: Option<Instant>,
+}
+
+/// How a cell's last saved state is stored.
+#[derive(Debug, Clone)]
+enum Saved {
+    /// A cell with incremental state: its place on a chain of deltas.
+    Delta(ChainPos),
+    /// Any other cell with more than a little state: its chunks.
+    Chunks(sieveplate_store::StoredChunks),
 }
 
 /// Position on a delta snapshot chain (see `sieveplate_store::deltachain`).
@@ -189,6 +197,10 @@ struct ChainPos {
 }
 
 impl ChainPos {
+    fn restored(r: crate::cell::RestoredSnapshot) -> Box<Saved> {
+        Box::new(Saved::Delta(Self::from_restored(r)))
+    }
+
     fn from_restored(r: crate::cell::RestoredSnapshot) -> Self {
         ChainPos {
             base: r.base,
@@ -222,6 +234,11 @@ enum RollbackPoint {
 /// Upper bound on envelopes processed (and group-committed) together when
 /// several are already queued in the mailbox.
 const MAX_TURN_BATCH: usize = 64;
+/// Threads that read the states of sleeping cells for one vat at a time
+/// (see [`Vat::wake_ahead`]).
+const WAKE_THREADS: usize = 32;
+/// Room for this many cells is always kept (see [`Vat::give_back_room`]).
+const KEEP_ROOM: usize = 1024;
 
 /// Same-vat fast-path turns run per batch before the vat looks at its
 /// mailbox (and control commands) again.
@@ -293,7 +310,7 @@ struct PendingTurn {
     env: Envelope,
     rollback_point: RollbackPoint,
     /// Chain position before this turn staged (restored on rollback).
-    prev_chain: Option<Box<ChainPos>>,
+    prev_chain: Option<Box<Saved>>,
     durable: Vec<Envelope>,
     /// Sends for the cell's [`Post`], once the turn is committed.
     posted: Vec<Envelope>,
@@ -308,7 +325,7 @@ struct PendingTurn {
 
 /// (snapshot hash, outbox seq, `turn.ok` attributes, chain position before
 /// staging) of a staged turn.
-type StagedTurn = (Hash, u64, Vec<(String, String)>, Option<Box<ChainPos>>);
+type StagedTurn = (Hash, u64, Vec<(String, String)>, Option<Box<Saved>>);
 
 #[derive(Default)]
 struct TurnBatch {
@@ -760,6 +777,13 @@ struct Vat {
     name: String,
     side: SideQueue,
     entries: FastMap<String, VatEntry>,
+    /// How many cells `entries` has room for (see [`Vat::give_back_room`]).
+    most_entries: usize,
+    /// A cell was woken since this was last looked at: more of the waiting
+    /// messages may be for sleeping cells (see [`Vat::wake_ahead`]).
+    woke: bool,
+    /// Turns saved by the last group commit.
+    answered: usize,
     /// The mail of the cells that have a post (cluster mode), awake or not.
     posts: FastMap<String, Post>,
     store: Arc<ContentStore>,
@@ -832,6 +856,9 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         host: deps.host,
         name: deps.name.clone(),
         entries: FastMap::default(),
+        most_entries: 0,
+        woke: false,
+        answered: 0,
         committer: crate::committer::Committer::for_store(&deps.store),
         store: deps.store,
         log: deps.log,
@@ -895,21 +922,22 @@ impl Vat {
     }
 
     /// Wake a sleeping cell (restore from CAS) if present. On rebuild
-    /// error the stub stays consumed (same as the previous inline paths):
-    /// the caller signals failure for this envelope.
+    /// error the cell stays asleep and the caller signals failure for this
+    /// envelope.
     fn wake_if_sleeping(&mut self, cname: &str) -> Result<WakeOutcome, CellError> {
         match self.entries.get(cname) {
             Some(VatEntry::Live(_)) => return Ok(WakeOutcome::AlreadyLive),
-            Some(VatEntry::Stub(_)) => {}
+            Some(VatEntry::Stub(stub)) => {
+                // The stub stays until the cell is there: a state that
+                // cannot be read now can be read later.
+                let entry = self.rebuild_from_stub(stub)?;
+                self.entries
+                    .insert(cname.to_string(), VatEntry::Live(entry));
+            }
             None => return Ok(WakeOutcome::Unknown),
         }
-        let Some(VatEntry::Stub(stub)) = self.entries.remove(cname) else {
-            return Ok(WakeOutcome::Unknown);
-        };
-        let entry = self.rebuild_from_stub(&stub)?;
-        self.entries
-            .insert(cname.to_string(), VatEntry::Live(entry));
         self.schedule(cname);
+        self.woke = true;
         Ok(WakeOutcome::Woke)
     }
 
@@ -1087,6 +1115,13 @@ impl Vat {
                     // command ends the batch and runs after it, in order.
                     let mut batch = std::mem::take(&mut self.batch_buf);
                     batch.push(env);
+                    // Several callers were just answered, all at once. Most
+                    // are about to send again: let those that wait for this
+                    // thread do so, or this batch takes the first few and
+                    // the rest wait for a commit of their own.
+                    if std::mem::take(&mut self.answered) > 1 {
+                        tokio::task::yield_now().await;
+                    }
                     let mut ctrl = None;
                     while batch.len() < MAX_TURN_BATCH {
                         match rx.try_recv() {

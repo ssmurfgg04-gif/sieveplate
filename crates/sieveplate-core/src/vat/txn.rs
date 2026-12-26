@@ -127,29 +127,43 @@ impl Vat {
                     .is_some()
                 {
                     // Retire the journal entry. If this record is lost the
-                    // coordinator's ledger (Committed) still resolves it.
-                    let _ = self
+                    // coordinator's ledger (Committed) still resolves it:
+                    // a restart finds the entry open and asks the ledger,
+                    // which records a commit before it sends one. So the
+                    // answer is "ok" either way.
+                    let retired = self
                         .log
                         .append(
                             "tx.done",
                             vec![
                                 ("cell".into(), cname.clone()),
                                 ("vat".into(), self.name.clone()),
-                                ("tx".into(), tx_id),
+                                ("tx".into(), tx_id.clone()),
                             ],
                         )
                         .and_then(|_| self.log.flush());
+                    if let Err(e) = retired {
+                        self.metrics.count("log_flush_failed");
+                        tracing::warn!(cell = %cname, tx = %tx_id, error = %e, "tx.done not saved; the ledger settles it after a restart");
+                    }
                 }
                 let reply = self.tx_reply_env(&env, cname, b"ok");
                 let _ = self.fabric.deliver(reply).await;
             }
             Envelope::KIND_TX_ABORT => {
-                let undone = match self.tx_stash.remove(&(tx_id.clone(), cname.clone())) {
+                let held = (tx_id.clone(), cname.clone());
+                let undone = match self.tx_stash.get(&held).cloned() {
                     // Idempotent: an aborted-after-commit or crashed participant
                     // holds no stash and has nothing to undo.
                     None => Ok(()),
+                    // The rollback point is held until the undo is on disk:
+                    // a retry after a failure undoes, it does not find
+                    // "nothing to undo".
                     Some(hash) => self.tx_undo(&cname, &tx_id, &hash),
                 };
+                if undone.is_ok() {
+                    self.tx_stash.remove(&held);
+                }
                 match undone {
                     Ok(()) => {
                         let reply = self.tx_reply_env(&env, cname, b"ok");

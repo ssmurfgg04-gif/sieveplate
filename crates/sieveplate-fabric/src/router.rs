@@ -697,6 +697,9 @@ impl Fabric {
 
     fn handle_disconnect(&self, host: &str) {
         let self_host = self.inner.host.clone();
+        // Mesh withdrawal: forget everything that routed via `host`, before
+        // any caller hears of it and may try again.
+        let withdrawn = self.inner.mesh.remove_peer(host);
         let mut inflight = self
             .inner
             .inflight
@@ -729,9 +732,7 @@ impl Fabric {
             }
         }
         drop(inflight);
-        // Mesh withdrawal: forget everything that routed via `host`, then
-        // poison those destinations to the surviving peers.
-        let withdrawn = self.inner.mesh.remove_peer(host);
+        // Poison the withdrawn destinations to the surviving peers.
         if !withdrawn.is_empty() {
             self.spawn_announce(Some(withdrawn));
         }
@@ -803,24 +804,22 @@ impl Fabric {
         let env = Envelope::new(to, kind, payload)
             .with_from(Port::new(&self.inner.host, "", ""))
             .with_reply_to(pid);
-        self.deliver(env).await?;
+        // Before the message leaves: the answer finds its waiter.
         let rx = self.inner.promises.waiter(pid);
+        if let Err(e) = self.deliver(env).await {
+            self.inner.promises.cancel(pid);
+            return Err(e);
+        }
         let res = tokio::time::timeout(timeout, rx).await;
-        let out = match res {
+        match res {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(reason))) => Err(CellError::Other(reason)),
             Ok(Err(_)) => Err(CellError::Other("promise waiter dropped".into())),
             Err(_) => {
                 self.inner.promises.cancel(pid);
-                return Err(CellError::Timeout(timeout.as_millis() as u64));
+                Err(CellError::Timeout(timeout.as_millis() as u64))
             }
-        };
-        // Call completed: its reply was already peeked/resolved on the
-        // reply path before the waiter woke. Drop the settled slot so
-        // completed calls do not accumulate promise state unboundedly
-        // (settled outcomes stay peekable/pipeable via the tombstone cache).
-        self.inner.promises.cancel(pid);
-        out
+        }
     }
 
     /// Fire a pipelined chain: send `first`; when its reply resolves, the
@@ -848,7 +847,11 @@ impl Fabric {
         let env = Envelope::new(first_to, first_kind, first_payload)
             .with_from(Port::new(&self.inner.host, "", ""))
             .with_reply_to(pid);
-        self.deliver(env).await?;
+        if let Err(e) = self.deliver(env).await {
+            // Fails `next_pid` too, which nobody will ever be given.
+            self.inner.promises.cancel(pid);
+            return Err(e);
+        }
         Ok(next_pid)
     }
 
@@ -959,24 +962,37 @@ impl Fabric {
                 },
             );
         }
-        match tx {
+        let call = env.reply_to.map(|pid| (pid, env.from));
+        let sent = match tx {
             Some(tx) => tx
                 .send(bytes)
                 .await
                 .map_err(|_| CellError::Other(format!("peer toward '{host_name}' closed"))),
             None => Err(CellError::Other(format!("no route to host '{host_name}'"))),
+        };
+        if let (Err(_), Some((pid, from))) = (&sent, call) {
+            // It never left: no answer to it can come.
+            let origin = from.map_or_else(|| self.inner.host.clone(), |p| p.host.to_string());
+            self.forget_inflight(&origin, pid);
         }
+        sent
     }
 
     /// Deliver a fired continuation: envelope to `cont.to` with the payload;
-    /// its reply resolves `cont.next`.
+    /// its reply resolves `cont.next`. If it cannot be delivered,
+    /// `cont.next` fails: no reply will ever come.
     async fn fire(&self, cont: Continuation, payload: Vec<u8>) {
-        let mut env = Envelope::new(cont.to.clone(), cont.kind.clone(), payload);
-        if let Some(n) = cont.next {
-            env.reply_to = Some(n);
-        }
+        // From this host, so that a reply from another one finds its way.
+        let mut env = Envelope::new(cont.to.clone(), cont.kind.clone(), payload)
+            .with_from(Port::new(&self.inner.host, "", ""));
+        env.reply_to = cont.next;
         if let Err(e) = self.deliver(env).await {
             tracing::warn!(error = %e, to = %cont.to, "continuation delivery failed");
+            if let Some(next) = cont.next {
+                self.inner
+                    .promises
+                    .resolve_fail(next, format!("message to {} not delivered: {e}", cont.to));
+            }
         }
     }
 }
@@ -1033,8 +1049,7 @@ impl Route for Fabric {
                 .promises
                 .resolve_notify(env.id, env.payload.clone());
             for c in conts {
-                let payload = self.inner.promises.peek(env.id).unwrap_or_default();
-                self.fire(c, payload).await;
+                self.fire(c, env.payload.clone()).await;
             }
             // A reply addressed to *our* host with no cell destination has
             // finished its journey here. Replies in transit (foreign host
@@ -1123,10 +1138,9 @@ impl Route for Fabric {
     }
 
     fn pipe_continuation(&self, pid: PromiseId, cont: Continuation) -> Result<(), CellError> {
-        if let Some(cont) = self.inner.promises.pipe(pid, cont) {
+        if let Some((cont, payload)) = self.inner.promises.pipe_or_payload(pid, cont) {
             // Promise already resolved: fire immediately (spawn — this is
             // a sync entry point).
-            let payload = self.inner.promises.peek(pid).unwrap_or_default();
             let this = self.clone();
             tokio::spawn(async move {
                 this.fire(cont, payload).await;
@@ -1296,5 +1310,75 @@ mod admission_tests {
         assert_eq!(got, accepted, "every accepted send arrives, nothing else");
         assert_eq!(fabric.blocked_senders("core"), 0);
         assert!(metrics.counter("fabric_overloaded") >= shed as u64);
+    }
+
+    async fn settled(p: &Promises, pid: PromiseId) -> Result<Vec<u8>, String> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), p.waiter(pid))
+            .await
+            .expect("the promise never settled")
+            .unwrap()
+    }
+
+    fn piped(fabric: &Fabric, to: &str) -> (PromiseId, PromiseId) {
+        let p = fabric.promises();
+        let (first, next) = (p.mint(), p.mint());
+        let cont = Continuation {
+            to: Port::new(to, "gone", "c"),
+            kind: "k".into(),
+            next: Some(next),
+        };
+        Route::pipe_continuation(fabric, first, cont).unwrap();
+        (first, next)
+    }
+
+    /// A follow-up message that cannot be delivered fails its promise: to a
+    /// vat that is not there, to a host that is not linked, and when it is
+    /// piped onto a call that is already answered.
+    #[tokio::test]
+    async fn an_undeliverable_continuation_fails_its_promise() {
+        let fabric = Fabric::new("h", Promises::new());
+        for (to, why) in [("h", "no local vat"), ("elsewhere", "no route")] {
+            let (first, next) = piped(&fabric, to);
+            let mut reply =
+                Envelope::new(Port::new("h", "", ""), Envelope::KIND_REPLY, b"v".to_vec());
+            reply.id = first;
+            Route::deliver(&fabric, reply).await.unwrap();
+            let e = settled(fabric.promises(), next).await.unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert!(!fabric.is_inflight(next), "still counted as under way");
+        }
+        let done = fabric.promises().mint();
+        fabric.promises().resolve_notify(done, b"v".to_vec());
+        let next = fabric.promises().mint();
+        let cont = Continuation {
+            to: Port::new("h", "gone", "c"),
+            kind: "k".into(),
+            next: Some(next),
+        };
+        Route::pipe_continuation(&fabric, done, cont).unwrap();
+        assert!(settled(fabric.promises(), next).await.is_err());
+    }
+
+    /// The first message of a chain cannot be delivered: the error comes
+    /// back and no promise of the chain is left behind.
+    #[tokio::test]
+    async fn a_chain_that_cannot_start_leaves_nothing_pending() {
+        let fabric = Fabric::new("h", Promises::new());
+        let to = Port::new("h", "gone", "c");
+        let pending = |f: &Fabric| {
+            f.promises()
+                .expire_older_than(std::time::Duration::ZERO)
+                .len()
+        };
+        let r = fabric
+            .call_pipelined(to.clone(), "k", vec![], to.clone(), "k")
+            .await;
+        assert!(r.is_err());
+        assert_eq!(pending(&fabric), 0);
+        let r = fabric
+            .call(to, "k", vec![], std::time::Duration::from_secs(1))
+            .await;
+        assert!(r.is_err());
+        assert_eq!(pending(&fabric), 0);
     }
 }

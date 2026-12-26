@@ -119,19 +119,14 @@ impl Vat {
                 }
                 if has_dups || stub_count <= 1 {
                     let mut out = Vec::with_capacity(names.len());
-                    let mut packed: Vec<String> = Vec::new();
+                    let mut woken: Vec<(String, u64)> = Vec::new();
                     for name in &names {
                         let started = Instant::now();
                         match self.wake_if_sleeping(name) {
                             Ok(WakeOutcome::Woke) => {
                                 let us = started.elapsed().as_micros() as u64;
                                 self.metrics.sample(crate::metrics::Ser::WakeUs, us);
-                                if self.wake_audited(name) {
-                                    packed.push(format!(
-                                        "{}={us}",
-                                        sieveplate_store::escape_turn_batch_value(name)
-                                    ));
-                                }
+                                woken.push((name.clone(), us));
                                 out.push(Ok(us));
                             }
                             Ok(WakeOutcome::AlreadyLive) => out.push(Ok(0)),
@@ -141,26 +136,7 @@ impl Vat {
                             Err(e) => out.push(Err(e)),
                         }
                     }
-                    if packed.len() > 1 {
-                        let _ = self.log.append(
-                            "cell.wake_batch",
-                            vec![
-                                ("vat".into(), self.name.clone()),
-                                ("n".into(), packed.len().to_string()),
-                                ("cells".into(), packed.join(";")),
-                            ],
-                        );
-                    } else if let Some(one) = packed.first() {
-                        if let Some((cname, us)) = one.split_once('=') {
-                            let _ = self.log.append(
-                                "cell.wake",
-                                vec![
-                                    ("cell".into(), cname.to_string()),
-                                    ("us".into(), us.to_string()),
-                                ],
-                            );
-                        }
-                    }
+                    self.log_wakes(woken);
                     let _ = reply.send(out);
                 } else {
                     // Parallel rebuild: identify stubs/live/unknown in input order,
@@ -175,13 +151,11 @@ impl Vat {
                     for name in &names {
                         match self.entries.get(name) {
                             Some(VatEntry::Live(_)) => slots.push(WakeSlot::AlreadyLive),
-                            Some(VatEntry::Stub(_)) => {
-                                if let Some(VatEntry::Stub(stub)) = self.entries.remove(name) {
-                                    stub_idxs.push(slots.len());
-                                    slots.push(WakeSlot::Stub(name.clone(), stub));
-                                } else {
-                                    slots.push(WakeSlot::Unknown(name.clone()));
-                                }
+                            // The stub stays until the cell is there: one
+                            // whose state cannot be read stays asleep.
+                            Some(VatEntry::Stub(stub)) => {
+                                stub_idxs.push(slots.len());
+                                slots.push(WakeSlot::Stub(name.clone(), stub.clone()));
                             }
                             None => slots.push(WakeSlot::Unknown(name.clone())),
                         }
@@ -213,7 +187,7 @@ impl Vat {
                     rebuilt.sort_by_key(|(idx, _, _)| *idx);
 
                     let mut apply: HashMap<usize, Result<u64, CellError>> = HashMap::new();
-                    let mut packed: Vec<String> = Vec::new();
+                    let mut woken: Vec<(String, u64)> = Vec::new();
                     for (idx, r, us) in rebuilt {
                         match r {
                             Ok(entry) => {
@@ -225,12 +199,7 @@ impl Vat {
                                 self.schedule(&cname);
                                 let us = us as u64;
                                 self.metrics.sample(crate::metrics::Ser::WakeUs, us);
-                                if self.wake_audited(&cname) {
-                                    packed.push(format!(
-                                        "{}={us}",
-                                        sieveplate_store::escape_turn_batch_value(&cname)
-                                    ));
-                                }
+                                woken.push((cname, us));
                                 apply.insert(idx, Ok(us));
                             }
                             Err(e) => {
@@ -254,26 +223,7 @@ impl Vat {
                         }
                     }
 
-                    if packed.len() > 1 {
-                        let _ = self.log.append(
-                            "cell.wake_batch",
-                            vec![
-                                ("vat".into(), self.name.clone()),
-                                ("n".into(), packed.len().to_string()),
-                                ("cells".into(), packed.join(";")),
-                            ],
-                        );
-                    } else if let Some(one) = packed.first() {
-                        if let Some((cname, us)) = one.split_once('=') {
-                            let _ = self.log.append(
-                                "cell.wake",
-                                vec![
-                                    ("cell".into(), cname.to_string()),
-                                    ("us".into(), us.to_string()),
-                                ],
-                            );
-                        }
-                    }
+                    self.log_wakes(woken);
                     let _ = reply.send(out);
                 }
                 false
@@ -283,8 +233,11 @@ impl Vat {
                 false
             }
             VatCtrl::Destroy { name, reply } => {
+                let before = self.entries.len();
                 let gone = self.entries.remove(&name).is_some();
                 self.posts.remove(&name);
+                self.audit_digests.remove(&name);
+                self.give_back_room(before);
                 let _ = reply.send(if gone {
                     Ok(())
                 } else {
@@ -397,6 +350,9 @@ impl Vat {
         }
     }
 
+    /// The failure of `cause`, for whoever sent it. It carries the id of
+    /// the promise the sender waits on, as a reply would: that is what
+    /// fails the call there.
     pub(super) fn fault_env(&self, cause: &Envelope, reason: String) -> Envelope {
         let mut env = Envelope::new(
             cause
@@ -407,6 +363,9 @@ impl Vat {
             reason.into_bytes(),
         );
         env.from = Some(Port::new(&self.host, &self.name, cause.to.cell.clone()));
+        if let Some(pid) = cause.reply_to {
+            env.id = pid;
+        }
         env
     }
 

@@ -36,7 +36,7 @@ cargo run -p sieveplate-ctl --profile quick --no-default-features -- demo
 
 The demo sends a cell some messages, makes one fail and shows the undo, puts
 the cell to sleep and wakes it, then destroys it and restores it from disk.
-The first build takes about 2 minutes on a 4-core machine.
+The first build takes about 2½ minutes on a 4-core machine.
 
 ## Write a cell
 
@@ -167,7 +167,7 @@ restart. Kameo, Ractor and Actix keep nothing on disk.
 
 **In a cluster**, 3 nodes confirm 6,110 writes a second and 8 nodes 9,802.
 A machine that joins has its share of 518 cells after 2 to 4 seconds.
-When one is killed, its cells are back in about 3 seconds
+When one is killed, its cells are back in 3 to 5 seconds
 ([measured](docs/feel-2026-12-25.md)). None of 65 million
 confirmed writes was lost or applied twice. All the nodes ran on one runner, so
 this shows how it behaves, not what separate machines would do.

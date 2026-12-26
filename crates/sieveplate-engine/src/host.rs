@@ -531,10 +531,17 @@ impl Host {
                 let in_doubt = coord.lock().unwrap_or_else(|p| p.into_inner()).recover();
                 for tx in in_doubt {
                     tracing::warn!(tx = %tx.id, "aborting in-doubt transaction from the previous run");
-                    let _ = coord
+                    let decided = coord
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .abort(&tx.id);
+                    // Nobody hears of a decision that is not on disk: while
+                    // the ledger still says "in doubt", a retry of the
+                    // transaction could commit it.
+                    if let Err(e) = decided {
+                        tracing::error!(tx = %tx.id, error = %e, "abort not saved; the transaction stays in doubt");
+                        continue;
+                    }
                     for p in &tx.participants {
                         if let Ok(port) = parse_port(&p.port, "", "") {
                             let _ = fabric
@@ -687,7 +694,11 @@ impl Host {
     /// Crash semantics: the ledger decision (abort while in-doubt; commit
     /// only after every prepare ack) is fsynced BEFORE participants learn
     /// of it, and boot recovery aborts anything left in-doubt — so a crash
-    /// at any point resolves to abort-or-commit, never both. Commit
+    /// at any point resolves to abort-or-commit, never both. An `Err` that
+    /// does not say "aborted" (the ledger could not be written) leaves it
+    /// undecided: call again with the same key, or a restart aborts it. A
+    /// participant that could not undo is named in the error; it still
+    /// holds its rollback point and undoes after its next restart. Commit
     /// messages are best-effort: a lost one only leaks the participant's
     /// in-memory stash (the ledger stays authoritative).
     pub async fn transact(
@@ -713,7 +724,7 @@ impl Host {
         }
 
         // Prepare phase: hold the rollback point at every participant.
-        let mut acked: Vec<String> = Vec::new();
+        let mut acked = 0;
         let mut refusal: Option<String> = None;
         for p in &tx.participants {
             let port = parse_port(&p.port, &self.host, "")?;
@@ -723,7 +734,7 @@ impl Host {
                 .call(port, Envelope::KIND_TX_PREPARE, payload, timeout)
                 .await
             {
-                Ok(reply) if reply == b"ok" => acked.push(p.port.clone()),
+                Ok(reply) if reply == b"ok" => acked += 1,
                 Ok(other) => {
                     refusal = Some(format!(
                         "participant {} replied non-ok ({} bytes)",
@@ -743,22 +754,33 @@ impl Host {
                 let mut coord = self.transactions.lock().unwrap_or_else(|p| p.into_inner());
                 coord.abort(&tx.id)?;
             }
-            for port in &acked {
-                if let Ok(port) = parse_port(port, &self.host, "") {
-                    let _ = self
-                        .fabric
+            let undo = |p: &TransactionParticipant| {
+                let (fabric, id) = (self.fabric.clone(), tx.id.clone());
+                let port = parse_port(&p.port, &self.host, "");
+                async move {
+                    fabric
                         .call(
-                            port,
+                            port?,
                             Envelope::KIND_TX_ABORT,
-                            tx.id.as_bytes().to_vec(),
+                            id.as_bytes().to_vec(),
                             timeout,
                         )
-                        .await;
+                        .await
+                }
+            };
+            let mut not_undone = String::new();
+            for p in &tx.participants[..acked] {
+                if let Err(e) = undo(p).await {
+                    tracing::warn!(tx = %tx.id, port = %p.port, error = %e, "participant not undone");
+                    not_undone += &format!("; {} not undone yet: {e}", p.port);
                 }
             }
+            // The one that did not say "ok" may only have been late, and
+            // then it holds a rollback point too. Nothing waits for it.
+            tokio::spawn(undo(&tx.participants[acked]));
             self.metrics.count("tx_aborted");
             return Err(CellError::Other(format!(
-                "transaction {} aborted: {reason}",
+                "transaction {} aborted: {reason}{not_undone}",
                 tx.id
             )));
         }
@@ -766,12 +788,11 @@ impl Host {
         // Decision: durable in the ledger before participants learn of it.
         let committed = {
             let mut coord = self.transactions.lock().unwrap_or_else(|p| p.into_inner());
-            coord.prepare(&tx.id)?;
             let epoch = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos() as u64;
-            coord.commit(&tx.id, epoch)?
+            coord.commit_prepared(&tx.id, epoch)?
         };
         // Apply the decision (best-effort; see the crash-semantics note).
         for p in &committed.participants {
@@ -1495,6 +1516,18 @@ impl Host {
                     }
                 }
                 Some(_) => {
+                    // Decide on disk before anything is undone (see the
+                    // recovery task in `start`, which does the same).
+                    let decided = self
+                        .transactions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .abort(tx);
+                    if let Err(e) = decided {
+                        rep.failed
+                            .push((k.clone(), format!("abort not saved: {e}")));
+                        continue;
+                    }
                     let (rtx, rrx) = oneshot::channel();
                     let sent = handle
                         .ctrl(VatCtrl::RestoreStash {
@@ -1933,23 +1966,27 @@ impl Host {
     }
 
     /// Destroy a cell (terminates it; content-addressed state remains).
+    /// A log that has failed refuses it, and the cell stays. Like the record
+    /// of [`Host::create_cell`], the one of the removal is not waited for:
+    /// it is on disk with the next durable write. (A batch in one vat,
+    /// `VatCtrl::DestroyMany`, does wait.)
     pub async fn destroy_cell(&self, vat: &str, name: &str) -> Result<(), CellError> {
+        let log_removal = || -> Result<(), CellError> {
+            self.log
+                .append_attrs("cell.destroy", &[("cell", name), ("vat", vat)])
+                .map_err(CellError::from)
+        };
         #[cfg(feature = "wasm")]
         if self.wasms.is_wasm_cell(vat, name) {
-            self.wasms.destroy(&self.fabric, vat, name)?;
-            let _ = self.log.append(
-                "cell.destroy",
-                vec![("cell".into(), name.into()), ("vat".into(), vat.into())],
-            );
-            return Ok(());
+            log_removal()?;
+            return self.wasms.destroy(&self.fabric, vat, name);
         }
         if self.procs.is_proc_cell(vat, name) {
-            self.procs.destroy(vat, name).await?;
-            let _ = self.log.append(
-                "cell.destroy",
-                vec![("cell".into(), name.into()), ("vat".into(), vat.into())],
-            );
-            return Ok(());
+            log_removal()?;
+            return self.procs.destroy(vat, name).await;
+        }
+        if let Some(e) = self.log.failure() {
+            return Err(e.into());
         }
         let (tx, rx) = oneshot::channel();
         self.vat_handle(vat)?
@@ -1960,10 +1997,7 @@ impl Host {
             .await?;
         rx.await
             .map_err(|_| CellError::VatClosed(vat.to_string()))??;
-        let _ = self
-            .log
-            .append_attrs("cell.destroy", &[("cell", name), ("vat", vat)]);
-        Ok(())
+        log_removal()
     }
 
     /// Snapshot a cell now; returns the content hash.

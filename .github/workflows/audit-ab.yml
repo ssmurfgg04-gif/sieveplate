@@ -1,0 +1,103 @@
+# The slow spots of the code audit of 26 December 2026, before and after, on
+# one runner per job. Both trees build the same bench files
+# (crates/sieveplate-engine/examples/audit_bench.rs and million_cells.rs) and
+# take turns.
+name: audit-ab
+
+on:
+  push:
+    branches: ["audit-ab-*"]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "commit to compare against"
+        default: "004ac28"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-ab-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BASE: ${{ inputs.base || '004ac28' }}
+
+jobs:
+  ab:
+    name: ${{ matrix.case }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { case: storm, rounds: 2 }
+          - { case: state, rounds: 3 }
+          - { case: ledger, rounds: 3 }
+          - { case: turns, rounds: 7 }
+          - { case: memory, rounds: 1 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build both trees (same bench files)
+        run: |
+          B="--release -p sieveplate-engine --no-default-features --example audit_bench --example million_cells"
+          cargo build $B
+          mkdir -p /tmp/after /tmp/before
+          cp target/release/examples/{audit_bench,million_cells} /tmp/after
+          git worktree add /tmp/before-src "$BASE"
+          cp crates/sieveplate-engine/examples/{audit_bench,million_cells}.rs /tmp/before-src/crates/sieveplate-engine/examples/
+          cd /tmp/before-src && export CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before
+          cargo build $B
+          cp $CARGO_TARGET_DIR/release/examples/{audit_bench,million_cells} /tmp/before
+          rm -rf "$GITHUB_WORKSPACE"/target "$GITHUB_WORKSPACE"/target-before
+      - name: run
+        env:
+          CASE: ${{ matrix.case }}
+          ROUNDS: ${{ matrix.rounds }}
+        run: |
+          mkdir -p out bench-disk
+          { nproc; grep -m1 'model name' /proc/cpuinfo; df -T "$PWD" | tail -1; } | tee out/machine.txt
+          for i in $(seq "$ROUNDS"); do
+            for v in before after; do
+              D="$PWD/bench-disk/$v"
+              case $CASE in
+                memory)
+                  for cells in 100000 1000000 5000000; do
+                    TMPDIR=$PWD/bench-disk /tmp/$v/million_cells $cells bulk 4 2>>out/err.log |
+                      jq -c '{case: "memory", size: .cells, unit: "MB after all cells are destroyed",
+                              value: (.rss_after_delete_kb / 1000), peak_mb: (.rss_reawake_kb / 1000),
+                              wake_us: .wake_us_per_cell, destroy_us: .destroy_us_per_cell,
+                              destroy_s: .destroy_total_s, create_us: .create_us_per_cell}' |
+                      sed "s/^/$v /" | tee -a out/ab.log
+                  done ;;
+                storm) /tmp/$v/audit_bench storm "$D" 200000 1000 10000 50000 2>>out/err.log | sed "s/^RESULT /$v /" | tee -a out/ab.log ;;
+                *) /tmp/$v/audit_bench "$CASE" "$D" 2>>out/err.log | sed "s/^RESULT /$v /" | tee -a out/ab.log ;;
+              esac
+              rm -rf bench-disk/*
+            done
+          done
+      - name: summary (median)
+        if: always()
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import collections, json, statistics
+          rows = collections.defaultdict(list)
+          for line in open("out/ab.log"):
+              who, js = line.split(" ", 1)
+              j = json.loads(js)
+              rows[(j["case"], j["size"], j["unit"]), who].append(j["value"])
+          print("| case | size | before | after | unit | after / before |\n|---|---|---|---|---|---|")
+          for k in dict.fromkeys(k for k, _ in rows):
+              b, a = (statistics.median(rows[k, w] or [float("nan")]) for w in ("before", "after"))
+              print(f"| {k[0]} | {k[1]:,} | {b:,.2f} | {a:,.2f} | {k[2]} | {a / b:.2f} |")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: audit-ab-${{ matrix.case }}
+          path: out/

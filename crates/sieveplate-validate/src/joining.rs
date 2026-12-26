@@ -218,7 +218,7 @@ pub fn drive(
             for cell in &cells {
                 let v = read_back(&mut c, cell, now[cell], Duration::from_secs(30))
                     .await
-                    .ok_or_else(|| anyhow!("could not read back {cell}"))?;
+                    .map_err(|e| anyhow!("could not read back {e}"))?;
                 let mut serving = 0;
                 for (i, _) in kids.0.iter().enumerate().filter(|(_, k)| k.is_some()) {
                     if let Reply::Line(l) = c.req(i, &format!("GET {cell}")).await {
