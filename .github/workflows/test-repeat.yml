@@ -34,11 +34,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  PKG: ${{ github.event.inputs.package || 'sieveplate-store' }}
-  TEST: ${{ github.event.inputs.test || 'objstore_contract' }}
+  PKG: ${{ github.event.inputs.package || 'sieveplate-engine' }}
+  TEST: ${{ github.event.inputs.test || 'cluster_balance' }}
   FILTER: ${{ github.event.inputs.filter || '' }}
-  RUNS: ${{ github.event.inputs.runs || '100' }}
-  BASE: ${{ github.event.inputs.baseline_ref || '7ba4a83633f1ee90aafdc16be0c7b914eb7d9b79' }}
+  RUNS: ${{ github.event.inputs.runs || '48' }}
+  BASE: ${{ github.event.inputs.baseline_ref || '' }}
   # Seeded rehearsal runs per binary run (the default is 200; the
   # 1,000-seed run is objstore-fencing's job).
   QUORUM_SEEDS: "20"
@@ -50,7 +50,7 @@ jobs:
       matrix:
         # The Intel Mac is the slowest runner and showed the quorum
         # contention bug first (Dec 23).
-        os: [ubuntu-latest, macos-15-intel, macos-latest]
+        os: [macos-15-intel]
         copy: [1, 2]
     name: repeat (${{ matrix.os }}, ${{ matrix.copy }})
     runs-on: ${{ matrix.os }}
