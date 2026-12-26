@@ -1823,6 +1823,15 @@ impl Host {
     /// arrival. Routing does NOT move automatically: the fabric learns the
     /// new owner when the source host destroys its copy and peers refresh.
     pub async fn import_cell(&self, export: CellExport) -> Result<Hash, CellError> {
+        self.import_with(export, None).await
+    }
+
+    /// [`Self::import_cell`], to sleep when idle for this long.
+    pub(crate) async fn import_with(
+        &self,
+        export: CellExport,
+        after_idle_ms: Option<u64>,
+    ) -> Result<Hash, CellError> {
         sieveplate_core::validate_name("vat", &export.vat)?;
         sieveplate_core::validate_name("cell", &export.cell.name)?;
         // Same chunking rule as the source, so the snapshot hash (manifest
@@ -1856,7 +1865,7 @@ impl Host {
             );
         }
         let policy = sieveplate_core::SleepPolicy {
-            after_idle_ms: None,
+            after_idle_ms,
             persist_on_turn: export.cell.persist_on_turn,
             audit: export.cell.audit,
             ..Default::default()
@@ -1866,7 +1875,7 @@ impl Host {
             &export.cell.name,
             &export.cell.template,
             export.cell.persist_on_turn,
-            None,
+            after_idle_ms,
             &caps,
             export.cell.audit,
         )?;

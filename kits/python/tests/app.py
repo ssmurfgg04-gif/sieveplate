@@ -212,9 +212,9 @@ class Batches(Cell):
     n: int = 0
 
     @message
-    def ten(self) -> int:
+    def ten(self, to: str = "sink") -> int:
         for _ in range(10):
-            self.cell(Account, "sink").deposit(self.n)
+            self.cell(Account, to).deposit(self.n)
             self.n += 1
         return self.n
 

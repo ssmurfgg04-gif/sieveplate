@@ -50,15 +50,56 @@ row on Linux and macOS, including a host killed with SIGKILL under load.
 - **Handlers can read the app's project folder**, including a `.env` file and
   the saved cells if they are in it (as by default). They have no way to send it out except through an outside
   function.
-- **One machine.** `sieve kit run` does not join a [cluster](cluster-mode.md)
-  yet.
 - **No Windows.** Linux needs a kernel with Landlock (5.13 or newer).
 - **State is JSON**, at most 8 MiB per cell. Only the part that changed is
   written to disk, but the handler gets all of it with every message. Keep big
   things elsewhere and their address in the cell.
 - **One message at a time from one cell to another**, each saved before the
-  next: a few hundred a second per pair of cells. Different cells run side by
-  side.
+  next: a few hundred a second per pair of cells, fewer in a cluster. Different
+  cells run side by side.
+
+## Several machines
+
+Start the same app on each machine with the same `--cluster` and a name of
+its own, and the machines share its cells out among themselves:
+
+```bash
+sieveplate run app.py --cluster s3:my-app --node m1 --listen 10.0.0.1:7790
+sieveplate run app.py --cluster s3:my-app --node m2 --listen 10.0.0.2:7790
+```
+
+Any machine takes any message and sees to it that it reaches the cell. A
+machine that joins gets its share of the cells, without interrupting an outside
+function: the cell that asked for it stays until it is done. If one dies, the
+others take its cells over, with everything that was saved, and go on with what
+those cells had asked for.
+
+| Option | Environment | |
+|---|---|---|
+| `--cluster` | `SIEVE_CLUSTER` | The shared store: `s3:<prefix>`, `fs:<dir>` and the other choices for `bucket` in [cluster mode](cluster-mode.md), with the same variables for access |
+| `--node` | `SIEVE_NODE` | This machine's name. Keep it over restarts |
+| `--advertise` | `SIEVE_API_URL` | Where the others reach this machine, if not at its `--listen` address |
+| `--lease-ttl-ms`, `--loss-hold-ms` | | A silent machine loses its cells after the sum of the two (3 seconds and 0) |
+
+- The promises above hold across machines, tested by killing machines under
+  load (`kits/python/tests/test_cluster.py`). An outside call is still only
+  repeated after a crash, never because a cell has moved.
+- `SIEVE_API_TOKEN` has to be the same on all of them. For
+  [HTTPS](tls.md#a-cluster) between them, give each a certificate, as for
+  `sieve run`.
+- Every message is saved in the shared store before it is answered, and
+  messages between cells of different machines cross the network, so each takes
+  longer than on one machine, though many share one save
+  ([numbers](multi-node-results.md#language-kits-in-a-cluster)).
+- While a dead machine's cells have no owner, messages to them wait up to 45
+  seconds and then fail with `unavailable`. A client that was connected to the
+  dead machine has to ask another one; a message without an answer may have
+  been applied.
+- Run the same version of the app everywhere. To change it, restart one
+  machine after the other, and add new cell types and messages before you use
+  them.
+- A `--data` folder belongs either to a machine on its own or to one in a
+  cluster. Cells do not move from one to the other by themselves.
 
 ## Calling cells
 
@@ -87,7 +128,7 @@ Errors are `{"error": {"code": ..., "message": ...}}`:
 | `invalid` | 400 | arguments that do not fit, a bad key or body |
 | `crashed` | 502 | the handler process died or hung; the message is undone |
 | `timeout` | 504 | no answer in time; an outside step may still finish |
-| `unavailable` | 503 | overloaded or shutting down |
+| `unavailable` | 503 | overloaded, shutting down, or (several machines) the cell's machine has just died |
 
 The API listens on `127.0.0.1:7790`. Set `SIEVE_API_TOKEN` (16 characters or
 more) to require it as a bearer token; `--listen` on an address other machines
