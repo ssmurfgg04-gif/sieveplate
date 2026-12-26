@@ -32,6 +32,7 @@ Details and scope: [SECURITY.md](../SECURITY.md).
 | Guarantee | How | Holds for | Shown by |
 |---|---|---|---|
 | Damage is noticed | Every stored object is checked against its hash when read. Log records are hash-chained and checked when opened. `sieve store scrub` checks what nobody reads. | Accidents and partial edits. The chain has no key, so someone who can write to the folder can rewrite it all. | `adversarial.rs`, `compaction_scrub.rs` |
+| A save that failed is not reported as done | Memory follows the disk, not the other way round: a transaction decision, a created or destroyed batch and an undone transaction count only once they are saved, and a retry tries again | Single creates and destroys are saved with the next durable write, not waited for | `vat_tests.rs`, `transaction.rs`, `lost_failures.rs` |
 | Cells come back after a restart | The log holds each cell's definition and latest snapshot. Unfinished multi-cell transactions are settled with their coordinator. | Thread, process and WebAssembly cells | `restart_recovery.rs`, `out_of_vat_recovery.rs`, `tx_participant_crash.rs`, `tx_remote_inquiry.rs` |
 | Cleaning up deletes nothing that is needed | Compaction stops at the last checkpoint, the oldest unsettled message and the oldest open transaction | `sieve store` commands and the host | `compaction_scrub.rs` |
 | New versions read old data | [upgrades.md](upgrades.md) | Every release so far | workflow `upgrade` |
