@@ -39,6 +39,8 @@ use sieveplate_store::{
     CheckpointStore, FenceError, LeaseConfig, LeaseManager, ObjectStore, PutCond,
 };
 
+use crate::balance::Moves;
+use crate::guest::Guests;
 use crate::host::{CellSpec, Host};
 use crate::mail::{cluster_hosts, Mail, PeerCarrier, Trailer};
 use crate::objtier::{cell_id, decode_export, fence_err};
@@ -70,13 +72,13 @@ pub struct ClusterNode {
     pub host: Arc<Host>,
     bucket: Arc<dyn ObjectStore>,
     /// This node's claim: every owned cell's lease is bound to it.
-    session: Arc<NodeSession>,
+    pub(crate) session: Arc<NodeSession>,
     /// Reads any lease, bound or timed.
     leases: Arc<LeaseManager>,
     ckpts: Arc<CheckpointStore>,
     owned: Arc<Mutex<HashMap<String, BoundLease>>>,
     saver: Arc<Saver>,
-    mail: Arc<Mail>,
+    pub(crate) mail: Arc<Mail>,
     handing_off: Mutex<HashSet<String>>,
     stale: Mutex<HashSet<(String, String)>>,
     dead: std::sync::atomic::AtomicBool,
@@ -86,8 +88,12 @@ pub struct ClusterNode {
     cell_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     /// Renewal cadence for [`ClusterNode::start_renewal`] (ttl / 3).
     renew_every: Duration,
-    ttl: Duration,
+    pub(crate) ttl: Duration,
     scan: Mutex<ScanState>,
+    pub(crate) moves: Moves,
+    guests: Arc<Guests>,
+    arrivals: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Arrival>>>,
+    idle: Mutex<Option<IdleRule>>,
     /// Background tasks that end with this node.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
@@ -119,8 +125,47 @@ struct ScanState {
     warned: Option<Instant>,
     /// Full scans so far: decides which cells this node re-reads.
     round: u64,
+    /// Ended sessions after which this node has re-read its share of the
+    /// leases: some may have moved to that session unnoticed.
+    reread: HashSet<(String, String)>,
+    /// The last scan found every node alive and no cell without an owner.
+    calm: bool,
     /// A node has gone silent: look again after this long.
     look_again: Option<Duration>,
+}
+
+/// How long [`ClusterNode::call`] waits for a turn.
+const CALL_LIMIT: Duration = Duration::from_secs(5);
+
+/// See [`ClusterNode::set_idle_policy`].
+pub type IdleRule = Arc<dyn Fn(&str, &str) -> Option<u64> + Send + Sync>;
+
+/// A cell that a node has started to serve ([`ClusterNode::arrivals`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Arrival {
+    pub vat: String,
+    pub cell: String,
+    /// Of the lease it is served under.
+    pub incarnation: u64,
+}
+
+/// See [`ClusterNode::hold`].
+pub struct CellHold {
+    node: Arc<ClusterNode>,
+    id: String,
+}
+
+impl Drop for CellHold {
+    fn drop(&mut self) {
+        self.node.moves.let_go(&self.id);
+    }
+}
+
+/// Answers questions of other nodes ([`ClusterNode::ask`]).
+#[async_trait::async_trait]
+pub trait PeerService: Send + Sync {
+    async fn answer(&self, question: &[u8]) -> Vec<u8>;
 }
 
 /// Node liveness record of builds before node sessions. Nothing writes it any
@@ -143,7 +188,7 @@ const SCAN_READERS: usize = 32;
 /// Back-off before an orphan whose adoption failed is tried again.
 const ORPHAN_RETRY: Duration = Duration::from_secs(5);
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -151,7 +196,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// (rendezvous hashing: 0 = preferred). Every node computes the same order,
 /// a dead node's cells spread evenly, and a membership change moves only
 /// the cells it has to.
-fn takeover_rank(nodes: &[String], me: &str, cell: &str) -> usize {
+pub(crate) fn takeover_rank(nodes: &[String], me: &str, cell: &str) -> usize {
     let score = |n: &str| sieveplate_store::content_hash(format!("{n}\n{cell}").as_bytes());
     let mine = score(me);
     nodes.iter().filter(|n| *n != me && score(n) > mine).count()
@@ -228,6 +273,7 @@ impl ClusterNode {
         let owned = Arc::new(Mutex::new(HashMap::new()));
         let leases = Arc::new(LeaseManager::with_sessions(bucket.clone(), &id, cfg, dir));
         let mail = Mail::new(host.clone(), bucket.clone(), leases.clone());
+        let guests = Guests::install(&host);
         Self {
             renew_every,
             ttl: cfg.ttl,
@@ -251,6 +297,10 @@ impl ClusterNode {
             dead: std::sync::atomic::AtomicBool::new(false),
             cell_locks: Mutex::new(HashMap::new()),
             scan: Mutex::new(ScanState::default()),
+            moves: Moves::default(),
+            guests,
+            arrivals: Mutex::new(None),
+            idle: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
         }
     }
@@ -275,6 +325,51 @@ impl ClusterNode {
     /// [`ClusterNode::session`].
     pub fn leases(&self) -> &LeaseManager {
         &self.leases
+    }
+
+    /// From now on, every cell that this node starts to serve from a saved
+    /// state: after its owner died, left or gave it away. For whatever is
+    /// kept beside a cell in memory and has to be built up again. (A second
+    /// call replaces the first receiver.)
+    pub fn arrivals(&self) -> tokio::sync::mpsc::UnboundedReceiver<Arrival> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *lock(&self.arrivals) = Some(tx);
+        rx
+    }
+
+    /// Keep a cell from being given to a node that has fewer
+    /// ([`ClusterNode::start_balancing`]) for as long as the result lives:
+    /// something is going on outside that should not be done twice. `None`
+    /// if this node does not serve the cell. It does not keep the cell here
+    /// if the node dies, leaves, or loses its session.
+    pub async fn hold(self: &Arc<Self>, vat: &str, name: &str) -> Option<CellHold> {
+        let id = cell_id(vat, name);
+        // (A move that is under way has this lock.)
+        let _shared = self.cell_lock(&id).read_owned().await;
+        self.incarnation(vat, name)?;
+        self.moves.hold(&id);
+        Some(CellHold {
+            node: self.clone(),
+            id,
+        })
+    }
+
+    /// How long a cell (`vat`, `name`) that comes here from another node may
+    /// be idle before it is put to sleep, in ms. That is not saved with it.
+    pub fn set_idle_policy(&self, idle: IdleRule) {
+        *lock(&self.idle) = Some(idle);
+    }
+
+    /// Ask another node of the cluster something, over the same sealed way
+    /// as messages between cells. What becomes of it is up to the
+    /// [`PeerService`] there. `Ok(None)`: that node has given no address.
+    pub async fn ask(&self, node: &str, question: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        self.mail.exchange(node, crate::mail::ASK, question).await
+    }
+
+    /// Answer what other nodes [`ClusterNode::ask`].
+    pub fn answer_with(&self, service: Arc<dyn PeerService>) {
+        self.mail.answer_with(service);
     }
 
     /// This node's session: the one claim behind all of its cells.
@@ -327,7 +422,7 @@ impl ClusterNode {
             .clone()
     }
 
-    fn is_dead(&self) -> bool {
+    pub(crate) fn is_dead(&self) -> bool {
         self.dead.load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -347,6 +442,7 @@ impl ClusterNode {
     /// its lease until the node's session is closed a moment later, and
     /// its next owner starts from its last acknowledged state.
     pub async fn leave(&self) -> usize {
+        self.moves.close();
         let held: Vec<BoundLease> = lock(&self.owned).values().cloned().collect();
         let sem = Arc::new(tokio::sync::Semaphore::new(RENEW_PARALLEL));
         let mut js = tokio::task::JoinSet::new();
@@ -407,36 +503,68 @@ impl ClusterNode {
             .map(|l| l.incarnation)
     }
 
+    /// Has this node still got the cell under this lease? Unlike
+    /// [`ClusterNode::incarnation`], this stays true while the node may not
+    /// serve it because it is late with renewing its session: that can end
+    /// with the session renewed and everything as before. Once false, it is
+    /// false for good.
+    pub fn has_lease(&self, vat: &str, name: &str, incarnation: u64) -> bool {
+        !self.is_dead()
+            && lock(&self.owned)
+                .get(&cell_id(vat, name))
+                .is_some_and(|l| l.incarnation == incarnation)
+    }
+
     /// Routing decision for a cell.
     pub fn route(&self, vat: &str, name: &str) -> Route {
         if self.is_dead() {
             return Route::Unowned;
         }
-        if self.serves(vat, name) {
+        let id = cell_id(vat, name);
+        // (One that is on its way here is waited for by the call itself.)
+        if self.serves(vat, name) || self.moves.is_incoming(&id) {
             return Route::Local;
         }
-        Self::route_away(&self.leases, &self.id, &cell_id(vat, name))
+        if let Some(to) = self.given_to(&id) {
+            return Route::Redirect(to);
+        }
+        Self::route_away(&self.leases, &self.id, &id)
+    }
+
+    /// Whom this node has just given a cell to. Until that one has claimed
+    /// it, the lease names nobody.
+    fn given_to(&self, id: &str) -> Option<String> {
+        self.moves
+            .given_to(id, self.ttl.min(Duration::from_secs(2)))
     }
 
     /// Where a cell this node does not serve is (reads the lease).
     fn route_away(leases: &LeaseManager, me: &str, id: &str) -> Route {
-        match leases.owner(id) {
+        match leases.owner_or_next(id) {
             Ok(Some(h)) if h != me => Route::Redirect(h),
             _ => Route::Unowned,
         }
     }
 
-    /// Like [`ClusterNode::route`], with the lease read off the async
-    /// workers: a node cut off from the bucket would otherwise block all of
+    /// Like [`ClusterNode::route`], but waits for a cell that is on its way
+    /// here, and reads the lease off the async workers: a node cut off from the bucket would otherwise block all of
     /// them on requests for cells it no longer has.
-    async fn route_async(&self, vat: &str, name: &str) -> Route {
+    pub async fn find(&self, vat: &str, name: &str) -> Route {
         if self.is_dead() {
             return Route::Unowned;
         }
         if self.serves(vat, name) {
             return Route::Local;
         }
-        let (leases, me, id) = (self.leases.clone(), self.id.clone(), cell_id(vat, name));
+        let id = cell_id(vat, name);
+        self.await_arrival(&id).await;
+        if self.serves(vat, name) {
+            return Route::Local;
+        }
+        if let Some(to) = self.given_to(&id) {
+            return Route::Redirect(to);
+        }
+        let (leases, me) = (self.leases.clone(), self.id.clone());
         tokio::task::spawn_blocking(move || Self::route_away(&leases, &me, &id))
             .await
             .unwrap_or(Route::Unowned)
@@ -457,16 +585,22 @@ impl ClusterNode {
         kind: &str,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, CellError> {
-        match self.route_async(vat, name).await {
+        self.call_within(vat, name, kind, payload, CALL_LIMIT).await
+    }
+
+    async fn call_within(
+        &self,
+        vat: &str,
+        name: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        limit: Duration,
+    ) -> Result<Vec<u8>, CellError> {
+        match self.find(vat, name).await {
             Route::Local => {
                 self.host
                     .fabric
-                    .call(
-                        Port::new(&self.host.host, vat, name),
-                        kind,
-                        payload,
-                        Duration::from_secs(5),
-                    )
+                    .call(Port::new(&self.host.host, vat, name), kind, payload, limit)
                     .await
             }
             Route::Redirect(h) => Err(CellError::Other(format!("redirect:{h}"))),
@@ -491,19 +625,35 @@ impl ClusterNode {
         kind: &str,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, CellError> {
+        self.call_durable_within(vat, name, kind, payload, CALL_LIMIT)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// [`ClusterNode::call_durable`] for turns that take longer: `limit` is
+    /// how long to wait for the turn, without the save. Also returns the
+    /// lease incarnation of the copy that ran it.
+    pub async fn call_durable_within(
+        &self,
+        vat: &str,
+        name: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        limit: Duration,
+    ) -> Result<(Vec<u8>, u64), CellError> {
         let id = cell_id(vat, name);
         let shared = self.cell_lock(&id).read_owned().await;
         // Whose copy the turn is about to change: a save of any other copy
         // would not contain it.
         let owner = self.incarnation(vat, name);
-        let reply = self.call(vat, name, kind, payload).await?;
+        let reply = self.call_within(vat, name, kind, payload, limit).await?;
         let Some(inc) = owner else {
             return Err(CellError::Other(format!(
                 "lost ownership of {id} before ack"
             )));
         };
         self.save_turn(shared, vat, name, &id, inc).await?;
-        Ok(reply)
+        Ok((reply, inc))
     }
 
     /// Save a cell after a turn it ran under `shared` as copy `inc`. Returns
@@ -547,7 +697,11 @@ impl ClusterNode {
     }
 
     /// A cell's current state, ready to be stored.
-    async fn export_bytes(&self, vat: &str, name: &str) -> Result<(Vec<u8>, Post), CellError> {
+    pub(crate) async fn export_bytes(
+        &self,
+        vat: &str,
+        name: &str,
+    ) -> Result<(Vec<u8>, Post), CellError> {
         self.host
             .export_saved(vat, vec![name.to_string()], true)
             .await?
@@ -622,11 +776,63 @@ impl ClusterNode {
         let _ = tokio::task::spawn_blocking(move || session.release(&l)).await;
     }
 
+    /// Can this node run this cell? For a process or WebAssembly cell it
+    /// finds out by starting its template once (not the cell).
+    pub async fn check(&self, spec: &CellSpec) -> Result<(), CellError> {
+        let spec = crate::guest::in_a_vat(spec)?;
+        self.guests.check(&spec.template).await?;
+        self.host.registry.build(&spec.template).map(|_| ())
+    }
+
     /// Create a new cell owned by this node and checkpoint it durably.
+    ///
+    /// A process or WebAssembly cell runs under the same sandbox as on a
+    /// single machine, and is saved, moved and taken over like any other.
+    /// Every node needs what it runs: the template, or the module's file.
     pub async fn create(&self, spec: &CellSpec) -> Result<(), CellError> {
+        let spec = &crate::guest::in_a_vat(spec)?;
+        self.guests.check(&spec.template).await?;
         let id = cell_id(&spec.vat, &spec.name);
         let _g = self.cell_lock(&id).write_owned().await;
         let (lease, _) = self.claim_async(&id, None).await.map_err(fence_err)?;
+        self.create_locked(spec, id, lease).await
+    }
+
+    /// Have this node serve a cell that nobody has: from its last save if
+    /// there is one, or as a new cell. Which of the two is decided under the
+    /// cell's lease, so of several nodes that try this at once one gets it,
+    /// and no saved state is ever replaced by a new cell. Tries once; an
+    /// error means that somebody else has it, or that the store did not
+    /// answer. Returns the lease incarnation, and whether the cell is new.
+    pub async fn adopt_or_create(&self, spec: &CellSpec) -> Result<(u64, bool), CellError> {
+        let spec = &crate::guest::in_a_vat(spec)?;
+        self.guests.check(&spec.template).await?;
+        let id = cell_id(&spec.vat, &spec.name);
+        let _g = self.cell_lock(&id).write_owned().await;
+        if let Some(inc) = self.incarnation(&spec.vat, &spec.name) {
+            return Ok((inc, false));
+        }
+        let (lease, saved) = self.claim_async(&id, None).await.map_err(fence_err)?;
+        if saved.is_some() {
+            return Ok((self.finish_adopt(lease, saved).await?, false));
+        }
+        let (inc, back) = (lease.incarnation, lease.clone());
+        if let Err(e) = self.create_locked(spec, id.clone(), lease).await {
+            // Nobody has heard of it yet.
+            self.stop_owning(&id);
+            self.drop_copy(&spec.vat, &spec.name).await;
+            self.release_async(back).await;
+            return Err(e);
+        }
+        Ok((inc, true))
+    }
+
+    async fn create_locked(
+        &self,
+        spec: &CellSpec,
+        id: String,
+        lease: BoundLease,
+    ) -> Result<(), CellError> {
         self.host
             .vat_handle(&spec.vat)?
             .set_post(&spec.name, Post::new(lease.incarnation));
@@ -705,7 +911,16 @@ impl ClusterNode {
                 lock(&self.scan).loose.remove(&lease.id);
                 let id = lease.id.clone();
                 lock(&self.owned).insert(id.clone(), lease);
+                self.moves.arrived(&id);
                 self.mail.saved(&id, &post, |_| 0);
+                if let (Some(tx), Some((vat, name))) = (&*lock(&self.arrivals), id.split_once('/'))
+                {
+                    let _ = tx.send(Arrival {
+                        vat: vat.to_string(),
+                        cell: name.to_string(),
+                        incarnation: inc,
+                    });
+                }
                 Ok(inc)
             }
             r => {
@@ -751,6 +966,7 @@ impl ClusterNode {
         } else {
             post
         };
+        self.guests.check(&export.cell.template).await?;
         export.cell.caps = self.localize_caps(&export.cell.caps, saver).await?;
         let (vat, name) = (export.vat.clone(), export.cell.name.clone());
         // A leftover local copy (e.g. failed destroy earlier) is replaced.
@@ -764,8 +980,9 @@ impl ClusterNode {
             self.host.destroy_cell(&vat, &name).await?;
         }
         self.host.vat_handle(&vat)?.set_post(&name, post.clone());
+        let idle = lock(&self.idle).clone().and_then(|f| f(&vat, &name));
         self.stale.lock().unwrap().remove(&(vat, name));
-        self.host.import_cell(export).await?;
+        self.host.import_with(export, idle).await?;
         Ok(post)
     }
 
@@ -864,6 +1081,7 @@ impl ClusterNode {
                 tracing::warn!(node = %self.id, error = %e, "cluster: no new session yet");
             }
         }
+        self.tell_cell_count();
         // Whatever is bound to another session than the current one is gone.
         let sid = self.session.sid();
         let mut lost = Vec::new();
@@ -903,6 +1121,7 @@ impl ClusterNode {
         let mut others: Vec<(String, String)> = Vec::new();
         let mut look_again = None;
         let sid = self.session.sid();
+        let mut all_well = true;
         for (node, s, phase) in phases {
             let mine = node == self.id;
             if mine && sid.as_deref() == Some(s.as_str()) {
@@ -922,6 +1141,7 @@ impl ClusterNode {
                     if mine || hold_left.is_zero() {
                         ending.push((node, s, replica));
                     } else {
+                        all_well = false;
                         // Soon: it, or whoever ends it, is about to be done.
                         look_again = Some(hold_left.min(self.ttl / 20));
                         others.push((node, s));
@@ -954,6 +1174,11 @@ impl ClusterNode {
                 .free_since
                 .entry(key.clone())
                 .or_insert(now);
+            // Cells whose last saves are nowhere to be found (their node and
+            // its replica are gone) may stay out for good. The others need
+            // not wait for that to share the work.
+            let stuck = replica.is_some() && now.duration_since(since) >= self.ttl * 5;
+            all_well &= stuck;
             if now.duration_since(since) < self.ttl / 2 * rank {
                 continue;
             }
@@ -988,7 +1213,9 @@ impl ClusterNode {
                 ..Default::default()
             };
         }
+        st.calm = all_well;
         st.cleared.retain(|k| over.contains(k));
+        st.reread.retain(|k| over.contains(k));
         let full = st
             .last_full
             .is_none_or(|t| now.duration_since(t) >= self.ttl * FULL_SCAN_EVERY_TTLS);
@@ -1050,6 +1277,11 @@ impl ClusterNode {
             }
         }
         let known = st.leases.clone();
+        // A cell can have moved to a session that has ended since, and this
+        // node still remember it with the node that gave it away. Each node
+        // looks at the cells it would take first.
+        let reread = over.iter().any(|k| !st.reread.contains(k));
+        st.reread.extend(over.iter().cloned());
         drop(st);
         if full {
             dir.sweep_ended();
@@ -1079,7 +1311,8 @@ impl ClusterNode {
                 // Every lease is re-read now and then by one node, a
                 // different one each round.
                 Some(LeaseState::Bound { .. }) => {
-                    full && takeover_rank(&live, &self.id, id) as u64 == round % live.len() as u64
+                    let rank = takeover_rank(&live, &self.id, id) as u64;
+                    (reread && rank == 0) || (full && rank == round % live.len() as u64)
                 }
                 Some(_) => false,
             })
@@ -1228,6 +1461,9 @@ impl ClusterNode {
             }
             Err(_) => return Vec::new(),
         };
+        if !cands.is_empty() {
+            lock(&self.scan).calm = false;
+        }
         let sem = Arc::new(tokio::sync::Semaphore::new(parallel.max(1)));
         let mut js = tokio::task::JoinSet::new();
         for id in cands {
@@ -1248,12 +1484,19 @@ impl ClusterNode {
     }
 
     async fn adopt_one(&self, id: String) -> Option<String> {
-        let (vat, name) = id.split_once('/')?;
         let _g = self.cell_lock(&id).write_owned().await;
+        self.adopt_locked(&id).await.then_some(id)
+    }
+
+    /// Try once to take a free cell over. The caller holds its cell lock.
+    pub(crate) async fn adopt_locked(&self, id: &str) -> bool {
+        let Some((vat, name)) = id.split_once('/') else {
+            return false;
+        };
         if self.is_dead() || self.incarnation(vat, name).is_some() {
-            return None;
+            return false;
         }
-        let refused = match self.claim_async(&id, None).await {
+        let refused = match self.claim_async(id, None).await {
             Ok((lease, bytes)) => match self.finish_adopt(lease, bytes).await {
                 Ok(_) => None,
                 // E.g. no checkpoint (a deleted cell): back off this id.
@@ -1261,14 +1504,14 @@ impl ClusterNode {
                     tracing::debug!(cell = %id, error = %e, "cluster: adoption failed");
                     lock(&self.scan)
                         .retry_at
-                        .insert(id.clone(), Instant::now() + ORPHAN_RETRY);
+                        .insert(id.to_string(), Instant::now() + ORPHAN_RETRY);
                     Some(false)
                 }
             },
             Err(FenceError::Obj(_) | FenceError::Codec(_)) => {
                 // The claim may have landed without an answer: this node
                 // has to look after the cell, nobody else can tell.
-                lock(&self.scan).loose.insert(id.clone());
+                lock(&self.scan).loose.insert(id.to_string());
                 Some(false)
             }
             Err(FenceError::LossHold { .. }) => Some(false),
@@ -1278,21 +1521,67 @@ impl ClusterNode {
         let mut st = lock(&self.scan);
         match refused {
             None => {
-                st.leases.remove(&id);
-                st.free_since.remove(&id);
-                st.retry_at.remove(&id);
-                st.loose.remove(&id);
-                drop(st);
-                Some(id)
+                st.leases.remove(id);
+                st.free_since.remove(id);
+                st.retry_at.remove(id);
+                st.loose.remove(id);
+                true
             }
             Some(taken) => {
                 if taken {
                     // Read afresh on the next listing.
-                    st.leases.remove(&id);
-                    st.loose.remove(&id);
+                    st.leases.remove(id);
+                    st.loose.remove(id);
                 }
-                None
+                false
             }
+        }
+    }
+
+    // ---- for moves ([`crate::balance`]) ----
+
+    pub(crate) fn owns(&self, id: &str) -> bool {
+        lock(&self.owned).contains_key(id)
+    }
+
+    pub(crate) fn owned_ids(&self, scope: &str) -> Vec<String> {
+        let owned = lock(&self.owned);
+        let ids = owned.keys().filter(|id| id.starts_with(scope));
+        ids.cloned().collect()
+    }
+
+    /// The lease of a cell this node serves right now.
+    pub(crate) fn valid_lease(&self, id: &str) -> Option<BoundLease> {
+        let (vat, name) = id.split_once('/')?;
+        if !self.serves(vat, name) {
+            return None;
+        }
+        lock(&self.owned).get(id).cloned()
+    }
+
+    /// The last scan found nothing to take over.
+    pub(crate) fn is_calm(&self) -> bool {
+        lock(&self.scan).calm
+    }
+
+    /// Serve a cell no more. Its copy here is still to be dropped.
+    pub(crate) fn stop_owning(&self, id: &str) {
+        lock(&self.owned).remove(id);
+        self.mail.forget(id);
+    }
+
+    /// Take a cell that nobody else knows to be free, unless somebody has
+    /// claimed it `after` this long.
+    pub(crate) fn look_after(&self, id: &str, after: Duration) {
+        let mut st = lock(&self.scan);
+        st.leases.remove(id);
+        st.retry_at.insert(id.to_string(), Instant::now() + after);
+        st.loose.insert(id.to_string());
+    }
+
+    pub(crate) async fn drop_copy(&self, vat: &str, name: &str) {
+        if self.host.destroy_cell(vat, name).await.is_err() {
+            lock(&self.stale).insert((vat.to_string(), name.to_string()));
         }
     }
 
@@ -1418,8 +1707,7 @@ pub async fn handoff(
         let (session, l) = (from.session.clone(), held.clone());
         tokio::task::spawn_blocking(move || {
             session.final_checkpoint(&l, &bytes).map_err(fence_err)?;
-            fp("handoff.release")?;
-            session.release(&l).map_err(fence_err)
+            fp("handoff.release")
         })
         .await
         .map_err(|e| CellError::Other(format!("handoff task: {e}")))?
@@ -1429,8 +1717,21 @@ pub async fn handoff(
         unmark();
         return Err(e);
     }
-    from.owned.lock().unwrap().remove(&id);
-    from.mail.forget(&id);
+    from.stop_owning(&id);
+
+    // 3. release. If that gets no answer it may have landed all the same:
+    // this copy must not serve again, and the next scan claims afresh.
+    let session = from.session.clone();
+    let released = tokio::task::spawn_blocking(move || session.release(&held))
+        .await
+        .map_err(|e| CellError::Other(format!("handoff task: {e}")))
+        .and_then(|r| r.map_err(fence_err));
+    if let Err(e) = released {
+        from.look_after(&id, Duration::ZERO);
+        from.drop_copy(vat, name).await;
+        unmark();
+        return Err(e);
+    }
 
     // 4. target claims (released lease: no hold) + fences.
     let claimed = match fp("handoff.claim") {

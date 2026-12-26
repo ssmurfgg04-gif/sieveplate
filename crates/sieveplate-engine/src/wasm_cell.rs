@@ -137,16 +137,7 @@ impl WasmCell {
             }
         }
         let state = self.current_state()?;
-        // With none yet, the file must not exist: a turn that failed (or was
-        // cut off by a crash) before the first commit leaves its writes in it.
-        match &state {
-            Some(state) => std::fs::write(&path, state),
-            None => match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
-        }
-        .map_err(|e| format!("state materialize: {e}"))?;
+        put_state_file(&path, state.as_deref())?;
         Ok(state)
     }
 
@@ -203,7 +194,7 @@ pub struct WasmCellManager {
     /// States may be stored as what changed.
     changes: std::sync::OnceLock<Arc<ChangesAllowed>>,
     /// Runtime root: per-cell state dirs live under `wasm-state/`.
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     /// Shared metrics (turn latencies/counters land in the same series as
     /// thread cells so the dashboard treats every isolation uniformly).
     metrics: Arc<Metrics>,
@@ -352,7 +343,7 @@ impl WasmCellManager {
     ///   content store (integrity-checked on read).
     /// - `wasm:<path>` — a file inside an allowlisted module directory
     ///   (SA-16); `.wat` text modules are assembled automatically.
-    fn module_bytes(&self, template: &str) -> Result<Vec<u8>, CellError> {
+    pub(crate) fn module_bytes(&self, template: &str) -> Result<Vec<u8>, CellError> {
         if let Some(h) = template
             .strip_prefix("cas:")
             .or_else(|| template.strip_prefix("wasm:sha256:"))
@@ -651,7 +642,7 @@ impl WasmCellManager {
             let mut messages = Vec::new();
             let mut staged = None;
             rc.turn_keyed(turn_json(env)?, env.dedup.as_deref(), &mut |lines| {
-                messages = parse_guest_lines(cell, lines.iter().map(String::as_str));
+                messages = parse_guest_lines(&cell.full_name(), lines.iter().map(String::as_str));
                 staged = self.stage_sends(host, cell, &mut messages)?;
                 let Some(s) = &staged else {
                     return Ok(Vec::new());
@@ -675,36 +666,12 @@ impl WasmCellManager {
             .ok_or_else(|| "cell not compiled".to_string())?;
 
         let old = cell.lay_out_state().map_err(TurnFailure::NotSaved)?;
-
-        let stdin_line = turn_json(env)?;
-        let stdin = MemoryInputPipe::new(stdin_line);
-        let stdout = MemoryOutputPipe::new(1 << 20);
-
-        let mut builder = WasiCtxBuilder::new();
-        builder.stdin(stdin);
-        builder.stdout(stdout.clone());
-        builder.stderr(wasmtime_wasi::p2::pipe::MemoryOutputPipe::new(1 << 16));
-        builder
-            .preopened_dir(&cell.state_dir, "/state", wasmtime_wasi::FsPerms::ReadWrite)
-            .map_err(|e| e.to_string())?;
-        let wasi = builder.build_p1();
-
-        let mut store = turn_store(&runtime.engine, wasi, WASM_TURN_FUEL)?;
-        let instance = runtime
-            .linker
-            .instantiate(&mut store, &runtime.module)
-            .map_err(|e| format!("instantiate: {e}"))?;
-        let start = instance
-            .get_typed_func::<(), ()>(&mut store, "_start")
-            .map_err(|e| format!("no _start: {e}"))?;
-        start
-            .call(&mut store, ())
-            .map_err(|e| format!("trap: {e}"))?;
-
+        let out = run_guest(&runtime, &cell.state_dir, turn_json(env)?)?;
         // Parse the guest's stdout: one JSON object per line.
-        let out = stdout.contents().to_vec();
-        let out = String::from_utf8_lossy(&out);
-        let mut messages = parse_guest_lines(cell, out.lines().filter(|l| !l.trim().is_empty()));
+        let mut messages = parse_guest_lines(
+            &cell.full_name(),
+            out.lines().filter(|l| !l.trim().is_empty()),
+        );
 
         self.metrics
             .record_us("turn_us", turn_started.elapsed().as_micros() as u64);
@@ -863,6 +830,52 @@ impl WasmCellManager {
     }
 }
 
+/// Put a guest's state where it reads it.
+pub(crate) fn put_state_file(file: &std::path::Path, state: Option<&[u8]>) -> Result<(), String> {
+    // With none yet, the file must not exist: a turn that failed (or was cut
+    // off by a crash) before the first commit leaves its writes in it.
+    match state {
+        Some(state) => std::fs::write(file, state),
+        None => match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+    .map_err(|e| format!("state materialize: {e}"))
+}
+
+/// One run of a guest: it reads its state from `<dir>/state.bin`
+/// ([`put_state_file`]), and what it leaves there is the new one. Returns
+/// what it wrote to stdout.
+pub(crate) fn run_guest(
+    runtime: &WasmRuntime,
+    dir: &std::path::Path,
+    stdin_line: Vec<u8>,
+) -> Result<String, TurnFailure> {
+    let stdout = MemoryOutputPipe::new(1 << 20);
+    let mut builder = WasiCtxBuilder::new();
+    builder.stdin(MemoryInputPipe::new(stdin_line));
+    builder.stdout(stdout.clone());
+    builder.stderr(MemoryOutputPipe::new(1 << 16));
+    builder
+        .preopened_dir(dir, "/state", wasmtime_wasi::FsPerms::ReadWrite)
+        .map_err(|e| e.to_string())?;
+    let wasi = builder.build_p1();
+
+    let mut store = turn_store(&runtime.engine, wasi, WASM_TURN_FUEL)?;
+    let instance = runtime
+        .linker
+        .instantiate(&mut store, &runtime.module)
+        .map_err(|e| format!("instantiate: {e}"))?;
+    let start = instance
+        .get_typed_func::<(), ()>(&mut store, "_start")
+        .map_err(|e| format!("no _start: {e}"))?;
+    start
+        .call(&mut store, ())
+        .map_err(|e| format!("trap: {e}"))?;
+    Ok(String::from_utf8_lossy(&stdout.contents()).into_owned())
+}
+
 /// A store for one turn with the resource limits applied: linear memory
 /// capped at [`WASM_MAX_MEMORY`], one instance, `fuel` instructions.
 fn turn_store(engine: &Engine, wasi: WasiP1Ctx, fuel: u64) -> Result<Store<TurnData>, String> {
@@ -899,7 +912,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 /// One compiled module (cached per cell, with process-wide AOT cache).
-fn compile(bytes: &[u8]) -> Result<WasmRuntime, CellError> {
+pub(crate) fn compile(bytes: &[u8]) -> Result<WasmRuntime, CellError> {
     let mut config = Config::new();
     config.consume_fuel(true);
     let mut pool = wasmtime::PoolingAllocationConfig::default();
@@ -944,7 +957,7 @@ fn compile(bytes: &[u8]) -> Result<WasmRuntime, CellError> {
 }
 
 /// The turn request serialized for the guest's stdin (ABI v1).
-fn turn_json(env: &Envelope) -> Result<Vec<u8>, String> {
+pub(crate) fn turn_json(env: &Envelope) -> Result<Vec<u8>, String> {
     use serde_json::json;
     let from = env.from.as_ref().map(|p| p.to_path());
     let line = json!({
@@ -964,7 +977,7 @@ fn turn_json(env: &Envelope) -> Result<Vec<u8>, String> {
 type TurnOutput = (Vec<GuestMessage>, Option<StagedSends>);
 
 /// Messages a guest may produce in one turn (ABI v1).
-enum GuestMessage {
+pub(crate) enum GuestMessage {
     /// Resolve the referenced promise with a payload.
     Reply { id: u64, payload: Vec<u8> },
     /// Emit an envelope (subject to the parent capability check).
@@ -1006,16 +1019,14 @@ fn parse_guest_line(line: &str) -> Result<GuestMessage, String> {
     }
 }
 
-fn parse_guest_lines<'a>(
-    cell: &WasmCell,
+pub(crate) fn parse_guest_lines<'a>(
+    cell: &str,
     lines: impl Iterator<Item = &'a str>,
 ) -> Vec<GuestMessage> {
     lines
         .filter_map(|line| {
             parse_guest_line(line)
-                .map_err(|e| {
-                    tracing::warn!(cell = %cell.full_name(), line, error = %e, "bad guest line")
-                })
+                .map_err(|e| tracing::warn!(cell, line, error = %e, "bad guest line"))
                 .ok()
         })
         .collect()

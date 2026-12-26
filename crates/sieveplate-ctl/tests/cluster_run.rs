@@ -80,6 +80,10 @@ fn start_with(dir: &std::path::Path, name: &str, spec: impl Fn(u16) -> String) -
         .arg("--root")
         .arg(nd.join("root"))
         .env("SIEVE_NODE", name)
+        .env(
+            "SIEVE_WASM_MODULE_DIRS",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/cells"),
+        )
         .env("SIEVE_API_URL", format!("http://127.0.0.1:{port}"))
         .stdout(Stdio::piped())
         .spawn()
@@ -173,19 +177,37 @@ fn add(entry: u16, i: usize) {
 
 const SENDERS: usize = 3;
 
+const COUNTER: &str = "template = \"builtin:counter\"";
+const WASM_COUNTER: &str = "template = \"wasm:counter.wasm\"";
+const SENDER: &str = "template = \"builtin:sender\"";
+
+/// The same as a cell in a process of its own, where those can run.
+fn jailed(template: &str) -> String {
+    if cfg!(target_os = "linux") {
+        format!("{template}\nisolation = \"process\"")
+    } else {
+        template.to_string()
+    }
+}
+
 /// Senders that each send ones to the same two counters.
-fn mail_spec(bucket: &std::path::Path, port: u16) -> String {
+fn mail_spec(
+    bucket: &std::path::Path,
+    port: u16,
+    [ta, tb]: [&str; 2],
+    senders: [&str; SENDERS],
+) -> String {
     let mut s = spec(bucket, port);
     s.truncate(s.find("\n[[cell]]").unwrap());
-    for t in ["ta", "tb"] {
+    for (t, what) in [("ta", ta), ("tb", tb)] {
         s.push_str(&format!(
-            "\n[[cell]]\nname = \"{t}\"\nvat = \"core\"\ntemplate = \"builtin:counter\"\n\
+            "\n[[cell]]\nname = \"{t}\"\nvat = \"core\"\n{what}\n\
              \n[[api.allow]]\ncell = \"core/{t}\"\nkinds = [\"get\"]\nread_kinds = [\"get\"]\n"
         ));
     }
-    for i in 0..SENDERS {
+    for (i, what) in senders.iter().enumerate() {
         s.push_str(&format!(
-            "\n[[cell]]\nname = \"s{i}\"\nvat = \"core\"\ntemplate = \"builtin:sender\"\n\
+            "\n[[cell]]\nname = \"s{i}\"\nvat = \"core\"\n{what}\n\
              caps = [{{ to = \"core/ta\", rights = [\"send\"] }}, {{ to = \"core/tb\", rights = [\"send\"] }}]\n\
              \n[[api.allow]]\ncell = \"core/s{i}\"\nkinds = [\"send\", \"sent\"]\n"
         ));
@@ -198,11 +220,30 @@ fn mail_spec(bucket: &std::path::Path, port: u16) -> String {
 /// have sent is what the counters have got.
 #[test]
 fn messages_between_cells_survive_killed_nodes() {
+    mail_and_kills("mail", [COUNTER; 2], [SENDER; SENDERS]);
+}
+
+/// The same with cells of every kind: WebAssembly, processes and plain ones.
+#[test]
+fn cells_of_every_kind_survive_killed_nodes() {
+    let (counter, sender) = (jailed(COUNTER), jailed(SENDER));
+    mail_and_kills(
+        "kinds",
+        [WASM_COUNTER, &counter],
+        [&sender, SENDER, &sender],
+    );
+}
+
+fn mail_and_kills(tag: &str, counters: [&str; 2], senders: [&str; SENDERS]) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    let dir = std::env::temp_dir().join(format!("sp-cluster-mail-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sp-cluster-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let bucket = dir.join("bucket");
-    let node = |name: &str| start_with(&dir, name, |port| mail_spec(&bucket, port));
+    let node = |name: &str| {
+        start_with(&dir, name, |port| {
+            mail_spec(&bucket, port, counters, senders)
+        })
+    };
     let mut nodes: Vec<Node> = ["n0", "n1", "n2"].iter().map(|n| node(n)).collect();
     let ports = std::sync::Mutex::new(nodes.iter().map(|n| n.port).collect::<Vec<_>>());
     let (stop, answered) = (AtomicBool::new(false), AtomicU64::new(0));
@@ -302,13 +343,20 @@ fn owners(nodes: &[&Node], i: usize) -> Vec<u16> {
         .collect()
 }
 
-/// Wait until exactly one node serves cell `i`, failing at once if two
-/// ever do. Zero owners for a moment is allowed: on a slow runner a lease
-/// can lapse and the cell is re-adopted.
+/// Wait until exactly one node serves cell `i`, failing if two do. Zero
+/// owners for a moment is allowed: on a slow runner a lease can lapse and
+/// the cell is re-adopted. (The nodes are asked one after the other, and a
+/// cell may move to a node with fewer meanwhile: two that answer in one
+/// round but not in the next were never owners at the same time.)
 fn one_owner(nodes: &[&Node], i: usize) -> u16 {
     let t = Instant::now();
     loop {
-        let o = owners(nodes, i);
+        let mut o = owners(nodes, i);
+        for _ in 0..3 {
+            if o.len() > 1 {
+                o = owners(nodes, i);
+            }
+        }
         assert!(o.len() <= 1, "cell c{i} served by {o:?}");
         if o.len() == 1 {
             return o[0];
@@ -399,4 +447,66 @@ fn three_nodes_one_owner_each_failover_and_restart() {
             "c{i} after full restart"
         );
     }
+}
+
+fn metric(n: &Node, name: &str) -> u64 {
+    let mut s = TcpStream::connect(("127.0.0.1", n.port)).unwrap();
+    write!(
+        s,
+        "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut b = String::new();
+    s.read_to_string(&mut b).unwrap();
+    b.lines()
+        .find_map(|l| l.strip_prefix(name)?.trim().parse::<f64>().ok())
+        .unwrap_or_else(|| panic!("no {name} in {b}")) as u64
+}
+
+/// One `sieve run` node has every cell; two more join, and each ends up
+/// with its share. Writes go on meanwhile and every one is there.
+#[test]
+fn joining_nodes_take_their_share() {
+    let dir = std::env::temp_dir().join(format!("sp-cluster-join-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bucket = dir.join("bucket");
+    let mut nodes = vec![start(&dir, &bucket, "n0")];
+    let owned = |n: &Node| metric(n, "sieveplate_cluster_owned_cells ");
+    assert_eq!(owned(&nodes[0]), CELLS as u64);
+    let mut rounds = 0u64;
+    for name in ["n1", "n2"] {
+        nodes.push(start(&dir, &bucket, name));
+        let share = (CELLS / nodes.len()) as u64;
+        let t = Instant::now();
+        while nodes.iter().any(|n| owned(n) != share) {
+            assert!(
+                t.elapsed() < Duration::from_secs(40),
+                "shares: {:?}",
+                nodes.iter().map(owned).collect::<Vec<_>>()
+            );
+            rounds += 1;
+            for i in 0..CELLS {
+                add(nodes[i % nodes.len()].port, i);
+            }
+        }
+        eprintln!(
+            "{} nodes with {share} cells each after {:?}",
+            nodes.len(),
+            t.elapsed()
+        );
+    }
+    let moved: u64 = nodes
+        .iter()
+        .map(|n| metric(n, "sieveplate_cluster_cells_moved_in_total "))
+        .sum();
+    assert!(moved >= 5, "{moved} cells moved");
+    for i in 0..CELLS {
+        one_owner(&alive(&nodes), i);
+        assert_eq!(
+            get(nodes[1].port, i, Duration::from_secs(20)),
+            rounds,
+            "c{i}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

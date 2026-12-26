@@ -1,9 +1,11 @@
 //! L4 engine exports.
 
+mod balance;
 pub mod capsession;
 pub mod cluster;
 pub mod compaction;
 pub mod facets;
+mod guest;
 pub mod host;
 mod mail;
 pub mod migration;
@@ -22,7 +24,11 @@ pub mod wasm_cell;
 #[cfg(feature = "wasm")]
 pub mod wasm_replay;
 
-pub use cluster::{handoff, wake_placed, ClusterNode, HandoffOutcome, PlacementPolicy, Route};
+pub use balance::MoveStats;
+pub use cluster::{
+    handoff, wake_placed, Arrival, CellHold, ClusterNode, HandoffOutcome, IdleRule, PeerService,
+    PlacementPolicy, Route,
+};
 pub use compaction::{CompactionPlan, CompactionReport};
 pub use facets::{FacetClone, FacetMember};
 pub use host::{

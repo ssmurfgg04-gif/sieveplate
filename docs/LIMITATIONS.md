@@ -21,10 +21,13 @@ fixed are in [limitations-history.md](limitations-history.md).
 
 ## Several machines
 
-- **New machines take no load** until another one fails: cells are not moved
-  to balance it.
-- **Rust cells only.** Process and WebAssembly cells, and the Python and
-  TypeScript kits, cannot join a cluster.
+- **Cells are shared out by number, not by load.** A machine that joins gets as
+  many as the others. A few busy ones on one machine stay there, and a single
+  cell always runs on one machine.
+- **Every machine needs the same app**: the modules, process templates or kit
+  app its cells run ([cluster mode](cluster-mode.md#process-and-webassembly-cells)).
+- **Kits are slower in a cluster**: a message takes about 3 ms instead of
+  1 ([numbers](multi-node-results.md#language-kits-in-a-cluster)).
 - **Failover takes at least the claim**, 3 seconds with the defaults. A machine
   that is frozen, not dead, is noticed only by this timeout, and one that
   freezes for longer than it loses its cells.
@@ -98,7 +101,7 @@ The full model: [SECURITY.md](../SECURITY.md).
   file or eBPF event sources.
 - **Process cells cannot pipe.** `ctx.pipe` in a `process` cell sends nothing;
   thread cells can.
-- **The kits are not on PyPI or npm yet**, and an app runs on one machine.
+- **The kits are not on PyPI or npm yet**.
   [More about their limits](kits.md#where-it-ends).
 - **Newer data does not open in older versions.** Take a backup before you
   upgrade ([upgrades](upgrades.md)).

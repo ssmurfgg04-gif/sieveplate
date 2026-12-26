@@ -37,8 +37,8 @@ has its own and a cluster shares one spec.
 
 ## A cluster
 
-Give every node a certificate for the host in its `SIEVE_API_URL`, and make
-that an `https://` address:
+Give every node (of `sieve run` or `sieve kit run --cluster`) a certificate for
+the host in its `SIEVE_API_URL`, and make that an `https://` address:
 
 ```bash
 export SIEVE_API_URL=https://10.0.0.11:7790

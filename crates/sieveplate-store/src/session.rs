@@ -92,6 +92,10 @@ pub struct SessionRecord {
     /// caller can read the bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replica_listener: Option<ReplicaListener>,
+    /// How many cells the node owned when it wrote this, if it gives some
+    /// away to a node that has fewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cells: Option<u64>,
 }
 
 /// A replica: a node, and which journal on it.
@@ -241,6 +245,8 @@ struct Seen {
     /// Its loss was confirmed at the last read.
     lapsed: bool,
     listener: Option<ReplicaListener>,
+    /// [`SessionRecord::cells`].
+    cells: Option<u64>,
 }
 
 /// Something looked at in vain: looked at again less and less often.
@@ -354,10 +360,17 @@ impl SessionDirectory {
     }
 
     fn note(&self, key: &str, gone: bool, until_ms: u64) {
-        self.note_full(key, gone, until_ms, None)
+        self.note_full(key, gone, until_ms, None, None)
     }
 
-    fn note_full(&self, key: &str, gone: bool, until_ms: u64, listener: Option<ReplicaListener>) {
+    fn note_full(
+        &self,
+        key: &str,
+        gone: bool,
+        until_ms: u64,
+        listener: Option<ReplicaListener>,
+        cells: Option<u64>,
+    ) {
         let mut s = lock(&self.seen);
         if s.len() > 10_000 {
             s.retain(|_, v| !v.gone);
@@ -371,6 +384,7 @@ impl SessionDirectory {
                 read_at: Instant::now(),
                 lapsed: false,
                 listener,
+                cells,
             },
         );
         drop(s);
@@ -420,6 +434,7 @@ impl SessionDirectory {
                     false,
                     st.rec.expires_wall_ms,
                     st.rec.replica_listener.clone(),
+                    st.rec.cells,
                 );
                 Ok(Some(st))
             }
@@ -492,6 +507,38 @@ impl SessionDirectory {
             .collect();
         v.sort_by(|a, b| (&a.node, &a.sid).cmp(&(&b.node, &b.sid)));
         v
+    }
+
+    /// The other live nodes that give cells away, and how many each has, as
+    /// last seen (up to a TTL ago). Reads nothing.
+    pub fn cell_counts(&self) -> Vec<(String, u64)> {
+        let now = wall_ms();
+        let mut newest: HashMap<&str, (&str, u64)> = HashMap::new();
+        let seen = lock(&self.seen);
+        for (k, s) in seen.iter().filter(|(_, s)| !s.gone && s.until_ms > now) {
+            let (Some((node, sid)), Some(n)) = (parse_key(k), s.cells) else {
+                continue;
+            };
+            // (Ids sort by age.)
+            if node != self.me && newest.get(node).is_none_or(|(have, _)| *have < sid) {
+                newest.insert(node, (sid, n));
+            }
+        }
+        let mut v: Vec<(String, u64)> = newest
+            .into_iter()
+            .map(|(node, (_, n))| (node.to_string(), n))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// `node` says it has `cells` cells now.
+    pub fn note_cell_count(&self, node: &str, cells: u64) {
+        for (k, s) in lock(&self.seen).iter_mut() {
+            if !s.gone && s.cells.is_some() && parse_key(k).is_some_and(|(n, _)| n == node) {
+                s.cells = Some(cells);
+            }
+        }
     }
 
     /// Wall-clock expiry of a session; 0 once it has ended.
@@ -757,6 +804,7 @@ impl SessionDirectory {
                     read_at: Instant::now(),
                     lapsed: false,
                     listener: None,
+                    cells: None,
                 });
             }
             // Not listed: removed, or created after the listing was taken.
@@ -909,6 +957,8 @@ pub struct NodeSession {
     watch: LossWatch,
     saves: Mutex<Saves>,
     listener: OnceLock<ReplicaListener>,
+    /// [`SessionRecord::cells`], plus one; 0: not told to others.
+    cells: AtomicU64,
     folding: Mutex<()>,
 }
 
@@ -949,6 +999,7 @@ impl NodeSession {
             watch: LossWatch::default(),
             saves: Mutex::new(Saves::default()),
             listener: OnceLock::new(),
+            cells: AtomicU64::new(0),
             folding: Mutex::new(()),
         }
     }
@@ -963,6 +1014,12 @@ impl NodeSession {
             })
             .key
             .clone()
+    }
+
+    /// Tell the other nodes, with the next renewal or save, how many cells
+    /// this one has: it gives some away to a node with fewer.
+    pub fn set_cell_count(&self, cells: usize) {
+        self.cells.store(cells as u64 + 1, Ordering::Relaxed);
     }
 
     pub fn directory(&self) -> &Arc<SessionDirectory> {
@@ -982,6 +1039,11 @@ impl NodeSession {
         lock(&self.cur)
             .as_ref()
             .is_some_and(|c| *c.sid == *sid && Instant::now() < c.valid_until)
+    }
+
+    /// Does this node have a session it may act on right now?
+    pub fn is_open(&self) -> bool {
+        self.current().is_some()
     }
 
     /// This process's current session id, even if it needs renewing.
@@ -1034,6 +1096,7 @@ impl NodeSession {
             packs: Vec::new(),
             replica: None,
             replica_listener: self.listener.get().cloned(),
+            cells: self.cells.load(Ordering::Relaxed).checked_sub(1),
         }
     }
 
@@ -1514,6 +1577,12 @@ impl NodeSession {
     /// to a session that is over: its cells are freed by ending it, which
     /// takes care of its saves.
     pub fn release(&self, lease: &BoundLease) -> Result<(), FenceError> {
+        self.release_to(lease, None)
+    }
+
+    /// [`NodeSession::release`], saying which node is about to claim it: until
+    /// it has, callers are sent there. Only a hint; anybody may claim it.
+    pub fn release_to(&self, lease: &BoundLease, next: Option<&str>) -> Result<(), FenceError> {
         if self.sid().as_ref() != Some(&lease.sid) {
             return Err(self.over(&lease.sid));
         }
@@ -1522,7 +1591,7 @@ impl NodeSession {
             incarnation: lease.incarnation,
             expires_wall_ms: 0,
             released: true,
-            node: None,
+            node: next.map(str::to_string),
             session: None,
         };
         match self.write(&lease.id, &rec, PutCond::IfMatch(lease.etag.clone())) {

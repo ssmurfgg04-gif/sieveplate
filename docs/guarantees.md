@@ -47,6 +47,7 @@ Details and scope: [SECURITY.md](../SECURITY.md).
 | Host keys can be changed | A statement signed by the old and the new key; peers switch at the next connection | Linked hosts | `identity_rotation.rs` |
 | One cell, one owner | Each node renews one claim in a shared store, and an owner that was replaced can no longer save. Takeover was crash-tested at every step. | Cluster mode | `fencing_cluster.rs` and `node_sessions.rs` in the engine and store crates, workflow `objstore-fencing` |
 | A dead node's confirmed writes are kept | The next owner starts from the last confirmed save | Cluster mode; [what "confirmed" means](durability-tiers-and-fencing.md#where-a-save-is-acknowledged) | workflow `cluster-scale` |
+| A machine that joins gets its share, and nothing is lost on the way | A cell is saved and its claim released before the next node takes it | Cluster mode, every kind of cell, and the kits; counted by number, not by load | `cluster_balance.rs`, `cluster_guests.rs`, `kits/python/tests/test_cluster.py`, workflow `cluster-join` |
 | A minority of stores may be down | Paxos over an odd number of independent buckets | `quorum:` stores. Buckets that go back in time are not tolerated. | `quorum_faults.rs`, `quorum_cluster.rs` in the store and engine crates |
 
 ## Whole systems

@@ -64,6 +64,7 @@ same moment, the cells wait for the second one's disk to come back.
 | A call reaches another node | `307 Temporary Redirect` to the owner's `SIEVE_API_URL` (most HTTP clients follow it, body included). Clients drop the `Authorization` header when the redirect goes to another host or port, so send the token again: `curl --location-trusted`, or follow the `Location` yourself. |
 | A cell is being taken over | `503` with `Retry-After: 1`. |
 | A node is killed or cut off | Once another node has seen its claim unrenewed for `lease_ttl_ms` (plus `loss_hold_ms`, if set) it ends the claim for good, and the remaining nodes share its cells out, each starting from the last acknowledged state. That takes 3 to 5 s with the defaults. A cut-off node stops serving before that: it counts the same time from an earlier moment, on its own clock, so two nodes never serve one cell. |
+| A node joins | It asks the node with the most cells for some, up to 16 at a time, until every node has its share. A cell that moves finishes its calls first; whoever calls it meanwhile waits, or is sent on (307), and gets an answer. |
 | A node restarts after a crash | It ends its own earlier claim at once and takes part again; no waiting. |
 | A node stops (Ctrl-C or SIGTERM) | Last checkpoint of each cell, leases released, node marked gone: the others take over within a scan (about 0.1 s in tests). |
 
@@ -76,6 +77,59 @@ Measured on GitHub runners (simulated multi-host, see
 [multi-node-results.md](multi-node-results.md)): zero acknowledged writes
 lost and zero duplicates across kills, silent partitions and
 store-only partitions, at 3, 5 and 8 nodes.
+
+## Sharing cells out
+
+Whenever a node has fewer cells than its share (all cells divided by the
+number of nodes, give or take one), it takes some from the node with the most.
+So a new machine gets work as soon as it is up, a restarted one gets its part
+back, and if one node was first at the start and claimed everything, that
+evens out too.
+
+- A move follows the same rules as any change of owner: the cell's last state
+  goes to the shared store, its claim is released, and the new node takes the
+  claim before it serves the cell. A machine that dies half way leaves the
+  cell with its old owner, or free for the next one to take.
+- Cells only ever go from a node above the average to one below it, so they do
+  not wander back and forth. Nothing moves while a node is being taken over.
+- A node that cannot start a cell it was given (its data directory lacks the
+  module, say) hands it back, logs a warning, and asks again later and later.
+- `SIEVE_REBALANCE=off` keeps a node out of it: it neither takes nor gives. It
+  still takes over from nodes that die. A node without `SIEVE_API_URL` is out
+  as well, because the others cannot reach it.
+- What is counted is **cells, not how busy they are**. A few busy cells on one
+  node stay there as long as the numbers are even.
+
+`sieveplate_cluster_owned_cells`, `..._cells_moved_in_total` and
+`..._cells_moved_out_total` in the [metrics](deploy.md) show it at work.
+
+## Process and WebAssembly cells
+
+They run in a cluster like any other cell: saved with every write, shared out,
+and taken over when their node dies, with the messages they send. The sandbox
+and the permissions are the same as on one machine.
+
+- **Every node needs what it runs.** A `wasm:<file>` module has to be in each
+  node's module directory (`SIEVE_WASM_MODULE_DIRS`, or `<root>/modules`), and
+  a process cell's template in each node's `sieve`. A node that lacks one says
+  so at start; one that is offered such a cell by another gives it back.
+- **A slow one holds up its vat**, that is, the cells that share its `vat`
+  name on that node, because its state is saved together with theirs. Give
+  slow cells a `vat` of their own. A process that takes longer than 30 seconds
+  over one message is ended and the message fails; a module runs until its
+  fuel is used up.
+- A process starts with its cell's first message on a node and ends after
+  `sleep_after_ms` without one, if that is set.
+- A module keeps only `/state/state.bin` between messages, and cannot pass on
+  its caller's promise (a `send` with a `reply_to`). `#deterministic` modules
+  run with the same restrictions as elsewhere, but their state is saved with
+  each write instead of being replayed from the log.
+
+## Python and TypeScript
+
+`sieve kit run --cluster` does the same for apps written with the
+[language kits](kits.md#several-machines): no cluster file, the app says which
+cells there are.
 
 ## Messages between cells
 
@@ -107,11 +161,9 @@ messages to another are applied in the order they were sent.
 
 ## Limits
 
-- Cells are placed by whichever node claims them first; there is no
-  rebalancing yet when a node joins (new nodes take cells only on
-  failover).
+- Cells are shared out by number, not by load, and a single cell always runs
+  on one node: more machines do not make one busy cell faster.
 - Senses (`[[sense]]`) feed cells owned by the node they run on.
-- Thread cells only: `sieve run` refuses process and WebAssembly cells.
 - A write saves what it changed, once the state is larger than 16 KiB
   ([how](durability-classes.md#states-saved-as-what-changed)). A cell that
   changes all of its state each time still saves all of it. Cells written

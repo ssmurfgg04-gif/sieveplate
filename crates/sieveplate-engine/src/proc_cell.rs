@@ -605,7 +605,7 @@ impl ProcCellManager {
     /// Pooled workers have already exec'd and applied the sandbox;
     /// checkout only waits for the Init/Ready handshake. A pooled
     /// worker that fails Init falls back to a fresh spawn.
-    async fn spawn_for_cell(
+    pub(crate) async fn spawn_for_cell(
         self: &Arc<Self>,
         template: &str,
         restore_state: Option<Vec<u8>>,

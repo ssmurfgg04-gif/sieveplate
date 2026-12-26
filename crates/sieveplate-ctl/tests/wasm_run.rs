@@ -130,7 +130,8 @@ fn the_plan_covers_the_module() {
     std::fs::copy(examples().join("cells/replay-kit.wasm"), &module).unwrap();
     assert_ne!(one, plan().unwrap());
 
-    // Cluster mode moves cells between vats of different nodes.
+    // A cluster node says at once that it cannot run a cell of its own.
+    std::fs::remove_file(&module).unwrap();
     let cluster = format!(
         "{text}isolation = \"wasm\"\n[cluster]\nnode = \"n1\"\nbucket = \"fs:{}\"\n",
         d.join("bucket").display()
@@ -138,6 +139,6 @@ fn the_plan_covers_the_module() {
     std::fs::write(&spec, cluster).unwrap();
     let o = sieve(&["run"], &spec, &root).output().unwrap();
     let e = String::from_utf8_lossy(&o.stderr).to_string();
-    assert!(!o.status.success() && e.contains("cluster mode"), "{e}");
+    assert!(!o.status.success() && e.contains("m.wasm"), "{e}");
     let _ = std::fs::remove_dir_all(&d);
 }
