@@ -40,9 +40,12 @@ mod imp {
     }
 
     fn probe(policy: &SandboxPolicy) {
-        let report = sandbox::apply_self(policy).expect("apply_self");
         let anon = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as usize;
         let rw = (libc::PROT_READ | libc::PROT_WRITE) as usize;
+        // As an allocator does that sets address space aside at start.
+        let aside = anon | libc::MAP_NORESERVE as usize;
+        sys(libc::SYS_mmap, [0, 1 << 30, rw, aside, usize::MAX, 0]).expect("1 GiB set aside");
+        let report = sandbox::apply_self(policy).expect("apply_self");
         let rx = (libc::PROT_READ | libc::PROT_EXEC) as usize;
         let mut r: BTreeMap<&str, Result<i64, i32>> = BTreeMap::new();
         let page = sys(libc::SYS_mmap, [0, 4096, rw, anon, usize::MAX, 0]);
@@ -60,6 +63,11 @@ mod imp {
                 "mprotect_none",
                 sys(libc::SYS_mprotect, [addr as usize, 4096, 0, 0, 0, 0]),
             );
+        }
+        let cap = (policy.max_mem_mib as usize) << 20;
+        for (what, len) in [("mmap_half_cap", cap / 2), ("mmap_over_cap", cap)] {
+            let got = sys(libc::SYS_mmap, [0, len, rw, aside, usize::MAX, 0]);
+            r.insert(what, got.map(|_| 0));
         }
         r.insert(
             "fcntl_getfd",
@@ -166,7 +174,13 @@ mod imp {
                 r.get(k),
             );
         }
-        for k in ["mmap_rw", "mprotect_none", "fcntl_getfd"] {
+        all &= check(
+            "memory_cap_holds",
+            r.get("mmap_over_cap") == Some(&Err(libc::ENOMEM)),
+            r.get("mmap_over_cap"),
+        );
+        // (The second: whatever was set aside before the cap was put on.)
+        for k in ["mmap_rw", "mmap_half_cap", "mprotect_none", "fcntl_getfd"] {
             all &= check(
                 &format!("sa15_allowed_{k}"),
                 matches!(r.get(k), Some(Ok(_))),

@@ -24,7 +24,8 @@ async fn marker_written_and_newer_format_refused() {
     drop(h);
     let m: DataFormat =
         serde_json::from_slice(&std::fs::read(root.join("FORMAT")).unwrap()).unwrap();
-    assert_eq!(m.format, DATA_FORMAT);
+    // (Format 3 once a state is stored as what changed.)
+    assert_eq!(m.format, 2);
     assert!(check_data_format(&root).is_ok());
 
     let newer = DataFormat {

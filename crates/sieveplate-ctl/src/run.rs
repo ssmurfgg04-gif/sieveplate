@@ -352,6 +352,16 @@ pub fn reachable(url: Option<String>, https: bool) -> Result<Option<String>> {
     }
 }
 
+/// How often a node looks for lost ones: how exactly the end of a lost
+/// node's claim is met.
+pub fn scan_every(ttl_ms: u64, hold_ms: u64) -> std::time::Duration {
+    let wait = match hold_ms {
+        0 => ttl_ms,
+        hold => hold.min(ttl_ms),
+    };
+    std::time::Duration::from_millis((wait / 10).clamp(20, 500))
+}
+
 pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
     // Certificates first: a mistake there should not cost a cluster a node
     // that has already taken cells.
@@ -449,9 +459,7 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
         wait_for_bucket(&bucket).await;
         cluster_tasks.push(node.start_renewal());
         let mine = cluster_boot(&node, &specs).await;
-        let scan = std::time::Duration::from_millis(
-            (cc.lease_ttl_ms.min(cc.loss_hold_ms) / 5).clamp(20, 500),
-        );
+        let scan = scan_every(cc.lease_ttl_ms, cc.loss_hold_ms);
         cluster_tasks.push(node.start_failover("", scan, 16));
         if let Some(u) = &api_url {
             let u = u.clone();

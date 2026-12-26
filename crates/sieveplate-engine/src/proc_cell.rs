@@ -12,8 +12,9 @@
 //!
 //! Emitted envelopes flow back through the pump, are **re-checked against
 //! the parent's CapTable** (the worker's copy is advisory), then handed to
-//! the fabric. State persists in the CAS: every committed turn ships a
-//! fresh snapshot (`Persist`), so eviction loses nothing.
+//! the fabric. State persists in the CAS: every committed turn ships its
+//! new state (`Persist`), or of a large one what changed, so eviction loses
+//! nothing.
 //!
 //! A committed send ([`sieveplate_core::relay`]) to a process cell is
 //! settled when the worker is through with it: the worker answers in order,
@@ -29,19 +30,20 @@ use std::sync::{Arc, Mutex};
 use sieveplate_core::{
     Cap, CapTable, CellError, Envelope, OutboxRelay, Port, Rights, Route, Unsettled,
 };
-use sieveplate_jail::proto::ParentToWorker;
+use sieveplate_jail::proto::{unpack, ParentToWorker, Shipped, MAX_FRAME};
 use sieveplate_jail::{
     parent::{init_worker, spawn_process_only, spawn_worker},
     proto::WorkerToParent,
     JailPool, JailProc, SandboxPolicy,
 };
-use sieveplate_store::{ContentStore, Hash};
+use sieveplate_store::{bytepatch, read_state, ContentStore, Hash, StoreError, StoredState};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::host::ChangesAllowed;
 use crate::relay::RelayService;
 
 /// Waiters for outstanding SnapshotReq calls.
-type SnapshotWaiters = HashMap<u64, oneshot::Sender<Result<Vec<u8>, String>>>;
+type SnapshotWaiters = HashMap<u64, oneshot::Sender<Result<Hash, String>>>;
 type PooledWorkerMap = HashMap<String, VecDeque<(JailProc, mpsc::Receiver<WorkerToParent>)>>;
 
 /// Parent-side authorization for envelopes emitted by a jailed worker.
@@ -107,6 +109,65 @@ struct Framed {
 /// `None` once the worker is gone and they have been handed back.
 type InWorker = Arc<Mutex<Option<VecDeque<Framed>>>>;
 
+/// The state a worker's next change is told from.
+#[derive(Default)]
+struct Saved {
+    /// Where it is stored and named by the log; `None` = not (yet).
+    at: Option<StoredState>,
+    /// The state itself, when it is not (all) in the store: a save failed,
+    /// and the worker went on.
+    ahead: Option<Vec<u8>>,
+}
+
+impl Saved {
+    fn read(&self, store: &ContentStore) -> Result<Vec<u8>, StoreError> {
+        let none = |what: &str| StoreError::Integrity {
+            expected: "the state this change was made to".into(),
+            found: what.into(),
+        };
+        match (&self.ahead, &self.at) {
+            (Some(b), _) => Ok(b.clone()),
+            (None, Some(at)) => {
+                read_state(store, at.hash())?.ok_or_else(|| none("nothing in the store"))
+            }
+            (None, None) => Err(none("no state")),
+        }
+    }
+
+    /// The whole state that a worker shipped.
+    fn whole(&self, store: &ContentStore, shipped: &Shipped) -> Result<Vec<u8>, StoreError> {
+        match shipped {
+            Shipped::State(s) => Ok(s.clone()),
+            // The worker is not trusted: no longer than a whole one can be.
+            Shipped::Change(p) if bytepatch::new_len(p).is_some_and(|n| n > MAX_FRAME as usize) => {
+                Err(StoreError::Io(std::io::Error::other("state too large")))
+            }
+            Shipped::Change(p) => bytepatch::apply(&self.read(store)?, p),
+        }
+    }
+
+    /// Store what a worker shipped (durable with the next `flush()`), as a
+    /// change where that is `allowed` and pays.
+    fn put(
+        &self,
+        store: &ContentStore,
+        shipped: &Shipped,
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<StoredState, StoreError> {
+        if let (Shipped::Change(p), Some(at), None) = (shipped, &self.at, &self.ahead) {
+            if bytepatch::new_len(p).is_some_and(|n| n <= MAX_FRAME as usize) && allowed() {
+                if let Some(next) = at.put_change(store, p)? {
+                    return Ok(next);
+                }
+            }
+        }
+        match shipped {
+            Shipped::State(s) => StoredState::put_whole(store, s),
+            Shipped::Change(_) => StoredState::put_whole(store, &self.whole(store, shipped)?),
+        }
+    }
+}
+
 /// Everything known about one process-backed cell.
 pub struct ProcCell {
     pub name: String,
@@ -116,6 +177,9 @@ pub struct ProcCell {
     pub sandbox: SandboxPolicy,
     pub store: Arc<ContentStore>,
     pub state_hash: Mutex<Option<Hash>>,
+    /// Held while a state is saved, so that a worker that is gone cannot
+    /// save over the one that took its place.
+    saved: Mutex<Saved>,
     proc: Mutex<Option<JailProc>>,
     snapshot_waiters: Mutex<SnapshotWaiters>,
     req_counter: AtomicU64,
@@ -158,15 +222,36 @@ impl ProcCell {
         }
     }
 
-    /// Current persisted state (for respawn), read through the CAS with
-    /// verify-on-read.
-    fn current_state(&self) -> Option<Vec<u8>> {
-        let h = self
-            .state_hash
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()?;
-        self.store.get(&h).ok().flatten()
+    /// The state a new worker starts from: the last one saved. From here on
+    /// nothing that the worker before it still has under way is saved.
+    fn take_over(&self) -> Result<Option<Vec<u8>>, String> {
+        let mut saved = lock(&self.saved);
+        *lock(&self.in_worker) = InWorker::default();
+        let before = std::mem::take(&mut *saved);
+        let Some(h) = lock(&self.state_hash).clone() else {
+            return Ok(None);
+        };
+        let state = read_state(&self.store, &h)
+            .and_then(|s| Ok(s.zip(StoredState::find(&self.store, &h)?)))
+            .map_err(|e| format!("saved state {h}: {e}"))?;
+        let (state, at) = state.ok_or_else(|| format!("saved state {h} is not in the store"))?;
+        if before.at.is_some_and(|b| b == at) {
+            saved.at = Some(at);
+        } else {
+            saved.ahead = Some(state.clone());
+        }
+        Ok(Some(state))
+    }
+
+    /// Wait until what the last worker wrote before it ended is dealt with.
+    async fn worker_done(&self) {
+        let last = Arc::clone(&lock(&self.in_worker));
+        for _ in 0..2_000 {
+            if lock(&last).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
 
     fn is_running(&self) -> bool {
@@ -217,6 +302,8 @@ pub struct ProcCellManager {
     log: std::sync::OnceLock<Arc<LogGate>>,
     /// Told when a saved message is done with here.
     relay: std::sync::OnceLock<std::sync::Weak<RelayService>>,
+    /// States may be stored as what changed.
+    changes: std::sync::OnceLock<Arc<ChangesAllowed>>,
     pub exe: PathBuf,
     cells: Mutex<HashMap<String, Arc<ProcCell>>>,
     /// Set by the first process cell ever registered: until then every
@@ -241,6 +328,7 @@ impl ProcCellManager {
             store,
             log: std::sync::OnceLock::new(),
             relay: std::sync::OnceLock::new(),
+            changes: std::sync::OnceLock::new(),
             exe,
             cells: Mutex::new(HashMap::new()),
             any: std::sync::atomic::AtomicBool::new(false),
@@ -277,6 +365,11 @@ impl ProcCellManager {
     /// Attach the outbox relay (once, at host start).
     pub(crate) fn set_relay(&self, relay: &Arc<RelayService>) {
         let _ = self.relay.set(Arc::downgrade(relay));
+    }
+
+    /// Allow states to be stored as what changed (once, at host start).
+    pub(crate) fn set_changes(&self, allowed: Arc<ChangesAllowed>) {
+        let _ = self.changes.set(allowed);
     }
 
     /// Talk to the relay about a committed send. Goes through the log gate:
@@ -336,7 +429,7 @@ impl ProcCellManager {
         &self,
         cell: &ProcCell,
         in_worker: &InWorker,
-        state: Option<Vec<u8>>,
+        state: Option<Shipped>,
         fabric: &sieveplate_fabric::Fabric,
     ) -> bool {
         let (key, sends, reply) = {
@@ -361,39 +454,75 @@ impl ProcCellManager {
         // bytes are fsynced, so a respawn always restores the last DURABLE
         // state. Failures keep the previous hash and are surfaced, never
         // swallowed.
-        let stored = staged.and_then(|staged| {
-            let h = state.map(|s| self.store.put_deferred(&s)).transpose()?;
-            self.store.flush()?;
-            Ok((h, staged))
-        });
         let mut saved = false;
-        match stored {
-            Ok((h, staged)) => {
-                let attrs = staged.as_ref().map_or(&[][..], |s| &s.attrs);
-                saved = Self::log_state(
-                    &self.log.get().cloned(),
-                    cell,
-                    h.as_deref(),
-                    key.as_deref(),
-                    attrs,
-                );
-                if h.is_some() && (saved || !matters) {
-                    *lock(&cell.state_hash) = h;
+        let mut undo = false;
+        let mut release = None;
+        {
+            let mut last = lock(&cell.saved);
+            if !Arc::ptr_eq(&lock(&cell.in_worker), in_worker) {
+                // Another worker has started from an older state than this.
+                return false;
+            }
+            let stored = staged.and_then(|staged| {
+                let allowed = || self.changes.get().is_some_and(|c| c.yes());
+                let at = state
+                    .as_ref()
+                    .map(|s| last.put(&self.store, s, allowed))
+                    .transpose()?;
+                self.store.flush()?;
+                Ok((at, staged))
+            });
+            match stored {
+                Ok((at, staged)) => {
+                    let attrs = staged.as_ref().map_or(&[][..], |s| &s.attrs);
+                    saved = Self::log_state(
+                        &self.log.get().cloned(),
+                        cell,
+                        at.as_ref().map(|a| a.hash().as_str()),
+                        key.as_deref(),
+                        attrs,
+                    );
+                    if let (Some(at), Some(state)) = (at, &state) {
+                        if saved {
+                            *lock(&cell.state_hash) = Some(at.hash().clone());
+                            *last = Saved {
+                                at: Some(at),
+                                ahead: None,
+                            };
+                        } else if !matters {
+                            // No record names it, so gc may take it: the
+                            // next one is not built on it.
+                            match last.whole(&self.store, state) {
+                                Ok(whole) => last.ahead = Some(whole),
+                                Err(_) => undo = true,
+                            }
+                            *lock(&cell.state_hash) = Some(at.hash().clone());
+                        }
+                    }
+                    if saved {
+                        if let Some(f) = lock(in_worker).as_mut().and_then(|q| q.front_mut()) {
+                            f.saved = true;
+                        }
+                        release = relay.as_ref().zip(staged);
+                    }
                 }
-                if saved {
-                    if let Some(f) = lock(in_worker).as_mut().and_then(|q| q.front_mut()) {
-                        f.saved = true;
+                Err(e) => {
+                    if let (Some(state), false) = (&state, matters) {
+                        match last.whole(&self.store, state) {
+                            Ok(whole) => last.ahead = Some(whole),
+                            Err(_) => undo = true,
+                        }
                     }
-                    if let (Some(r), Some(staged)) = (&relay, staged) {
-                        r.release(staged).await;
-                    }
+                    tracing::warn!(
+                        cell = %cell.full_name(),
+                        error = %e,
+                        "process-cell persistence failed; keeping last durable state"
+                    );
                 }
             }
-            Err(e) => tracing::warn!(
-                cell = %cell.full_name(),
-                error = %e,
-                "process-cell persistence failed; keeping last durable state"
-            ),
+        }
+        if let Some((r, staged)) = release {
+            r.release(staged).await;
         }
         let ok = saved || !matters;
         if let Some(rep) = reply {
@@ -404,7 +533,7 @@ impl ProcCellManager {
             };
             let _ = fabric.deliver(rep).await;
         }
-        ok
+        ok && !undo
     }
 
     /// Durably record what a turn of `cell` committed: its state (`None`:
@@ -564,6 +693,17 @@ impl ProcCellManager {
             sandbox,
             store: Arc::clone(&self.store),
             state_hash: Mutex::new(restore_state.as_ref().and_then(|(_, h)| h.clone())),
+            saved: Mutex::new(match &restore_state {
+                Some((state, h)) => {
+                    let at = h.as_ref().map(|h| StoredState::find(&self.store, h));
+                    let at = at.transpose()?.flatten();
+                    Saved {
+                        ahead: at.is_none().then(|| state.clone()),
+                        at,
+                    }
+                }
+                None => Saved::default(),
+            }),
             proc: Mutex::new(None),
             snapshot_waiters: Mutex::new(HashMap::new()),
             req_counter: AtomicU64::new(1),
@@ -598,16 +738,18 @@ impl ProcCellManager {
                 // or crashed), respawn it with the persisted state first.
                 let needs_spawn = !cell2.is_running();
                 if needs_spawn {
-                    let restore = cell2.current_state();
-                    match manager
-                        .spawn_for_cell(
-                            &cell2.template,
-                            restore,
-                            cell2.caps.list().into_iter().map(|(_, c)| c).collect(),
-                            &cell2.sandbox,
-                        )
-                        .await
-                    {
+                    cell2.worker_done().await;
+                    let started = match cell2.take_over() {
+                        Ok(restore) => {
+                            let caps = cell2.caps.list().into_iter().map(|(_, c)| c).collect();
+                            manager
+                                .spawn_for_cell(&cell2.template, restore, caps, &cell2.sandbox)
+                                .await
+                        }
+                        // (Never from an empty state instead.)
+                        Err(why) => Err(CellError::Store(why)),
+                    };
+                    match started {
                         Ok((jp, out_rx2)) => {
                             *cell2.proc.lock().unwrap_or_else(|p| p.into_inner()) = Some(jp);
                             manager.start_out_pump(Arc::clone(&cell2), out_rx2, &fabric2);
@@ -823,7 +965,7 @@ impl ProcCellManager {
                     }
                     WorkerToParent::Persist { state } => {
                         if !manager
-                            .commit_turn(&cell, &in_worker, Some(state), &fabric)
+                            .commit_turn(&cell, &in_worker, Some(unpack(state)), &fabric)
                             .await
                         {
                             // The worker's memory is ahead of what is
@@ -849,16 +991,31 @@ impl ProcCellManager {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .remove(&req_id);
-                        match store
-                            .put_deferred(&state)
-                            .and_then(|h| store.flush().map(|_| h))
+                        let mut last = lock(&cell.saved);
+                        if !Arc::ptr_eq(&lock(&cell.in_worker), &in_worker) {
+                            break;
+                        }
+                        match StoredState::put_whole(&store, &state)
+                            .and_then(|at| store.flush().map(|_| at))
                         {
-                            Ok(h) => {
-                                ProcCellManager::log_state(&log, &cell, Some(&h), None, &[]);
-                                *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(h);
+                            Ok(at) => {
+                                let h = at.hash().clone();
+                                let logged =
+                                    ProcCellManager::log_state(&log, &cell, Some(&h), None, &[]);
+                                *lock(&cell.state_hash) = Some(h.clone());
+                                *last = if logged {
+                                    Saved {
+                                        at: Some(at),
+                                        ahead: None,
+                                    }
+                                } else {
+                                    Saved {
+                                        at: None,
+                                        ahead: Some(state),
+                                    }
+                                };
                                 if let Some(tx) = waiter {
-                                    let _ = tx.send(Ok(state));
+                                    let _ = tx.send(Ok(h));
                                 }
                             }
                             Err(e) => {
@@ -946,23 +1103,15 @@ impl ProcCellManager {
         tx.send(ParentToWorker::SnapshotReq { req_id })
             .await
             .map_err(|_| CellError::Other("worker stdin closed".into()))?;
-        let _state = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+        // Durability is guaranteed by the pump: it fsyncs the snapshot
+        // (put_deferred + flush) before resolving the waiter. A failed
+        // persist fails the waiter instead — never a hash whose bytes are
+        // only deferred-and-unflushed.
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
             .map_err(|_| CellError::Timeout(10_000))?
             .map_err(|_| CellError::Other("snapshot waiter dropped".into()))?
-            .map_err(CellError::Other)?;
-        let h = cell
-            .state_hash
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .ok_or_else(|| CellError::Store("snapshot hash missing".into()))?;
-        // Durability is guaranteed by the pump: it fsyncs the snapshot
-        // (put_deferred + flush) before resolving the waiter and before
-        // advancing state_hash, so this hash is durable by the time we read
-        // it. A failed persist keeps the previous hash and fails the waiter
-        // instead — never a hash whose bytes are only deferred-and-unflushed.
-        Ok(h)
+            .map_err(CellError::Other)
     }
 
     /// Scale to zero: persist state, then KILL the process. The OS process
@@ -1069,6 +1218,7 @@ mod cap_gate_tests {
             sandbox: SandboxPolicy::default(),
             store: Arc::new(ContentStore::open(&dir).unwrap()),
             state_hash: Mutex::new(None),
+            saved: Mutex::default(),
             proc: Mutex::new(None),
             snapshot_waiters: Mutex::new(HashMap::new()),
             req_counter: AtomicU64::new(1),

@@ -63,10 +63,10 @@ pub struct RunArgs {
     #[arg(long, value_name = "URL")]
     pub advertise: Option<String>,
     /// In a cluster: how long a silent machine keeps its cells
-    #[arg(long, default_value_t = 5000)]
+    #[arg(long, default_value_t = 3000)]
     pub lease_ttl_ms: u64,
     /// In a cluster: extra wait before another machine takes them over
-    #[arg(long, default_value_t = 5000)]
+    #[arg(long, default_value_t = 0)]
     pub loss_hold_ms: u64,
     /// The command that starts the app's worker (after --)
     #[arg(last = true, required = true)]
@@ -227,8 +227,8 @@ pub async fn run(a: RunArgs) -> Result<()> {
         Some(n) => {
             runner.join();
             n.start_renewal();
-            let scan = a.lease_ttl_ms.min(a.loss_hold_ms) / 5;
-            n.start_failover("", Duration::from_millis(scan.clamp(20, 500)), 16);
+            let scan = crate::run::scan_every(a.lease_ttl_ms, a.loss_hold_ms);
+            n.start_failover("", scan, 16);
             0
         }
         None => runner.recover(back.present().cloned()).await?,

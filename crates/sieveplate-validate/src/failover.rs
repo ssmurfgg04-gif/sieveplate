@@ -161,7 +161,8 @@ fn lease_cfg(ttl_ms: u64, hold_ms: u64) -> LeaseConfig {
 }
 
 fn scan_every(ttl: u64, hold: u64) -> Duration {
-    Duration::from_millis((ttl.min(hold) / 5).clamp(20, 500))
+    let wait = if hold == 0 { ttl } else { ttl.min(hold) };
+    Duration::from_millis((wait / 5).clamp(20, 500))
 }
 
 pub(crate) fn cell_name(prefix: &str, node: usize, j: usize) -> String {

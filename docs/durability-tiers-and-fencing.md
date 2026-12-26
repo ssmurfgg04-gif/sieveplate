@@ -68,14 +68,23 @@ lease of every cell it owns (`lease/<vat>/<cell>`) names that session and has
 no expiry of its own. Keeping 10 cells or 10,000 costs the same: one
 conditional write every third of a TTL.
 
-* **Expiry.** Others judge a session by the wall clock in its record; the
-  holder judges itself by a monotonic deadline taken *before* its write,
-  minus a safety margin, so it always gives up first.
-* **Confirmed-loss hold** (default **10 s**; `[cluster]` uses 5 s). An
-  expired session is only touched after the *same* version of its record was
-  seen expired for that long. A node that was merely slow renews within the
-  hold and carries on.
-* **Ending.** After the hold one survivor marks the session over with a
+* **Expiry.** The holder judges itself by a monotonic deadline taken *before*
+  its write, minus a safety margin. The record says how long that is (its
+  TTL). Another node that has seen the same version of the record for a whole
+  TTL, on its own monotonic clock, knows that the holder has given up: it
+  first saw the version after the holder started counting. Clocks that differ
+  do not matter for this.
+* **Confirmed-loss hold** (default **10 s** in the library; `[cluster]` has
+  none by default). With a hold, the version has to stay the same for that
+  much longer. It adds no safety; it lets a node that was merely slow renew
+  and carry on.
+* **By the wall clock.** A node that has not watched the record may also go
+  by the expiry written in it, but then waits for the hold after it (or a TTL
+  if there is no hold), to make up for clocks that differ. This is also how
+  records of older builds, which do not state their TTL, are judged.
+* **Watching.** Nodes scan the sessions, and read a silent one every sixth of
+  a TTL, so that they start counting soon after its last renewal.
+* **Ending.** After that one survivor marks the session over with a
   conditional write. The old node's next renewal is made against the previous
   version and fails, so it can never come back to its cells: it starts over
   with a new session. Session ids are never reused.

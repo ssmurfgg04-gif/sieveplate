@@ -79,7 +79,7 @@ those cells had asked for.
 | `--cluster` | `SIEVE_CLUSTER` | The shared store: `s3:<prefix>`, `fs:<dir>` and the other choices for `bucket` in [cluster mode](cluster-mode.md), with the same variables for access |
 | `--node` | `SIEVE_NODE` | This machine's name. Keep it over restarts |
 | `--advertise` | `SIEVE_API_URL` | Where the others reach this machine, if not at its `--listen` address |
-| `--lease-ttl-ms`, `--loss-hold-ms` | | A silent machine loses its cells after the sum of the two (5 seconds each) |
+| `--lease-ttl-ms`, `--loss-hold-ms` | | A silent machine loses its cells after the sum of the two (3 seconds and 0) |
 
 - The promises above hold across machines, tested by killing machines under
   load (`kits/python/tests/test_cluster.py`). An outside call is still only

@@ -96,6 +96,30 @@ pub struct TimerService {
     state: Mutex<FireState>,
 }
 
+/// What the event log says of earlier timers.
+#[derive(Default)]
+pub(crate) struct TimerFence {
+    fired: HashSet<String>,
+    epoch: u64,
+}
+
+impl TimerFence {
+    /// Records in the order they were appended.
+    pub fn see(&mut self, r: &sieveplate_store::EventRecord) {
+        let id = || r.attrs.iter().find(|(k, _)| k == "timer").map(|(_, v)| v);
+        match r.kind.as_str() {
+            "timer.epoch" => self.epoch += 1,
+            "timer.fired" => self.fired.extend(id().cloned()),
+            "timer.unfired" => {
+                if let Some(id) = id() {
+                    self.fired.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl TimerService {
     pub fn new(
         host: impl Into<String>,
@@ -124,34 +148,25 @@ impl TimerService {
         metrics: Arc<Metrics>,
         clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
-        let mut fired = HashSet::new();
-        let mut epoch = 0u64;
+        let mut fence = TimerFence::default();
         // Streamed one segment at a time (review N3). Every timer record
         // is appended by this service through the host shard, so that
         // shard's append order is the order these toggles happened in.
-        let _ = log.for_each_record_unordered(|r| {
-            let r = &r;
-            let id = || {
-                r.attrs
-                    .iter()
-                    .find(|(k, _)| k == "timer")
-                    .map(|(_, v)| v.clone())
-            };
-            match r.kind.as_str() {
-                "timer.epoch" => epoch += 1,
-                "timer.fired" => {
-                    if let Some(id) = id() {
-                        fired.insert(id);
-                    }
-                }
-                "timer.unfired" => {
-                    if let Some(id) = id() {
-                        fired.remove(&id);
-                    }
-                }
-                _ => {}
-            }
-        });
+        let _ = log.for_each_record_unordered(|r| fence.see(&r));
+        Self::with_fence(host, queue, fabric, log, metrics, clock, fence)
+    }
+
+    /// Construct with what the event log says of earlier timers at hand.
+    pub(crate) fn with_fence(
+        host: impl Into<String>,
+        queue: Arc<Mutex<TimerQueue>>,
+        fabric: Arc<dyn Route>,
+        log: Arc<EventLog>,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn Clock>,
+        fence: TimerFence,
+    ) -> Arc<Self> {
+        let TimerFence { fired, mut epoch } = fence;
         epoch += 1;
         let _ = log.append("timer.epoch", vec![("epoch".into(), epoch.to_string())]);
         Arc::new(Self {

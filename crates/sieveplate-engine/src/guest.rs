@@ -565,7 +565,8 @@ impl WasmGuest {
                 // on another node.
                 let _ = std::fs::remove_dir_all(dir);
                 std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
-                let out = crate::wasm_cell::run_guest(rt, dir, state, line)
+                crate::wasm_cell::put_state_file(&dir.join("state.bin"), state)?;
+                let out = crate::wasm_cell::run_guest(rt, dir, line)
                     .map_err(crate::wasm_replay::TurnFailure::reason)?;
                 match std::fs::read(dir.join("state.bin")) {
                     Ok(s) => Ok((out, Some(s))),
