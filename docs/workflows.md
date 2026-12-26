@@ -20,6 +20,7 @@ Dependabot keeps the pins current (`.github/dependabot.yml`).
 | `platforms` | PRs and pushes to main that touch `platforms/`; pushes to main that touch the root `Cargo.toml` (releases); weekly Mondays; manual | The separate `platforms/` workspace: format, clippy, tests, cargo-deny and unsafe budget for the OS and microVM crates; boots the real OS image in QEMU and asserts the milestone chain (boot, cell created, restored after reboot, network, package install, app run, clean shutdown), once with the published runtime and once with this checkout's; builds and boots the seL4 smoke system. |
 | `fuzz-smoke` | PRs that touch a fuzzed parser, weekly Sundays, manual | Seven cargo-fuzz targets (event log segment, snapshot manifest, compressed framing, network handshake, sealed frame, bus batch, Modbus response), each for a fixed time on its seed corpus. A crash fails the job and uploads the input. |
 | `kits` | PRs and pushes to main that touch the kits, core, engine or ctl; manual | Builds a static `sieve` for Linux and macOS on x86-64 and ARM, packs the real wheels and npm packages, and on every platform follows both quick starts from a clean install, runs both test suites, and kills the host at random moments ten times over. Publishes nothing. |
+| `tls` | PRs that touch the API, the S3 client or the certificates, manual | The storage contract over HTTPS against real MinIO (one, and a quorum of three), a MinIO that is not trusted, and what HTTPS costs. See [tls.md](tls.md). |
 
 ## Release and demos
 

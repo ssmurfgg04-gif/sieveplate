@@ -92,7 +92,8 @@ Errors are `{"error": {"code": ..., "message": ...}}`:
 The API listens on `127.0.0.1:7790`. Set `SIEVE_API_TOKEN` (16 characters or
 more) to require it as a bearer token; `--listen` on an address other machines
 can reach refuses to start without one. Without a token, requests from web
-pages are refused. It speaks plain HTTP: put TLS in front of it.
+pages are refused. With
+`SIEVE_API_TLS_CERT` and `SIEVE_API_TLS_KEY` it speaks HTTPS ([tls.md](tls.md)).
 
 ## Operating it
 

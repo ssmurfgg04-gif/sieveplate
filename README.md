@@ -36,7 +36,7 @@ cargo run -p sieveplate-ctl --profile quick --no-default-features -- demo
 
 The demo sends a cell some messages, makes one fail and shows the undo, puts
 the cell to sleep and wakes it, then destroys it and restores it from disk.
-The first build takes about 2 minutes on a 4-core machine.
+The first build takes about 2½ minutes on a 4-core machine.
 
 ## Write a cell
 
@@ -128,7 +128,7 @@ so for now you build them from source:
 | **Delivered once.** What a durable cell sends arrives once, even if either side crashes. | Replies, and calls waiting for one, are lost with the process. |
 | **Permissions.** A cell reaches only the cells it was given. | Rust cells share one process, so this stops mistakes, not hostile code. Run untrusted code as a `process` (Linux) or `wasm` cell. |
 | **Failover.** In [cluster mode](docs/cluster-mode.md), a dead machine's cells move to the others with every confirmed write. | Rust cells only, and a new machine takes no cells until another one fails. |
-| **Private links.** Traffic between linked hosts is always encrypted and authenticated. | The HTTP API and the connection to S3 storage are plain HTTP. Put TLS in front. |
+| **Private links.** Traffic between linked hosts is always encrypted and authenticated. | The HTTP API and the connection to S3 storage are plain HTTP until you [set up HTTPS](docs/tls.md). |
 
 How each is done and which test shows it: [guarantees](docs/guarantees.md).
 What is missing or unproven: [limitations](docs/LIMITATIONS.md).
@@ -166,7 +166,7 @@ restart. Kameo, Ractor and Actix keep nothing on disk.
 [Method and full tables](comparisons/actors/RESULTS.md).
 
 **In a cluster**, 3 nodes confirm 6,110 writes a second and 8 nodes 9,802.
-When one is killed, its cells are back in about 3 seconds
+When one is killed, its cells are back in 3 to 5 seconds
 ([measured](docs/feel-2026-12-25.md)). None of 65 million
 confirmed writes was lost or applied twice. All the nodes ran on one runner, so
 this shows how it behaves, not what separate machines would do.

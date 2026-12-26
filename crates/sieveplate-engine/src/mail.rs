@@ -15,7 +15,8 @@
 //! HTTP API's port in `sieve run`). Both ends prove that they can read the
 //! cluster's bucket: every node publishes a random key there
 //! (`peer/<node>`), and requests to it and its answers carry an HMAC under
-//! that key. The payload is not encrypted by this layer.
+//! that key. The payload is not encrypted by this layer:
+//! an `https://` address does that (docs/tls.md).
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};

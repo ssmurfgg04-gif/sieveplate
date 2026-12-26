@@ -1063,34 +1063,35 @@ impl Vat {
             ],
         );
         tracing::info!(cell = %cname, msg = %env.kind, %reason, "turn rolled back");
-        // Fail the caller's promise (pipelined calls never hang).
-        if let Some(pid) = env.reply_to {
-            self.promises.resolve_fail(pid, reason.clone());
+        if self.fail_caller(env, &reason) {
+            let _ = self.fabric.deliver(self.fault_env(env, reason)).await;
         }
-        // Fault envelopes only flow to real originating cells — never to
-        // empty/external destinations, which would cascade.
-        if let Some(from) = &env.from {
-            if !from.cell.is_empty() {
-                let _ = self.fabric.deliver(self.fault_env(env, reason)).await;
-            }
+    }
+
+    /// Fail the promise of whoever sent `env` (pipelined calls never hang),
+    /// if it was minted on this host. True: a fault envelope has to go out
+    /// too. Those flow to originating cells, and to a waiting caller on
+    /// another host, whose promise only that host can fail; never to
+    /// empty/external destinations, which would cascade.
+    fn fail_caller(&self, env: &Envelope, reason: &str) -> bool {
+        let from = env.from.as_ref();
+        let remote = from.is_some_and(|f| !f.host.is_empty() && f.host != self.host);
+        if let Some(pid) = env.reply_to.filter(|_| !remote) {
+            self.promises.resolve_fail(pid, reason.to_string());
         }
+        (remote && env.reply_to.is_some()) || from.is_some_and(|f| !f.cell.is_empty())
     }
 
     /// Signal a pre-turn failure (unknown cell / failed wake): fail the
     /// promise, or fault the originating cell — but never cascade.
     /// Sync + fire-and-forget: delivery is spawned (no borrow across await).
     pub(super) fn signal_failure(&self, env: &Envelope, reason: String) {
-        if let Some(pid) = env.reply_to {
-            self.promises.resolve_fail(pid, reason.clone());
-        }
-        if let Some(from) = &env.from {
-            if !from.cell.is_empty() {
-                let env = self.fault_env(env, reason.clone());
-                let fabric = Arc::clone(&self.fabric);
-                tokio::spawn(async move {
-                    let _ = fabric.deliver(env).await;
-                });
-            }
+        if self.fail_caller(env, &reason) {
+            let env = self.fault_env(env, reason.clone());
+            let fabric = Arc::clone(&self.fabric);
+            tokio::spawn(async move {
+                let _ = fabric.deliver(env).await;
+            });
         }
         tracing::debug!(reason = %reason, "failure signalled without cascade");
     }

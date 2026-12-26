@@ -32,6 +32,7 @@ Details and scope: [SECURITY.md](../SECURITY.md).
 | Guarantee | How | Holds for | Shown by |
 |---|---|---|---|
 | Damage is noticed | Every stored object is checked against its hash when read. Log records are hash-chained and checked when opened. `sieve store scrub` checks what nobody reads. | Accidents and partial edits. The chain has no key, so someone who can write to the folder can rewrite it all. | `adversarial.rs`, `compaction_scrub.rs` |
+| A save that failed is not reported as done | Memory follows the disk, not the other way round: a transaction decision, a created or destroyed batch and an undone transaction count only once they are saved, and a retry tries again | Single creates and destroys are saved with the next durable write, not waited for | `vat_tests.rs`, `transaction.rs`, `lost_failures.rs` |
 | Cells come back after a restart | The log holds each cell's definition and latest snapshot. Unfinished multi-cell transactions are settled with their coordinator. | Thread, process and WebAssembly cells | `restart_recovery.rs`, `out_of_vat_recovery.rs`, `tx_participant_crash.rs`, `tx_remote_inquiry.rs` |
 | Cleaning up deletes nothing that is needed | Compaction stops at the last checkpoint, the oldest unsettled message and the oldest open transaction | `sieve store` commands and the host | `compaction_scrub.rs` |
 | New versions read old data | [upgrades.md](upgrades.md) | Every release so far | workflow `upgrade` |
@@ -40,7 +41,8 @@ Details and scope: [SECURITY.md](../SECURITY.md).
 
 | Guarantee | How | Holds for | Shown by |
 |---|---|---|---|
-| Links are private and authenticated | X25519 with ML-KEM-768 for the key, Ed25519 with ML-DSA-65 for identity, ChaCha20-Poly1305 for each frame; replays are refused. There is no unencrypted mode. | Links between hosts. The HTTP API and the S3 client are plain HTTP. | `adversarial.rs`, `crates/sieveplate-fabric` |
+| Links are private and authenticated | X25519 with ML-KEM-768 for the key, Ed25519 with ML-DSA-65 for identity, ChaCha20-Poly1305 for each frame; replays are refused. There is no unencrypted mode. | Links between hosts | `adversarial.rs`, `crates/sieveplate-fabric` |
+| Nothing goes to a server whose certificate is not trusted, valid and its own | TLS 1.2 or 1.3; no switch turns the check off, and nothing falls back to plain HTTP | `https://` addresses of the storage and of other nodes' APIs ([tls.md](tls.md)). Plain HTTP is the default. | `s3_tls.rs`, `https.rs` in the store and ctl crates, workflow `tls` |
 | Hosts reach each other through others | Messages are relayed over any number of hosts; routes through a dead host are withdrawn | Linked hosts | `mesh.rs` |
 | Host keys can be changed | A statement signed by the old and the new key; peers switch at the next connection | Linked hosts | `identity_rotation.rs` |
 | One cell, one owner | Each node renews one claim in a shared store, and an owner that was replaced can no longer save. Takeover was crash-tested at every step. | Cluster mode | `fencing_cluster.rs` and `node_sessions.rs` in the engine and store crates, workflow `objstore-fencing` |

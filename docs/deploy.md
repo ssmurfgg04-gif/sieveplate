@@ -40,6 +40,21 @@ One MinIO is a single point of failure. For production use three MinIO
 sandbox (`ProtectSystem=strict`, `NoNewPrivileges`), secrets from
 `/etc/sieve/env` and state in `/var/lib/sieve`.
 
+## HTTPS
+
+The API and the connection to the bucket are plain HTTP until you give them
+certificates: [tls.md](tls.md). `deploy/docker-compose.tls.yml` does it for the
+three-node example, and `scripts/deploy-smoke.sh` with `TLS=1` tests that:
+
+```bash
+deploy/make-certs.sh deploy/certs minio n1=n1,127.0.0.1 n2=n2,127.0.0.1 n3=n3,127.0.0.1
+chmod 644 deploy/certs/{minio,n1,n2,n3}.key
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tls.yml up -d --build
+```
+
+Across machines, use it (or a proxy with TLS in front of the API): without it
+the token and all data can be read on the way.
+
 ## Health and metrics
 
 | Endpoint | Use |
@@ -66,7 +81,4 @@ see [upgrades.md](upgrades.md).
 
 ## Known limits
 
-- The API speaks plain HTTP and the S3 client plain `http://`: put TLS in
-  front (a reverse proxy, or a private network / local S3 gateway). There
-  is no TLS client for S3 built in yet.
 - No automatic rebalancing when nodes join (cells move on failover only).

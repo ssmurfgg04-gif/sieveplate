@@ -1,0 +1,94 @@
+# HTTPS between sieveplate and a real MinIO: the checkpoint-store contract
+# (one bucket, and a quorum of three) over https:// with certificates of our
+# own, a MinIO whose certificate is not trusted, and what HTTPS costs.
+
+name: tls
+
+on:
+  pull_request:
+    paths:
+      - "crates/sieveplate-store/src/objstore.rs"
+      - "crates/sieveplate-store/src/bucket_spec.rs"
+      - "crates/sieveplate-store/src/tls.rs"
+      - "crates/sieveplate-ctl/src/api.rs"
+      - "crates/sieveplate-ctl/src/tls.rs"
+      - "deploy/make-certs.sh"
+      - "scripts/tls-cost.sh"
+      - ".github/workflows/tls.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  minio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/rust-setup
+      - name: Build
+        run: |
+          cargo build --release -p sieveplate-ctl
+          cargo build --release -p sieveplate-validate --features cells
+          cargo test --release -p sieveplate-store --test objstore_contract --no-run
+
+      - name: MinIO over http and https
+        run: |
+          set -euo pipefail
+          deploy/make-certs.sh certs 127.0.0.1
+          deploy/make-certs.sh other 127.0.0.1
+          for d in certs other; do
+            mkdir -p minio-$d
+            cp $d/127.0.0.1.pem minio-$d/public.crt; cp $d/127.0.0.1.key minio-$d/private.key
+            chmod 755 minio-$d; chmod 644 minio-$d/*
+          done
+          export MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin
+          if curl -sfL -o /tmp/minio https://dl.min.io/server/minio/release/linux-amd64/minio; then
+            chmod +x /tmp/minio && /tmp/minio --version
+            run() { mkdir -p "/tmp/d$1"; nohup /tmp/minio server "/tmp/d$1" --address ":$1" ${2:+--certs-dir "$PWD/$2"} > "/tmp/m$1.log" 2>&1 & }
+          else
+            for img in pgsty/minio:latest cgr.dev/chainguard/minio:latest; do docker pull -q "$img" && break; done
+            run() { docker run -d --name "m$1" -p "$1:9000" ${2:+-v "$PWD/$2:/certs:ro"} \
+              -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$img" server ${2:+--certs-dir /certs} /data; }
+          fi
+          run 9000
+          for p in 9443 9101 9102 9103; do run $p minio-certs; done
+          run 9666 minio-other
+          up() { for _ in $(seq 60); do curl -sf "$@" && return; sleep 1; done; return 1; }
+          up http://127.0.0.1:9000/minio/health/live
+          for p in 9443 9101 9102 9103; do up --cacert certs/ca.pem https://127.0.0.1:$p/minio/health/live; done
+          up --cacert other/ca.pem https://127.0.0.1:9666/minio/health/live
+          echo "SIEVE_S3_CA_FILE=$PWD/certs/ca.pem" >> "$GITHUB_ENV"
+
+      - name: The store contract over https
+        env:
+          SIEVE_REQUIRE_S3: "1"
+          SIEVE_S3_ENDPOINT: https://127.0.0.1:9443
+          SIEVE_S3_BUCKET: sieve
+          SIEVE_S3_ACCESS_KEY: minioadmin
+          SIEVE_S3_SECRET_KEY: minioadmin
+          SIEVE_QUORUM_S3_ENDPOINTS: https://127.0.0.1:9101,https://127.0.0.1:9102,https://127.0.0.1:9103
+        run: cargo test --release -p sieveplate-store --test objstore_contract -- --nocapture
+
+      - name: A MinIO whose certificate is not trusted is refused
+        env:
+          SIEVE_S3_ENDPOINT: https://127.0.0.1:9666
+          SIEVE_S3_BUCKET: sieve
+          SIEVE_S3_ACCESS_KEY: minioadmin
+          SIEVE_S3_SECRET_KEY: minioadmin
+        run: |
+          set -uo pipefail
+          if ./target/release/sieveplate-validate tier-bench s3:x 1 64 > out.txt 2>&1; then
+            echo "it was accepted"; cat out.txt; exit 1
+          fi
+          cat out.txt; grep -q "invalid peer certificate" out.txt
+
+      - name: What HTTPS costs
+        run: |
+          sudo apt-get install -yq wrk > /dev/null
+          unset SIEVE_S3_ENDPOINT
+          scripts/tls-cost.sh ./target/release/sieve ./target/release/sieveplate-validate "$PWD/certs" | tee -a "$GITHUB_STEP_SUMMARY"

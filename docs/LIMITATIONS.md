@@ -37,8 +37,9 @@ fixed are in [limitations-history.md](limitations-history.md).
 
 ## Security
 
-- **No built-in HTTPS** for the HTTP API, and only `http://` for S3 storage.
-  Put TLS in front, or use a private network. Links between hosts
+- **HTTPS is off until you give it certificates** ([tls.md](tls.md)). Without
+  them the HTTP API and an `http://` storage address can be read on the
+  network. Not tested against AWS S3 itself, only MinIO. Links between hosts
   (`[network]`) are always encrypted.
 - **Rust cells share the host's process.** Permissions stop mistakes, not
   hostile code. For that there are `process` and `wasm` cells.
@@ -58,6 +59,9 @@ The full model: [SECURITY.md](../SECURITY.md).
 - **`fast` cells** can lose what they last confirmed, and messages they sent,
   if the process dies ([classes](durability-classes.md)).
 - **Replies, and calls waiting for an answer**, live in memory only.
+- **Creating or destroying one cell does not wait for the disk.** The record is
+  saved with the next durable write on that host, so a power cut right after it
+  can undo it. Batches within one vat do wait.
 - **Repeats are recognised within limits.** A vat remembers the last 100,000
   message keys. A message sent again after more than that is applied again.
 - **Process cells answer before their save is on disk**, unless the turn also
@@ -90,6 +94,8 @@ The full model: [SECURITY.md](../SECURITY.md).
 
 - **No Windows.** On macOS there are no process cells, no `sieve exec`, and no
   file or eBPF event sources.
+- **Process cells cannot pipe.** `ctx.pipe` in a `process` cell sends nothing;
+  thread cells can.
 - **The kits are not on PyPI or npm yet**, and an app runs on one machine.
   [More about their limits](kits.md#where-it-ends).
 - **Newer data does not open in older versions.** Take a backup before you

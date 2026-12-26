@@ -228,6 +228,34 @@ test("with a token, nothing works without it", async () => {
   }
 });
 
+test("over https, to a server whose certificate is trusted", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kit-https-"));
+  const make = fileURLToPath(new URL("../../../deploy/make-certs.sh", import.meta.url));
+  for (const d of ["ours", "other"]) assert.equal(spawnSync(make, [join(dir, d), "127.0.0.1"]).status, 0);
+  // Node reads its extra authorities when it starts: a program of its own.
+  const use = (authority: string) => {
+    const env = {
+      ...process.env,
+      SIEVE_API_TLS_CERT: join(dir, "ours", "127.0.0.1.pem"),
+      SIEVE_API_TLS_KEY: join(dir, "ours", "127.0.0.1.key"),
+      NODE_EXTRA_CA_CERTS: join(dir, authority, "ca.pem"),
+    };
+    const program = `
+      import { start } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+      const app = await start(new URL(${JSON.stringify(APP.href)}));
+      try {
+        console.log(new URL(app.url).protocol, await app.cell("Account", "a").deposit(1));
+      } catch (e) {
+        console.log(e.code, e.message);
+      }
+      await app.stop();`;
+    return spawnSync(process.execPath, ["--input-type=module", "-e", program], { env, encoding: "utf8" }).stdout;
+  };
+  assert.equal(use("ours"), "https: 1\n");
+  assert.match(use("other"), /^unavailable cannot reach .*(CERT|SIGNATURE|ISSUER)/);
+  rmSync(dir, { recursive: true });
+});
+
 test("mistakes in an app are explained", () => {
   const a = new App("x");
   a.cell("A", { state: {}, messages: { hi: () => 1 } });

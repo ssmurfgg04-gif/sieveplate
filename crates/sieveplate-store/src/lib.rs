@@ -31,6 +31,8 @@ pub mod replog;
 pub mod savelog;
 pub mod scrub;
 pub mod session;
+#[doc(hidden)]
+pub mod tls;
 
 pub use bucket_spec::open_bucket_spec;
 pub use cas::{content_hash, ContentStore, Hash, StoreStats};
