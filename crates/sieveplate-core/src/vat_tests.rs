@@ -159,6 +159,7 @@ struct TestVat {
     promises: Promises,
     route: Arc<RecordingRoute>,
     store: Arc<ContentStore>,
+    registry: Arc<TemplateRegistry>,
     log: Arc<EventLog>,
     mirror: Arc<AtomicU64>,
     relay: Arc<RecordingRelay>,
@@ -221,7 +222,7 @@ impl TestVat {
             log: Arc::clone(&log),
             metrics: Arc::clone(&metrics),
             fabric: Arc::clone(&route) as Arc<dyn Route>,
-            registry,
+            registry: Arc::clone(&registry),
             promises: Arc::new(promises.clone()),
             mailbox_capacity: 64,
             relay: vat_relay,
@@ -235,6 +236,7 @@ impl TestVat {
             promises,
             route,
             store,
+            registry,
             log,
             mirror,
             relay,
@@ -1638,4 +1640,86 @@ async fn a_failed_wake_does_not_lose_the_cell() {
         let n = tv.ask(name, "inc", vec![]).await.unwrap();
         assert_eq!(n, 2u64.to_le_bytes());
     }
+}
+
+/// Messages to many sleeping cells: their states are read side by side, the
+/// turns still run in order, and one that cannot be read harms no other.
+#[tokio::test]
+async fn sleeping_cells_of_a_batch_are_woken_together() {
+    /// Counts how many cells are being built at the same time.
+    struct SlowFactory(Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicU64>);
+    impl CellFactory for SlowFactory {
+        fn build(&self) -> Result<BoxedCell, CellError> {
+            let now = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+            self.2.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            self.1.fetch_sub(1, Ordering::SeqCst);
+            MirrorFactory(Arc::clone(&self.0)).build()
+        }
+        fn descriptor(&self) -> String {
+            "slow/v1".into()
+        }
+    }
+    let tv = TestVat::new();
+    let most = Arc::new(AtomicU64::new(0));
+    let names: Vec<String> = (0..60).map(|i| format!("c{i}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    tv.create_many(&refs).await;
+    let evict = |names: Vec<String>| async {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tv.handle
+            .ctrl(VatCtrl::EvictMany { names, reply: tx })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    };
+    assert!(evict(names.clone()).await.iter().all(|r| r.is_ok()));
+    tv.registry.register(
+        "test:mirror",
+        Arc::new(SlowFactory(
+            Arc::clone(&tv.mirror),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&most),
+        )),
+    );
+    // Two messages each; the mailbox (64) fills before the vat gets to run.
+    let mut answers = Vec::new();
+    for want in 1..=2u64 {
+        for name in &names {
+            let pid = tv.promises.mint();
+            let env = Envelope::new(Port::new("h", "v", name), "inc", vec![])
+                .with_from(Port::new("h", "", ""))
+                .with_reply_to(pid);
+            answers.push((want, tv.promises.waiter(pid)));
+            tv.handle.send_env(env).await.unwrap();
+        }
+    }
+    for (want, answer) in answers {
+        assert_eq!(answer.await.unwrap().unwrap(), want.to_le_bytes());
+    }
+    let most = most.load(Ordering::SeqCst);
+    assert!(most >= 8, "at most {most} states were read at a time");
+    assert_eq!(tv.status().await.active.len(), 60);
+}
+
+/// A map that held many entries gives their room back once they are gone,
+/// and one whose entries come and go keeps its size.
+#[test]
+fn a_map_that_has_emptied_shrinks() {
+    let mut m: FastMap<u64, [u64; 23]> = FastMap::default();
+    // As full as a map of its size gets: no room is left when all are gone.
+    let n = 114_688;
+    m.extend((0..n).map(|i| (i, [i; 23])));
+    let mut most = m.len();
+    for i in 0..n {
+        assert_eq!(m.remove(&i), Some([i; 23]));
+        super::sleep::shrink_if_empty(&mut m, &mut most);
+        assert!(most <= (8 * m.len()).max(4 * KEEP_ROOM));
+        if i < n / 2 {
+            assert_eq!(most, n as usize, "too early");
+        }
+    }
+    // What it has room for now that nothing is left over from before.
+    m.shrink_to(most);
+    assert!(m.capacity() <= 4 * KEEP_ROOM, "room for {}", m.capacity());
 }

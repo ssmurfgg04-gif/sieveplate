@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// Shrink a map that is nearly empty for its size. A hash map keeps its
+/// size when entries go, so a vat that had once held ten million cells kept
+/// their gigabytes for good. It shrinks in steps, as it had grown, so the
+/// cost per cell is the same small one, and a map whose entries come and go
+/// keeps its size.
+///
+/// `most` is how many entries its size is for, as far as is known. The map
+/// cannot be asked: its `capacity()` falls as entries are removed.
+pub(super) fn shrink_if_empty<K: Eq + std::hash::Hash, V>(
+    map: &mut FastMap<K, V>,
+    most: &mut usize,
+) {
+    if *most > (8 * map.len()).max(4 * KEEP_ROOM) {
+        *most = (2 * map.len()).max(KEEP_ROOM);
+        map.shrink_to(*most);
+    }
+}
+
 impl Vat {
     // -----------------------------------------------------------------
     // Sleeping actors: evict / wake
@@ -250,7 +268,8 @@ impl Vat {
                 self.metrics.count("destroy_batches");
             }
         }
-        names
+        let before = self.entries.len();
+        let results = names
             .iter()
             .zip(present)
             .map(|(name, present)| match (&saved, present) {
@@ -259,13 +278,16 @@ impl Vat {
                     self.posts.remove(name);
                     if present {
                         self.entries.remove(name);
+                        self.audit_digests.remove(name);
                         Ok(())
                     } else {
                         Err(CellError::NotFound(name.clone()))
                     }
                 }
             })
-            .collect()
+            .collect();
+        self.give_back_room(before);
+        results
     }
 
     /// Evict a batch of cells: snapshot → deferred CAS put for each, then
@@ -409,6 +431,104 @@ impl Vat {
             .into_iter()
             .map(|r| r.unwrap_or_else(|| Err(CellError::Store("evict: no result".into()))))
             .collect()
+    }
+
+    /// Wake the sleeping cells among the receivers of `waiting`, reading
+    /// their states several at a time: one after another, each read of a
+    /// disk is waited for by every message behind it. The turns themselves
+    /// then run one by one and in order, as always. At most a batch of
+    /// messages is looked at, so no more than that many states are in memory
+    /// for it. A cell that cannot be woken stays asleep; its own turn tries
+    /// again and reports why.
+    pub(super) async fn wake_ahead(&mut self, waiting: &[Envelope]) {
+        let mut names: HashSet<&str> = HashSet::new();
+        let mut stubs: Vec<(String, CellStub)> = Vec::new();
+        for env in waiting {
+            let name = env.to.cell.as_str();
+            if let Some(VatEntry::Stub(stub)) = self.entries.get(name) {
+                if names.insert(name) {
+                    stubs.push((name.to_string(), stub.clone()));
+                }
+            }
+        }
+        if stubs.len() < 2 {
+            return;
+        }
+        let each = stubs.len().div_ceil(WAKE_THREADS);
+        let mut readers = tokio::task::JoinSet::new();
+        while !stubs.is_empty() {
+            let part = stubs.split_off(stubs.len().saturating_sub(each));
+            let registry = Arc::clone(&self.registry);
+            let store = Arc::clone(&self.store);
+            readers.spawn_blocking(move || {
+                let rebuild = |(name, stub): (String, CellStub)| {
+                    let started = Instant::now();
+                    let cell = Self::rebuild_from_stub_parts(&registry, &store, &stub).ok()?;
+                    Some((name, cell, started.elapsed().as_micros() as u64))
+                };
+                part.into_iter().filter_map(rebuild).collect::<Vec<_>>()
+            });
+        }
+        let mut woken = Vec::new();
+        while let Some(read) = readers.join_next().await {
+            for (name, cell, us) in read.unwrap_or_default() {
+                self.entries.insert(name.clone(), VatEntry::Live(cell));
+                self.schedule(&name);
+                self.metrics.sample(crate::metrics::Ser::WakeUs, us);
+                woken.push((name, us));
+            }
+        }
+        self.woke |= !woken.is_empty();
+        self.log_wakes(woken);
+    }
+
+    /// The audit records of wakes: one for all of them. Best effort, like
+    /// every wake record; recovery never reads them.
+    pub(super) fn log_wakes(&self, woken: Vec<(String, u64)>) {
+        let audited: Vec<(String, u64)> = woken
+            .into_iter()
+            .filter(|(name, _)| self.wake_audited(name))
+            .collect();
+        let _ = match audited.as_slice() {
+            [] => return,
+            [(name, us)] => self.log.append(
+                "cell.wake",
+                vec![("cell".into(), name.clone()), ("us".into(), us.to_string())],
+            ),
+            many => self.log.append(
+                "cell.wake_batch",
+                vec![
+                    ("vat".into(), self.name.clone()),
+                    ("n".into(), many.len().to_string()),
+                    (
+                        "cells".into(),
+                        many.iter()
+                            .map(|(name, us)| {
+                                format!("{}={us}", sieveplate_store::escape_turn_batch_value(name))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(";"),
+                    ),
+                ],
+            ),
+        };
+    }
+
+    /// Cells were destroyed (`before`: how many there were): hand back the
+    /// room they took.
+    pub(super) fn give_back_room(&mut self, before: usize) {
+        self.most_entries = self.most_entries.max(before);
+        shrink_if_empty(&mut self.entries, &mut self.most_entries);
+        let cells = self.entries.len();
+        // Idle deadlines name cells that may be gone.
+        if self.deadlines.len() > (4 * cells).max(4 * KEEP_ROOM) {
+            let entries = &self.entries;
+            self.deadlines.retain(|Reverse((t, name))| {
+                matches!(entries.get(name), Some(VatEntry::Live(e)) if e.sched == Some(*t))
+            });
+            self.deadlines
+                .shrink_to((2 * self.deadlines.len()).max(KEEP_ROOM));
+        }
     }
 
     pub(super) fn rebuild_from_stub(&self, stub: &CellStub) -> Result<CellEntry, CellError> {

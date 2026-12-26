@@ -222,6 +222,11 @@ enum RollbackPoint {
 /// Upper bound on envelopes processed (and group-committed) together when
 /// several are already queued in the mailbox.
 const MAX_TURN_BATCH: usize = 64;
+/// Threads that read the states of sleeping cells for one vat at a time
+/// (see [`Vat::wake_ahead`]).
+const WAKE_THREADS: usize = 32;
+/// Room for this many cells is always kept (see [`Vat::give_back_room`]).
+const KEEP_ROOM: usize = 1024;
 
 /// Same-vat fast-path turns run per batch before the vat looks at its
 /// mailbox (and control commands) again.
@@ -719,6 +724,11 @@ struct Vat {
     name: String,
     side: SideQueue,
     entries: FastMap<String, VatEntry>,
+    /// How many cells `entries` has room for (see [`Vat::give_back_room`]).
+    most_entries: usize,
+    /// A cell was woken since this was last looked at: more of the waiting
+    /// messages may be for sleeping cells (see [`Vat::wake_ahead`]).
+    woke: bool,
     /// The mail of the cells that have a post (cluster mode), awake or not.
     posts: FastMap<String, Post>,
     store: Arc<ContentStore>,
@@ -791,6 +801,8 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         host: deps.host,
         name: deps.name.clone(),
         entries: FastMap::default(),
+        most_entries: 0,
+        woke: false,
         committer: crate::committer::Committer::for_store(&deps.store),
         store: deps.store,
         log: deps.log,
@@ -869,6 +881,7 @@ impl Vat {
             None => return Ok(WakeOutcome::Unknown),
         }
         self.schedule(cname);
+        self.woke = true;
         Ok(WakeOutcome::Woke)
     }
 

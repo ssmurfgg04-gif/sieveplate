@@ -78,14 +78,27 @@ impl Vat {
     /// Runs and empties `batch` (the caller keeps the buffer).
     pub(super) async fn process_batch(&mut self, batch: &mut Vec<Envelope>) {
         let mut tb = std::mem::take(&mut self.tb_spare);
-        for env in batch.drain(..) {
+        // Sleeping cells are woken together, if there is a reason to look
+        // for them: the batch before this one, or a turn of this one, had to
+        // wake a cell. Cells that are awake pay nothing for it.
+        let mut looked = std::mem::take(&mut self.woke);
+        if looked {
+            self.wake_ahead(batch).await;
+        }
+        let mut left = batch.drain(..);
+        while let Some(env) = left.next() {
             if is_special(&env) {
                 self.commit_group(&mut tb).await;
                 self.special_turn(env).await;
             } else {
                 self.run_turn(env, &mut tb).await;
             }
+            if self.woke && !looked {
+                looked = true;
+                self.wake_ahead(left.as_slice()).await;
+            }
         }
+        drop(left);
         // Same-vat sends released by the turns above (and by earlier
         // batches), in release order, bounded per batch. A durable turn's
         // sends are only released after its group commit, so commit before
