@@ -6,7 +6,8 @@
 //! owns the receiver; that node runs the turns, saves the receiver (which
 //! remembers what it has applied), and only then says so. From then on the
 //! sender drops the message, at the latest a second later in the bucket
-//! too. A node that takes a cell over takes over its unsettled messages and
+//! too. If the receiver is on the same node, its turn is run before the
+//! sender is saved, and one save has both ([`Ahead`]). A node that takes a cell over takes over its unsettled messages and
 //! delivers them, again if need be: the receiver knows them. So a message
 //! is applied once, whichever machine dies when.
 //!
@@ -48,6 +49,10 @@ const CALLER_SAVES: Duration = Duration::from_millis(20);
 /// How long the turns of a batch may take before we answer with what has
 /// been applied so far.
 const TURNS_TAKE: Duration = Duration::from_secs(5);
+/// A cell that takes longer than this for its turn holds a save up. It is
+/// left alone for a while.
+const TOO_SLOW: Duration = Duration::from_millis(1);
+const SLOW_FOR: Duration = Duration::from_millis(500);
 /// When a settled message leaves the saved state, if nothing else saves the
 /// cell before.
 const TRIM_AFTER: Duration = Duration::from_secs(1);
@@ -152,6 +157,33 @@ impl Boxes {
     }
 }
 
+/// Messages passed on to cells of this node before the save that has their
+/// senders, so that the same save can have the receivers too. While this is
+/// held, the receivers stay on this node.
+#[derive(Default)]
+pub(crate) struct Ahead {
+    /// By sender and receiver.
+    passed: HashMap<Key, Passed>,
+    /// The receivers, and what keeps them here.
+    held: HashMap<String, tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+struct Passed {
+    target: String,
+    stream: String,
+    birth: u64,
+    last: u64,
+    /// The save has the receiver up to here.
+    settled: u64,
+}
+
+impl Ahead {
+    /// How far the receivers of `id`'s messages are in the same save.
+    pub fn settled<'a>(&'a self, id: &'a str) -> impl Fn(&str) -> u64 + 'a {
+        move |to| self.passed.get(&k_of(id, to)).map_or(0, |p| p.settled)
+    }
+}
+
 /// One node's part in it.
 pub(crate) struct Mail {
     me: String,
@@ -166,6 +198,10 @@ pub(crate) struct Mail {
     peers: Mutex<HashMap<String, PeerRecord>>,
     /// Batches a vat here is at, by their last message (cell id and key).
     reading: Mutex<HashMap<Key, Vec<oneshot::Sender<()>>>>,
+    /// Cells that a batch being put together will save.
+    joining: Mutex<HashSet<String>>,
+    /// Cells whose turns took too long to run ahead of a save, until when.
+    slow: Mutex<HashMap<String, Instant>>,
     bell: tokio::sync::Notify,
 }
 
@@ -197,6 +233,8 @@ impl Mail {
             unsaved: Mutex::default(),
             peers: Mutex::default(),
             reading: Mutex::default(),
+            joining: Mutex::default(),
+            slow: Mutex::default(),
             bell: tokio::sync::Notify::new(),
             host,
         });
@@ -269,12 +307,13 @@ impl Mail {
     /// A turn of a cell here has to be saved (see
     /// [`sieveplate_core::OutboxRelay::posted`]).
     pub fn posted(&self, vat: &str, cell: &str, awaited: bool) {
-        let wait = if awaited {
+        let id = cell_id(vat, cell);
+        let wait = if awaited || lock(&self.joining).contains(&id) {
             CALLER_SAVES
         } else {
             Duration::ZERO
         };
-        self.save_within(cell_id(vat, cell), wait);
+        self.save_within(id, wait);
     }
 
     pub fn save_within(&self, id: String, wait: Duration) {
@@ -313,8 +352,15 @@ impl Mail {
     }
 
     /// A save of the cell that contains `post` is acknowledged, or the cell
-    /// was just taken over with it: these messages may leave.
-    pub fn saved(&self, id: &str, post: &Post) {
+    /// was just taken over with it: these messages may leave, but those up
+    /// to number `settled(receiver)`, which the receiver has saved already.
+    pub fn saved(&self, id: &str, post: &Post, settled: impl Fn(&str) -> u64) {
+        for to in post.out.keys() {
+            let through = settled(to);
+            if through > 0 {
+                self.settle(id, post.birth, to, through);
+            }
+        }
         let mut b = lock(&self.boxes);
         let b = &mut *b;
         if post.out.is_empty() {
@@ -336,6 +382,7 @@ impl Mail {
                 owner: None,
                 unknown_since: None,
             });
+            x.settled = x.settled.max(settled(to));
             x.items = items
                 .iter()
                 .filter(|i| i.seq > x.settled)
@@ -367,6 +414,155 @@ impl Mail {
 
     // ---- sending ----
 
+    /// The receiver has saved these: they leave the sender's post.
+    fn settle(&self, id: &str, birth: u64, to: &str, through: u64) {
+        if let Some((vat, name)) = id.split_once('/') {
+            if let Ok(v) = self.host.vat_handle(vat) {
+                v.settle_post(name, birth, to, through);
+                self.save_within(id.to_string(), TRIM_AFTER);
+            }
+        }
+    }
+
+    /// Pass on what these cells send to cells here, before they are saved.
+    /// `sent` is what the save being put together has of them; it goes to
+    /// the end or takes this whole node with it. Returns the cells that are
+    /// through with something new by `deadline`, for that same save.
+    pub async fn pass_on(
+        &self,
+        ahead: &mut Ahead,
+        sent: impl Iterator<Item = (&str, Arc<Post>)>,
+        deadline: Instant,
+    ) -> Vec<(String, String)> {
+        let Some(node) = self.node.get().and_then(Weak::upgrade) else {
+            return Vec::new();
+        };
+        let mut waits = Vec::new();
+        for (id, post) in sent {
+            for (to, items) in &post.out {
+                let k = k_of(id, to);
+                let known = ahead.passed.get(&k).map(|p| p.last);
+                let from = match known {
+                    Some(last) => last,
+                    // Earlier ones that are on their way go first.
+                    None => match lock(&self.boxes).get(&k) {
+                        Some(x) if x.busy || !x.items.is_empty() => continue,
+                        Some(x) if x.birth == post.birth => x.settled,
+                        _ => 0,
+                    },
+                };
+                let new: Vec<&PostItem> = items.iter().filter(|i| i.seq > from).collect();
+                let bytes: usize = new.iter().map(|i| i.env.payload.len()).sum();
+                let (Some(first), Some(last)) = (new.first(), new.last()) else {
+                    continue;
+                };
+                if new.len() > BATCH || bytes > BATCH_BYTES || Instant::now() >= deadline {
+                    continue;
+                }
+                let (vat, cell) = (first.env.to.vat.as_str(), first.env.to.cell.as_str());
+                let target = cell_id(vat, cell);
+                if lock(&self.slow)
+                    .get(&target)
+                    .is_some_and(|t| *t > Instant::now())
+                {
+                    continue;
+                }
+                if !ahead.held.contains_key(&target) {
+                    // (Never wait here: whoever has the lock may be waiting
+                    // for a save.)
+                    let Ok(held) = node.cell_lock(&target).try_read_owned() else {
+                        continue;
+                    };
+                    if !node.serves(vat, cell) {
+                        continue;
+                    }
+                    ahead.held.insert(target.clone(), held);
+                }
+                let Some((from_vat, from_cell)) = id.split_once('/') else {
+                    continue;
+                };
+                let host = to.split('/').next().unwrap_or_default();
+                let stream = stream(from_vat, from_cell, host);
+                lock(&self.joining).insert(target.clone());
+                let mut prev = known.unwrap_or(0);
+                let mut wait = None;
+                for i in &new {
+                    let key = PostKey {
+                        birth: post.birth,
+                        seq: i.seq,
+                        prev,
+                        stream: &stream,
+                    }
+                    .encode();
+                    prev = i.seq;
+                    if i.seq == last.seq {
+                        let (tx, rx) = oneshot::channel();
+                        let w = (target.clone(), key.clone());
+                        lock(&self.reading).entry(w.clone()).or_default().push(tx);
+                        wait = Some((w, rx));
+                    }
+                    let given = self
+                        .host
+                        .fabric
+                        .deliver(Post::localized(&i.env, &self.me, key));
+                    let given = tokio::time::timeout_at(deadline.into(), given).await;
+                    if !matches!(given, Ok(Ok(()))) {
+                        // The rest goes the usual way.
+                        if let Some((w, rx)) = wait.take() {
+                            drop(rx);
+                            self.stop_reading(&w);
+                        }
+                        break;
+                    }
+                }
+                ahead.passed.insert(
+                    k,
+                    Passed {
+                        target: target.clone(),
+                        stream,
+                        birth: post.birth,
+                        last: last.seq,
+                        settled: 0,
+                    },
+                );
+                if let Some((w, rx)) = wait {
+                    waits.push((w, rx, (vat.to_string(), cell.to_string())));
+                }
+            }
+        }
+        let since = Instant::now();
+        let mut done = Vec::new();
+        for (k, rx, cell) in waits {
+            if let Ok(Ok(())) = tokio::time::timeout_at(deadline.into(), rx).await {
+                if !done.contains(&cell) {
+                    done.push(cell);
+                }
+                continue;
+            }
+            self.stop_reading(&k);
+            if since.elapsed() >= TOO_SLOW {
+                let mut slow = lock(&self.slow);
+                if slow.len() > 1000 {
+                    slow.retain(|_, t| *t > Instant::now());
+                }
+                slow.insert(k.0, Instant::now() + SLOW_FOR);
+            }
+        }
+        done
+    }
+
+    /// The save is put together: `saved` tells what it has of a cell.
+    pub fn passed(&self, ahead: &mut Ahead, saved: impl Fn(&str) -> Option<Arc<Post>>) {
+        let mut joining = lock(&self.joining);
+        for p in ahead.passed.values_mut() {
+            joining.remove(&p.target);
+            p.settled = saved(&p.target)
+                .and_then(|post| post.seen.get(&p.stream).copied())
+                .filter(|s| s.birth == p.birth)
+                .map_or(0, |s| s.last);
+        }
+    }
+
     async fn deliver_some(self: Arc<Self>, k: Key) {
         let (id, to) = &k;
         let (uid, birth, items, owner) = {
@@ -397,12 +593,7 @@ impl Mail {
             Err(_) => 0,
         };
         if through >= first {
-            if let Some((vat, name)) = id.split_once('/') {
-                if let Ok(v) = self.host.vat_handle(vat) {
-                    v.settle_post(name, birth, to, through);
-                    self.save_within(id.clone(), TRIM_AFTER);
-                }
-            }
+            self.settle(id, birth, to, through);
         }
         let mut b = lock(&self.boxes);
         let Some(x) = b.get(&k).filter(|x| x.uid == uid) else {

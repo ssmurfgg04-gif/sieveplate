@@ -219,6 +219,18 @@ pub(super) fn visit_segment(
     last_seq: &mut u64,
     f: &mut dyn FnMut(EventRecord) -> std::ops::ControlFlow<()>,
 ) -> Result<std::ops::ControlFlow<()>, StoreError> {
+    visit_segment_from(path, is_last, last_seq, 0, f)
+}
+
+/// [`visit_segment`] for whoever wants only records from `from_seq` on:
+/// earlier ones may be left out, which spares decoding them.
+pub(super) fn visit_segment_from(
+    path: &Path,
+    is_last: bool,
+    last_seq: &mut u64,
+    from_seq: u64,
+    f: &mut dyn FnMut(EventRecord) -> std::ops::ControlFlow<()>,
+) -> Result<std::ops::ControlFlow<()>, StoreError> {
     let bytes = segment_plain_bytes(path)?;
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -235,6 +247,7 @@ pub(super) fn visit_segment(
         let rec = match fr {
             Frame::Blank => None,
             Frame::Json(l) => Some(serde_json::from_slice::<EventRecord>(l)?),
+            Frame::Bin(b) if bin_seq(b).is_some_and(|s| s < from_seq) => None,
             Frame::Bin(b) => match decode_bin(b) {
                 Some((rec, _, _)) => Some(rec),
                 None => return Err(corrupt(*last_seq, "unparseable record")),

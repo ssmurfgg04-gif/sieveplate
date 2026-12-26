@@ -648,10 +648,37 @@ fn discover_shard_names(base: &Path) -> Vec<String> {
 /// Every shard's records in its own (chain) order: `_host` first, then the
 /// vat shards by name.
 fn read_shard_lists(base: &Path) -> Result<Vec<(String, Vec<EventRecord>)>, StoreError> {
-    let mut lists = vec![(HOST_SHARD.to_string(), read_one_shard(base)?)];
+    let mut shards = vec![(HOST_SHARD.to_string(), base.to_path_buf())];
     for name in discover_shard_names(base) {
-        let recs = read_one_shard(&shard_base(base, &name))?;
-        lists.push((name, recs));
+        let b = shard_base(base, &name);
+        shards.push((name, b));
+    }
+    // Every segment by itself, several at once.
+    let mut segs = Vec::new();
+    for (i, (_, b)) in shards.iter().enumerate() {
+        let of_shard = discover_segments(b);
+        let n = of_shard.len();
+        segs.extend((of_shard.into_iter().enumerate()).map(|(j, (_, p))| (i, j + 1 == n, p)));
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let read = crate::parallel(&segs, workers, |(_, is_last, p)| {
+        let mut recs = Vec::new();
+        visit_segment(p, *is_last, &mut 0, &mut |r| {
+            recs.push(r);
+            std::ops::ControlFlow::Continue(())
+        })
+        .map(|_| recs)
+    });
+    let mut lists: Vec<(String, Vec<EventRecord>)> = shards
+        .iter()
+        .map(|(n, _)| (n.clone(), Vec::new()))
+        .collect();
+    for ((i, _, _), recs) in segs.iter().zip(read) {
+        match recs {
+            Ok(mut r) => lists[*i].1.append(&mut r),
+            // In order, for an error that says where.
+            Err(e) => return Err(read_one_shard(&shards[*i].1).err().unwrap_or(e)),
+        }
     }
     Ok(lists)
 }
@@ -926,10 +953,18 @@ impl EventLog {
         let counter = Arc::new(AtomicU64::new(0));
         // Replay every shard first, then seed the shared counter with the
         // highest seq seen anywhere, then start the writers.
-        let mut writers = vec![(HOST_SHARD.to_string(), new_writer(path.clone(), threshold)?)];
-        for name in discover_shard_names(&path) {
-            let w = new_writer(shard_base(&path, &name), threshold)?;
-            writers.push((name, w));
+        let mut shards = vec![(HOST_SHARD.to_string(), path.clone())];
+        shards.extend(discover_shard_names(&path).into_iter().map(|n| {
+            let base = shard_base(&path, &n);
+            (n, base)
+        }));
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let replayed = crate::parallel(&shards, workers, |(_, base)| {
+            new_writer(base.clone(), threshold)
+        });
+        let mut writers = Vec::new();
+        for ((name, _), w) in shards.into_iter().zip(replayed) {
+            writers.push((name, w?));
         }
         let max = writers.iter().map(|(_, w)| w.seq).max().unwrap_or(0);
         counter.store(max, Ordering::SeqCst);
@@ -1356,12 +1391,24 @@ impl EventLog {
     /// one segment at a time and keeps only the tail, so memory follows the
     /// size of the tail, not of the whole log (review N3).
     pub fn records_since(&self, from_seq: u64) -> Result<Vec<EventRecord>, StoreError> {
+        self.barrier_all()?;
+        let base = &self.inner.path;
         let mut out = Vec::new();
-        self.for_each_record_unordered(|r| {
-            if r.seq >= from_seq {
-                out.push(r);
+        let names = discover_shard_names(base);
+        let shards = names.iter().map(|n| shard_base(base, n));
+        for shard in std::iter::once(base.clone()).chain(shards) {
+            let segs = discover_segments(&shard);
+            let n = segs.len();
+            let mut last = 0;
+            for (i, (_, path)) in segs.iter().enumerate() {
+                let _ = visit_segment_from(path, i + 1 == n, &mut last, from_seq, &mut |r| {
+                    if r.seq >= from_seq {
+                        out.push(r);
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })?;
             }
-        })?;
+        }
         out.sort_by_key(|r| r.seq);
         Ok(out)
     }

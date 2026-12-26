@@ -306,7 +306,8 @@ impl Vat {
     }
 
     /// Like [`Vat::export_one`], but the state is handed over instead of
-    /// being written (and fsynced) to the local content store.
+    /// being written (and fsynced) to the local content store. Its hash is
+    /// left empty: whoever needs one makes it, without holding the vat up.
     pub(super) fn export_with_state(
         &self,
         name: &str,
@@ -321,7 +322,7 @@ impl Vat {
                     persist_on_turn: e.policy.persist_on_turn,
                     audit: e.policy.audit,
                     caps,
-                    snapshot_hash: sieveplate_store::snapshot_hash(&bytes)?,
+                    snapshot_hash: String::new(),
                 },
                 bytes,
             ));

@@ -19,7 +19,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use serde::{Deserialize, Serialize};
 use sieveplate_store::objstore::hmac_sha256;
 use sieveplate_store::replica_journal::{JournalError, ReplicaJournal};
-use sieveplate_store::savelog::{decode_saves, encode_saves, Save};
+use sieveplate_store::savelog::{decode_parts, encode_parts, Part};
 use sieveplate_store::session::{ReplicaListener, ReplicaPeer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -214,13 +214,13 @@ impl ReplicaLink {
     /// error the link is of no more use.
     pub async fn store(
         &mut self,
-        saves: &[Save],
+        saves: &[Part],
         sent_through: u64,
         limit: Duration,
     ) -> Result<(), ReplicaError> {
         let mut p = vec![SAVES];
         p.extend_from_slice(&sent_through.to_le_bytes());
-        p.extend_from_slice(&encode_saves(saves.iter()));
+        p.extend_from_slice(&encode_parts(saves.iter()));
         tokio::time::timeout(limit, self.ask(&p))
             .await
             .map_err(|_| ReplicaError::Timeout)?
@@ -304,7 +304,7 @@ async fn connection(
         let (j, n, i) = (journal.clone(), node.clone(), sid.clone());
         let r = tokio::task::spawn_blocking(move || {
             let through = u64::from_le_bytes(p[1..9].try_into().unwrap());
-            let saves = decode_saves(&p[9..]).map_err(|e| JournalError::Io(bad(e.to_string())))?;
+            let saves = decode_parts(&p[9..]).map_err(|e| JournalError::Io(bad(e.to_string())))?;
             j.append(&n, &i, &saves, through)
         })
         .await?;
@@ -328,13 +328,8 @@ fn answer(r: Result<(), JournalError>) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn save(v: u64, len: usize) -> Save {
-        Save {
-            id: "core/x".into(),
-            incarnation: 1,
-            version: v,
-            bytes: vec![v as u8; len].into(),
-        }
+    fn save(v: u64, len: usize) -> Part {
+        sieveplate_store::savelog::Save::whole("core/x", 1, v, vec![v as u8; len]).part()
     }
 
     #[test]
@@ -402,7 +397,7 @@ mod tests {
         link.store(&[save(1, 10)], 0, limit).await.unwrap();
         link.store(&[save(2, 400_000)], 0, limit).await.unwrap();
         let got = j.seal_and_read("a", "s-1").unwrap();
-        assert_eq!((got.len(), got[0].version), (1, 2));
+        assert_eq!((got.len(), got[1].version), (2, 2));
         assert!(matches!(
             link.store(&[save(3, 10)], 0, limit).await,
             Err(ReplicaError::Sealed)

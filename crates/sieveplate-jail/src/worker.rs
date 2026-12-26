@@ -82,6 +82,10 @@ pub fn run_worker(
     tracing::info!(?report, "worker sandboxed");
 
     let route = Arc::new(ParentRoute);
+    let mut last = Last {
+        changes: std::env::var_os(crate::proto::CHANGES_ENV).is_some_and(|v| v == "1"),
+        ..Last::default()
+    };
 
     let mut cell: Option<BoxedCell> = None;
     let mut runner: Option<TurnRunner> = None;
@@ -99,6 +103,7 @@ pub fn run_worker(
             } => {
                 match registry.build(&template) {
                     Ok(mut c) => {
+                        (last.state, last.shipped) = (None, false);
                         if let Some(state) = restore_state {
                             if let Err(e) = c.restore(&state) {
                                 send_out(&WorkerToParent::Fault {
@@ -106,6 +111,11 @@ pub fn run_worker(
                                 })?;
                                 continue;
                             }
+                            // The parent has these bytes, so what changes
+                            // can be told from them, if they are also what
+                            // the cell now says its state is.
+                            last.shipped = c.snapshot().is_ok_and(|s| s == state);
+                            last.state = last.shipped.then_some(state);
                         }
                         // The real self-port is stamped per-envelope by
                         // run_turn (set_self_port); caps come from the
@@ -143,7 +153,7 @@ pub fn run_worker(
                 }
                 _ => {
                     if let (Some(c), Some(r)) = (cell.as_mut(), runner.as_mut()) {
-                        run_turn(c, r, env)?;
+                        run_turn(c, r, env, &mut last)?;
                     } else {
                         send_out(&WorkerToParent::Fault {
                             reason: "cell not initialized".into(),
@@ -176,16 +186,60 @@ pub fn run_worker(
     Ok(())
 }
 
+/// The cell's state after its last turn.
+#[derive(Default)]
+struct Last {
+    /// `None` = not known: it is taken before the next turn.
+    state: Option<Vec<u8>>,
+    /// The parent has it.
+    shipped: bool,
+    /// The parent takes only what changed.
+    changes: bool,
+}
+
+impl Last {
+    /// Undo a failed turn.
+    fn restore(&mut self, cell: &mut BoxedCell) {
+        let undone = cell.restore(self.state.as_deref().unwrap_or_default());
+        if undone.is_err() {
+            (self.state, self.shipped) = (None, false);
+        }
+    }
+
+    /// Ship the state after a turn, if the turn changed it.
+    fn ship(&mut self, cell: &BoxedCell) -> std::io::Result<()> {
+        let Ok(state) = cell.snapshot() else {
+            (self.state, self.shipped) = (None, false);
+            return Ok(());
+        };
+        if self.state.as_ref() == Some(&state) {
+            return Ok(());
+        }
+        let packed = if self.changes {
+            let old = self.state.as_deref().filter(|_| self.shipped);
+            crate::proto::pack_change(old, &state)
+        } else {
+            state.clone()
+        };
+        (self.state, self.shipped) = (Some(state), true);
+        send_out(&WorkerToParent::Persist { state: packed })
+    }
+}
+
 /// Drive one transactional turn inside the worker.
 fn run_turn(
     cell: &mut BoxedCell,
     runner: &mut TurnRunner,
     env: Envelope,
+    last: &mut Last,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Point the runner's self-port at the addressed cell (per-envelope
     // stamping keeps the worker generic over one template/many cells).
     runner.set_self_port(env.to.clone());
-    let pre_state = cell.snapshot().unwrap_or_default();
+    if last.state.is_none() {
+        last.state = Some(cell.snapshot().unwrap_or_default());
+        last.shipped = false;
+    }
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut ctx = runner.ctx();
@@ -211,14 +265,10 @@ fn run_turn(
                 send_out(&WorkerToParent::Envelope(rep))?;
             }
             // Persist-on-turn: ship fresh state to the parent.
-            if let Ok(state) = cell.snapshot() {
-                if state != pre_state {
-                    send_out(&WorkerToParent::Persist { state })?;
-                }
-            }
+            last.ship(cell)?;
         }
         Ok(Some(Err(reason))) => {
-            let _ = cell.restore(&pre_state);
+            last.restore(cell);
             send_out(&WorkerToParent::Fault {
                 reason: reason.to_string(),
             })?;
@@ -226,13 +276,13 @@ fn run_turn(
         Ok(None) => {
             // Handler never completed or polled a pending future: treat as
             // a fault (worker cells must be synchronous).
-            let _ = cell.restore(&pre_state);
+            last.restore(cell);
             send_out(&WorkerToParent::Fault {
                 reason: "turn did not complete synchronously".into(),
             })?;
         }
         Err(panic) => {
-            let _ = cell.restore(&pre_state);
+            last.restore(cell);
             let reason = panic_message(panic);
             send_out(&WorkerToParent::Fault { reason })?;
         }

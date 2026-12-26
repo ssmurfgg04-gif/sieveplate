@@ -90,6 +90,16 @@ fn corrupt(hash: &str, why: String) -> StoreError {
     }
 }
 
+/// The state an already read object holds or, as a link of a
+/// [`crate::patchchain`], leads to.
+fn whole_state(store: &ContentStore, hash: &str, object: Vec<u8>) -> Result<Vec<u8>, StoreError> {
+    if crate::patchchain::is_link(&object) {
+        return crate::patchchain::read_state(store, hash)?
+            .ok_or_else(|| corrupt(hash, "it is gone".into()));
+    }
+    get_snapshot_plain(store, hash, object)
+}
+
 /// Stage one delta link (deferred, like `put_snapshot_deferred`: the
 /// caller's `flush()` makes the payload AND the head durable together).
 /// Returns `(head_hash, delta_payload_hash)`.
@@ -127,7 +137,7 @@ pub fn resolve_snapshot(
         return Ok(None);
     };
     let Some(head) = parse_delta_head(&first) else {
-        let base_bytes = get_snapshot_plain(store, hash, first)?;
+        let base_bytes = whole_state(store, hash, first)?;
         return Ok(Some(SnapshotChain {
             head: hash.to_string(),
             base: hash.to_string(),
@@ -188,7 +198,7 @@ pub fn resolve_snapshot(
     if parse_delta_head(&base_obj).is_some() {
         return Err(corrupt(hash, "base is itself a delta head".into()));
     }
-    let base_bytes = get_snapshot_plain(store, &base, base_obj)?;
+    let base_bytes = whole_state(store, &base, base_obj)?;
     rev.reverse();
     Ok(Some(SnapshotChain {
         head: hash.to_string(),

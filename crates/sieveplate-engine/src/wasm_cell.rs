@@ -35,15 +35,26 @@ use std::sync::{Arc, Mutex};
 use sieveplate_core::{
     Cap, CapTable, CellError, Envelope, Metrics, OutboxRelay, Port, Rights, Unsettled,
 };
-use sieveplate_store::{ContentStore, Hash};
+use sieveplate_store::patchchain::PATCH_FROM;
+use sieveplate_store::{bytepatch, ContentStore, Hash, StoreError, StoredState};
 use tokio::sync::mpsc;
 use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::WasiCtxBuilder;
 
+use crate::host::ChangesAllowed;
 use crate::relay::{RelayService, StagedSends};
 use crate::wasm_replay::TurnFailure;
+
+/// The state of the last committed turn.
+#[derive(Default)]
+struct Committed {
+    /// Where it is stored and named by the log; `None` = not (yet).
+    at: Option<StoredState>,
+    /// Checksum of the state file, when that holds this state.
+    file: Option<u64>,
+}
 
 /// Everything known about one wasm-backed cell.
 pub struct WasmCell {
@@ -52,6 +63,10 @@ pub struct WasmCell {
     pub caps: CapTable,
     pub store: Arc<ContentStore>,
     pub state_hash: Mutex<Option<Hash>>,
+    /// Held while a state is committed.
+    committed: Mutex<Committed>,
+    /// States may be stored as what changed.
+    changes: Option<Arc<ChangesAllowed>>,
     log: Option<std::sync::Weak<sieveplate_store::EventLog>>,
     /// Host-side directory preopened at `/state` in the guest.
     state_dir: PathBuf,
@@ -102,12 +117,80 @@ impl WasmCell {
         else {
             return Ok(None);
         };
-        match self.store.get(&h) {
+        match sieveplate_store::read_state(&self.store, &h) {
             Ok(Some(state)) => Ok(Some(state)),
             Ok(None) => Err(format!("committed state {h} is missing from the store")),
             Err(e) => Err(format!("committed state {h}: {e}")),
         }
     }
+
+    /// Put the state of the last committed turn where the guest reads it.
+    fn lay_out_state(&self) -> Result<Option<Vec<u8>>, String> {
+        let path = self.state_file();
+        // The last turn left it there, unless something changed it since.
+        // The guest is about to: from here on the file is not known.
+        let left = lock(&self.committed).file.take();
+        if let Some(sum) = left {
+            match std::fs::read(&path) {
+                Ok(b) if bytepatch::checksum(&b) == sum => return Ok(Some(b)),
+                _ => {}
+            }
+        }
+        let state = self.current_state()?;
+        // With none yet, the file must not exist: a turn that failed (or was
+        // cut off by a crash) before the first commit leaves its writes in it.
+        match &state {
+            Some(state) => std::fs::write(&path, state),
+            None => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+        .map_err(|e| format!("state materialize: {e}"))?;
+        Ok(state)
+    }
+
+    /// Store the state a turn made of `old` (durable with the next
+    /// `flush()`): of a large one, only what changed.
+    fn put_state(
+        &self,
+        at: Option<&StoredState>,
+        old: Option<&[u8]>,
+        new: &[u8],
+    ) -> Result<StoredState, StoreError> {
+        if let (Some(at), Some(old)) = (at, old) {
+            if old == new {
+                return Ok(at.clone());
+            }
+            let patch = (new.len() >= PATCH_FROM && self.changes.is_some())
+                .then(|| bytepatch::diff(old, new, new.len() / 2))
+                .flatten();
+            if let Some(p) = patch.filter(|_| self.changes.as_ref().is_some_and(|c| c.yes())) {
+                if let Some(next) = at.put_change(&self.store, &p)? {
+                    return Ok(next);
+                }
+            }
+        }
+        StoredState::put_whole(&self.store, new)
+    }
+
+    /// Append a `cell.pstate` record and make it durable. `false`: no log.
+    fn log_state(&self, more: Vec<(String, String)>) -> Result<bool, StoreError> {
+        let Some(l) = self.log.as_ref().and_then(|w| w.upgrade()) else {
+            return Ok(false);
+        };
+        let mut attrs = vec![
+            ("vat".into(), self.vat.clone()),
+            ("cell".into(), self.name.clone()),
+        ];
+        attrs.extend(more);
+        l.append("cell.pstate", attrs).and_then(|_| l.flush())?;
+        Ok(true)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Manager for all wasm cells of a host.
@@ -117,6 +200,8 @@ pub struct WasmCellManager {
     log: std::sync::OnceLock<std::sync::Weak<sieveplate_store::EventLog>>,
     /// Told when a saved message is done with here.
     relay: std::sync::OnceLock<std::sync::Weak<RelayService>>,
+    /// States may be stored as what changed.
+    changes: std::sync::OnceLock<Arc<ChangesAllowed>>,
     /// Runtime root: per-cell state dirs live under `wasm-state/`.
     root: PathBuf,
     /// Shared metrics (turn latencies/counters land in the same series as
@@ -206,6 +291,7 @@ impl WasmCellManager {
             store,
             log: std::sync::OnceLock::new(),
             relay: std::sync::OnceLock::new(),
+            changes: std::sync::OnceLock::new(),
             root,
             metrics,
             cells: Mutex::new(HashMap::new()),
@@ -224,6 +310,11 @@ impl WasmCellManager {
     /// Attach the outbox relay (once, at host start).
     pub(crate) fn set_relay(&self, relay: &Arc<RelayService>) {
         let _ = self.relay.set(Arc::downgrade(relay));
+    }
+
+    /// Allow states to be stored as what changed (once, at host start).
+    pub(crate) fn set_changes(&self, allowed: Arc<ChangesAllowed>) {
+        let _ = self.changes.set(allowed);
     }
 
     /// The relay, for a message that is a committed send.
@@ -311,6 +402,22 @@ impl WasmCellManager {
         caps: Vec<Cap>,
         restore_state: Option<Vec<u8>>,
     ) -> Result<Arc<WasmCell>, CellError> {
+        let restore = restore_state.map(|s| (s, None));
+        self.create_at(fabric, name, vat, template, caps, restore)
+            .await
+    }
+
+    /// [`Self::create`] with a state that may be stored already, under the
+    /// hash given with it, which the log names.
+    pub(crate) async fn create_at(
+        self: &Arc<Self>,
+        fabric: &sieveplate_fabric::Fabric,
+        name: String,
+        vat: String,
+        template: String,
+        caps: Vec<Cap>,
+        restore_state: Option<(Vec<u8>, Option<Hash>)>,
+    ) -> Result<Arc<WasmCell>, CellError> {
         sieveplate_core::validate_name("vat", &vat)?;
         sieveplate_core::validate_name("cell", &name)?;
         let (template, deterministic) = crate::wasm_replay::split_template(&template);
@@ -354,16 +461,28 @@ impl WasmCellManager {
             caps: CapTable::from_caps(caps),
             store: Arc::clone(&self.store),
             state_hash: Mutex::new(None),
+            committed: Mutex::default(),
+            changes: self.changes.get().cloned(),
             log: self.log.get().cloned(),
             state_dir,
             runtime: Mutex::new(None),
             replay,
         });
-        if let Some(state) = restore_state {
+        if let Some((state, hash)) = restore_state {
             // The committed state every turn starts from; set before the
             // first message can arrive.
-            let h = cell.store.put(&state)?;
-            *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
+            let h = match hash {
+                Some(h) => {
+                    lock(&cell.committed).at = StoredState::find(&cell.store, &h)?;
+                    h
+                }
+                None => {
+                    let at = StoredState::put_whole(&cell.store, &state)?;
+                    cell.store.flush()?;
+                    at.hash().clone()
+                }
+            };
+            *lock(&cell.state_hash) = Some(h);
         }
 
         // Replay cells compiled their own deterministic runtime.
@@ -555,17 +674,7 @@ impl WasmCellManager {
             .clone()
             .ok_or_else(|| "cell not compiled".to_string())?;
 
-        // Materialize the last committed state for the guest to read. With
-        // none yet, the file must not exist: a turn that failed (or was cut
-        // off by a crash) before the first commit leaves its writes in it.
-        match cell.current_state().map_err(TurnFailure::NotSaved)? {
-            Some(state) => std::fs::write(cell.state_file(), &state),
-            None => match std::fs::remove_file(cell.state_file()) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
-        }
-        .map_err(|e| TurnFailure::NotSaved(format!("state materialize: {e}")))?;
+        let old = cell.lay_out_state().map_err(TurnFailure::NotSaved)?;
 
         let stdin_line = turn_json(env)?;
         let stdin = MemoryInputPipe::new(stdin_line);
@@ -616,60 +725,47 @@ impl WasmCellManager {
         let staged = self.stage_sends(host, cell, &mut messages)?;
         let has_state = !errored && cell.state_file().exists();
         if has_state || staged.is_some() {
-            let committed = has_state
-                .then(|| {
-                    std::fs::read(cell.state_file())
-                        .map_err(|e| format!("state harvest: {e}"))
-                        .and_then(|state| {
-                            cell.store
-                                .put_deferred(&state)
-                                .map_err(|e| format!("snapshot persist: {e}"))
-                        })
-                })
+            let not_saved = |what: &str, e: String| {
+                TurnFailure::NotSaved(format!(
+                    "turn not committed (durable persist failed): {what}: {e}"
+                ))
+            };
+            let new = has_state
+                .then(|| std::fs::read(cell.state_file()))
                 .transpose()
-                .and_then(|h| {
-                    cell.store
-                        .flush()
-                        .map(|_| h)
-                        .map_err(|e| format!("snapshot flush: {e}"))
-                });
-            match committed {
-                Ok(h) => {
-                    // Pointer for restart recovery; flushed before any guest
-                    // message is delivered (same boundary as the snapshot).
-                    // It names the message the turn applied (`dk`), so a
-                    // repeat of it is recognised after a restart.
-                    if let Some(l) = cell.log.as_ref().and_then(|w| w.upgrade()) {
-                        let mut attrs = vec![
-                            ("vat".into(), cell.vat.clone()),
-                            ("cell".into(), cell.name.clone()),
-                        ];
-                        if let Some(h) = &h {
-                            attrs.push(("snap".into(), h.clone()));
-                        }
-                        if let Some(k) = &env.dedup {
-                            attrs.push(("dk".into(), k.clone()));
-                        }
-                        if let Some(s) = &staged {
-                            attrs.extend(s.attrs.iter().cloned());
-                        }
-                        l.append("cell.pstate", attrs)
-                            .and_then(|_| l.flush())
-                            .map_err(|e| {
-                                TurnFailure::NotSaved(format!(
-                                    "turn not committed (state pointer): {e}"
-                                ))
-                            })?;
-                    }
-                    if h.is_some() {
-                        *cell.state_hash.lock().unwrap_or_else(|p| p.into_inner()) = h;
-                    }
-                }
-                Err(reason) => {
-                    return Err(TurnFailure::NotSaved(format!(
-                        "turn not committed (durable persist failed): {reason}"
-                    )));
-                }
+                .map_err(|e| not_saved("state harvest", e.to_string()))?;
+            let mut last = lock(&cell.committed);
+            let at = new
+                .as_ref()
+                .map(|new| cell.put_state(last.at.as_ref(), old.as_deref(), new))
+                .transpose()
+                .map_err(|e| not_saved("snapshot persist", e.to_string()))?;
+            cell.store
+                .flush()
+                .map_err(|e| not_saved("snapshot flush", e.to_string()))?;
+            // Pointer for restart recovery; flushed before any guest message
+            // is delivered (same boundary as the snapshot). It names the
+            // message the turn applied (`dk`), so a repeat of it is
+            // recognised after a restart.
+            let mut attrs = Vec::new();
+            if let Some(at) = &at {
+                attrs.push(("snap".into(), at.hash().clone()));
+            }
+            if let Some(k) = &env.dedup {
+                attrs.push(("dk".into(), k.clone()));
+            }
+            if let Some(s) = &staged {
+                attrs.extend(s.attrs.iter().cloned());
+            }
+            let logged = cell.log_state(attrs).map_err(|e| {
+                TurnFailure::NotSaved(format!("turn not committed (state pointer): {e}"))
+            })?;
+            if let (Some(at), Some(new)) = (at, new) {
+                *lock(&cell.state_hash) = Some(at.hash().clone());
+                *last = Committed {
+                    at: logged.then_some(at),
+                    file: Some(bytepatch::checksum(&new)),
+                };
             }
         }
 
@@ -688,12 +784,20 @@ impl WasmCellManager {
         if let Some(rc) = &cell.replay {
             return rc.checkpoint().map_err(CellError::Store);
         }
-        let hash = cell
-            .state_hash
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        let mut last = lock(&cell.committed);
+        let hash = lock(&cell.state_hash)
             .clone()
             .ok_or_else(|| CellError::Store("wasm cell has no persisted state yet".into()))?;
+        if StoredState::find(&cell.store, &hash)?.is_some_and(|at| !at.is_whole()) {
+            // Whoever asks gets the state itself, not what changed.
+            let state = cell.current_state().map_err(CellError::Store)?;
+            let at = StoredState::put_whole(&cell.store, &state.unwrap_or_default())?;
+            cell.store.flush()?;
+            let logged = cell.log_state(vec![("snap".into(), at.hash().clone())])?;
+            *lock(&cell.state_hash) = Some(at.hash().clone());
+            last.at = logged.then(|| at.clone());
+            return Ok(at.hash().clone());
+        }
         // Turn commits use put_deferred: flush so the hash we return is durable.
         cell.store.flush().map_err(CellError::from)?;
         Ok(hash)
@@ -707,6 +811,7 @@ impl WasmCellManager {
             .get(vat, name)
             .ok_or_else(|| CellError::NotFound(format!("{vat}/{name}")))?;
         let h = self.snapshot(vat, name)?;
+        lock(&cell.committed).file = None;
         let _ = std::fs::remove_file(cell.state_file());
         Ok(h)
     }

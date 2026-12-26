@@ -119,6 +119,8 @@ struct ScanState {
     warned: Option<Instant>,
     /// Full scans so far: decides which cells this node re-reads.
     round: u64,
+    /// A node has gone silent: look again after this long.
+    look_again: Option<Duration>,
 }
 
 /// Node liveness record of builds before node sessions. Nothing writes it any
@@ -547,7 +549,7 @@ impl ClusterNode {
     /// A cell's current state, ready to be stored.
     async fn export_bytes(&self, vat: &str, name: &str) -> Result<(Vec<u8>, Post), CellError> {
         self.host
-            .export_saved(vat, vec![name.to_string()])
+            .export_saved(vat, vec![name.to_string()], true)
             .await?
             .pop()
             .unwrap_or_else(|| Err(CellError::NotFound(name.to_string())))
@@ -703,7 +705,7 @@ impl ClusterNode {
                 lock(&self.scan).loose.remove(&lease.id);
                 let id = lease.id.clone();
                 lock(&self.owned).insert(id.clone(), lease);
-                self.mail.saved(&id, &post);
+                self.mail.saved(&id, &post, |_| 0);
                 Ok(inc)
             }
             r => {
@@ -736,6 +738,8 @@ impl ClusterNode {
     /// serves the cell.
     async fn import_bytes(&self, bytes: &[u8], inc: u64) -> Result<Post, CellError> {
         let mut export = decode_export(bytes)?;
+        // (Left out in the save log, which has checksums of its own.)
+        export.hash_state()?;
         let (saver, post) = match Trailer::read(bytes) {
             Some(t) => (Some(t.host), t.post),
             None => (None, Post::default()),
@@ -896,6 +900,8 @@ impl ClusterNode {
         let mut over: HashSet<(String, String)> = HashSet::new();
         // Sessions to end, with the replica that has to see to it, if any.
         let mut ending: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut others: Vec<(String, String)> = Vec::new();
+        let mut look_again = None;
         let sid = self.session.sid();
         for (node, s, phase) in phases {
             let mine = node == self.id;
@@ -908,10 +914,17 @@ impl ClusterNode {
                 }
                 // A past session of this very node needs no hold.
                 SessionPhase::Live if mine => ending.push((node, s, None)),
-                SessionPhase::Live => live.push(node),
+                SessionPhase::Live => {
+                    live.push(node.clone());
+                    others.push((node, s));
+                }
                 SessionPhase::Lapsed { hold_left, replica } => {
                     if mine || hold_left.is_zero() {
                         ending.push((node, s, replica));
+                    } else {
+                        // Soon: it, or whoever ends it, is about to be done.
+                        look_again = Some(hold_left.min(self.ttl / 20));
+                        others.push((node, s));
                     }
                 }
                 SessionPhase::Fenced { replica } => ending.push((node, s, replica)),
@@ -920,6 +933,13 @@ impl ClusterNode {
         }
         live.sort();
         live.dedup();
+        // The two nodes that would end a session first keep an eye on it.
+        others.retain(|(node, s)| {
+            let but_it: Vec<String> = live.iter().filter(|n| *n != node).cloned().collect();
+            takeover_rank(&but_it, &self.id, s) < 2
+        });
+        dir.watch_closely(&others);
+        lock(&self.scan).look_again = look_again;
         // One node ends a session and moves its last saves into the
         // ordinary checkpoints; the others step in if that one does not.
         let mut ended_all = true;
@@ -1288,13 +1308,16 @@ impl ClusterNode {
         let me = Arc::downgrade(self);
         let scope = scope.to_string();
         tokio::spawn(async move {
+            let mut pause = every;
             loop {
-                tokio::time::sleep(every).await;
+                tokio::time::sleep(pause).await;
                 let Some(node) = me.upgrade() else { break };
                 if node.is_dead() {
                     break;
                 }
                 let got = node.adopt_orphans(&scope, parallel).await;
+                // (Not later than a lost node's cells can be taken over.)
+                pause = lock(&node.scan).look_again.map_or(every, |t| t.min(every));
                 if !got.is_empty() {
                     tracing::info!(node = %node.id, adopted = got.len(), "failover: adopted orphaned cells");
                 }
@@ -1442,7 +1465,7 @@ pub async fn handoff(
     };
     let inc = new_held.incarnation;
     to.owned.lock().unwrap().insert(id.clone(), new_held);
-    to.mail.saved(&id, &post);
+    to.mail.saved(&id, &post, |_| 0);
 
     // 6. source destroys its (now inert) copy.
     let destroyed = async {

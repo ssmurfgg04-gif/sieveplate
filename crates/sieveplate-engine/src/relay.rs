@@ -33,7 +33,7 @@ use sieveplate_core::{
     CellError, Envelope, Metrics, OutboxItem, OutboxRelay, Port, Receipts, Route, SendOrigin,
     Unsettled,
 };
-use sieveplate_store::{ContentStore, EventLog};
+use sieveplate_store::{ContentStore, EventLog, EventRecord};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -193,49 +193,56 @@ impl RelayService {
     /// outboxes and re-queue every missing envelope. Returns each vat's
     /// highest committed `oseq` (the watermark vats resume from).
     pub fn recover(&self) -> Result<HashMap<String, u64>, CellError> {
-        let records = self.log.records()?;
+        self.recover_from(&self.log.records()?)
+    }
+
+    /// [`Self::recover`] with the log's records at hand.
+    pub(crate) fn recover_from(
+        &self,
+        records: &[EventRecord],
+    ) -> Result<HashMap<String, u64>, CellError> {
         {
             let mut applied = lock(&self.out_of_vat);
-            for k in crate::compaction::dedup_keys(&records, &self.store, OUT_OF_VAT) {
+            for k in crate::compaction::dedup_keys(records, &self.store, OUT_OF_VAT) {
                 applied.insert(&k);
             }
         }
-        let mut enqueued: Vec<(String, u64, Sends<'_>)> = Vec::new();
-        let mut marked: HashSet<(String, u64, u32)> = HashSet::new();
-        for r in &records {
+        let mut enqueued: Vec<(&str, u64, Option<usize>, Sends<'_>)> = Vec::new();
+        let mut marked: HashMap<(&str, u64), HashSet<u32>> = HashMap::new();
+        for r in records {
+            let attr = |k: &str| {
+                let of_name = r.attrs.iter().find(|(n, _)| n == k);
+                of_name.map(|(_, v)| v.as_str())
+            };
             if let Some((owner, sends, oseq)) = crate::compaction::outbox_of(r) {
-                enqueued.push((owner.to_string(), oseq, sends));
-                continue;
-            }
-            if r.kind != "outbox.del" {
-                continue;
-            }
-            let mut vat = None;
-            let mut oseq = None;
-            let mut idx = None;
-            for (k, v) in &r.attrs {
-                match k.as_str() {
-                    "vat" => vat = Some(v.clone()),
-                    "oseq" => oseq = v.parse::<u64>().ok(),
-                    "idx" => idx = v.parse::<u32>().ok(),
-                    _ => {}
+                let n = attr("n").and_then(|n| n.parse().ok());
+                enqueued.push((owner, oseq, n, sends));
+            } else if r.kind == "outbox.del" {
+                let place = attr("oseq").and_then(|v| v.parse::<u64>().ok());
+                let idx = attr("idx").and_then(|v| v.parse::<u32>().ok());
+                if let (Some(vat), Some(oseq), Some(idx)) = (attr("vat"), place, idx) {
+                    marked.entry((vat, oseq)).or_default().insert(idx);
                 }
-            }
-            if let (Some(vat), Some(oseq), Some(idx)) = (vat, oseq, idx) {
-                marked.insert((vat, oseq, idx));
             }
         }
         // Watermarks carried across compaction (`outbox.watermark`) plus
         // every surviving `turn.ok`: never reuse an oseq whose history was
         // compacted away.
-        let mut max_seq: HashMap<String, u64> = crate::compaction::outbox_watermarks(&records)
+        let mut max_seq: HashMap<String, u64> = crate::compaction::outbox_watermarks(records)
             .into_iter()
             .collect();
         let mut recovered = 0usize;
-        for (vat, oseq, sends) in enqueued {
-            let slot = max_seq.entry(vat.clone()).or_insert(0);
-            if oseq > *slot {
-                *slot = oseq;
+        for (vat, oseq, n, sends) in enqueued {
+            match max_seq.get_mut(vat) {
+                Some(slot) => *slot = oseq.max(*slot),
+                None => {
+                    max_seq.insert(vat.to_string(), oseq);
+                }
+            }
+            let done = marked.get(&(vat, oseq));
+            // Nothing left of it: no need to read it. (Most of them.)
+            if n.is_some_and(|n| n > 0 && done.is_some_and(|d| d.len() >= n)) {
+                continue;
             }
             let stored = match sends {
                 Sends::Stored(hash) => self.store.get(hash).map_err(CellError::from)?,
@@ -252,10 +259,10 @@ impl RelayService {
             let envelopes: Vec<Envelope> = bincode::deserialize(&bytes)
                 .map_err(|e| CellError::Store(format!("outbox {vat}/{oseq} decode failed: {e}")))?;
             for (idx, envelope) in envelopes.into_iter().enumerate() {
-                let place = (vat.clone(), oseq, idx as u32);
-                if marked.contains(&place) {
+                if done.is_some_and(|d| d.contains(&(idx as u32))) {
                     continue;
                 }
+                let place = (vat.to_string(), oseq, idx as u32);
                 if let Some(key) = &envelope.dedup {
                     lock(&self.recovered).insert(key.clone(), place.clone());
                     self.watching.store(true, Ordering::Release);

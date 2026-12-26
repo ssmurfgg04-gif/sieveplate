@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::bytepatch;
 use crate::fencing::{
     claim_check, lease_key, read_wire, wall_ms, CheckpointStore, Claimable, FenceError, Held,
     LeaseConfig, LossWatch, WireLease, BOUND_EXPIRES_MS,
@@ -41,7 +42,7 @@ use crate::fencing::{
 use crate::objstore::{ObjError, ObjectStore, PutCond};
 use crate::parallel;
 use crate::replica_journal::{JournalError, ReplicaJournal};
-use crate::savelog::{decode_saves, encode_saves, newest, Save, SaveLog, COLD_AFTER};
+use crate::savelog::{decode_parts, encode_parts, Follows, History, Save, SaveLog, COLD_AFTER};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -71,6 +72,9 @@ pub struct SessionRecord {
     /// answer can tell whether it landed.
     pub rev: u64,
     pub expires_wall_ms: u64,
+    /// How long the owner trusts this record after sending it, at most.
+    #[serde(default)]
+    pub ttl_ms: u64,
     pub state: SessionState,
     /// Identifies one logical write across its retries.
     #[serde(default)]
@@ -230,8 +234,12 @@ struct Seen {
     gone: bool,
     /// Gone, and what it left in the bucket was cleaned up.
     swept: bool,
-    /// Expiry last read. A live session is not read again before then.
+    /// Expiry last read. A live session is not read again before then,
+    /// unless this node watches it closely.
     until_ms: u64,
+    read_at: Instant,
+    /// Its loss was confirmed at the last read.
+    lapsed: bool,
     listener: Option<ReplicaListener>,
 }
 
@@ -276,6 +284,10 @@ pub struct SessionDirectory {
     /// sessions of that name are its own past ones.
     is_node: AtomicBool,
     watch: LossWatch,
+    /// How long each record has not changed.
+    unchanged: LossWatch,
+    /// Sessions read more often than others.
+    close: Mutex<HashSet<String>>,
     seen: Mutex<HashMap<String, Seen>>,
     last_list: Mutex<Option<Instant>>,
     /// Keys in the last listing.
@@ -315,6 +327,8 @@ impl SessionDirectory {
             cfg,
             is_node: AtomicBool::new(false),
             watch: LossWatch::default(),
+            unchanged: LossWatch::default(),
+            close: Mutex::default(),
             seen: Mutex::new(HashMap::new()),
             last_list: Mutex::new(None),
             listed: Mutex::new(HashSet::new()),
@@ -354,12 +368,15 @@ impl SessionDirectory {
                 gone,
                 swept: false,
                 until_ms,
+                read_at: Instant::now(),
+                lapsed: false,
                 listener,
             },
         );
         drop(s);
         if gone {
             self.watch.forget(key);
+            self.unchanged.forget(key);
             self.replica_wait.forget(key);
             lock(&self.waiting).remove(key);
         }
@@ -417,6 +434,46 @@ impl SessionDirectory {
         }
     }
 
+    /// Has the owner of this live record, just read, lost it? `None`: no
+    /// sign of that. Otherwise what is left of the wait until that is sure:
+    /// the first of
+    ///
+    /// - this node has seen the same record for as long as its owner trusts
+    ///   it, and the loss hold after that. The owner counts from before it
+    ///   sent the record, so it has stopped by then, whatever its clock or
+    ///   ours says.
+    /// - the record's expiry has passed, and the loss hold after it (which
+    ///   makes up for clocks that differ).
+    fn lapse(&self, key: &str, st: &Stored) -> Option<Duration> {
+        let trusted = match st.rec.ttl_ms {
+            // (Of a build that did not say.)
+            0 => Duration::MAX,
+            ms => Duration::from_millis(ms).saturating_add(self.cfg.loss_hold),
+        };
+        let mut left = self.unchanged.watch(key, &st.etag, trusted);
+        if st.rec.expires_wall_ms > wall_ms() {
+            self.watch.forget(key);
+            if !left.is_zero() {
+                return None;
+            }
+        } else {
+            left = left.min(self.watch.watch(key, &st.etag, self.cfg.hold_by_clock()));
+        }
+        if left.is_zero() {
+            if let Some(s) = lock(&self.seen).get_mut(key) {
+                s.lapsed = true;
+            }
+        }
+        Some(left)
+    }
+
+    /// Read these sessions (node, sid) more often than once per TTL, so that
+    /// their loss is noticed as soon as it can be: a read of each every sixth
+    /// of a TTL.
+    pub fn watch_closely(&self, sessions: &[(String, String)]) {
+        *lock(&self.close) = sessions.iter().map(|(n, s)| session_key(n, s)).collect();
+    }
+
     /// Other live nodes that take saves, as last seen.
     pub fn replica_peers(&self) -> Vec<ReplicaPeer> {
         let now = wall_ms();
@@ -470,7 +527,7 @@ impl SessionDirectory {
             if s.gone {
                 return Ok(());
             }
-            if !own_past && s.until_ms > wall_ms() {
+            if !own_past && s.until_ms > wall_ms() && !s.lapsed {
                 return Err(refuse_live(s.until_ms));
             }
         }
@@ -493,11 +550,9 @@ impl SessionDirectory {
         };
         if st.rec.state == SessionState::Live {
             if !own_past {
-                if st.rec.expires_wall_ms > wall_ms() {
-                    self.watch.forget(&key);
+                let Some(left) = self.lapse(&key, &st) else {
                     return Err(refuse_live(st.rec.expires_wall_ms));
-                }
-                let left = self.watch.watch(&key, &st.etag, self.cfg.loss_hold);
+                };
                 if !left.is_zero() {
                     return Err(FenceError::LossHold {
                         id: key,
@@ -565,16 +620,16 @@ impl SessionDirectory {
     }
 
     /// Every save a fenced session holds, newest per cell.
-    fn collect_saves(&self, key: &str, st: &Stored) -> Result<Vec<Save>, FenceError> {
+    fn collect_saves(&self, key: &str, st: &Stored) -> Result<Vec<History>, FenceError> {
         let mut all = if st.inline.is_empty() {
             Vec::new()
         } else {
-            decode_saves(&st.inline)?
+            decode_parts(&st.inline)?
         };
         let packs = parallel(&st.rec.packs, 8, |n| {
             let k = pack_key(&st.rec.node, &st.rec.sid, *n);
             match self.store.get_blob(&k)? {
-                Some(b) => decode_saves(&b),
+                Some(b) => decode_parts(&b),
                 None => Err(FenceError::Codec(format!("{key}: pack {n} is missing"))),
             }
         });
@@ -582,7 +637,7 @@ impl SessionDirectory {
             all.extend(p?);
         }
         let Some(r) = &st.rec.replica else {
-            return Ok(newest(all).into_values().collect());
+            return Ok(History::collect(all));
         };
         // The replica may have acknowledged saves the bucket never got: only
         // its own journal, the very one the record names, can tell.
@@ -596,7 +651,7 @@ impl SessionDirectory {
         match mine {
             Some(Ok(v)) => {
                 all.extend(v.into_iter().filter(|s| s.version > r.since));
-                return Ok(newest(all).into_values().collect());
+                return Ok(History::collect(all));
             }
             Some(Err(JournalError::Unknown)) | None => {}
             Some(Err(e)) => return Err(FenceError::Codec(e.to_string())),
@@ -616,7 +671,7 @@ impl SessionDirectory {
              alone. Saves acknowledged after the last upload are lost.",
             st.rec.node, r.node
         ));
-        Ok(newest(all).into_values().collect())
+        Ok(History::collect(all))
     }
 
     /// Move a fenced session's saves into the ordinary checkpoints. Safe to
@@ -674,7 +729,8 @@ impl SessionDirectory {
     /// Bring the view up to date: list the sessions (at most every quarter
     /// TTL), and read those whose last known expiry has passed. A cluster of
     /// N nodes costs each node about N reads per TTL, however many cells it
-    /// has. Starts the loss hold of every session found expired.
+    /// has (and more for those it watches closely). Starts the loss hold of
+    /// every session found expired.
     pub fn refresh(&self) -> Result<Vec<(String, String, SessionPhase)>, FenceError> {
         let list_now = {
             let mut l = lock(&self.last_list);
@@ -698,6 +754,8 @@ impl SessionDirectory {
                     gone: false,
                     swept: false,
                     until_ms: 0,
+                    read_at: Instant::now(),
+                    lapsed: false,
                     listener: None,
                 });
             }
@@ -725,21 +783,22 @@ impl SessionDirectory {
                 Some(s) if s.rec.state == SessionState::Fenced => SessionPhase::Fenced {
                     replica: s.rec.replica.map(|r| r.node),
                 },
-                Some(s) if s.rec.expires_wall_ms > now => {
-                    self.watch.forget(key);
-                    SessionPhase::Live
-                }
-                Some(s) => SessionPhase::Lapsed {
-                    hold_left: self.watch.watch(key, &s.etag, self.cfg.loss_hold),
-                    replica: s.rec.replica.map(|r| r.node),
+                Some(s) => match self.lapse(key, &s) {
+                    None => SessionPhase::Live,
+                    Some(hold_left) => SessionPhase::Lapsed {
+                        hold_left,
+                        replica: s.rec.replica.map(|r| r.node),
+                    },
                 },
             })
         };
         // At most one read per session, several at once: a loaded bucket
         // may need 100 ms for each, and all of it adds to takeover time.
-        let (reads, rest): (Vec<_>, Vec<_>) = known
-            .into_iter()
-            .partition(|(_, s)| !s.gone && s.until_ms <= now);
+        let close = lock(&self.close).clone();
+        let (reads, rest): (Vec<_>, Vec<_>) = known.into_iter().partition(|(k, s)| {
+            let often = || s.read_at.elapsed() >= self.cfg.ttl / 6 && close.contains(k);
+            !s.gone && (s.until_ms <= now || s.lapsed || often())
+        });
         let phases = parallel(&reads, 8, phase);
         Ok(rest
             .iter()
@@ -969,6 +1028,7 @@ impl NodeSession {
             sid: sid.to_string(),
             rev,
             expires_wall_ms: wall_ms() + self.cfg.ttl.as_millis() as u64,
+            ttl_ms: self.cfg.ttl.as_millis() as u64,
             state: SessionState::Live,
             op: random_id(),
             packs: Vec::new(),
@@ -1064,10 +1124,10 @@ impl NodeSession {
             };
             (s.log.plan(batch), replica)
         };
-        if let Some((n, saves)) = &plan.pack {
+        if let Some((n, parts)) = &plan.pack {
             let (k, body) = (
                 pack_key(&self.node, sid, *n),
-                Arc::<[u8]>::from(encode_saves(saves.iter())),
+                Arc::<[u8]>::from(encode_parts(parts.iter())),
             );
             loop {
                 let (store, k, body) = (self.store.clone(), k.clone(), body.clone());
@@ -1081,7 +1141,7 @@ impl NodeSession {
         let inline = if plan.inline.is_empty() {
             Vec::new()
         } else {
-            encode_saves(plan.inline.iter())
+            encode_parts(plan.inline.iter())
         };
         let mut rec = self.record(sid, 0);
         rec.packs = plan.packs.clone();
@@ -1154,26 +1214,53 @@ impl NodeSession {
         Ok(())
     }
 
-    /// Number the current states of some cells for saving under `sid`.
+    /// Number the current states of some cells for saving under `sid`, and
+    /// find out what changed in them. One caller at a time, which commits
+    /// them (or hands them to the replica) before it numbers more.
     /// `Lost` if that session is over.
     pub fn number(
         &self,
         sid: &str,
         states: Vec<(String, u64, Vec<u8>)>,
     ) -> Result<Vec<Save>, FenceError> {
-        let mut s = lock(&self.saves);
-        if s.sid.as_deref() != Some(sid) || self.sid().as_deref() != Some(sid) {
-            return Err(self.over(sid));
-        }
-        Ok(states
-            .into_iter()
-            .map(|(id, incarnation, bytes)| Save {
-                id,
-                incarnation,
-                version: s.log.next_version(),
-                bytes: bytes.into(),
+        let current = |s: &Saves| {
+            let same = s.sid.as_deref() == Some(sid) && self.sid().as_deref() == Some(sid);
+            same.then_some(()).ok_or_else(|| self.over(sid))
+        };
+        let before: Vec<_> = {
+            let mut s = lock(&self.saves);
+            current(&s)?;
+            states
+                .iter()
+                .map(|(id, inc, b)| s.log.compare_with(id, *inc, b.len()))
+                .collect()
+        };
+        // Compared without the lock: it takes a while for a large state.
+        let follows: Vec<Option<Follows>> = states
+            .iter()
+            .zip(&before)
+            .map(|((_, _, b), before)| {
+                let (from, old) = before.as_ref()?;
+                let patch = bytepatch::diff(old, b, b.len() / 2)?.into();
+                Some(Follows { from: *from, patch })
             })
-            .collect())
+            .collect();
+        let mut s = lock(&self.saves);
+        current(&s)?;
+        let mut out = Vec::with_capacity(states.len());
+        for (((id, incarnation, bytes), before), follows) in
+            states.into_iter().zip(before).zip(follows)
+        {
+            if before.is_some() {
+                s.log.compared(&id, follows.is_some());
+            }
+            let version = s.log.next_version();
+            out.push(Save {
+                follows,
+                ..Save::whole(&id, incarnation, version, bytes)
+            });
+        }
+        Ok(out)
     }
 
     /// Commit saves to the bucket: durable there when this returns `Ok`.
@@ -1230,10 +1317,10 @@ impl NodeSession {
             return 0;
         };
         let (sid, todo) = {
-            let s = lock(&self.saves);
+            let mut s = lock(&self.saves);
             let idle = s.last_batch.is_none_or(|t| t.elapsed() >= self.cfg.ttl);
             let quiet_for = if idle { Duration::ZERO } else { COLD_AFTER };
-            (s.sid.clone(), s.log.to_fold(quiet_for, 256))
+            (s.sid.clone(), s.log.due_folds(quiet_for, 256))
         };
         let Some(sid) = sid else { return 0 };
         let done = parallel(&todo, FOLD_PARALLEL / 2, |v| {
@@ -1246,7 +1333,7 @@ impl NodeSession {
         let mut n = 0;
         for (v, ok) in todo.iter().zip(done) {
             if ok {
-                s.log.folded(&v.id, v.version);
+                s.log.folded(&v.save.id, v.save.version);
                 n += 1;
             }
         }
@@ -1269,7 +1356,7 @@ impl NodeSession {
             self.dir.ckpts.restore(&v)?;
             let mut s = lock(&self.saves);
             if s.sid.as_ref() == Some(&lease.sid) {
-                s.log.settled(&v.id, v.version);
+                s.log.folded(&v.save.id, v.save.version);
             }
         }
         Ok(())
@@ -1366,7 +1453,7 @@ impl NodeSession {
             Some((r, etag)) if !r.released && r.node.is_none() && r.holder == self.node => {
                 (r.incarnation + 1, PutCond::IfMatch(etag.clone()))
             }
-            _ => match claim_check(id, cur, &self.watch, &self.dir, self.cfg.loss_hold)? {
+            _ => match claim_check(id, cur, &self.watch, &self.dir, self.cfg.hold_by_clock())? {
                 Claimable::Absent => (1, PutCond::IfAbsent),
                 Claimable::Yes { incarnation, etag } => (incarnation + 1, PutCond::IfMatch(etag)),
             },
@@ -1481,37 +1568,43 @@ impl NodeSession {
 
 /// Every save that is so far only in the save log of some session, live or
 /// not, newest per cell: what a restore from the bucket alone has to put on
-/// top of the ordinary checkpoints, where those are not newer (see
-/// [`CheckpointStore::holds_save`]). Saves that only a replica has on its
+/// top of the ordinary checkpoints. Saves that only a replica has on its
 /// disk are not in the bucket and not in here.
-pub fn logged_saves(store: &dyn ObjectStore) -> Result<Vec<Save>, FenceError> {
-    let mut best: HashMap<String, Save> = HashMap::new();
+pub fn logged_saves(store: &Arc<dyn ObjectStore>) -> Result<Vec<Save>, FenceError> {
+    let mut best: HashMap<String, History> = HashMap::new();
     for key in store.list("session/")? {
-        let Some(st) = read_session(store, &key)? else {
+        let Some(st) = read_session(store.as_ref(), &key)? else {
             continue;
         };
         let mut all = if st.inline.is_empty() {
             Vec::new()
         } else {
-            decode_saves(&st.inline)?
+            decode_parts(&st.inline)?
         };
         for n in &st.rec.packs {
             let k = pack_key(&st.rec.node, &st.rec.sid, *n);
             match store.get_blob(&k)? {
-                Some(b) => all.extend(decode_saves(&b)?),
+                Some(b) => all.extend(decode_parts(&b)?),
                 None => return Err(FenceError::Codec(format!("{key}: pack {n} is missing"))),
             }
         }
-        for (id, s) in newest(all) {
+        for h in History::collect(all) {
             if best
-                .get(&id)
-                .is_none_or(|have| have.incarnation < s.incarnation)
+                .get(&h.id)
+                .is_none_or(|have| have.incarnation < h.incarnation)
             {
-                best.insert(id, s);
+                best.insert(h.id.clone(), h);
             }
         }
     }
-    Ok(best.into_values().collect())
+    let ckpts = CheckpointStore::new(store.clone());
+    let mut out = Vec::new();
+    for h in best.into_values() {
+        if let Some(b) = ckpts.resolve(&h)? {
+            out.push(Save::whole(&h.id, h.incarnation, h.version, b));
+        }
+    }
+    Ok(out)
 }
 
 /// Which session a stored lease is bound to, for an orphan scan.

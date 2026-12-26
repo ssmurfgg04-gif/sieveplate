@@ -8,8 +8,8 @@ others by themselves. No Rust needed.
 ```toml
 [cluster]
 bucket = "quorum-fast:s3@10.0.0.5:9000/cells,s3@10.0.0.6:9000/cells,s3@10.0.0.7:9000/cells"
-lease_ttl_ms = 5000     # a silent owner keeps its cells this long
-loss_hold_ms = 5000     # then this much longer before another node claims
+lease_ttl_ms = 3000     # default: a silent owner loses its cells after this
+loss_hold_ms = 0        # default: wait this much longer first
 
 [api]
 listen = "0.0.0.0:7790"
@@ -63,7 +63,7 @@ same moment, the cells wait for the second one's disk to come back.
 | A call reaches the owner | The turn runs; for kinds not in `read_kinds` the reply is sent only after the cell's new state was saved: confirmed by the store, or by a second machine if so configured. Calls that arrive together share one write. |
 | A call reaches another node | `307 Temporary Redirect` to the owner's `SIEVE_API_URL` (most HTTP clients follow it, body included). Clients drop the `Authorization` header when the redirect goes to another host or port, so send the token again: `curl --location-trusted`, or follow the `Location` yourself. |
 | A cell is being taken over | `503` with `Retry-After: 1`. |
-| A node is killed or cut off | Its one claim lapses after `lease_ttl_ms`; after `loss_hold_ms` more another node ends it for good, and the remaining nodes share its cells out, each starting from the last acknowledged state. A cut-off node stops serving before that (safety margin), so two nodes never serve one cell. |
+| A node is killed or cut off | Once another node has seen its claim unrenewed for `lease_ttl_ms` (plus `loss_hold_ms`, if set) it ends the claim for good, and the remaining nodes share its cells out, each starting from the last acknowledged state. That takes 3 to 5 s with the defaults. A cut-off node stops serving before that: it counts the same time from an earlier moment, on its own clock, so two nodes never serve one cell. |
 | A node restarts after a crash | It ends its own earlier claim at once and takes part again; no waiting. |
 | A node stops (Ctrl-C or SIGTERM) | Last checkpoint of each cell, leases released, node marked gone: the others take over within a scan (about 0.1 s in tests). |
 
@@ -92,7 +92,11 @@ messages to another are applied in the order they were sent.
   sealed with a key each node publishes in the bucket), so the nodes must be
   able to reach each other there. A node without that variable cannot
   exchange messages with others; they wait.
-- Each hop costs one save, like a client's write. Many messages share one.
+- A message to a cell on another node costs one more save there, like a
+  client's write; many messages share one. Cells on the same node go ahead
+  with a message while the sender's state is on its way, and all of them are
+  saved in one write, or not at all: a chain of five cells takes one save.
+  Nobody outside sees an answer before that save is confirmed.
 - `sieveplate_cluster_undelivered_messages` in the
   [metrics](deploy.md) counts what is still under way.
 - A message whose handler fails, or whose receiver is unknown for a minute,
@@ -108,6 +112,8 @@ messages to another are applied in the order they were sent.
   failover).
 - Senses (`[[sense]]`) feed cells owned by the node they run on.
 - Thread cells only: `sieve run` refuses process and WebAssembly cells.
-- Every write saves the whole state of the cell: keep per-cell state small,
-  or use read kinds for reads. Cells written together share one store write
-  (up to 64 KiB in total; two writes above that).
+- A write saves what it changed, once the state is larger than 16 KiB
+  ([how](durability-classes.md#states-saved-as-what-changed)). A cell that
+  changes all of its state each time still saves all of it. Cells written
+  together share one store write (up to 64 KiB in total; two writes above
+  that).

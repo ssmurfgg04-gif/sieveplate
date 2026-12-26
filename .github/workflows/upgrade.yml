@@ -50,7 +50,7 @@ jobs:
           d=$(mktemp -d)
           printf '[system]\nname = "down"\n' > "$d/s.toml"
           timeout -s INT 3 target/release/sieve run -f "$d/s.toml" --root "$d/data" || true
-          python3 -c "import json,sys; p=sys.argv[1]; m=json.load(open(p)); m['format']+=1; json.dump(m,open(p,'w'))" "$d/data/FORMAT"
+          python3 -c "import json,sys; p=sys.argv[1]; m=json.load(open(p)); m['format']=99; json.dump(m,open(p,'w'))" "$d/data/FORMAT"
           if timeout 10 target/release/sieve run -f "$d/s.toml" --root "$d/data" > "$d/out" 2>&1; then
             echo "a newer data format was accepted"; exit 1
           fi

@@ -745,7 +745,14 @@ async fn kill_nine(from: &str, kind: &str) {
     // Before any assert: a wasm cell's pump would keep a failed test alive.
     h.shutdown().await;
     drop(h);
-    assert!(sent > 20, "the children barely ran: {sent} sent");
+    // (With what the receiver has: more would mean that the sender's state
+    // went back.)
+    assert!(
+        sent > 20,
+        "the children barely ran: {sent} sent, received {} up to {:?}",
+        got.len(),
+        got.iter().max(),
+    );
     if kind == "thread" {
         check_each_once(&got, sent);
     } else {

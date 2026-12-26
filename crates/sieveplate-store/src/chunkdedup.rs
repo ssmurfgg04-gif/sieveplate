@@ -212,7 +212,8 @@ pub fn put_snapshot_deferred(store: &ContentStore, state: &[u8]) -> Result<Hash,
     // A small state that happens to look like a manifest would be misread
     // on the way back; chunk it so it is stored as bytes inside chunks.
     let looks_like_manifest = parse_snapshot_manifest(state).is_some()
-        || crate::deltachain::parse_delta_head(state).is_some();
+        || crate::deltachain::parse_delta_head(state).is_some()
+        || crate::patchchain::is_link(state);
     if !worth_chunking(state.len()) && !looks_like_manifest {
         return store.put_deferred(state);
     }
@@ -253,7 +254,9 @@ pub fn put_snapshot_deferred_with_base(
     let Some(_base) = base else {
         return put_snapshot_deferred(store, state);
     };
-    let looks_like_manifest = parse_snapshot_manifest(state).is_some();
+    let looks_like_manifest = parse_snapshot_manifest(state).is_some()
+        || crate::deltachain::parse_delta_head(state).is_some()
+        || crate::patchchain::is_link(state);
     if !worth_chunking(state.len()) && !looks_like_manifest {
         return store.put_deferred(state);
     }
@@ -278,7 +281,8 @@ pub fn put_snapshot_deferred_with_base(
 /// The hash [`put_snapshot`] would return for `state`, without storing it.
 pub fn snapshot_hash(state: &[u8]) -> Result<Hash, StoreError> {
     let looks_like_manifest = parse_snapshot_manifest(state).is_some()
-        || crate::deltachain::parse_delta_head(state).is_some();
+        || crate::deltachain::parse_delta_head(state).is_some()
+        || crate::patchchain::is_link(state);
     if !worth_chunking(state.len()) && !looks_like_manifest {
         return Ok(crate::content_hash(state));
     }
@@ -310,6 +314,9 @@ pub fn get_snapshot(store: &ContentStore, hash: &str) -> Result<Option<Vec<u8>>,
     let Some(bytes) = store.get(hash)? else {
         return Ok(None);
     };
+    if crate::patchchain::is_link(&bytes) {
+        return crate::patchchain::read_state(store, hash);
+    }
     if crate::deltachain::parse_delta_head(&bytes).is_some() {
         return Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
