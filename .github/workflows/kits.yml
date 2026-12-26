@@ -203,5 +203,5 @@ jobs:
             KIT_SEED=$seed PYTHONPATH=src python -m pytest -q tests -k "killing_the_host"
           done
           for seed in 1 2 3; do
-            KIT_SEED=$seed PYTHONPATH=src python -m pytest -q tests -k "killed_machines_lose"
+            KIT_SEED=$seed PYTHONPATH=src python -m pytest -q tests -k "lose_and_repeat_nothing and machines"
           done

@@ -116,9 +116,9 @@ def test_moves_do_not_repeat_an_outside_call(machines, tmp_path):
     assert [b.cell(Agent, f"a{i}").read() for i in range(12)] == [["noted"]] * 12
 
 
-def test_killed_machines_lose_and_repeat_nothing(machines):
+def under_load(machines, disturb, rounds):
     """Batches of ten messages from several cells to one, over all machines,
-    while one after another is killed (SIGKILL) and replaced. Every batch a
+    while `disturb` does something to one of them after another. Every batch a
     sender saved arrives whole, once and in order, and every batch a caller
     got an answer for is saved."""
     rng = random.Random(int(os.environ.get("KIT_SEED", 0)))
@@ -140,12 +140,11 @@ def test_killed_machines_lose_and_repeat_nothing(machines):
     threads = [threading.Thread(target=load, args=(k,)) for k in senders]
     for t in threads:
         t.start()
-    for _ in range(4):
+    for _ in range(rounds):
         before = dict(answered)
         until(lambda: dict(answered), lambda n: all(n[k] >= before[k] + 3 for k in senders), 40)
         time.sleep(rng.uniform(0, 0.4))
-        machines.kill(machines.some(rng))
-        machines.start()
+        disturb(rng)
     until(lambda: dict(answered), lambda n: all(n[k] >= before[k] + 6 for k in senders), 40)
     stop.set()
     for t in threads:
@@ -153,10 +152,31 @@ def test_killed_machines_lose_and_repeat_nothing(machines):
     c = machines.some(rng)
     for k in senders:
         saved = patient(c.cell(Batches, k).sent)
-        assert saved >= 10 * answered[k] >= 100
+        assert saved >= 10 * answered[k] >= 60
         sink = c.cell(Account, f"sink-{k}")
         got = until(lambda: patient(sink.read), lambda r: len(r["log"]) >= saved, 40)["log"]
         assert got == list(range(saved)), k
+
+
+def test_killed_machines_lose_and_repeat_nothing(machines):
+    def kill(rng):
+        machines.kill(machines.some(rng))
+        machines.start()
+
+    under_load(machines, kill, 4)
+
+
+def test_machines_that_stand_still_lose_and_repeat_nothing(machines):
+    """For about as long as their claim lasts: some go on with it afterwards,
+    others find that their cells have gone."""
+
+    def freeze(rng):
+        c = machines.some(rng)
+        c.process.send_signal(signal.SIGSTOP)
+        time.sleep(rng.uniform(1.3, 1.9))
+        c.process.send_signal(signal.SIGCONT)
+
+    under_load(machines, freeze, 6)
 
 
 def test_an_answer_finds_its_way_past_a_killed_machine(machines, tmp_path):

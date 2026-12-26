@@ -48,7 +48,7 @@ jobs:
           export SIEVE_BIN="$GITHUB_WORKSPACE/target/release/sieve" PYTHONPATH=src
           KIT_CLUSTER=s3:kits python -m pytest -q tests/test_cluster.py
           for seed in $(seq 1 10); do
-            KIT_CLUSTER=s3:kits KIT_SEED=$seed python -m pytest -q tests -k "killed_machines_lose"
+            KIT_CLUSTER=s3:kits KIT_SEED=$seed python -m pytest -q tests -k "lose_and_repeat_nothing and machines"
           done
       - name: What a message costs
         shell: bash

@@ -501,6 +501,18 @@ impl ClusterNode {
             .map(|l| l.incarnation)
     }
 
+    /// Has this node still got the cell under this lease? Unlike
+    /// [`ClusterNode::incarnation`], this stays true while the node may not
+    /// serve it because it is late with renewing its session: that can end
+    /// with the session renewed and everything as before. Once false, it is
+    /// false for good.
+    pub fn has_lease(&self, vat: &str, name: &str, incarnation: u64) -> bool {
+        !self.is_dead()
+            && lock(&self.owned)
+                .get(&cell_id(vat, name))
+                .is_some_and(|l| l.incarnation == incarnation)
+    }
+
     /// Routing decision for a cell.
     pub fn route(&self, vat: &str, name: &str) -> Route {
         if self.is_dead() {

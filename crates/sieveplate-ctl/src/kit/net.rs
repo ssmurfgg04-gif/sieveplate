@@ -113,9 +113,15 @@ impl Net {
         }
     }
 
-    /// Is this node still the one to carry out `e`?
+    /// Is this node still the one to carry out `e`? Also while it may do
+    /// nothing at the moment, because it is late with renewing its claim:
+    /// if that succeeds after all, nobody else will do it. A no is final.
     pub fn owns(&self, e: &Effect) -> bool {
-        self.incarnation_of(&e.src) == Some(e.inc)
+        self.has(&e.src, e.inc)
+    }
+
+    fn has(&self, cell: &str, inc: u64) -> bool {
+        place(cell).is_some_and(|(vat, name)| self.node.has_lease(&vat, &name, inc))
     }
 
     /// Of a cell (`Type/key`) that is on this node.
@@ -128,8 +134,13 @@ impl Net {
     /// it has gone.
     pub async fn hold(&self, e: &Effect) -> Option<CellHold> {
         let (vat, name) = place(&e.src)?;
-        let h = self.node.hold(&vat, &name).await?;
-        self.owns(e).then_some(h)
+        while self.owns(e) {
+            if let Some(h) = self.node.hold(&vat, &name).await {
+                return self.owns(e).then_some(h);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
     }
 
     // ---- which deliveries are out there ----
@@ -267,7 +278,7 @@ impl Runner {
                     let _permit = gate.acquire().await;
                     // Until it works, or the cell has gone again.
                     let mut wait = Duration::from_millis(100);
-                    while m.net_of().node.serves(&a.vat, &a.cell)
+                    while m.net_of().node.has_lease(&a.vat, &a.cell, a.incarnation)
                         && m.open_up(&a.cell).await.is_err()
                     {
                         tokio::time::sleep(wait).await;
@@ -279,8 +290,9 @@ impl Runner {
     }
 
     /// Before anything else happens to a cell that has come here: begin what
-    /// is still open in it, in the order it was asked for.
-    async fn open_up(self: &Arc<Self>, name: &str) -> Result<(), NotHere> {
+    /// is still open in it, in the order it was asked for. Returns the
+    /// incarnation for which that has been done.
+    async fn open_up(self: &Arc<Self>, name: &str) -> Result<u64, NotHere> {
         let net = self.net_of();
         let vat = vat_of(name);
         let inc = net.node.incarnation(&vat, name).ok_or(NotHere)?;
@@ -296,7 +308,7 @@ impl Runner {
         };
         let mut opened = gate.lock().await;
         if *opened == inc {
-            return Ok(());
+            return Ok(inc);
         }
         let (b, inc) = net
             .node
@@ -309,7 +321,7 @@ impl Runner {
         let open: Vec<Effect> = serde_json::from_slice(&b).unwrap_or_default();
         self.begin(open, inc);
         *opened = inc;
-        Ok(())
+        Ok(inc)
     }
 
     fn turn_limit(&self) -> Duration {
@@ -323,7 +335,7 @@ impl Runner {
         kind: &str,
         payload: Vec<u8>,
     ) -> Result<Result<Vec<u8>, KitError>, NotHere> {
-        self.open_up(name).await?;
+        let open = self.open_up(name).await?;
         let vat = vat_of(name);
         let r = self
             .net_of()
@@ -336,8 +348,14 @@ impl Runner {
                     Ok(r) => r,
                     Err(e) => return Ok(Err(KitError::new(Code::Failed, e.to_string()))),
                 };
-                // That turn is saved, and so is every one before it.
-                self.begin_saved(name, ran.n, inc);
+                // That turn is saved, and so is every one before it. (If the
+                // cell has gone and come back since, what was open in it goes
+                // first, and that has this turn's wishes in it.)
+                if inc == open {
+                    self.begin_saved(name, ran.n, inc);
+                } else {
+                    let _ = self.open_up(name).await;
+                }
                 return Ok(Ok(ran.answer.get().as_bytes().to_vec()));
             }
             Err(CellError::Other(s)) if s == "unowned" || s.starts_with("redirect:") => {
@@ -356,13 +374,16 @@ impl Runner {
         let (me, name) = (self.clone(), name.to_string());
         self.spawn(async move {
             let node = me.net_of().node.clone();
-            while node.serves(&vat, &name) {
+            while node.has_lease(&vat, &name, open) {
                 let r = node.call_durable_within(&vat, &name, VERB_SYNC, vec![], me.turn_limit());
-                if let Ok((b, inc)) = r.await {
-                    if let Ok(r) = serde_json::from_slice::<Ran>(&b) {
-                        me.begin_saved(&name, r.n, inc);
-                        return;
+                match r.await {
+                    Ok((b, inc)) if inc == open => {
+                        if let Ok(r) = serde_json::from_slice::<Ran>(&b) {
+                            me.begin_saved(&name, r.n, inc);
+                            return;
+                        }
                     }
+                    _ => {}
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
