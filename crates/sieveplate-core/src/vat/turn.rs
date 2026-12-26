@@ -832,6 +832,7 @@ impl Vat {
             }
             Ok(()) => {
                 self.metrics.inc(crate::metrics::Ctr::GroupCommits, 1);
+                self.answered = pending.len();
                 self.metrics
                     .bump("group_commit_turns", pending.len() as u64);
                 for mut p in pending {

@@ -741,6 +741,8 @@ struct Vat {
     /// A cell was woken since this was last looked at: more of the waiting
     /// messages may be for sleeping cells (see [`Vat::wake_ahead`]).
     woke: bool,
+    /// Turns saved by the last group commit.
+    answered: usize,
     /// The mail of the cells that have a post (cluster mode), awake or not.
     posts: FastMap<String, Post>,
     store: Arc<ContentStore>,
@@ -815,6 +817,7 @@ pub fn spawn(deps: VatDeps) -> VatHandle {
         entries: FastMap::default(),
         most_entries: 0,
         woke: false,
+        answered: 0,
         committer: crate::committer::Committer::for_store(&deps.store),
         store: deps.store,
         log: deps.log,
@@ -1071,6 +1074,13 @@ impl Vat {
                     // command ends the batch and runs after it, in order.
                     let mut batch = std::mem::take(&mut self.batch_buf);
                     batch.push(env);
+                    // Several callers were just answered, all at once. Most
+                    // are about to send again: let those that wait for this
+                    // thread do so, or this batch takes the first few and
+                    // the rest wait for a commit of their own.
+                    if std::mem::take(&mut self.answered) > 1 {
+                        tokio::task::yield_now().await;
+                    }
                     let mut ctrl = None;
                     while batch.len() < MAX_TURN_BATCH {
                         match rx.try_recv() {
