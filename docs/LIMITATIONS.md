@@ -65,8 +65,10 @@ The full model: [SECURITY.md](../SECURITY.md).
   can undo it. Batches within one vat do wait.
 - **Repeats are recognised within limits.** A vat remembers the last 100,000
   message keys. A message sent again after more than that is applied again.
-- **Whole-state saves.** Only `builtin:kv` and the kits write just what changed.
-  Other cells write their whole state with every durable message.
+- **Whole-state saves.** `builtin:kv` and the kits write just what changed. For
+  other cells the host writes only the 1 KiB pieces that changed, but it still
+  asks the cell for its whole state after every durable message, and writes a
+  list of all the pieces (about 7% of the state).
 
 ## Speed and size
 

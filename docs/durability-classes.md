@@ -7,7 +7,7 @@ or `durability: fast|durable` in a system spec; it maps onto
 | Class | Ack released after | On node death | Maps to |
 |---|---|---|---|
 | `fast` | the in-memory turn (audit `turn.ok` flushed once per batch, after delivery) | turns since the last passivation/snapshot are lost | `persist_on_turn = false` |
-| `durable` | snapshot + outbox objects fsynced, `turn.ok` appended and the event log fsynced (group commit: one store flush + one log flush per vat batch of up to 64 queued turns) | nothing acked is lost; undelivered outbox items are redelivered by the relay | `persist_on_turn = true` |
+| `durable` | snapshot fsynced, with an outbox object if the turn sent messages or answers another host, `turn.ok` appended and the event log fsynced (group commit: one store flush + one log flush per vat batch of up to 64 queued turns) | nothing acked is lost; undelivered outbox items are redelivered by the relay | `persist_on_turn = true` |
 
 Per-send durability is not offered: the class is a property of the cell.
 
@@ -53,6 +53,20 @@ Tested with `kill -9`, cut links and failing disks:
 `crates/sieveplate-ctl/tests/saved_sends.rs`; with whole nodes killed:
 `crates/sieveplate-engine/tests/cluster_mail.rs` and
 `crates/sieveplate-ctl/tests/cluster_run.rs`.
+
+## What a durable turn writes
+
+- **State.** `builtin:kv` and the kits write what changed. For any other cell
+  the host cuts the state into pieces of 1 KiB and writes the pieces that the
+  turn changed, plus a list of all of them (about 7% of the state). A state of
+  up to about 1.3 KiB is written whole. After a restart or a wake, the first
+  save looks up which pieces are there already.
+- **Answers.** An answer to a caller on the same host is not written: the
+  caller waits in memory, so after a crash nobody is left to take it. An
+  answer to another host is, together with what the turn sent.
+- **One record** in the event log of the vat.
+
+Numbers: [the audit's slow spots, before and after](audit-2026-12-26.md).
 
 ## Measured tradeoff
 
