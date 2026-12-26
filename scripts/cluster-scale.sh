@@ -79,14 +79,9 @@ if [ "${3:-}" = join ]; then
   done
   exit 0
 fi
-for cells in ${CELLS:-16 64}; do
-  for turn in 1 2; do
-    for v in $([ $turn = 1 ] && echo "main new sharing" || echo "sharing new main"); do
-      case $v in
-        main) run "main $turn" validate-base kill $cells ;;
-        new) run "new $turn" validate kill $cells ;;
-        sharing) run "sharing on $turn" validate kill $cells SIEVE_VALIDATE_BALANCE=1 ;;
-      esac
-    done
+for turn in 1 2; do
+  for v in $([ $turn = 1 ] && echo "old main new" || echo "new main old"); do
+    run "$v $turn" v-$v kill 64
   done
 done
+for v in old new new old; do run "$v j" v-$v join 64; done
