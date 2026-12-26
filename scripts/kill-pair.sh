@@ -72,12 +72,12 @@ while [ $SECONDS -lt $end ]; do
   k=$((k + 1)); port=$((7400 + k % 400 * 50 % 20000))
   B=quorum-fast:s3@10.77.0.1:9101/k$k,s3@10.77.0.1:9102/k$k,s3@10.77.0.1:9103/k$k
   if as_root SIEVE_SAVE_ACK=second-machine RUST_LOG=warn,sieveplate_engine::cluster=debug,sieveplate_engine::saver=debug \
-      "$PWD/bin/$BIN" failover "$B" 1 3000 3000 16 48 10 3 $port kill-pair > logs/$k.out 2> logs/$k.err; then
-    echo "ok $k $(grep -o '"all_cells_back_ms":[0-9]*' logs/$k.out | head -1)" >> results.txt
+      "$PWD/bin/$BIN" failover "$B" 3 3000 3000 16 48 10 3 $port kill-pair > logs/$k.out 2> logs/$k.err; then
+    echo "ok $k $(grep -o '"all_cells_back_ms":[0-9]*' logs/$k.out | tr '\n' ' ')" >> results.txt
     rm -f logs/$k.err
   else
     echo "FAIL $k $(grep -a "^Error" logs/$k.err)" | tee -a results.txt
-    tail -60 logs/$k.err | cut -c1-300
+    tail -400 logs/$k.err | cut -c1-260
   fi
 done
 sort results.txt | cut -d' ' -f1 | uniq -c
