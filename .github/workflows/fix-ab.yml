@@ -66,7 +66,7 @@ jobs:
               print(f"| {'on' if k[0] else 'off'} | {k[1]} | {k[2]} | {med(b,'turns_s'):,.0f} | {med(a,'turns_s'):,.0f} | {100*(med(a,'turns_s')/med(b,'turns_s')-1):+.0f}% | {med(b,'p99_us'):,.0f} | {med(a,'p99_us'):,.0f} |")
           PY
           cat out/summary.md >> $GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: fix-ab-durable-turns
@@ -112,7 +112,7 @@ jobs:
               b, a = (statistics.median(rows[c, w]) for w in ("before", "after"))
               print(f"| {c} | {b:,.0f} | {a:,.0f} | {100*(a/b-1):+.0f}% |")
           PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: fix-ab-saved-sends
@@ -161,7 +161,7 @@ jobs:
               b, a = (statistics.median(rows[c, w]) for w in ("before", "after"))
               print(f"| {c} | {b:,.0f} | {a:,.0f} | {100*(a/b-1):+.0f}% |")
           PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: fix-ab-cell-mail
@@ -235,7 +235,7 @@ jobs:
               print(f"| {k} | {mb:,.2f} | {ma:,.2f} | {ch} |")
           PY
           cat out/summary.md >> $GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: fix-ab-storage
@@ -263,7 +263,7 @@ jobs:
           ./target/release/sieveplate-validate vat-perf "$GITHUB_WORKSPACE/bench-disk/after" 10000,100000 5000 5000 2>/dev/null | tee out/after.txt
           { echo "== before ($BASE) =="; grep RESULT out/before.txt; echo "== after ($GITHUB_SHA) =="; grep RESULT out/after.txt; } | tee out/summary.txt
           { echo '```'; cat out/summary.txt; echo '```'; } >> $GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: fix-ab-vat-perf

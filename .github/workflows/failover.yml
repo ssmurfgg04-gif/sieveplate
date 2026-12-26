@@ -143,7 +143,7 @@ jobs:
           for r in rows:
               print(f"| {r['backend']} | {r['ttl_ms']}/{r['hold_ms']} | {r['cells']} | {r['mode']} | {r['durable_writes_s_median']:.0f} | {r['takeover_p50_ms']:.0f} ms | {r['takeover_p95_ms']:.0f} ms | {r['takeover_max_ms']:.0f} ms | {r['all_cells_back_max_ms']:.0f} ms | {r['acked']} | {r['uncertain']} | {r['acked_lost']} | {r['duplicates']} |")
           EOF
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: failover
