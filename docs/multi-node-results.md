@@ -62,6 +62,16 @@ The second run,
 twice): first cell after 0.5 to 0.8 s, even after 0.9 to 3.6 s (at worst 5.2 s),
 moved cells paused for 53 to 308 ms, all cells back after a kill in 2.4 to 3.2 s.
 
+On December 26, with the speedups of #102 and #106 in, the same cases again
+([51913915141](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51913915141)):
+144 trials, 19.0 million writes, 0 lost, 0 applied twice, no cell served by two
+nodes. Those runners were slow (a first cell took 1 to 2 s), so the times were
+compared on four others, each running both builds
+([51966008303](https://github.com/ssmurfgg04-gif/sieveplate/actions/runs/51966008303),
+5 nodes, one bucket, 64 cells a node, 48 trials): first cell after 0.6 to 0.7 s
+as before, even after 1.5 to 3.0 s (before 1.8 to 2.9 s), moved cells paused for
+183 to 337 ms (before 172 to 373 ms).
+
 | nodes | store | saves confirmed by | cells | first cell s | even s (median / worst) | cells moved | longest pause of a cell that moved, p50 / p99 ms | of one that stayed | writes/s before / during / after |
 |---|---|---|---|---|---|---|---|---|---|
 | 2 | 1 bucket | bucket | 32 | 0.6 | 0.6 / 0.6 | 16 | 186 / 190 | 43 / 44 | 4,351 / 3,317 / 4,267 |
