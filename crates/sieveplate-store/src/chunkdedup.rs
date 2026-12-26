@@ -275,6 +275,135 @@ pub fn put_snapshot_deferred_with_base(
     store.put_deferred(&serde_json::to_vec(&m)?)
 }
 
+/// A chunked state this process has stored or read back, remembered so that
+/// the next one only touches what changed.
+///
+/// [`put_snapshot_deferred`] knows nothing about the state before: it opens,
+/// reads and syncs every chunk again, a thousand files for a 1 MiB state of
+/// which one byte changed. Whoever still has the state before can do better:
+/// a chunk with the same bytes in the same place is the object that state
+/// already rests on. What is written is the same, manifest format included.
+#[derive(Debug, Clone)]
+pub struct StoredChunks {
+    hash: Hash,
+    len: usize,
+    /// Checksum of the state, to tell a caller's mistake from the state.
+    sum: u64,
+    /// Content hash of every chunk, in order.
+    chunks: Vec<[u8; 32]>,
+}
+
+fn checksum(state: &[u8]) -> u64 {
+    use std::hash::BuildHasher;
+    foldhash::quality::FixedState::with_seed(0x5e1e).hash_one(state)
+}
+
+impl StoredChunks {
+    /// [`put_snapshot_deferred`], remembering the chunks. `None`: a state
+    /// that is stored in one piece.
+    pub fn put(store: &ContentStore, state: &[u8]) -> Result<(Hash, Option<Self>), StoreError> {
+        if !worth_chunking(state.len()) {
+            return Ok((put_snapshot_deferred(store, state)?, None));
+        }
+        Self::store(store, state, |_| None)
+    }
+
+    /// The chunks of `state`, which was read from the snapshot `hash`.
+    /// `None`: it is not stored in chunks, or not as these bytes.
+    pub fn find(store: &ContentStore, hash: &str, state: &[u8]) -> Option<Self> {
+        if !worth_chunking(state.len()) {
+            return None;
+        }
+        let m = parse_snapshot_manifest(&store.get(hash).ok()??)?;
+        let refs = chunk_hashes(state, DEFAULT_CHUNK_SIZE);
+        let same = m.chunk_size == DEFAULT_CHUNK_SIZE
+            && m.total_len == state.len() as u64
+            && refs.iter().map(|(h, _)| h).eq(&m.chunk_hashes);
+        let chunks = refs.iter().map(|(h, _)| raw(h)).collect::<Option<_>>()?;
+        same.then(|| Self {
+            hash: hash.into(),
+            len: state.len(),
+            sum: checksum(state),
+            chunks,
+        })
+    }
+
+    /// The snapshot hash.
+    pub fn hash(&self) -> &Hash {
+        &self.hash
+    }
+
+    /// Is this the state that is stored here?
+    pub fn holds(&self, state: &[u8]) -> bool {
+        self.len == state.len() && self.sum == checksum(state)
+    }
+
+    /// Store `new`, which `old`, the state stored here, was changed to.
+    /// Deferred: durable with the caller's `flush()`, like the state before
+    /// it if that has not been flushed yet.
+    pub fn put_next(
+        &self,
+        store: &ContentStore,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<(Hash, Option<Self>), StoreError> {
+        if !self.holds(old) || !worth_chunking(new.len()) {
+            return Self::put(store, new);
+        }
+        if old == new {
+            return Ok((self.hash.clone(), Some(self.clone())));
+        }
+        let mut before = old.chunks(DEFAULT_CHUNK_SIZE).zip(&self.chunks);
+        Self::store(store, new, |chunk| {
+            before.next().filter(|(c, _)| *c == chunk).map(|(_, h)| *h)
+        })
+    }
+
+    /// Store `state`; `known` is asked for each chunk in turn, and gives the
+    /// hash of one that is stored already.
+    fn store(
+        store: &ContentStore,
+        state: &[u8],
+        mut known: impl FnMut(&[u8]) -> Option<[u8; 32]>,
+    ) -> Result<(Hash, Option<Self>), StoreError> {
+        let mut chunks = Vec::with_capacity(state.len().div_ceil(DEFAULT_CHUNK_SIZE));
+        for chunk in state.chunks(DEFAULT_CHUNK_SIZE) {
+            chunks.push(match known(chunk) {
+                Some(hash) => hash,
+                None => {
+                    let hash = store.put_deferred(chunk)?;
+                    raw(&hash).ok_or_else(|| {
+                        StoreError::Io(std::io::Error::other(format!("bad hash {hash}")))
+                    })?
+                }
+            });
+        }
+        let m = SnapshotManifest {
+            magic: SNAPSHOT_MAGIC.into(),
+            manifest: ChunkManifest {
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                total_len: state.len() as u64,
+                chunk_hashes: chunks.iter().map(hex::encode).collect(),
+            },
+        };
+        let hash = store.put_deferred(&serde_json::to_vec(&m)?)?;
+        let stored = Self {
+            hash: hash.clone(),
+            len: state.len(),
+            sum: checksum(state),
+            chunks,
+        };
+        Ok((hash, Some(stored)))
+    }
+}
+
+/// A content hash as bytes.
+fn raw(hash: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(hash, &mut out).ok()?;
+    Some(out)
+}
+
 /// The hash [`put_snapshot`] would return for `state`, without storing it.
 pub fn snapshot_hash(state: &[u8]) -> Result<Hash, StoreError> {
     let looks_like_manifest = parse_snapshot_manifest(state).is_some()
@@ -624,5 +753,65 @@ mod tests {
 
         let err = put_chunks(&store, b"x", 0).expect_err("zero chunk size is invalid");
         assert!(err.to_string().contains("chunk_size"), "got: {err}");
+    }
+
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let next = |_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        };
+        (0..len).map(next).collect()
+    }
+
+    /// Building on the state before gives the very snapshot that storing the
+    /// state as a whole gives, whatever changed, and writes only that.
+    #[test]
+    fn the_next_state_is_stored_as_ever_but_only_what_changed_is_written() {
+        let dir = std::env::temp_dir().join(format!("sp-next-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ContentStore::open(dir.join("a")).unwrap();
+        let whole = ContentStore::open(dir.join("b")).unwrap();
+        let mut state = noise(100_000, 1);
+        let (_, at) = StoredChunks::put(&store, &state).unwrap();
+        let mut at = at.unwrap();
+        store.flush().unwrap();
+        type Change = fn(&mut Vec<u8>);
+        let changes: [(Change, usize); 10] = [
+            (|s| s[50_000] ^= 1, 2),
+            (|_| {}, 0),
+            (|s| s[1023..1025].fill(7), 3),
+            (|s| s.push(9), 2),
+            (|s| s.truncate(99_999), 2),
+            (|s| s.truncate(97 * 1024), 1),
+            (|s| s.truncate(97 * 1024 - 700), 2),
+            (|s| s.extend(noise(3000, 5)), 5),
+            (|s| s[2048..4096].copy_from_slice(&noise(2048, 6)), 3),
+            (|s| *s = noise(2_000, 7), 3),
+        ];
+        for (i, (change, written)) in changes.into_iter().enumerate() {
+            let old = state.clone();
+            change(&mut state);
+            let before = store.stats().unwrap();
+            let (h, next) = at.put_next(&store, &old, &state).unwrap();
+            store.flush().unwrap();
+            let after = store.stats().unwrap();
+            assert_eq!(after.objects - before.objects, written as u64, "change {i}");
+            assert_eq!(h, put_snapshot(&whole, &state).unwrap(), "change {i}");
+            assert_eq!(get_snapshot(&store, &h).unwrap().unwrap(), state);
+            // Found again after a restart, but not for another state.
+            let found = StoredChunks::find(&store, &h, &state).unwrap();
+            assert!(found.holds(&state) && found.hash() == &h);
+            assert!(StoredChunks::find(&store, &h, &noise(state.len(), 8)).is_none());
+            at = next.unwrap();
+        }
+        // Built on a state that is not the one stored: everything is written.
+        let (h, _) = at.put_next(&store, &noise(2_000, 9), &state).unwrap();
+        assert_eq!(&h, at.hash());
+        let (h, none) = at.put_next(&store, &state, b"small").unwrap();
+        assert!(none.is_none());
+        assert_eq!(get_snapshot(&store, &h).unwrap().unwrap(), b"small");
     }
 }

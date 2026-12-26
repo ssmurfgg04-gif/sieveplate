@@ -327,6 +327,12 @@ impl Vat {
                 .cell
                 .snapshot()
                 .and_then(|bytes| {
+                    if let Some(Saved::Chunks(c)) = entry.chain.as_deref() {
+                        if c.holds(&bytes) {
+                            // The last durable turn stored exactly this.
+                            return Ok(c.hash().clone());
+                        }
+                    }
                     let h = sieveplate_store::content_hash(&bytes);
                     if base_hash.as_deref() == Some(h.as_str()) {
                         // Snapshot unchanged since last persisted commit; no CAS write needed.
@@ -544,9 +550,7 @@ impl Vat {
         let restored =
             crate::cell::restore_from_store(&mut cell, store, &bytes_to_hex(&stub.snapshot))?
                 .ok_or_else(|| CellError::Store("snapshot object missing".into()))?;
-        let chain = cell
-            .supports_delta()
-            .then(|| Box::new(ChainPos::from_restored(restored)));
+        let chain = cell.supports_delta().then(|| ChainPos::restored(restored));
         Ok(CellEntry {
             chain,
             cell,
@@ -622,9 +626,7 @@ impl Vat {
                 crate::cell::restore_from_store(&mut cell, &self.store, &bytes_to_hex(h))?
             {
                 last_snapshot_new = Some(*h);
-                chain = cell
-                    .supports_delta()
-                    .then(|| Box::new(ChainPos::from_restored(r)));
+                chain = cell.supports_delta().then(|| ChainPos::restored(r));
             }
         }
         if let Some(VatEntry::Live(entry)) = self.entries.get_mut(cname) {

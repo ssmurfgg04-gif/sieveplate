@@ -1,6 +1,7 @@
 //! The vat's transactional turn: run, stage, group-commit and roll back turns (split out of `vat.rs`, review N6).
 
 use super::*;
+use sieveplate_store::StoredChunks;
 
 impl Vat {
     // -----------------------------------------------------------------
@@ -488,6 +489,10 @@ impl Vat {
                         env.dedup.as_deref(),
                         redo,
                         rebase,
+                        match &rollback_point {
+                            RollbackPoint::Full(Ok(before)) => Some(before),
+                            _ => None,
+                        },
                     );
                     match staged {
                         Err(e) => {
@@ -628,6 +633,7 @@ impl Vat {
         dedup_key: Option<&str>,
         redo: Option<Vec<u8>>,
         rebase: bool,
+        before: Option<&Vec<u8>>,
     ) -> Result<StagedTurn, CellError> {
         let prev_chain = self
             .live_entry(cname)
@@ -636,11 +642,11 @@ impl Vat {
             .clone();
         // Delta link when the cell tracks its changes and the chain is
         // within budget; otherwise a full checkpoint (as before).
-        let link = match (&redo, &prev_chain) {
+        let link = match (&redo, prev_chain.as_deref()) {
             // Read-only / no-op turn: the state is unchanged, so the turn
             // commits the current chain head again (no new object at all).
-            (Some(redo), Some(c)) if redo.is_empty() => Some((None, c.clone())),
-            (Some(redo), Some(c))
+            (Some(redo), Some(Saved::Delta(c))) if redo.is_empty() => Some((None, c.clone())),
+            (Some(redo), Some(Saved::Delta(c)))
                 if c.dseq < DELTA_MAX_LINKS
                     && c.chain_bytes + redo.len() as u64
                         <= (c.state_len / 2).max(DELTA_MIN_BUDGET) =>
@@ -659,13 +665,13 @@ impl Vat {
                     .inc(crate::metrics::Ctr::DeltaBytes, redo.len() as u64);
                 Some((
                     Some(dh),
-                    Box::new(ChainPos {
+                    ChainPos {
                         base: c.base.clone(),
                         head: hh,
                         dseq: c.dseq + 1,
                         chain_bytes: c.chain_bytes + redo.len() as u64,
                         state_len: c.state_len,
-                    }),
+                    },
                 ))
             }
             _ => None,
@@ -680,32 +686,50 @@ impl Vat {
                     }
                     attrs.push(("dseq".to_string(), pos.dseq.to_string()));
                 }
-                (pos.head.clone(), Some(pos), attrs)
+                (pos.head.clone(), Some(Saved::Delta(pos)), attrs)
             }
             None => {
-                let bytes = {
-                    let e = self
-                        .live_entry(cname)
-                        .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
-                    e.cell.snapshot()?
-                };
+                let e = self
+                    .live_entry(cname)
+                    .ok_or_else(|| CellError::NotFound(cname.to_string()))?;
+                let bytes = e.cell.snapshot()?;
                 self.metrics
                     .bump("state_bytes_serialized", bytes.len() as u64);
-                let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
-                    .map_err(CellError::from)?;
-                let pos = (redo.is_some() || rebase).then(|| {
-                    Box::new(ChainPos {
+                if redo.is_some() || rebase {
+                    let h = sieveplate_store::put_snapshot_deferred(&self.store, &bytes)
+                        .map_err(CellError::from)?;
+                    self.metrics.count("delta_checkpoints");
+                    let pos = ChainPos {
                         base: h.clone(),
                         head: h.clone(),
                         dseq: 0,
                         chain_bytes: 0,
                         state_len: bytes.len() as u64,
-                    })
-                });
-                if pos.is_some() {
-                    self.metrics.count("delta_checkpoints");
+                    };
+                    (h, Some(Saved::Delta(pos)), Vec::new())
+                } else {
+                    // The state as a whole; only the chunks of it that this
+                    // turn changed are written.
+                    let old = before.map(Vec::as_slice).unwrap_or_default();
+                    let found;
+                    let stored = match prev_chain.as_deref() {
+                        Some(Saved::Chunks(c)) => Some(c),
+                        // First durable turn since it was woken.
+                        _ => {
+                            let large = old.len() > sieveplate_store::SNAPSHOT_CHUNK_THRESHOLD;
+                            let last = e.last_snapshot.as_ref().filter(|_| large);
+                            let last = last.map(bytes_to_hex);
+                            found = last.and_then(|h| StoredChunks::find(&self.store, &h, old));
+                            found.as_ref()
+                        }
+                    };
+                    let (h, chunks) = match stored {
+                        Some(c) => c.put_next(&self.store, old, &bytes),
+                        None => StoredChunks::put(&self.store, &bytes),
+                    }
+                    .map_err(CellError::from)?;
+                    (h, chunks.map(Saved::Chunks), Vec::new())
                 }
-                (h, pos, Vec::new())
             }
         };
         // Transactional outbox: serialize the delivery set into its own
@@ -744,7 +768,7 @@ impl Vat {
         // later turn of the same batch links onto this one. A failed group
         // commit puts `prev_chain` back.
         if let Some(VatEntry::Live(e)) = self.entries.get_mut(cname) {
-            e.chain = new_chain;
+            e.chain = new_chain.map(Box::new);
         }
         Ok((h, oseq, attrs, prev_chain))
     }

@@ -1723,3 +1723,102 @@ fn a_map_that_has_emptied_shrinks() {
     m.shrink_to(most);
     assert!(m.capacity() <= 4 * KEEP_ROOM, "room for {}", m.capacity());
 }
+
+/// A cell with 100 KB of state that hands it over whole: "set" changes one
+/// byte of it, "bad" changes one and fails.
+struct BigCell(Vec<u8>);
+
+#[async_trait::async_trait]
+impl Cell for BigCell {
+    async fn handle(&mut self, env: &Envelope, ctx: &mut TurnCtx<'_>) -> Result<(), CellError> {
+        if let [at, value] = env.payload[..] {
+            self.0[usize::from(at) * 390] = value;
+        }
+        if env.kind == "bad" {
+            return Err(CellError::Poison);
+        }
+        ctx.set_reply(self.0.clone());
+        Ok(())
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, CellError> {
+        Ok(self.0.clone())
+    }
+    fn restore(&mut self, data: &[u8]) -> Result<(), CellError> {
+        self.0 = data.to_vec();
+        Ok(())
+    }
+}
+
+struct BigFactory;
+impl CellFactory for BigFactory {
+    fn build(&self) -> Result<BoxedCell, CellError> {
+        let state = (0..100_000u32).map(|i| (i * 7 / 5) as u8).collect();
+        Ok(Box::new(BigCell(state)))
+    }
+    fn descriptor(&self) -> String {
+        "big/v1".into()
+    }
+}
+
+/// A durable turn of a cell with whole-state saves writes what it changed,
+/// not the state; what is saved is right through failures, sleep and wake.
+#[tokio::test]
+async fn a_whole_state_cell_saves_only_the_chunks_it_changed() {
+    let tv = TestVat::new();
+    tv.registry.register("test:big", Arc::new(BigFactory));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let inject = VatCtrl::Inject {
+        name: "big".into(),
+        template: "test:big".into(),
+        cell: BigFactory.build().unwrap(),
+        caps: CapTable::default(),
+        policy: SleepPolicy {
+            persist_on_turn: true,
+            ..Default::default()
+        },
+        restart: RestartPolicy {
+            max_restarts: 1000,
+            ..Default::default()
+        },
+        reply: tx,
+    };
+    tv.handle.ctrl(inject).await.unwrap();
+    rx.await.unwrap().unwrap();
+    let written = || tv.store.stats().unwrap().bytes;
+    let saved = || {
+        let recs = tv.log.records().unwrap();
+        let last = recs.iter().rev().find(|r| r.kind == "turn.ok").unwrap();
+        let snap = last.attrs.iter().find(|(k, _)| k == "snap").unwrap();
+        sieveplate_store::get_snapshot(&tv.store, &snap.1)
+            .unwrap()
+            .unwrap()
+    };
+    let evict = || async {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let name = "big".into();
+        let evict = VatCtrl::Evict { name, reply: tx };
+        tv.handle.ctrl(evict).await.unwrap();
+        rx.await.unwrap().unwrap()
+    };
+    tv.ask("big", "set", vec![0, 1]).await.unwrap();
+    for i in 1..20u8 {
+        // The reply is stored too, all 100 KB of it (as an outbox object).
+        let before = written();
+        let state = tv.ask("big", "set", vec![i, i + 100]).await.unwrap();
+        assert_eq!(saved(), state);
+        assert_eq!(state[usize::from(i) * 390], i + 100);
+        let new = written() - before - state.len() as u64;
+        assert!(new < 12_000, "{new} bytes written for one changed byte");
+        if i % 4 == 0 {
+            tv.ask("big", "bad", vec![200, 1]).await.unwrap_err();
+        }
+        if i % 5 == 0 {
+            // Nothing left to write when it goes to sleep.
+            let before = written();
+            let hash = evict().await;
+            assert_eq!(written(), before);
+            let asleep = sieveplate_store::get_snapshot(&tv.store, &hash);
+            assert_eq!(asleep.unwrap().unwrap(), state);
+        }
+    }
+}
