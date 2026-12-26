@@ -37,8 +37,9 @@ fixed are in [limitations-history.md](limitations-history.md).
 
 ## Security
 
-- **No built-in HTTPS** for the HTTP API, and only `http://` for S3 storage.
-  Put TLS in front, or use a private network. Links between hosts
+- **HTTPS is off until you give it certificates** ([tls.md](tls.md)). Without
+  them the HTTP API and an `http://` storage address can be read on the
+  network. Not tested against AWS S3 itself, only MinIO. Links between hosts
   (`[network]`) are always encrypted.
 - **Rust cells share the host's process.** Permissions stop mistakes, not
   hostile code. For that there are `process` and `wasm` cells.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import ssl
 from typing import Any, Callable, Union
 from urllib.parse import quote, urlsplit
 
@@ -16,7 +17,8 @@ DEFAULT_URL = "http://127.0.0.1:7790"
 
 def connect(url: str | None = None, token: str | None = None, timeout: float = 130) -> Client:
     """A client for a running app. ``url`` defaults to ``SIEVEPLATE_URL`` or
-    http://127.0.0.1:7790, ``token`` to ``SIEVE_API_TOKEN``."""
+    http://127.0.0.1:7790, ``token`` to ``SIEVE_API_TOKEN``. For an https
+    address with a certificate of your own, SSL_CERT_FILE names the authority."""
     return Client(
         url or os.environ.get("SIEVEPLATE_URL") or DEFAULT_URL,
         token or os.environ.get("SIEVE_API_TOKEN"),
@@ -30,7 +32,8 @@ class Client:
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError(f"{url!r} is not an http(s) address")
         self.url = url.rstrip("/")
-        self._make = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        # Reading the authorities takes longer than a call: once is enough.
+        self._tls = ssl.create_default_context() if u.scheme == "https" else None
         self._host, self._port, self._base = u.hostname, u.port, u.path.rstrip("/")
         self._token, self._timeout = token, timeout
 
@@ -56,7 +59,11 @@ class Client:
         headers = {"content-type": "application/json"}
         if self._token:
             headers["authorization"] = f"Bearer {self._token}"
-        c = self._make(self._host, self._port, timeout=self._timeout)
+        c: http.client.HTTPConnection
+        if self._tls:
+            c = http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout, context=self._tls)
+        else:
+            c = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
         try:
             c.request(method, self._base + path, body, headers)
             r = c.getresponse()

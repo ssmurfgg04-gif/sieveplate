@@ -15,3 +15,5 @@ os-image/
 .probe-tmp/
 hackathon-cluster/
 hackathon-jepsen/
+# keys made by deploy/make-certs.sh
+/deploy/certs/

@@ -5,7 +5,11 @@ import { CellError, Refused } from "./errors.ts";
 import { calls } from "./turn.ts";
 
 export interface ConnectOptions {
-  /** Defaults to `SIEVEPLATE_URL`, then http://127.0.0.1:7790. */
+  /**
+   * Defaults to `SIEVEPLATE_URL`, then http://127.0.0.1:7790. For an https
+   * address with a certificate of your own, start Node with
+   * `NODE_EXTRA_CA_CERTS` naming the authority.
+   */
   url?: string;
   /** Defaults to `SIEVE_API_TOKEN`. */
   token?: string;

@@ -37,6 +37,9 @@ export SIEVE_API_TOKEN=...
 sieve run -f cluster.toml --root /var/lib/sieve
 ```
 
+Between machines, use `https://` for the API and the store
+([tls.md](tls.md)): a certificate per node, and the addresses above changed.
+
 Optional, for much faster saves: acknowledge a write once a **second
 machine** has it on disk, and let the store follow within 200 ms. Set it on
 every node:

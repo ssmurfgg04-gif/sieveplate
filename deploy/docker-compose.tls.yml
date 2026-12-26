@@ -1,0 +1,39 @@
+# The cluster of docker-compose.yml with HTTPS everywhere: clients to nodes,
+# node to node, nodes to MinIO.
+#   deploy/make-certs.sh deploy/certs minio n1=n1,127.0.0.1 n2=n2,127.0.0.1 n3=n3,127.0.0.1
+#   chmod 644 deploy/certs/{minio,n1,n2,n3}.key   # read by the containers' users; the folder stays closed
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tls.yml up -d --build
+#   curl --cacert deploy/certs/ca.pem https://127.0.0.1:7791/v1/ready
+# Restart the containers one by one after renewing certificates.
+
+x-tls: &tls
+  SIEVE_S3_ENDPOINT: https://minio:9000
+  SIEVE_S3_CA_FILE: /certs/ca.pem
+  SIEVE_PEER_CA_FILE: /certs/ca.pem
+  SIEVE_API_TLS_CERT: /certs/node.pem
+  SIEVE_API_TLS_KEY: /certs/node.key
+
+services:
+  minio:
+    command: ["server", "--certs-dir", "/certs", "/data"]
+    volumes:
+      - ./certs/minio.pem:/certs/public.crt:ro
+      - ./certs/minio.key:/certs/private.key:ro
+  n1:
+    environment: { <<: *tls, SIEVE_API_URL: "https://127.0.0.1:7791" }
+    volumes:
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - ./certs/n1.pem:/certs/node.pem:ro
+      - ./certs/n1.key:/certs/node.key:ro
+  n2:
+    environment: { <<: *tls, SIEVE_API_URL: "https://127.0.0.1:7792" }
+    volumes:
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - ./certs/n2.pem:/certs/node.pem:ro
+      - ./certs/n2.key:/certs/node.key:ro
+  n3:
+    environment: { <<: *tls, SIEVE_API_URL: "https://127.0.0.1:7793" }
+    volumes:
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - ./certs/n3.pem:/certs/node.pem:ro
+      - ./certs/n3.key:/certs/node.key:ro

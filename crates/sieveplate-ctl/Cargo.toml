@@ -61,11 +61,14 @@ mimalloc = "0.1"
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 # Client for messages between the nodes of a cluster (already in the lock
 # file through sieveplate-cells).
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [dev-dependencies]
+rcgen.workspace = true
 futures.workspace = true
 
 # Linux kernel sandboxing (seccomp, Landlock): not built elsewhere.
