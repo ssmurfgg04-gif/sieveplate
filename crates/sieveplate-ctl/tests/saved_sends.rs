@@ -553,6 +553,19 @@ async fn a_flapping_link_loses_and_doubles_nothing() {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
+    let n = settle_numbers(&hb, "two", "to", sent).await.len() as u64;
+    if n < sent {
+        let peers = ha.fabric.peers();
+        hb.fabric.crash_links();
+        let t0 = Instant::now();
+        let m = settle_numbers(&hb, "two", "to", sent).await.len() as u64;
+        panic!(
+            "DIAG {} of {sent} missing after 20 s, sender's links {peers:?}; cut once more: {} missing after {:.1?}",
+            sent - n,
+            sent as i64 - m as i64,
+            t0.elapsed()
+        );
+    }
     assert_each_once(&hb, "two", "to", sent).await;
     wait_settled(&ha).await;
     ha.shutdown().await;
