@@ -59,7 +59,7 @@ jobs:
       - name: run
         env:
           CASE: ${{ matrix.case }}
-          ROUNDS: ${{ fromJSON('{"storm": 2, "state": 3, "ledger": 3, "turns": 7, "memory": 1, "cells": 5}')[matrix.case] }}
+          ROUNDS: ${{ fromJSON('{"storm":2, "state":3, "ledger":3, "turns":7, "memory":1, "cells":5}')[matrix.case] }}
         run: |
           mkdir -p out bench-disk
           { nproc; grep -m1 'model name' /proc/cpuinfo; df -T "$PWD" | tail -1; } | tee out/machine.txt
