@@ -26,6 +26,13 @@ aimed at nonexistent cells generated further failures forever.
 4. **Timeouts remain** only as a last-resort liveness net at call sites;
    they are not the error-handling mechanism.
 
+Since 26 December 2026 the decision also holds in four places where it did
+not. A failure travels down a chain: what is piped onto a failed, cancelled or
+unknown promise fails with it. A continuation that cannot be delivered fails
+its promise. A fault carries the id of the promise it fails, and goes to a
+waiting caller on another host even if that caller is not a cell. A message
+that a host receives over a link and cannot deliver fails its caller too.
+
 ## Consequences
 
 - Callers get precise error reasons; retries become policy, not guessing.
