@@ -854,8 +854,8 @@ impl Vat {
     }
 
     /// Wake a sleeping cell (restore from CAS) if present. On rebuild
-    /// error the stub stays consumed (same as the previous inline paths):
-    /// the caller signals failure for this envelope.
+    /// error the cell stays asleep and the caller signals failure for this
+    /// envelope.
     fn wake_if_sleeping(&mut self, cname: &str) -> Result<WakeOutcome, CellError> {
         match self.entries.get(cname) {
             Some(VatEntry::Live(_)) => return Ok(WakeOutcome::AlreadyLive),
