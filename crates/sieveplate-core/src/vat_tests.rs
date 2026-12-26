@@ -671,6 +671,40 @@ async fn committed_outbox_is_durable_and_failed_delivery_goes_to_relay() {
     assert_eq!(tv.mirror.load(Ordering::SeqCst), 1);
 }
 
+/// An answer to a caller on this host needs no place in the outbox: the
+/// caller waits in memory, so after a crash nobody is left to get it. The
+/// turn then writes one object, not two. A caller on another host may
+/// outlive us, so its answer is kept as ever.
+#[tokio::test]
+async fn an_answer_is_kept_on_disk_only_for_a_caller_on_another_host() {
+    let tv = TestVat::new();
+    tv.inject().await;
+    let pid = tv.promises.mint();
+    tv.send("inc", pid).await;
+    let r = tv.promises.waiter(pid).await.unwrap();
+    assert_eq!(r.unwrap(), 1u64.to_le_bytes().to_vec());
+
+    let far = tv.promises.mint();
+    let env = Envelope::new(Port::new("h", "v", "ctr"), "inc", Vec::new())
+        .with_from(Port::new("elsewhere", "", ""))
+        .with_reply_to(far);
+    tv.handle.send_env(env).await.unwrap();
+    let r = tv.promises.waiter(far).await.unwrap();
+    assert_eq!(r.unwrap(), 2u64.to_le_bytes().to_vec());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let recs = tv.log.records().unwrap();
+    let expanded = sieveplate_store::expand_turn_batches(&recs);
+    let has = |r: &sieveplate_store::EventRecord, k: &str| r.attrs.iter().any(|(a, _)| a == k);
+    let turns: Vec<_> = expanded.iter().filter(|r| r.kind == "turn.ok").collect();
+    assert_eq!(turns.len(), 2);
+    assert!(has(turns[0], "snap"));
+    assert!(!has(turns[0], "outbox") && !has(turns[0], "oseq"));
+    assert!(has(turns[1], "outbox") && has(turns[1], "oseq"));
+    let marks = recs.iter().filter(|r| r.kind == "outbox.del").count();
+    assert_eq!(marks, 1, "only what is in the outbox gets a mark");
+}
+
 /// The relay's boot scan reports each vat's durable outbox sequence
 /// watermark; a vat resumed from it never reuses an `oseq` after a
 /// restart, keeping `(vat, oseq)` a stable recovery key.
@@ -1802,12 +1836,11 @@ async fn a_whole_state_cell_saves_only_the_chunks_it_changed() {
     };
     tv.ask("big", "set", vec![0, 1]).await.unwrap();
     for i in 1..20u8 {
-        // The reply is stored too, all 100 KB of it (as an outbox object).
         let before = written();
         let state = tv.ask("big", "set", vec![i, i + 100]).await.unwrap();
         assert_eq!(saved(), state);
         assert_eq!(state[usize::from(i) * 390], i + 100);
-        let new = written() - before - state.len() as u64;
+        let new = written() - before;
         assert!(new < 12_000, "{new} bytes written for one changed byte");
         if i % 4 == 0 {
             tv.ask("big", "bad", vec![200, 1]).await.unwrap_err();

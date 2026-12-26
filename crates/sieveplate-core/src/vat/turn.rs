@@ -736,9 +736,13 @@ impl Vat {
         // content-addressed object so the snapshot and the outgoing
         // messages reach disk in ONE store flush (one fsync batch), and the
         // `turn.ok` record pins the outbox by hash. Empty turns skip the
-        // object entirely — the no-send hot path pays nothing.
+        // object entirely — the no-send hot path pays nothing. So does a
+        // turn that only answers a caller on this host: the caller waits in
+        // memory, and after a crash nobody is left to get the answer.
+        let only_answers_here = matches!(&durable[..],
+            [e] if e.kind == Envelope::KIND_REPLY && e.to.host == self.host);
         let mut outbox_attr: Option<(String, u64, usize)> = None;
-        if !durable.is_empty() {
+        if !durable.is_empty() && !only_answers_here {
             let payload = bincode::serialize(durable)
                 .map_err(|e| CellError::Store(format!("outbox encode failed: {e}")))?;
             let oh = self.store.put_deferred(&payload).map_err(CellError::from)?;
@@ -911,14 +915,16 @@ impl Vat {
         self.metrics.sample(crate::metrics::Ser::TurnUs, elapsed_us);
     }
 
-    /// Hand one item of a committed outbox to the fabric.
+    /// Hand one item of a committed outbox to the fabric. `oseq` 0: an answer
+    /// that was not worth a place in the outbox (see `stage_turn`), so there
+    /// is nothing to mark and nothing to retry.
     async fn deliver_committed(&mut self, item: Envelope, oseq: u64, idx: u32) {
         // Who marks it delivered: its receiver, unless nobody will (a reply
         // has no key, an older host gives no receipts).
         let keyed = item.dedup.is_some();
         let here = item.to.host == self.host;
         let receipt = keyed && !here && self.fabric.receipts(&item.to.host) != Receipts::Never;
-        let mark_now = !keyed || !(here || receipt);
+        let mark_now = oseq > 0 && (!keyed || !(here || receipt));
         let item = match self.fabric.deliver_now(item) {
             None => {
                 self.metrics.inc(crate::metrics::Ctr::OutboxDelivered, 1);
@@ -929,7 +935,7 @@ impl Vat {
             }
             Some(item) => item,
         };
-        let kept = self.relay.is_some().then(|| OutboxItem {
+        let kept = (oseq > 0 && self.relay.is_some()).then(|| OutboxItem {
             vat: self.name.clone(),
             oseq,
             idx,
