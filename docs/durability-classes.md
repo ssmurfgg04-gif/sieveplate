@@ -128,8 +128,8 @@ F 53->1,334. Recovery cost now includes replaying at most 64 deltas.
 
 Cells whose state is opaque bytes to the host (process and WebAssembly cells,
 and every cell in cluster mode) are saved as a list of the bytes that differ
-from the save before, when their state is larger than 4 KiB and that list is
-smaller than half of it:
+from the save before, when their state is larger than 4 KiB (16 KiB in a
+cluster) and that list is smaller than half of it:
 
 - **On one machine** the state is a chain of links in the blob store
   (`sieveplate_store::patchchain`). After 64 links, or once the links add up
