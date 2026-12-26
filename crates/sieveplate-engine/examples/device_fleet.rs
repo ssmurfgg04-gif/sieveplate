@@ -88,7 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     for i in 0..n {
         let vat = vats[i % vats_n].clone();
-        host.create_cell(&CellSpec {
+        host.create_cell_deferred(&CellSpec {
             name: format!("dev{i}"),
             vat,
             template: TEMPLATE.into(),

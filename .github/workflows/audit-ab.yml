@@ -11,7 +11,10 @@ on:
     inputs:
       base:
         description: "commit to compare against"
-        default: "004ac28"
+        default: "7632e6a"
+      cases:
+        description: "which ones, as a JSON list"
+        default: '["storm", "state", "ledger", "turns", "memory", "cells"]'
 
 permissions:
   contents: read
@@ -22,7 +25,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  BASE: ${{ inputs.base || '004ac28' }}
+  BASE: ${{ inputs.base || '7632e6a' }}
 
 jobs:
   ab:
@@ -32,33 +35,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { case: storm, rounds: 2 }
-          - { case: state, rounds: 3 }
-          - { case: ledger, rounds: 3 }
-          - { case: turns, rounds: 7 }
-          - { case: memory, rounds: 1 }
+        case: ${{ fromJSON(inputs.cases || '["storm", "state", "ledger", "turns", "memory", "cells"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - uses: ./.github/actions/rust-setup
       - name: build both trees (same bench files)
+        env:
+          # (million_cells needs a base with `create_cell_deferred`.)
+          EX: ${{ matrix.case == 'memory' && 'million_cells' || 'audit_bench' }}
         run: |
-          B="--release -p sieveplate-engine --no-default-features --example audit_bench --example million_cells"
+          B="--release -p sieveplate-engine --no-default-features --example $EX"
           cargo build $B
           mkdir -p /tmp/after /tmp/before
-          cp target/release/examples/{audit_bench,million_cells} /tmp/after
+          cp target/release/examples/$EX /tmp/after
           git worktree add /tmp/before-src "$BASE"
-          cp crates/sieveplate-engine/examples/{audit_bench,million_cells}.rs /tmp/before-src/crates/sieveplate-engine/examples/
+          cp crates/sieveplate-engine/examples/$EX.rs /tmp/before-src/crates/sieveplate-engine/examples/
           cd /tmp/before-src && export CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before
           cargo build $B
-          cp $CARGO_TARGET_DIR/release/examples/{audit_bench,million_cells} /tmp/before
+          cp $CARGO_TARGET_DIR/release/examples/$EX /tmp/before
           rm -rf "$GITHUB_WORKSPACE"/target "$GITHUB_WORKSPACE"/target-before
       - name: run
         env:
           CASE: ${{ matrix.case }}
-          ROUNDS: ${{ matrix.rounds }}
+          ROUNDS: ${{ fromJSON('{"storm": 2, "state": 3, "ledger": 3, "turns": 7, "memory": 1, "cells": 5}')[matrix.case] }}
         run: |
           mkdir -p out bench-disk
           { nproc; grep -m1 'model name' /proc/cpuinfo; df -T "$PWD" | tail -1; } | tee out/machine.txt

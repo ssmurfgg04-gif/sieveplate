@@ -455,8 +455,9 @@ pub async fn boot_from_spec(spec: &SystemSpec, root: &str) -> Result<Booted> {
             if already.contains(&format!("{}/{}", cs.vat, cs.name)) {
                 continue;
             }
-            host.create_cell(cs).await?;
+            host.create_cell_deferred(cs).await?;
         }
+        host.log.flush()?;
     }
 
     if let (Some(cfg), Some(w)) = (&web_search, spec.web_search_on()) {

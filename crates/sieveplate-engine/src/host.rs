@@ -278,6 +278,8 @@ pub struct Host {
     /// Objects found unreachable by the last GC pass; a later pass deletes
     /// only objects still unreachable then (see `gc_pass`).
     gc_candidates: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// See [`Host::name_lock`].
+    names: [tokio::sync::Mutex<()>; 64],
     boot_table: Arc<BootTable>,
 }
 
@@ -613,6 +615,7 @@ impl Host {
             compactor: Mutex::new(None),
             gc_worker: Mutex::new(None),
             gc_candidates: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            names: std::array::from_fn(|_| Default::default()),
             boot_table,
         })
     }
@@ -824,7 +827,63 @@ impl Host {
     /// `isolation = Process` spawns a jailed OS process instead;
     /// `isolation = Wasm` instantiates a Wasmtime WASI module (template
     /// must be `wasm:<path>` or `cas:<hash>`, ADR-0008).
+    ///
+    /// On return the cell is on disk: a crash or a power cut does not undo
+    /// it. Creates and destroys that wait at the same time share one sync.
+    /// If the record cannot be saved the error says so, and the cell goes
+    /// again (as with any failed fsync, the record may still have reached
+    /// the disk). To make many cells one after another, use
+    /// [`Host::create_cell_deferred`] or `VatCtrl::CreateMany`.
     pub async fn create_cell(&self, spec: &CellSpec) -> Result<(), CellError> {
+        self.create_cell_deferred(spec).await?;
+        let saved = self.saved(&spec.vat).await;
+        self.kept_if(saved, &spec.vat, &spec.name).await
+    }
+
+    /// Held while a thread cell is logged and put into its vat, or taken
+    /// out: two steps for a new cell, and a removal of its predecessor must
+    /// not come between them, or the log ends with it. Not held for the sync.
+    async fn name_lock(&self, vat: &str, name: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash as _, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (vat, name).hash(&mut h);
+        self.names[h.finish() as usize % self.names.len()]
+            .lock()
+            .await
+    }
+
+    /// Wait until what `vat` and this host have logged is on disk. Off the
+    /// async workers; calls that overlap share the sync.
+    async fn saved(&self, vat: &str) -> Result<(), CellError> {
+        let log = self.log.for_shard(vat)?;
+        tokio::task::spawn_blocking(move || log.flush())
+            .await
+            .map_err(|e| CellError::Other(format!("log sync task: {e}")))?
+            .map_err(CellError::from)
+    }
+
+    /// The end of making a cell: it goes again if it was not `saved`.
+    async fn kept_if(
+        &self,
+        saved: Result<(), CellError>,
+        vat: &str,
+        name: &str,
+    ) -> Result<(), CellError> {
+        let Err(e) = saved else {
+            return Ok(());
+        };
+        tracing::error!(cell = %name, vat = %vat, error = %e, "cell not saved");
+        // (Refused if the vat's own log has failed. That vat saves nothing
+        // more until the host is started again, and then the cell is gone.)
+        let _ = self.remove_cell(vat, name).await;
+        Err(CellError::Store(format!("cell not saved: {e}")))
+    }
+
+    /// [`Host::create_cell`] without waiting for the disk: the cell is on
+    /// disk with the next durable write in its vat, or the next
+    /// `log.flush()`. For many cells made one after another, and for
+    /// callers that save something in the cell right away.
+    pub async fn create_cell_deferred(&self, spec: &CellSpec) -> Result<(), CellError> {
         // Names become path components (wasm-state/<vat>/<cell>, proc
         // state): reject traversal before anything touches disk (SA-04).
         sieveplate_core::validate_name("vat", &spec.vat)?;
@@ -933,6 +992,7 @@ impl Host {
         // The spec record goes in BEFORE the inject so a fast first turn's
         // `turn.ok` can never precede it in the log (replay ignores
         // snapshots for cells it has no spec for).
+        let _name = self.name_lock(&spec.vat, &spec.name).await;
         self.log_spec(
             &spec.vat,
             &spec.name,
@@ -1822,7 +1882,19 @@ impl Host {
     /// its migrated capability table and persist policy, and audit the
     /// arrival. Routing does NOT move automatically: the fabric learns the
     /// new owner when the source host destroys its copy and peers refresh.
+    ///
+    /// On return the cell is on disk here, so the source may go.
     pub async fn import_cell(&self, export: CellExport) -> Result<Hash, CellError> {
+        let (vat, name) = (export.vat.clone(), export.cell.name.clone());
+        let hash = self.import_cell_deferred(export).await?;
+        let saved = self.saved(&vat).await;
+        self.kept_if(saved, &vat, &name).await?;
+        Ok(hash)
+    }
+
+    /// [`Host::import_cell`] without waiting for the disk, as
+    /// [`Host::create_cell_deferred`].
+    pub async fn import_cell_deferred(&self, export: CellExport) -> Result<Hash, CellError> {
         sieveplate_core::validate_name("vat", &export.vat)?;
         sieveplate_core::validate_name("cell", &export.cell.name)?;
         // Same chunking rule as the source, so the snapshot hash (manifest
@@ -1861,6 +1933,7 @@ impl Host {
             audit: export.cell.audit,
             ..Default::default()
         };
+        let _name = self.name_lock(&export.vat, &export.cell.name).await;
         self.log_spec(
             &export.vat,
             &export.cell.name,
@@ -1957,28 +2030,45 @@ impl Host {
     }
 
     /// Destroy a cell (terminates it; content-addressed state remains).
-    /// A log that has failed refuses it, and the cell stays. Like the record
-    /// of [`Host::create_cell`], the one of the removal is not waited for:
-    /// it is on disk with the next durable write. (A batch in one vat,
-    /// `VatCtrl::DestroyMany`, does wait.)
+    ///
+    /// On return the removal is on disk: a crash or a power cut does not
+    /// bring the cell back. A log that has failed refuses, and the cell
+    /// stays. If only the sync fails the cell is gone here, and the error
+    /// says that a restart may bring it back.
     pub async fn destroy_cell(&self, vat: &str, name: &str) -> Result<(), CellError> {
-        let log_removal = || -> Result<(), CellError> {
-            self.log
-                .append_attrs("cell.destroy", &[("cell", name), ("vat", vat)])
-                .map_err(CellError::from)
-        };
-        #[cfg(feature = "wasm")]
-        if self.wasms.is_wasm_cell(vat, name) {
-            log_removal()?;
-            return self.wasms.destroy(&self.fabric, vat, name);
-        }
-        if self.procs.is_proc_cell(vat, name) {
-            log_removal()?;
-            return self.procs.destroy(vat, name).await;
-        }
+        self.destroy_cell_deferred(vat, name).await?;
+        self.saved(vat).await.map_err(|e| {
+            CellError::Store(format!(
+                "removal of the cell not saved, a restart may bring it back: {e}"
+            ))
+        })
+    }
+
+    /// [`Host::destroy_cell`] without waiting for the disk: the removal is
+    /// on disk with the next durable write in the vat, or the next
+    /// `log.flush()`.
+    pub async fn destroy_cell_deferred(&self, vat: &str, name: &str) -> Result<(), CellError> {
         if let Some(e) = self.log.failure() {
             return Err(e.into());
         }
+        if self.is_wasm_cell(vat, name) || self.procs.is_proc_cell(vat, name) {
+            self.log
+                .append_attrs("cell.destroy", &[("cell", name), ("vat", vat)])?;
+        }
+        self.remove_cell(vat, name).await
+    }
+
+    /// Take a cell away. A thread cell's vat logs that itself, in the same
+    /// step: whatever is logged for a new cell of the name comes after.
+    async fn remove_cell(&self, vat: &str, name: &str) -> Result<(), CellError> {
+        #[cfg(feature = "wasm")]
+        if self.wasms.is_wasm_cell(vat, name) {
+            return self.wasms.destroy(&self.fabric, vat, name);
+        }
+        if self.procs.is_proc_cell(vat, name) {
+            return self.procs.destroy(vat, name).await;
+        }
+        let _name = self.name_lock(vat, name).await;
         let (tx, rx) = oneshot::channel();
         self.vat_handle(vat)?
             .ctrl(VatCtrl::Destroy {
@@ -1987,8 +2077,7 @@ impl Host {
             })
             .await?;
         rx.await
-            .map_err(|_| CellError::VatClosed(vat.to_string()))??;
-        log_removal()
+            .map_err(|_| CellError::VatClosed(vat.to_string()))?
     }
 
     /// Snapshot a cell now; returns the content hash.
@@ -2053,8 +2142,24 @@ impl Host {
         hash: &Hash,
         persist_on_turn: bool,
     ) -> Result<(), CellError> {
+        self.restore_cell_deferred(vat, name, template, hash, persist_on_turn)
+            .await?;
+        let saved = self.saved(vat).await;
+        self.kept_if(saved, vat, name).await
+    }
+
+    /// [`Host::restore_cell`] without waiting for the disk, as
+    /// [`Host::create_cell_deferred`].
+    pub async fn restore_cell_deferred(
+        &self,
+        vat: &str,
+        name: &str,
+        template: &str,
+        hash: &Hash,
+        persist_on_turn: bool,
+    ) -> Result<(), CellError> {
         let caps = self.caps_for_snapshot(vat, name, hash)?;
-        self.restore_cell_with_caps(vat, name, template, hash, persist_on_turn, caps)
+        self.restore_with_caps_deferred(vat, name, template, hash, persist_on_turn, caps)
             .await
     }
 
@@ -2103,6 +2208,21 @@ impl Host {
         persist_on_turn: bool,
         caps: CapTable,
     ) -> Result<(), CellError> {
+        self.restore_with_caps_deferred(vat, name, template, hash, persist_on_turn, caps)
+            .await?;
+        let saved = self.saved(vat).await;
+        self.kept_if(saved, vat, name).await
+    }
+
+    async fn restore_with_caps_deferred(
+        &self,
+        vat: &str,
+        name: &str,
+        template: &str,
+        hash: &Hash,
+        persist_on_turn: bool,
+        caps: CapTable,
+    ) -> Result<(), CellError> {
         sieveplate_core::validate_name("vat", vat)?;
         sieveplate_core::validate_name("cell", name)?;
         // Chain-aware: `hash` may name a delta head (a `turn.ok` snap).
@@ -2115,6 +2235,7 @@ impl Host {
             persist_on_turn,
             ..Default::default()
         };
+        let _name = self.name_lock(vat, name).await;
         self.log_spec(
             vat,
             name,

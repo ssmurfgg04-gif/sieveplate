@@ -104,7 +104,7 @@ pub fn node(a: &[String]) -> anyhow::Result<()> {
             &root,
         )?);
         for j in 0..ncells {
-            host.create_cell(&CellSpec {
+            host.create_cell_deferred(&CellSpec {
                 name: format!("c{j}"),
                 vat: format!("v{}", j % 2),
                 template: "builtin:counter".into(),

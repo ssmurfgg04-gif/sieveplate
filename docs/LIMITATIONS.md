@@ -59,9 +59,6 @@ The full model: [SECURITY.md](../SECURITY.md).
 - **`fast` cells** can lose what they last confirmed, and messages they sent,
   if the process dies ([classes](durability-classes.md)).
 - **Replies, and calls waiting for an answer**, live in memory only.
-- **Creating or destroying one cell does not wait for the disk.** The record is
-  saved with the next durable write on that host, so a power cut right after it
-  can undo it. Batches within one vat do wait.
 - **Repeats are recognised within limits.** A vat remembers the last 100,000
   message keys. A message sent again after more than that is applied again.
 - **Process cells answer before their save is on disk**, unless the turn also

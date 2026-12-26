@@ -71,7 +71,7 @@ async fn create_all(
         let (h, permit) = (host.clone(), sem.clone().acquire_owned().await?);
         let name = format!("{prefix}{i}");
         js.spawn(async move {
-            h.create_cell(&spec(name.clone(), sleep_after_ms, persist))
+            h.create_cell_deferred(&spec(name.clone(), sleep_after_ms, persist))
                 .await?;
             if put_bytes > 0 {
                 let v: String = crate::blob(i as u64 + 1, put_bytes / 2)

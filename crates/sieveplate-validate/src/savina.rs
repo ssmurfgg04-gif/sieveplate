@@ -366,7 +366,7 @@ async fn build(rig: &Rig, plan: &Plan) -> anyhow::Result<Vec<Port>> {
             .collect();
         let audit = *AUDIT.lock().unwrap_or_else(|p| p.into_inner());
         rig.host
-            .create_cell(&CellSpec {
+            .create_cell_deferred(&CellSpec {
                 name: name.clone(),
                 vat: ports[i].vat.to_string(),
                 template: TEMPLATE.into(),
@@ -583,7 +583,7 @@ async fn iteration(
     }
     let run_ms = t0.elapsed().as_secs_f64() * 1e3;
     for (i, name) in plan.names.iter().enumerate() {
-        let _ = rig.host.destroy_cell(&ports[i].vat, name).await;
+        let _ = rig.host.destroy_cell_deferred(&ports[i].vat, name).await;
     }
     // Keep the event log bounded across iterations (millions of turn.ok
     // records per iteration); compaction is outside the timed region.

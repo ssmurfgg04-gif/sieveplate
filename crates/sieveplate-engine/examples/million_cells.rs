@@ -110,10 +110,10 @@ fn main() {
             };
             if (i as usize) < sample {
                 let s = Instant::now();
-                host.create_cell(&cell).await.unwrap();
+                host.create_cell_deferred(&cell).await.unwrap();
                 lat.push(s.elapsed().as_micros() as u64);
             } else {
-                host.create_cell(&cell).await.unwrap();
+                host.create_cell_deferred(&cell).await.unwrap();
             }
         }
         let create_total = t0.elapsed();
@@ -222,10 +222,10 @@ fn main() {
             let name = format!("m{i}");
             if (i as usize) < sample {
                 let s = Instant::now();
-                host.destroy_cell(&vat_names[(i as usize) % vat_names.len()], &name).await.unwrap();
+                host.destroy_cell_deferred(&vat_names[(i as usize) % vat_names.len()], &name).await.unwrap();
                 del_lat.push(s.elapsed().as_micros() as u64);
             } else {
-                host.destroy_cell(&vat_names[(i as usize) % vat_names.len()], &name).await.unwrap();
+                host.destroy_cell_deferred(&vat_names[(i as usize) % vat_names.len()], &name).await.unwrap();
             }
         }
         let del_total = t3.elapsed();

@@ -51,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             sandbox: Default::default(),
             audit: Default::default(),
         };
-        host.create_cell(&cell).await?;
+        host.create_cell_deferred(&cell).await?;
     }
     let create_ms = t0.elapsed().as_millis();
 

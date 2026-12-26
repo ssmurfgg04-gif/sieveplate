@@ -259,7 +259,8 @@ async fn restore_all(
     let entries = read_manifest(root);
     let mut ok = 0usize;
     for (name, template, hash) in &entries {
-        host.restore_cell(VAT, name, template, hash, false).await?;
+        host.restore_cell_deferred(VAT, name, template, hash, false)
+            .await?;
         ok += 1;
     }
     Ok(ok)
@@ -320,7 +321,7 @@ async fn run_mode(
         let t = Instant::now();
         for i in 0..assets {
             let name = cell_name(i);
-            host.create_cell(&kv_spec(&name, false, Isolation::Thread))
+            host.create_cell_deferred(&kv_spec(&name, false, Isolation::Thread))
                 .await?;
             kv_put(&host, &name, "lifecycle", "commissioned").await?;
             kv_put(&host, &name, "peak_kw", &format!("{:.2}", peak_kw(i))).await?;

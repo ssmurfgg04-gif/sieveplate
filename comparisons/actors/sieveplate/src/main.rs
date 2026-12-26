@@ -311,7 +311,7 @@ impl Rig {
         max_restarts: u32,
     ) -> Result<(), String> {
         self.host
-            .create_cell(&CellSpec {
+            .create_cell_deferred(&CellSpec {
                 name: port.cell.to_string(),
                 vat: port.vat.to_string(),
                 template: template.into(),
@@ -555,7 +555,7 @@ async fn mixed(cfg: &Cfg, p: &Params) -> Result<Iter, String> {
                 }
                 std::hint::black_box(rig.ask(&port, "compute", cp.clone()).await?);
                 rig.host
-                    .destroy_cell(&port.vat, &port.cell)
+                    .destroy_cell_deferred(&port.vat, &port.cell)
                     .await
                     .map_err(e)?;
                 lat.push(t.elapsed().as_secs_f64() * 1e6);

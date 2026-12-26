@@ -108,7 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let host = make_host(&root).await?;
         if mode != "send" {
             for i in 0..devices {
-                host.create_cell(&CellSpec {
+                host.create_cell_deferred(&CellSpec {
                     name: format!("dev{i}"),
                     vat: VAT.into(),
                     template: "builtin:counter".into(),
@@ -128,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let manifest = read_manifest(&root)?;
                 for (name, hash, _) in &manifest {
                     let _ = host
-                        .restore_cell(VAT, name, "builtin:counter", hash, false)
+                        .restore_cell_deferred(VAT, name, "builtin:counter", hash, false)
                         .await;
                 }
             }
@@ -185,7 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             expected += *exp;
             // restore from manifest snapshot (works after restart/eviction)
             let _ = host
-                .restore_cell(VAT, name, "builtin:counter", hash, false)
+                .restore_cell_deferred(VAT, name, "builtin:counter", hash, false)
                 .await;
             let v = host
                 .fabric

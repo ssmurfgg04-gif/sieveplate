@@ -39,8 +39,8 @@ async fn stop(h: Host) {
     h.shutdown().await;
 }
 
-async fn counter(host: &Host, name: &str) {
-    host.create_cell(&CellSpec {
+fn spec(name: &str) -> CellSpec {
+    CellSpec {
         name: name.into(),
         vat: "core".into(),
         template: "builtin:counter".into(),
@@ -51,9 +51,11 @@ async fn counter(host: &Host, name: &str) {
         isolation: Isolation::Thread,
         sandbox: Default::default(),
         audit: Default::default(),
-    })
-    .await
-    .unwrap();
+    }
+}
+
+async fn counter(host: &Host, name: &str) {
+    host.create_cell(&spec(name)).await.unwrap();
 }
 
 /// Call a cell of `on` from `from`.
@@ -258,4 +260,103 @@ async fn failures_come_back_across_a_link() {
     assert!(started.elapsed() < LIMIT / 2, "somebody waited it out");
     a.shutdown().await;
     b.shutdown().await;
+}
+
+/// Creating or destroying one cell is answered once it is on disk: if the
+/// disk refuses, the caller hears of it.
+#[tokio::test]
+async fn one_cell_is_made_or_destroyed_on_disk_before_the_answer() {
+    for step in ["create", "destroy", "import", "restore"] {
+        let dir = root(&format!("one-{step}"));
+        let h = host("a", &dir);
+        counter(&h, "kept").await;
+        add(&h, "kept", 2).await;
+        let export = h.export_cell("core", "kept").await.unwrap();
+        let hash = export.cell.snapshot_hash.clone();
+        // The host's shard holds what a new cell is, the vat's its end.
+        let vat = h.log.for_shard("core").unwrap();
+        let log = if step == "destroy" { &vat } else { &h.log };
+        log.inject_sync_faults(1);
+        let e = match step {
+            "create" => h.create_cell(&spec("new")).await,
+            "destroy" => h.destroy_cell("core", "kept").await,
+            "import" => {
+                let mut export = export;
+                export.cell.name = "new".into();
+                h.import_cell(export).await.map(drop)
+            }
+            _ => {
+                h.restore_cell("core", "new", "builtin:counter", &hash, true)
+                    .await
+            }
+        };
+        let e = e.expect_err(step).to_string();
+        assert!(e.contains("not saved"), "{step}: {e}");
+        assert!(call(&h, "a", "new", "get", vec![]).await.is_err(), "{step}");
+        drop(vat);
+        stop(h).await;
+    }
+}
+
+/// Many at once share the wait for the disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cells_made_at_the_same_time_share_a_sync() {
+    let dir = root("shared-sync");
+    let h = Arc::new(host("a", &dir));
+    h.log.set_fsync_round_delay(Duration::from_millis(20));
+    let names: Vec<String> = (0..100).map(|i| format!("c{i}")).collect();
+    let before = h.log.fsync_stats();
+    let mut all = tokio::task::JoinSet::new();
+    for n in names.clone() {
+        let h = Arc::clone(&h);
+        all.spawn(async move {
+            h.create_cell(&spec(&n)).await.unwrap();
+            h.destroy_cell("core", &n).await.unwrap();
+        });
+    }
+    while let Some(r) = all.join_next().await {
+        r.unwrap();
+    }
+    let rounds = h.log.fsync_stats().rounds - before.rounds;
+    assert!((2..100).contains(&rounds), "{rounds} syncs for 200 answers");
+    stop(Arc::try_unwrap(h).ok().unwrap()).await;
+}
+
+/// A cell destroyed and made anew at the same moment: whichever came last
+/// holds after a restart too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn destroying_and_making_a_cell_at_once_leaves_what_the_log_says() {
+    let dir = root("again");
+    let h = Arc::new(host("a", &dir));
+    let names: Vec<String> = (0..300).map(|i| format!("c{i}")).collect();
+    let mut all = tokio::task::JoinSet::new();
+    for n in names.clone() {
+        h.create_cell_deferred(&spec(&n)).await.unwrap();
+        let (a, b, m) = (Arc::clone(&h), Arc::clone(&h), n.clone());
+        all.spawn(async move { a.create_cell(&spec(&n)).await.unwrap() });
+        all.spawn(async move { b.destroy_cell("core", &m).await.unwrap() });
+    }
+    while let Some(r) = all.join_next().await {
+        r.unwrap();
+    }
+    let mut live = Vec::new();
+    for n in &names {
+        if call(&h, "a", n, "get", vec![]).await.is_ok() {
+            live.push(format!("core/{n}"));
+        }
+    }
+    stop(Arc::try_unwrap(h).ok().unwrap()).await;
+
+    let h = host("a", &dir);
+    let mut back: Vec<String> = h
+        .recover_cells()
+        .await
+        .unwrap()
+        .present()
+        .cloned()
+        .collect();
+    back.sort();
+    live.sort();
+    assert_eq!(back, live);
+    stop(h).await;
 }
