@@ -431,6 +431,7 @@ impl Runner {
             HOMELESS
         };
         let mut wait = Duration::from_millis(20);
+        let mut why = String::new();
         loop {
             let Some(m) = net.attempt(to, m) else {
                 return Err(unavailable("the cell has moved"));
@@ -446,7 +447,16 @@ impl Runner {
                     match self.ask(&other, &ask).await {
                         Ok(Told::Ran(r)) => Ok(r),
                         Ok(Told::NotHere) => Err(NotHere),
-                        Err(e) if e.contains(NOT_SENT) => Err(NotHere),
+                        // Waiting would not change that.
+                        Err(e) if e.contains(NOT_SENT) && e.contains("certificate") => {
+                            Ok(Err(unavailable(format!(
+                                "{to} is on {other}, which cannot be trusted ({e}); the message was not applied"
+                            ))))
+                        }
+                        Err(e) if e.contains(NOT_SENT) => {
+                            why = format!(" ({other} does not answer: {e})");
+                            Err(NotHere)
+                        }
                         Err(e) => Ok(Err(unavailable(format!(
                             "it is not known whether the message was applied: no answer from {other} ({e})"
                         )))),
@@ -480,7 +490,7 @@ impl Runner {
                 }
                 Err(NotHere) if started.elapsed() > patience => {
                     return Err(unavailable(format!(
-                        "no machine has {to} at the moment; the message was not applied"
+                        "no machine has {to} at the moment{why}; the message was not applied"
                     )))
                 }
                 Err(NotHere) => {

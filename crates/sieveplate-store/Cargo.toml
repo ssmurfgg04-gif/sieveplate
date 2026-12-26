@@ -25,3 +25,8 @@ getrandom.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
 parking_lot = "0.12"
+rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

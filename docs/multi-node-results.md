@@ -234,7 +234,8 @@ Columns with slashes: 1.0.0 / one claim, batches / second machine.
   the writes only it had).
 - A request caught by a silent partition can stay stuck for up to the S3
   client's socket timeout (10 s, `SIEVE_S3_IO_TIMEOUT_MS`).
-- The S3 client speaks plain `http://` only: use a private network.
+- Measured over plain `http://`. The S3 client also speaks `https://`:
+  [tls.md](tls.md) has what that costs.
 
 ### Every case
 
@@ -382,8 +383,8 @@ the same 5-node quorum case gave 69-91 durable writes/s in one run and
 - **A request caught by a silent partition can stay stuck for up to the S3
   client's socket timeout** (10 s, `SIEVE_S3_IO_TIMEOUT_MS`) after the
   network heals; the rejoin check waits that long before testing.
-- **The S3 client speaks plain `http://` only.** Use a private network or a
-  local TLS-terminating gateway in front of the bucket.
+- **The S3 client spoke plain `http://` only.** Resolved on Dec 25:
+  [tls.md](tls.md).
 
 ### mesh: steady state (median of 2 passes)
 

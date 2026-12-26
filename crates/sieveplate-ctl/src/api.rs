@@ -22,7 +22,8 @@
 //! bring each other the messages of their cells here (`POST /v1/peer`, sealed
 //! with a key that only readers of the shared store have). With `token_env` set,
 //! every request needs `Authorization: Bearer <token>`; a listener that is
-//! not on loopback must have one (the spec refuses to load otherwise).
+//! not on loopback must have one (the spec refuses to load otherwise). With a
+//! certificate (`crate::tls`) all of this goes over HTTPS.
 
 use std::convert::Infallible;
 use std::io::Read;
@@ -63,13 +64,16 @@ pub struct HttpCarrier {
 }
 
 impl HttpCarrier {
-    pub fn new(token: Option<&[u8]>) -> Self {
+    /// `tls`: whose certificates are accepted from nodes with an `https://`
+    /// address.
+    pub fn new(token: Option<&[u8]>, tls: Arc<rustls::ClientConfig>) -> Self {
         Self {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(2))
                 // Longer than a node lets a batch take.
                 .timeout(Duration::from_secs(20))
                 .redirects(0)
+                .tls_config(tls)
                 .build(),
             token: token.map(|t| String::from_utf8_lossy(t).into_owned()),
             timeout: None,
@@ -145,6 +149,7 @@ pub type MetricsFn = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// A running API listener.
 pub struct ApiServer {
+    pub scheme: &'static str,
     pub local_addr: std::net::SocketAddr,
     pub ready: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
@@ -179,12 +184,21 @@ pub async fn serve(
     token: Option<Vec<u8>>,
     cluster: Option<ClusterCtx>,
     metrics: MetricsFn,
+    https: Option<Arc<crate::tls::Https>>,
 ) -> Result<ApiServer> {
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     let local_addr = listener.local_addr()?;
     if token.is_none() {
         tracing::warn!(addr = %local_addr, "API without a token (loopback only)");
     }
+    if https.is_none() && !local_addr.ip().is_loopback() {
+        tracing::warn!(
+            addr = %local_addr,
+            "API without encryption: the token and all data can be read on the way here; \
+             set SIEVE_API_TLS_CERT and SIEVE_API_TLS_KEY, or keep a proxy with TLS in front"
+        );
+    }
+    let scheme = crate::tls::scheme(&https);
     let ready = Arc::new(AtomicBool::new(true));
     let api = Arc::new(Api {
         cfg,
@@ -200,22 +214,18 @@ pub async fn serve(
             let Ok((sock, _)) = listener.accept().await else {
                 continue;
             };
-            let _ = sock.set_nodelay(true);
-            let api = api.clone();
+            let (api, https) = (api.clone(), https.clone());
             tokio::spawn(async move {
                 let svc = hyper::service::service_fn(move |req| {
                     let api = api.clone();
                     async move { Ok::<_, Infallible>(api.handle(req).await) }
                 });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .timer(hyper_util::rt::TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(10))
-                    .serve_connection(hyper_util::rt::TokioIo::new(sock), svc)
-                    .await;
+                crate::tls::serve(sock, https, Duration::from_secs(10), svc).await;
             });
         }
     });
     Ok(ApiServer {
+        scheme,
         local_addr,
         ready,
         task,

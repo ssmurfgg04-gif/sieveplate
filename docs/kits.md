@@ -84,7 +84,9 @@ those cells had asked for.
 - The promises above hold across machines, tested by killing machines under
   load (`kits/python/tests/test_cluster.py`). An outside call is still only
   repeated after a crash, never because a cell has moved.
-- `SIEVE_API_TOKEN` has to be the same on all of them.
+- `SIEVE_API_TOKEN` has to be the same on all of them. For
+  [HTTPS](tls.md#a-cluster) between them, give each a certificate, as for
+  `sieve run`.
 - Every message is saved in the shared store before it is answered, and
   messages between cells of different machines cross the network, so each takes
   longer than on one machine, though many share one save
@@ -131,7 +133,8 @@ Errors are `{"error": {"code": ..., "message": ...}}`:
 The API listens on `127.0.0.1:7790`. Set `SIEVE_API_TOKEN` (16 characters or
 more) to require it as a bearer token; `--listen` on an address other machines
 can reach refuses to start without one. Without a token, requests from web
-pages are refused. It speaks plain HTTP: put TLS in front of it.
+pages are refused. With
+`SIEVE_API_TLS_CERT` and `SIEVE_API_TLS_KEY` it speaks HTTPS ([tls.md](tls.md)).
 
 ## Operating it
 

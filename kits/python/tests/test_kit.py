@@ -229,6 +229,25 @@ def test_token(monkeypatch):
             connect(c.url, "wrong").cell(Account, "a").read()
 
 
+def test_https(monkeypatch, tmp_path):
+    make = Path(__file__).parents[3] / "deploy" / "make-certs.sh"
+    for d in ("ours", "other"):
+        subprocess.run([make, tmp_path / d, "127.0.0.1"], check=True, stdout=subprocess.DEVNULL)
+    ours = tmp_path / "ours"
+    monkeypatch.setenv("SIEVE_API_TLS_CERT", str(ours / "127.0.0.1.pem"))
+    monkeypatch.setenv("SIEVE_API_TLS_KEY", str(ours / "127.0.0.1.key"))
+    monkeypatch.setenv("SSL_CERT_FILE", str(ours / "ca.pem"))
+    with app.running() as c:
+        assert c.url.startswith("https://127.0.0.1:")
+        assert c.cell(Account, "a").deposit(1) == 1
+        assert c.cell(Account, "a").deposit(1) == 2
+        monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "other" / "ca.pem"))
+        with fails("unavailable", "CERTIFICATE_VERIFY_FAILED"):
+            connect(c.url).cell(Account, "a").read()
+        with fails("unavailable", "not a sieveplate app"):
+            connect(c.url.replace("https:", "http:")).cell(Account, "a").read()
+
+
 # --- restarts -----------------------------------------------------------------
 
 

@@ -93,6 +93,24 @@ Not yet provided: post-quantum **at-rest** encryption (see ADR-0004 §
 "Post-quantum storage note"), a general TLS replacement (SIEVE1 targets
 pinned fabric peers).
 
+## 3a. HTTPS for the API and the storage
+
+Off until configured ([docs/tls.md](docs/tls.md)); then:
+
+- The API of `sieve run` / `sieve kit run` answers on HTTPS only; cluster
+  nodes bring each other messages over it.
+- The S3 client sends nothing to an `https://` endpoint before its
+  certificate has been checked (trusted, valid now, right name). No switch
+  turns the check off and nothing falls back to plain HTTP.
+- TLS 1.2 / 1.3 through rustls; hybrid post-quantum key exchange
+  (X25519MLKEM768) where the peer supports it, P-384 before the 256-bit
+  curves where it does not.
+- Clients are identified by the bearer token, not by certificates.
+
+Saves sent to a second machine are always encrypted (ChaCha20-Poly1305),
+under a key that travels through the bucket: they are as private as the
+connection to the bucket is.
+
 ## 4. Integrity checks (not tamper-proofing)
 
 - **Event log**: hash-chained; opening verifies every record and the

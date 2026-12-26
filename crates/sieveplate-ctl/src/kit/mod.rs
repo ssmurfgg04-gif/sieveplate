@@ -91,6 +91,8 @@ fn token(listen: &std::net::SocketAddr) -> Result<Option<Vec<u8>>> {
 struct Cluster {
     store: String,
     node: String,
+    /// Where the others reach this machine, if that was given.
+    reach: Option<String>,
 }
 
 fn given(arg: &Option<String>, var: &str) -> Option<String> {
@@ -99,7 +101,7 @@ fn given(arg: &Option<String>, var: &str) -> Option<String> {
 }
 
 impl Cluster {
-    fn of(a: &RunArgs) -> Result<Option<Self>> {
+    fn of(a: &RunArgs, https: bool) -> Result<Option<Self>> {
         let Some(store) = given(&a.cluster, "SIEVE_CLUSTER") else {
             return Ok(None);
         };
@@ -110,7 +112,8 @@ impl Cluster {
         if a.lease_ttl_ms < 200 {
             bail!("--lease-ttl-ms must be at least 200");
         }
-        Ok(Some(Cluster { store, node }))
+        let reach = crate::run::reachable(given(&a.advertise, "SIEVE_API_URL"), https)?;
+        Ok(Some(Cluster { store, node, reach }))
     }
 
     /// Cells kept on one machine and cells kept in a shared store are not the
@@ -138,7 +141,9 @@ impl Cluster {
 
 pub async fn run(a: RunArgs) -> Result<()> {
     let token = token(&a.listen)?;
-    let cluster = Cluster::of(&a)?;
+    let https = crate::tls::Https::from_env()?;
+    let peer_tls = crate::tls::for_peers()?;
+    let cluster = Cluster::of(&a, https.is_some())?;
     let launch = Arc::new(worker::Launch {
         cmd: a.worker.clone(),
         ro: a.ro.clone(),
@@ -163,7 +168,11 @@ pub async fn run(a: RunArgs) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(a.listen)
         .await
         .with_context(|| format!("cannot listen on {}", a.listen))?;
-    let url = format!("http://{}", listener.local_addr()?);
+    let url = format!(
+        "{}://{}",
+        crate::tls::scheme(&https),
+        listener.local_addr()?
+    );
 
     std::fs::create_dir_all(&a.data)
         .with_context(|| format!("cannot create {}", a.data.display()))?;
@@ -225,7 +234,7 @@ pub async fn run(a: RunArgs) -> Result<()> {
         None => runner.recover(back.present().cloned()).await?,
     };
 
-    let carrier = crate::api::HttpCarrier::new(token.as_deref()).patient(
+    let carrier = crate::api::HttpCarrier::new(token.as_deref(), peer_tls).patient(
         // As long as a turn may take there, and its save.
         Duration::from_millis(a.turn_timeout_ms) + Duration::from_secs(80),
         32 << 20,
@@ -236,9 +245,10 @@ pub async fn run(a: RunArgs) -> Result<()> {
         token,
         answer_timeout: Duration::from_secs(a.answer_timeout_s.max(1)),
     });
-    let api = tokio::spawn(http::accept(srv, listener));
+    let api = tokio::spawn(http::accept(srv, listener, https));
     if let Some(n) = &member {
-        let reach = given(&a.advertise, "SIEVE_API_URL").unwrap_or_else(|| url.clone());
+        let reach = cluster.as_ref().and_then(|c| c.reach.clone());
+        let reach = reach.unwrap_or_else(|| url.clone());
         if reach.contains("//0.0.0.0") || reach.contains("//[::]") {
             bail!("the other machines need an address to reach this one: --advertise or SIEVE_API_URL");
         }
@@ -270,6 +280,11 @@ pub async fn run(a: RunArgs) -> Result<()> {
     let cells = back.present().filter(|c| !c.ends_with("/index")).count();
     if cells > 0 {
         println!("\u{2713} {cells} saved cells, {left} unfinished steps taken up again");
+    }
+    if url.starts_with("http:") && !a.listen.ip().is_loopback() {
+        println!(
+            "! no encryption: the token and all data can be read on the network (docs/tls.md)"
+        );
     }
     println!("\u{2713} ready on {url}  (Ctrl-C to stop)");
     if let Some(f) = &a.ready_file {

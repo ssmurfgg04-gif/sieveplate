@@ -42,5 +42,6 @@
 - [Workflows](workflows.md)
 
 ## Security and releases
+- [HTTPS](tls.md)
 - [Security audit 2026-12-15](security-audit-2026-12-15.md)
 - [Releases](releases/)

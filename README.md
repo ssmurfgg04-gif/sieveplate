@@ -128,7 +128,7 @@ so for now you build them from source:
 | **Delivered once.** What a durable cell sends arrives once, even if either side crashes. | Replies, and calls waiting for one, are lost with the process. |
 | **Permissions.** A cell reaches only the cells it was given. | Rust cells share one process, so this stops mistakes, not hostile code. Run untrusted code as a `process` (Linux) or `wasm` cell. |
 | **Failover.** In [cluster mode](docs/cluster-mode.md), a dead machine's cells move to the others with every confirmed write. | A machine that joins takes its share of the cells, counted by number, not by load. One cell always runs on one machine. |
-| **Private links.** Traffic between linked hosts is always encrypted and authenticated. | The HTTP API and the connection to S3 storage are plain HTTP. Put TLS in front. |
+| **Private links.** Traffic between linked hosts is always encrypted and authenticated. | The HTTP API and the connection to S3 storage are plain HTTP until you [set up HTTPS](docs/tls.md). |
 
 How each is done and which test shows it: [guarantees](docs/guarantees.md).
 What is missing or unproven: [limitations](docs/LIMITATIONS.md).

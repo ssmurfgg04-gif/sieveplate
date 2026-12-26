@@ -3,10 +3,12 @@
 import os
 import random
 import signal
+import subprocess
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from app import Account, Agent, Batches, app
@@ -204,6 +206,34 @@ def test_an_answer_finds_its_way_past_a_killed_machine(machines, tmp_path):
         r = until(lambda: patient(b.cell(Agent, k).read), bool, 60)
         assert len(r) == 1 and isinstance(r[0], int), r
     assert patient(b.cell(Agent, "helper").read).count("noted") == 6
+
+
+def test_machines_talk_https(machines, monkeypatch, tmp_path, capfd):
+    make = Path(__file__).parents[3] / "deploy" / "make-certs.sh"
+    for name in ("ours", "other"):
+        subprocess.run([make, tmp_path / name, "127.0.0.1"], check=True, capture_output=True)
+    ours, other = tmp_path / "ours", tmp_path / "other"
+    monkeypatch.setenv("SIEVE_API_TLS_CERT", str(ours / "127.0.0.1.pem"))
+    monkeypatch.setenv("SIEVE_API_TLS_KEY", str(ours / "127.0.0.1.key"))
+    monkeypatch.setenv("SSL_CERT_FILE", str(ours / "ca.pem"))
+    monkeypatch.setenv("SIEVE_PEER_CA_FILE", str(ours / "ca.pem"))
+    a, b = machines.start(), machines.start()
+    assert a.url.startswith("https://")
+    for i in range(12):
+        [a, b][i % 2].cell(Account, f"k{i}").deposit(1)
+        assert [a, b][i % 2].cell(Agent, "g").pay(f"k{i}", 1).startswith(f"Account/k{i} now has 2")
+    assert all(b.cell(Account, f"k{i}").read()["balance"] == 2 for i in range(12))
+    # An address that says http, although nothing answers there.
+    monkeypatch.setenv("SIEVE_API_URL", "http://127.0.0.1:1")
+    with pytest.raises(RuntimeError):
+        machines.start()
+    assert "speaks https:// only" in capfd.readouterr().err
+    monkeypatch.delenv("SIEVE_API_URL")
+    # One that trusts neither: it gets none of their cells, nor through to them.
+    monkeypatch.setenv("SIEVE_PEER_CA_FILE", str(other / "ca.pem"))
+    c = machines.start()
+    with fails("unavailable", "certificate"):
+        c.cell(Account, "k0").read()
 
 
 def test_data_of_one_machine_is_not_taken_for_a_clusters(tmp_path, capfd):

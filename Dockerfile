@@ -20,7 +20,9 @@ USER sieve
 VOLUME /data
 EXPOSE 7790
 STOPSIGNAL SIGTERM
+# With a certificate the API answers on https:// only. The check never leaves
+# the container, so it does not matter whom that certificate names (-k).
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s \
-  CMD curl -sf http://127.0.0.1:7790/v1/ready || exit 1
+  CMD curl -sf http://127.0.0.1:7790/v1/ready || curl -sfk https://127.0.0.1:7790/v1/ready || exit 1
 ENTRYPOINT ["sieve"]
 CMD ["run", "-f", "/etc/sieve/system.toml", "--root", "/data"]
