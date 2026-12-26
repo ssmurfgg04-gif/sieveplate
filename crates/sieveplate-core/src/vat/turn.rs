@@ -739,7 +739,7 @@ impl Vat {
         // object entirely — the no-send hot path pays nothing. So does a
         // turn that only answers a caller on this host: the caller waits in
         // memory, and after a crash nobody is left to get the answer.
-        let only_answers_here = matches!(&durable[..],
+        let only_answers_here = matches!(durable,
             [e] if e.kind == Envelope::KIND_REPLY && e.to.host == self.host);
         let mut outbox_attr: Option<(String, u64, usize)> = None;
         if !durable.is_empty() && !only_answers_here {
