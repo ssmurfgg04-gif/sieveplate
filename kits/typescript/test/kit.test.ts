@@ -7,12 +7,23 @@ import { after, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-import { App, CellError, Refused, connect, start } from "../src/index.ts";
-import type { ErrorCode, Running } from "../src/index.ts";
+import { App, CellError, Refused, connect, start as launch } from "../src/index.ts";
+import type { ErrorCode, Running, StartOptions } from "../src/index.ts";
 import { check } from "../src/check.ts";
 import { Account, Agent, Snoop } from "./app.ts";
 
 const APP = new URL("./app.ts", import.meta.url);
+
+// What a failed test leaves running would keep this program from ending, and
+// so from saying what failed.
+const started: Running[] = [];
+async function start(app: URL, options?: StartOptions): Promise<Running> {
+  const r = await launch(app, options);
+  started.push(r);
+  return r;
+}
+after(() => started.forEach((r) => r.process.kill("SIGKILL")));
+
 const fails = (p: Promise<unknown>, code: ErrorCode, message: RegExp) =>
   assert.rejects(p, (e: any) => {
     assert.ok(e instanceof CellError, String(e));
@@ -211,6 +222,30 @@ test("a killed host takes up unfinished work again", async () => {
   app = await start(APP, { data });
   assert.deepEqual(await app.cell(Agent, "a").read(), ["noted"]);
   await app.stop();
+  rmSync(dir, { recursive: true });
+});
+
+test("machines of a cluster share the cells and outlive each other", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kit-test-"));
+  const machine = (name: string) =>
+    start(APP, {
+      data: join(dir, name),
+      args: ["--cluster", `fs:${join(dir, "store")}`, "--node", name, "--lease-ttl-ms", "1500", "--loss-hold-ms", "700"],
+    });
+  const [a, b] = await Promise.all([machine("m1"), machine("m2")]);
+  const keys = Array.from({ length: 12 }, (_, i) => `k${i}`);
+  await Promise.all(keys.map((k, i) => (i % 2 ? a : b).cell(Account, k).deposit(i)));
+  assert.equal(await a.cell(Agent, "x").pay("k5", 1), "Account/k5 now has 6");
+  const f = join(dir, "notes");
+  await b.cell(Agent, "y").note(f, "once", 0);
+  a.process.kill("SIGKILL");
+  await a.stop();
+  // Its cells are answered for as soon as the other machine has taken them.
+  const all = await Promise.all(keys.map((k) => b.cell(Account, k).read()));
+  assert.deepEqual(all.map((r) => r.balance), keys.map((_, i) => (i === 5 ? 6 : i)));
+  assert.deepEqual(await b.cell(Agent, "y").read(), ["noted"]);
+  assert.equal(readFileSync(f, "utf8"), "once\n");
+  await b.stop();
   rmSync(dir, { recursive: true });
 });
 

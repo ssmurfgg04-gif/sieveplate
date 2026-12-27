@@ -1,0 +1,75 @@
+# A machine joins a cluster that is under load: how long until it carries
+# its share of the cells, what the move costs whoever writes to them, and
+# whether anything gets lost when a machine dies in the middle of it.
+#
+# The rig is the one of cluster-scale.yml: every node is a process in its own
+# network namespace, and all of it shares one 4 vCPU runner. A new "machine"
+# therefore adds no computing power here: read the times and the zeros, not
+# the write rates.
+# Results: docs/multi-node-results.md.
+
+name: cluster-join
+
+on:
+  push:
+    branches: ["cluster-join/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cluster-join-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  SIEVE_S3_ENDPOINT: http://10.77.0.1:9000
+  SIEVE_S3_BUCKET: sieve
+  SIEVE_S3_ACCESS_KEY: minioadmin
+  SIEVE_S3_SECRET_KEY: minioadmin
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/rust-setup
+      - run: cargo build --release -p sieveplate-validate --features cells
+      - run: |
+          mkdir -p bin
+          cp target/release/sieveplate-validate bin/validate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cluster-join-bins
+          path: bin/
+
+  join:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        nodes: [2, 4, 8]
+        store: [s3, quorum]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cluster-join-bins
+          path: bin
+      - name: run
+        run: ./scripts/cluster-scale.sh ${{ matrix.nodes }} ${{ matrix.store }} join
+      - name: check
+        if: always()
+        shell: bash  # with pipefail: the table's verdict counts
+        run: python3 scripts/cluster-join-check.py results.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: cluster-join-${{ matrix.nodes }}-${{ matrix.store }}
+          path: |
+            results.txt
+            machine.txt

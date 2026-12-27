@@ -535,10 +535,17 @@ pub trait CellFactory: Send + Sync {
     fn descriptor(&self) -> String;
 }
 
+/// Makes the factory of a template whose id says all there is to know about
+/// it, such as a module's path. `None`: not one of its own.
+pub type TemplateResolver =
+    dyn Fn(&str) -> Option<Result<Arc<dyn CellFactory>, CellError>> + Send + Sync;
+
 /// Registry of templates by id (e.g. `builtin:counter`).
 #[derive(Default)]
 pub struct TemplateRegistry {
     templates: std::sync::RwLock<std::collections::BTreeMap<String, Arc<dyn CellFactory>>>,
+    /// Asked, in order, about ids nobody registered.
+    resolvers: std::sync::RwLock<Vec<Arc<TemplateResolver>>>,
 }
 
 impl TemplateRegistry {
@@ -553,13 +560,34 @@ impl TemplateRegistry {
             .insert(id.into(), factory);
     }
 
+    /// Ask `resolver` about ids that are not registered.
+    pub fn add_resolver(&self, resolver: Arc<TemplateResolver>) {
+        self.resolvers
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(resolver);
+    }
+
     pub fn build(&self, id: &str) -> Result<BoxedCell, CellError> {
-        self.templates
+        if let Some(f) = self
+            .templates
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
-            .ok_or_else(|| CellError::UnknownTemplate(id.to_string()))?
-            .build()
+        {
+            return f.build();
+        }
+        let resolvers = self
+            .resolvers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for r in &resolvers {
+            if let Some(f) = r(id) {
+                return f?.build();
+            }
+        }
+        Err(CellError::UnknownTemplate(id.to_string()))
     }
 
     pub fn descriptor(&self, id: &str) -> Option<String> {

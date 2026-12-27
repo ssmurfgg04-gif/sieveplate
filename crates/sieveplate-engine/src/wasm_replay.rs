@@ -311,7 +311,7 @@ pub struct TurnInput {
 /// Run one turn deterministically over `state`; returns (new state, guest
 /// stdout lines). An `{"op":"error"}` line or a trap leaves the state
 /// unchanged (Err for a trap, Ok with the old state for a guest error).
-fn execute(
+pub(crate) fn execute(
     rt: &DetRuntime,
     dir: &Path,
     id: &str,

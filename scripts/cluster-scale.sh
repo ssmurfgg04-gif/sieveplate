@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# One rig of cluster-scale.yml: <nodes> <s3|quorum>. Needs bin/validate,
-# bin/validate-base, sudo, docker or network access for MinIO.
+# One rig of cluster-scale.yml or, with `join`, of cluster-join.yml:
+# <nodes> <s3|quorum> [join]. Needs bin/validate, bin/validate-base (not for
+# `join`), sudo, docker or network access for MinIO.
 set -euo pipefail
 N=$1
 STORE=$2
@@ -66,6 +67,18 @@ run() { # label bin mode cells_per_node [NAME=value ...]
   port=$((port + 50))
 }
 second="SIEVE_SAVE_ACK=second-machine"
+if [ "${3:-}" = join ]; then
+  # The last node joins under load; <cells> is what each has in the end.
+  for cells in 16 64; do
+    run "bucket ack" validate join $cells
+    run "second machine" validate join $cells $second
+  done
+  for mode in join-kill-giver join-kill-joiner; do
+    run "bucket ack" validate $mode 64
+    run "second machine" validate $mode 64 $second
+  done
+  exit 0
+fi
 run 1.0.0 validate-base kill 16
 run "bucket ack" validate kill 16
 run "second machine" validate kill 16 $second

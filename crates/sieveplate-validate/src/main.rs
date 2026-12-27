@@ -13,6 +13,8 @@ mod fencing;
 mod gaps;
 mod gcrace;
 #[cfg(feature = "cells")]
+mod joining;
+#[cfg(feature = "cells")]
 mod kvstate;
 #[cfg(feature = "cells")]
 mod mesh;

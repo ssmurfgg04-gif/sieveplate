@@ -649,8 +649,20 @@ impl VatHandle {
     pub async fn await_checkpoint_settled(&self) -> Result<(), CellError> {
         let (tx, rx) = oneshot::channel();
         self.ctrl(VatCtrl::Settle { reply: tx }).await?;
-        rx.await
-            .map_err(|_| CellError::VatClosed(self.name.clone()))?
+        self.answer(rx).await?
+    }
+
+    /// The vat's answer to a [`VatCtrl`]. A question that reaches the
+    /// mailbox just as the vat is stopped stays there unread, for as long as
+    /// anybody could still send: waiting for the answer alone would have no
+    /// end.
+    async fn answer<T>(&self, mut rx: oneshot::Receiver<T>) -> Result<T, CellError> {
+        tokio::select! {
+            biased;
+            r = &mut rx => r.ok(),
+            _ = self.tx.closed() => rx.try_recv().ok(),
+        }
+        .ok_or_else(|| CellError::VatClosed(self.name.clone()))
     }
 
     pub async fn ctrl(&self, c: VatCtrl) -> Result<(), CellError> {
@@ -724,7 +736,7 @@ impl VatHandle {
             reply: bell,
         })
         .await?;
-        rung.await.map_err(|_| closed())?;
+        self.answer(rung).await?;
         rx.try_recv().map_err(|_| closed())
     }
 }
