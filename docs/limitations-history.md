@@ -122,3 +122,8 @@ The audit's five slow spots, Dec 26: whole-state saves, the transaction ledger,
 waking many cells and memory after destroying cells are fixed; the event log
 was not what held durable messages up, answers written to disk were
 ([causes and numbers](audit-2026-12-26.md)).
+Making, moving in or destroying a single cell did not wait for the disk, so a
+power cut right after the answer could undo it, and a cell moved to another
+host could be lost on both; all four wait since Dec 26. A cell made anew while
+its predecessor was being destroyed could be logged before the end of the old
+one and was gone after the next restart (`lost_failures.rs`).

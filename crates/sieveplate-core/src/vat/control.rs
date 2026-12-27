@@ -233,6 +233,16 @@ impl Vat {
                 false
             }
             VatCtrl::Destroy { name, reply } => {
+                // The record first, in the same step: one of a new cell of
+                // this name comes after it. A log that takes no records
+                // keeps the cell.
+                if self.entries.contains_key(&name) {
+                    let attrs = [("cell", name.as_str()), ("vat", self.name.as_str())];
+                    if let Err(e) = self.log.append_attrs("cell.destroy", &attrs) {
+                        let _ = reply.send(Err(e.into()));
+                        return false;
+                    }
+                }
                 let before = self.entries.len();
                 let gone = self.entries.remove(&name).is_some();
                 self.posts.remove(&name);

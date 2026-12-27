@@ -498,8 +498,10 @@ impl Runner {
             let id = format!("{vat}/{name}");
             if !known.contains(&id) {
                 let caps = vec![format!("{RUNNER_VAT}/{RUNNER}")];
+                // On disk with the first thing the cell saves; until then
+                // the next message would make it again.
                 self.host
-                    .create_cell(&spec(
+                    .create_cell_deferred(&spec(
                         &name,
                         &vat,
                         KIT_CELL,

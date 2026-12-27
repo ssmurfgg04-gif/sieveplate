@@ -48,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&root)?;
         let host = make_host(&root).await?;
         for i in 0..n {
-            host.create_cell(&CellSpec {
+            host.create_cell_deferred(&CellSpec {
                 name: format!("c{i}"),
                 vat: VAT.into(),
                 template: "builtin:counter".into(),

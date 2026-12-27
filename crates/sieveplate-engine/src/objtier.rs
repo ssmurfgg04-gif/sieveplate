@@ -262,9 +262,10 @@ pub async fn restore_host_from_bucket(
         };
         let mut export = decode_export(&bytes)?;
         export.hash_state()?;
-        host.import_cell(export).await?;
+        host.import_cell_deferred(export).await?;
         out.push(id);
     }
+    host.log.flush()?;
     if let Some(root) = root {
         for k in bucket
             .list("segments/")

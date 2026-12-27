@@ -64,7 +64,7 @@ fn populate(root: &std::path::Path, n: u64) -> Result<(), Box<dyn std::error::Er
         let host = Host::start(host_config(), root)?;
         let t0 = Instant::now();
         for i in 0..n {
-            host.create_cell(&cell_spec(i)).await?;
+            host.create_cell_deferred(&cell_spec(i)).await?;
             if i > 0 && i % 10_000 == 0 {
                 eprintln!("populate: created {i}/{n} cells");
             }

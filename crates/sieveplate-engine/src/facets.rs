@@ -203,7 +203,8 @@ impl Host {
                 ));
                 break;
             }
-            let _ = self.destroy_cell(&clone.vat, &b.cell.name).await;
+            // (On disk with the import, which waits.)
+            let _ = self.destroy_cell_deferred(&clone.vat, &b.cell.name).await;
             if let Err(e) = self.import_cell(b.clone()).await {
                 failure = Some(e);
                 break;
@@ -212,7 +213,7 @@ impl Host {
         }
         if let Some(e) = failure {
             for s in &safety {
-                let _ = self.destroy_cell(&s.vat, &s.cell.name).await;
+                let _ = self.destroy_cell_deferred(&s.vat, &s.cell.name).await;
                 let _ = self.import_cell(s.clone()).await;
             }
             return Err(e);

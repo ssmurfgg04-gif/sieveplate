@@ -112,7 +112,7 @@ fn main() {
                     rights: vec!["call".into()],
                 },
             ];
-            host.create_cell(&CellSpec {
+            host.create_cell_deferred(&CellSpec {
                 name,
                 vat,
                 template: "builtin:echo".into(),
@@ -196,7 +196,7 @@ fn main() {
 
         let t5 = Instant::now();
         for i in 0..n {
-            host.destroy_cell(&vat_of(i), &format!("r{i}"))
+            host.destroy_cell_deferred(&vat_of(i), &format!("r{i}"))
                 .await
                 .unwrap();
         }

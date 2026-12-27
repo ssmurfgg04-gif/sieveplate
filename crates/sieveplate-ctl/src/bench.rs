@@ -80,7 +80,7 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                     audit: Default::default(),
                 };
                 let t = Instant::now();
-                host.create_cell(&cell).await?;
+                host.create_cell_deferred(&cell).await?;
                 if i < 100 {
                     create_samples.push(t.elapsed().as_micros() as u64);
                 }
@@ -105,7 +105,9 @@ pub async fn run(suite: &str, json_path: Option<&str>) -> Result<()> {
                 create_elapsed, wake_elapsed
             );
             for i in 0..n {
-                let _ = host.destroy_cell("core", &format!("hetero-{i}")).await;
+                let _ = host
+                    .destroy_cell_deferred("core", &format!("hetero-{i}"))
+                    .await;
             }
         }
         return Ok(());

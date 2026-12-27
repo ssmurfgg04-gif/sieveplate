@@ -725,7 +725,7 @@ impl ClusterNode {
             }
         };
         self.mail.forget(id);
-        if self.host.destroy_cell(vat, name).await.is_err() {
+        if self.host.destroy_cell_deferred(vat, name).await.is_err() {
             lock(&self.stale).insert((vat.to_string(), name.to_string()));
         }
         if let Some(l) = lease {
@@ -837,7 +837,9 @@ impl ClusterNode {
             .vat_handle(&spec.vat)?
             .set_post(&spec.name, Post::new(lease.incarnation));
         lock(&self.owned).insert(id, lease);
-        self.host.create_cell(spec).await?;
+        // (Nothing here waits for this node's log: the shared store decides
+        // which cells exist and where.)
+        self.host.create_cell_deferred(spec).await?;
         // Its first state goes straight to its ordinary checkpoint: that a
         // cell exists is always visible there.
         let inc = self
@@ -926,7 +928,7 @@ impl ClusterNode {
             r => {
                 if r.is_ok() {
                     if let Some((vat, name)) = lease.id.split_once('/') {
-                        let _ = self.host.destroy_cell(vat, name).await;
+                        let _ = self.host.destroy_cell_deferred(vat, name).await;
                     }
                 }
                 let id = lease.id.clone();
@@ -977,7 +979,7 @@ impl ClusterNode {
             .iter()
             .any(|c| c.vat == vat && c.name == name)
         {
-            self.host.destroy_cell(&vat, &name).await?;
+            self.host.destroy_cell_deferred(&vat, &name).await?;
         }
         self.host.vat_handle(&vat)?.set_post(&name, post.clone());
         let idle = lock(&self.idle).clone().and_then(|f| f(&vat, &name));
@@ -1579,7 +1581,7 @@ impl ClusterNode {
     }
 
     pub(crate) async fn drop_copy(&self, vat: &str, name: &str) {
-        if self.host.destroy_cell(vat, name).await.is_err() {
+        if self.host.destroy_cell_deferred(vat, name).await.is_err() {
             lock(&self.stale).insert((vat.to_string(), name.to_string()));
         }
     }
@@ -1618,7 +1620,9 @@ impl ClusterNode {
         let items: Vec<_> = self.stale.lock().unwrap().iter().cloned().collect();
         let mut n = 0;
         for (v, c) in items {
-            if self.incarnation(&v, &c).is_none() && self.host.destroy_cell(&v, &c).await.is_ok() {
+            if self.incarnation(&v, &c).is_none()
+                && self.host.destroy_cell_deferred(&v, &c).await.is_ok()
+            {
                 self.stale.lock().unwrap().remove(&(v, c));
                 n += 1;
             }
@@ -1770,7 +1774,7 @@ pub async fn handoff(
     // 6. source destroys its (now inert) copy.
     let destroyed = async {
         fp("handoff.destroy")?;
-        from.host.destroy_cell(vat, name).await
+        from.host.destroy_cell_deferred(vat, name).await
     }
     .await;
     let stale = destroyed.is_err();

@@ -38,7 +38,7 @@ pub fn run(a: &[String]) -> anyhow::Result<()> {
             let permit = sm.acquire_owned().await?;
             js.spawn(async move {
                 let name = format!("c{i}");
-                h.create_cell(&CellSpec { name: name.clone(), vat: "core".into(), template: "builtin:kv".into(),
+                h.create_cell_deferred(&CellSpec { name: name.clone(), vat: "core".into(), template: "builtin:kv".into(),
                     caps: vec![], sleep_after_ms: None, persist_on_turn: false, max_restarts: 0,
                     isolation: Isolation::Thread, sandbox: Default::default() , audit: Default::default() }).await?;
                 let sz = [1024usize, 4096, 16384][i % 3];

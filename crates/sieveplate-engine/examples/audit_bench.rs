@@ -13,6 +13,7 @@
 //!   ledger, by the number of transactions it already holds
 //! * `turns <dir>`: small messages to cells that are awake, in memory and
 //!   durable: what the other cases must not cost
+//! * `cells <dir>`: make and destroy single cells, one caller or 64
 
 use std::path::Path;
 use std::sync::Arc;
@@ -137,8 +138,13 @@ async fn storm(dir: &Path, cells: usize, ks: &[usize]) {
     let name = |i: usize| format!("c{i}");
     for from in (0..cells).step_by(2_000) {
         let part: Vec<usize> = (from..cells.min(from + 2_000)).collect();
-        for &i in &part {
-            cell(&h, &name(i), false).await;
+        // (Together: each waits for the disk.)
+        let made = part.iter().map(|&i| {
+            let h = Arc::clone(&h);
+            tokio::spawn(async move { cell(&h, &format!("c{i}"), false).await })
+        });
+        for c in made.collect::<Vec<_>>() {
+            c.await.unwrap();
         }
         // 1 to 16 KiB, most of them small.
         let calls = part.iter().map(|&i| {
@@ -289,6 +295,49 @@ async fn turns(dir: &Path) {
     h.shutdown().await;
 }
 
+async fn cells(dir: &Path) {
+    let h = Arc::new(host(dir));
+    for callers in [1usize, 64] {
+        let per = 2_000 / callers.min(4);
+        for making in [true, false] {
+            let started = Instant::now();
+            let all: Vec<_> = (0..callers)
+                .map(|s| {
+                    let h = Arc::clone(&h);
+                    tokio::spawn(async move {
+                        let mut us = Vec::with_capacity(per);
+                        for m in 0..per {
+                            let name = format!("{callers}-{s}-{m}");
+                            let t = Instant::now();
+                            if making {
+                                cell(&h, &name, true).await;
+                            } else {
+                                h.destroy_cell("v", &name).await.unwrap();
+                            }
+                            us.push(t.elapsed().as_secs_f64() * 1e3);
+                        }
+                        us
+                    })
+                })
+                .collect();
+            let mut ms = Vec::new();
+            for c in all {
+                ms.extend(c.await.unwrap());
+            }
+            let rate = ms.len() as f64 / started.elapsed().as_secs_f64();
+            let what = if making { "make" } else { "destroy" };
+            for (unit, value) in [("ms, median", pct(&mut ms, 0.5)), ("cells/s", rate)] {
+                println!(
+                    "RESULT {}",
+                    serde_json::json!({"case": format!("{what} a cell"), "size": callers,
+                        "unit": unit, "value": value, "p99_ms": pct(&mut ms, 0.99)})
+                );
+            }
+        }
+    }
+    h.shutdown().await;
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = Path::new(&args[1]);
@@ -301,6 +350,7 @@ fn main() {
         "state" => rt.block_on(state(dir)),
         "ledger" => ledger(dir),
         "turns" => rt.block_on(turns(dir)),
+        "cells" => rt.block_on(cells(dir)),
         other => panic!("no case '{other}'"),
     }
     let _ = std::fs::remove_dir_all(dir);

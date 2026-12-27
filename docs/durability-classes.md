@@ -68,6 +68,16 @@ Tested with `kill -9`, cut links and failing disks:
 
 Numbers: [the audit's slow spots, before and after](audit-2026-12-26.md).
 
+## Making and destroying cells
+
+`create_cell`, `import_cell`, `restore_cell` and `destroy_cell` answer when
+their record is on disk, for `fast` cells too. Calls that wait at the same time
+share one sync. `create_cell_deferred` and the other `_deferred` calls do not
+wait: their record is on disk with the next durable write in that vat, or the
+next `host.log.flush()`. Use them to make many cells in a row (`sieve run` does,
+with one flush at the end), or cells that need not survive a crash.
+([What it costs](audit-2026-12-26.md#making-and-destroying-one-cell).)
+
 ## Measured tradeoff
 
 GitHub `ubuntu-latest` runner, ext4 root disk, `sieveplate-validate vat-perf`
