@@ -330,9 +330,9 @@ impl GatherPolicy {
         }
     }
 
-    /// (want, max wait, whether `want` came from the pairing guess).
-    fn plan(&mut self, first_vat: usize) -> (usize, Duration, bool) {
-        let max = self
+    /// (want, max wait, whether `want` came from a live pairing guess).
+    fn plan(&mut self, first_vat: usize, active_vats: usize) -> (usize, Duration, bool) {
+        let mut max = self
             .fixed
             .unwrap_or_else(|| (self.last_commit / 2).clamp(GATHER_MIN, GATHER_MAX));
         let hist = self.history.iter().copied().max().unwrap_or(1);
@@ -349,6 +349,20 @@ impl GatherPolicy {
                 want = vats.len();
                 paired = true;
             }
+        }
+        // Live signal: another vat is actively running a batch that will
+        // commit. Wait for it to arrive (event-driven recv wake) instead of
+        // committing alone and forcing alternation. Do not apply pairing
+        // backoff to this signal; it reflects current activity, not a guess.
+        let active = active_vats.clamp(1, 16);
+        if active > 1 && active > want {
+            want = active;
+            paired = false; // active-driven, not pairing-guess backoff
+        }
+        if active > 1 && self.fixed.is_none() {
+            // Give the peer time to finish its turn and enqueue. This is a
+            // max wait bound; gather returns as soon as the request arrives.
+            max = max.max(Duration::from_millis(1)).min(GATHER_MAX);
         }
         (want, max, paired)
     }
@@ -374,7 +388,8 @@ fn run(sh: Arc<Shared>, rx: mpsc::Receiver<CommitReq>) {
     let mut policy = GatherPolicy::new(gather_override());
     while let Ok(first) = rx.recv() {
         sh.queued.fetch_sub(1, Ordering::AcqRel);
-        let (want, max, paired) = policy.plan(vat_key(&first));
+        let active_vats = sh.active.lock().len().max(1);
+        let (want, max, paired) = policy.plan(vat_key(&first), active_vats);
         let reqs = gather(&rx, &sh.queued, first, want, max);
         let batches = reqs.len();
         let mut vats: Vec<usize> = Vec::with_capacity(reqs.len());
@@ -590,7 +605,7 @@ mod tests {
     fn one_vat_never_waits() {
         let mut p = GatherPolicy::new(None);
         for _ in 0..20 {
-            let (want, _, paired) = p.plan(1);
+            let (want, _, paired) = p.plan(1, 1);
             assert_eq!(want, 1);
             assert!(!paired);
             p.done(vec![1], want, paired, MS);
@@ -602,14 +617,14 @@ mod tests {
         let mut p = GatherPolicy::new(None);
         p.done(vec![1], 1, false, MS);
         // B opens the next round right after A's: expect A back.
-        let (want, max, paired) = p.plan(2);
+        let (want, max, paired) = p.plan(2, 1);
         assert_eq!(want, 2);
         assert!(paired);
         assert_eq!(max, MS / 2);
         p.done(vec![2, 1], want, paired, MS);
         // From now on the history alone asks for both.
         for _ in 0..20 {
-            let (want, _, _) = p.plan(1);
+            let (want, _, _) = p.plan(1, 1);
             assert_eq!(want, 2);
             p.done(vec![1, 2], want, false, MS);
         }
@@ -622,7 +637,7 @@ mod tests {
         let mut prev = 0usize;
         for i in 0..400usize {
             let vat = i % 8 + 1;
-            let (want, _, paired) = p.plan(vat);
+            let (want, _, paired) = p.plan(vat, 1);
             if want > 1 {
                 waits += 1;
             }
@@ -639,12 +654,22 @@ mod tests {
     fn wait_is_half_the_last_commit_clamped() {
         let mut p = GatherPolicy::new(None);
         p.done(vec![1], 1, false, Duration::from_micros(50));
-        assert_eq!(p.plan(1).1, GATHER_MIN);
+        assert_eq!(p.plan(1, 1).1, GATHER_MIN);
         p.done(vec![1], 1, false, Duration::from_millis(30));
-        assert_eq!(p.plan(1).1, GATHER_MAX);
+        assert_eq!(p.plan(1, 1).1, GATHER_MAX);
         let mut f = GatherPolicy::new(Some(Duration::ZERO));
         f.done(vec![1], 1, false, MS);
-        assert_eq!(f.plan(2).1, Duration::ZERO);
+        assert_eq!(f.plan(2, 1).1, Duration::ZERO);
+    }
+
+    #[test]
+    fn active_vats_force_gather_with_event_driven_cap() {
+        let mut p = GatherPolicy::new(None);
+        let (want, max, paired) = p.plan(1, 2);
+        assert_eq!(want, 2);
+        assert!(!paired);
+        assert!(max >= Duration::from_millis(1));
+        assert!(max <= GATHER_MAX);
     }
 
     #[test]
