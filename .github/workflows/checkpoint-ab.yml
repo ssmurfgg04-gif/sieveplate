@@ -1,0 +1,124 @@
+name: checkpoint-ab
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "base ref (before) to compare against"
+        required: true
+        default: "d24849c"
+
+permissions:
+  contents: read
+
+jobs:
+  checkpoint-growth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: checkout head
+        uses: actions/checkout@v4
+        with:
+          path: head
+
+      - name: checkout base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          path: base
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: write bench
+        run: |
+          cat > /tmp/bench.rs << 'RS'
+          use std::time::Instant;
+          use sieveplate_engine::{CellSpec, Host, HostConfig, Isolation, DEFAULT_MAX_BLOCKED_SENDERS};
+
+          fn spec(i: usize) -> CellSpec {
+              CellSpec {
+                  name: format!("bench-{i}"),
+                  vat: "a".into(),
+                  template: "builtin:counter".into(),
+                  caps: vec![],
+                  sleep_after_ms: None,
+                  persist_on_turn: true,
+                  max_restarts: 3,
+                  isolation: Isolation::Thread,
+                  sandbox: Default::default(),
+                  audit: Default::default(),
+              }
+          }
+
+          fn walk(root: &str) -> (usize, u64) {
+              let mut n = 0usize;
+              let mut b = 0u64;
+              let mut stack = vec![std::path::PathBuf::from(root)];
+              while let Some(p) = stack.pop() {
+                  if let Ok(md) = std::fs::metadata(&p) {
+                      if md.is_dir() {
+                          if let Ok(rd) = std::fs::read_dir(&p) {
+                              for e in rd.flatten() { stack.push(e.path()); }
+                          }
+                      } else if md.is_file() {
+                          n += 1;
+                          b += md.len();
+                      }
+                  }
+              }
+              (n, b)
+          }
+
+          fn main() {
+              let dir = std::env::args().nth(1).expect("dir");
+              let n: usize = std::env::args().nth(2).unwrap_or("10000".into()).parse().unwrap();
+              let _ = std::fs::remove_dir_all(&dir);
+              let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+              rt.block_on(async {
+                  let host = Host::start(
+                      HostConfig { host: "probe".into(), vats: vec!["a".into()], mailbox_capacity: 4096, worker_exe: None, drain_on_shutdown: true, max_blocked_senders_per_vat: DEFAULT_MAX_BLOCKED_SENDERS },
+                      std::path::Path::new(&dir),
+                  ).unwrap();
+                  for i in 0..n { host.create_cell_deferred(&spec(i)).await.unwrap(); }
+                  let store = format!("{}/objects/objects", dir);
+                  let t = Instant::now();
+                  let _h1 = host.checkpoint_cells().unwrap();
+                  let cp1_ms = t.elapsed().as_millis();
+                  let (o1, b1) = walk(&store);
+                  // mutate one cell then checkpoint again
+                  host.create_cell_deferred(&spec(n + 1)).await.unwrap();
+                  let t = Instant::now();
+                  let _h2 = host.checkpoint_cells().unwrap();
+                  let cp2_ms = t.elapsed().as_millis();
+                  let (o2, b2) = walk(&store);
+                  println!("RESULT n={} cp1_ms={} cp2_ms={} objs_after1={} objs_after2={} new_objects={} bytes_after1={} bytes_after2={} new_bytes={}", n, cp1_ms, cp2_ms, o1, o2, o2.saturating_sub(o1), b1, b2, b2.saturating_sub(b1));
+              });
+          }
+          RS
+          cp /tmp/bench.rs base/crates/sieveplate-engine/examples/checkpoint_bench.rs
+          cp /tmp/bench.rs head/crates/sieveplate-engine/examples/checkpoint_bench.rs
+
+      - name: run
+        run: |
+          set -euo pipefail
+          run_one () {
+            local tree=$1 label=$2 n=$3
+            (cd "$tree" && cargo run --release -p sieveplate-engine --example checkpoint_bench -- "/tmp/cp-$label-$n" "$n" 2>/tmp/${label}-${n}.err | tail -1)
+          }
+          mkdir -p /tmp/out
+          {
+            echo "# checkpoint object growth (base ${{ inputs.base }} vs head ${{ github.sha }})"
+            echo
+            echo "| tree | n | result |"
+            echo "|---|---:|---|"
+            for n in 10000 100000; do
+              echo "| base | $n | $(run_one base base $n) |"
+              echo "| head | $n | $(run_one head head $n) |"
+            done
+          } | tee /tmp/out/summary.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint-ab
+          path: /tmp/out
+          retention-days: 7
