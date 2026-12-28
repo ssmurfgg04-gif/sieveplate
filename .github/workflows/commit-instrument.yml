@@ -1,0 +1,60 @@
+name: commit-instrument
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "base ref (before) to compare against"
+        required: true
+        default: "d24849c"
+
+permissions:
+  contents: read
+
+jobs:
+  instrument-durable-turns:
+    name: instrument 1v4 and 2v4 durable turns
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+      - name: build after
+        run: cargo build --release -p sieveplate-validate --features cells && cp target/release/sieveplate-validate /tmp/after
+      - name: build before
+        run: |
+          git worktree add /tmp/before-src "$BASE"
+          cd /tmp/before-src && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-before cargo build --release -p sieveplate-validate --features cells
+          cp $GITHUB_WORKSPACE/target-before/release/sieveplate-validate /tmp/before
+        env:
+          BASE: ${{ inputs.base || 'd24849c' }}
+      - name: run instrumented
+        env:
+          GAPS_MATRIX_ONLY: "1"
+          GAPS_CASES: "1:4:1,2:4:1"
+          SIEVE_COMMIT_INSTRUMENT: "1"
+        run: |
+          mkdir -p out
+          nproc | tee out/nproc.txt
+          grep -m1 'model name' /proc/cpuinfo | tee out/cpu.txt || true
+          for i in 1 2 3; do
+            for v in before after; do
+              rm -rf /tmp/sv-$v; mkdir -p /tmp/sv-$v
+              /tmp/$v gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^RESULT //" | sed "s/^/$v run$i /" | tee -a out/ab.log
+            done
+          done
+          echo "===" >> out/summary.md
+          echo "# instrumented durable turns (base ${{ inputs.base }} vs head ${{ github.sha }})" > out/summary.md
+          echo >> out/summary.md
+          echo "## results" >> out/summary.md
+          cat out/ab.log >> out/summary.md
+          echo >> out/summary.md
+          echo "## round samples (after only, first 40 lines per case marker)" >> out/summary.md
+          grep '"kind":"commit.round"' out/after.err | head -80 >> out/summary.md || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: commit-instrument
+          path: out
+          retention-days: 7
