@@ -338,6 +338,8 @@ struct TurnBatch {
     /// A non-durable audit entry was buffered this batch; schedule the lazy
     /// audit flush once at the end.
     audit_dirty: bool,
+    /// Marks this vat active for the host-wide group committer.
+    active: Option<crate::committer::ActiveGuard>,
 }
 
 /// Audit-only entries of non-durable turns, packed in place in

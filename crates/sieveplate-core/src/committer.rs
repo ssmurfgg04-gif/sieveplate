@@ -70,6 +70,38 @@ pub(crate) struct Committer {
     shared: Arc<Shared>,
 }
 
+/// Marks a vat as running a batch while it stages turns and awaits the
+/// commit. Dropping (or [`ActiveGuard::release`]) unmarks it; the final
+/// commit of a batch releases before delivering replies so a lone caller
+/// hopping to the next vat never looks like a second busy vat.
+pub(crate) struct ActiveGuard {
+    shared: Arc<Shared>,
+    key: usize,
+    active: bool,
+}
+
+impl ActiveGuard {
+    pub(crate) fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut map = self.shared.active.lock();
+        if let Some(n) = map.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// State the committer thread shares with vats that commit inline.
 struct Shared {
     store: Arc<ContentStore>,
@@ -80,6 +112,11 @@ struct Shared {
     /// Uncontended commits in a row (see [`next_quiet`]); inline commits
     /// are allowed from [`QUIET_ROUNDS`] on.
     quiet: AtomicUsize,
+    /// Vats currently running a batch that may commit (staging or awaiting
+    /// its commit). Two busy vats commit while both are active even when
+    /// they stage in alternation; letting either commit inline would turn
+    /// every turn into its own fsync round and defeat cross-vat group commit.
+    active: Mutex<HashMap<usize, usize>>,
 }
 
 /// Single-batch, uncontended rounds in a row after which vats commit inline.
@@ -118,6 +155,7 @@ impl Committer {
             round: Mutex::new(()),
             queued: AtomicUsize::new(0),
             quiet: AtomicUsize::new(0),
+            active: Mutex::new(HashMap::new()),
         });
         let sh = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -132,13 +170,25 @@ impl Committer {
         c
     }
 
+    /// Mark a vat as running a batch that may commit; see [`ActiveGuard`].
+    pub(crate) fn active(&self, log: &Arc<EventLog>) -> ActiveGuard {
+        let key = Arc::as_ptr(log) as usize;
+        *self.shared.active.lock().entry(key).or_insert(0) += 1;
+        ActiveGuard {
+            shared: Arc::clone(&self.shared),
+            key,
+            active: true,
+        }
+    }
+
     /// Commit one vat's staged batch: returns once its objects are durable
     /// and its `turn.ok` records are fdatasynced (or the round failed).
     ///
     /// While commits are uncontended, a vat commits its batch itself,
     /// inline, as it did before the committer existed. A batch that finds a
-    /// round running or a batch queued ends that, and goes to the thread to
-    /// be committed with the others queued with it.
+    /// round running, a batch queued, or another vat running a batch ends
+    /// that, and goes to the thread to be committed with the others queued
+    /// with it.
     pub(crate) async fn commit(
         &self,
         log: Arc<EventLog>,
@@ -151,9 +201,11 @@ impl Committer {
             reply,
         };
         let sh = &self.shared;
+        let my_key = vat_key(&req);
         // Scoped so no guard is held across the await below.
         let req = {
-            let guard = if sh.queued.load(Ordering::Acquire) == 0 {
+            let solo = sh.active.lock().keys().all(|&k| k == my_key);
+            let guard = if solo && sh.queued.load(Ordering::Acquire) == 0 {
                 sh.round.try_lock()
             } else {
                 None
@@ -593,5 +645,49 @@ mod tests {
         let mut f = GatherPolicy::new(Some(Duration::ZERO));
         f.done(vec![1], 1, false, MS);
         assert_eq!(f.plan(2).1, Duration::ZERO);
+    }
+
+    #[test]
+    fn two_active_vats_group_commit() {
+        let dir = std::env::temp_dir().join(format!("sp-commit-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(ContentStore::open(dir.join("store")).unwrap());
+        let host = EventLog::open(dir.join("events.jsonl")).unwrap();
+        let a = Arc::new(host.for_shard("va").unwrap());
+        let b = Arc::new(host.for_shard("vb").unwrap());
+        let committer = Committer::for_store(&store);
+        let _ga = committer.active(&a);
+        let _gb = committer.active(&b);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ra, rb) =
+            rt.block_on(async {
+                let ca = committer.clone();
+                let cb = committer.clone();
+                let la = Arc::clone(&a);
+                let lb = Arc::clone(&b);
+                let ha = tokio::spawn(async move {
+                    ca.commit(la, vec![vec![("n".into(), "a".into())]]).await
+                });
+                let hb = tokio::spawn(async move {
+                    cb.commit(lb, vec![vec![("n".into(), "b".into())]]).await
+                });
+                (ha.await.unwrap(), hb.await.unwrap())
+            });
+        assert!(ra.is_ok(), "vat a commit: {ra:?}");
+        assert!(rb.is_ok(), "vat b commit: {rb:?}");
+        let mut ns: Vec<String> = host
+            .records()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == "turn.ok")
+            .map(|r| r.attrs[0].1.clone())
+            .collect();
+        ns.sort();
+        assert_eq!(ns, vec!["a".to_string(), "b".to_string()]);
+        drop((_ga, _gb, a, b, host));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
