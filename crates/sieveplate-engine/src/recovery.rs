@@ -21,10 +21,196 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sieveplate_store::EventRecord;
+use sieveplate_store::{content_hash, ContentStore, EventRecord, Hash};
 
 pub const KIND_SPEC: &str = "cell.spec";
 pub const KIND_CHECKPOINT: &str = "cells.checkpoint";
+
+/// Versioned envelope for a segmented checkpoint table. The old format was
+/// the bare JSON of [`CellTable`]; recovery reads both.
+const CHECKPOINT_FORMAT: &str = "sieveplate.checkpoint.segments.v1";
+/// Fixed, stable bucket count. Keeping it independent of table size means a
+/// cell keeps its segment as other cells are added or removed.
+const CHECKPOINT_BUCKETS: u16 = 256;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CheckpointSegmentRef {
+    kind: String,
+    bucket: u16,
+    hash: Hash,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CheckpointManifest {
+    format: String,
+    segments: Vec<CheckpointSegmentRef>,
+}
+
+/// Stable FNV-1a bucket for a table key.
+fn checkpoint_bucket(key: &str) -> u16 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h % u64::from(CHECKPOINT_BUCKETS)) as u16
+}
+
+fn encode_segments<T: Serialize>(
+    store: &ContentStore,
+    kind: &str,
+    entries: &BTreeMap<String, T>,
+    previous: &BTreeMap<(String, u16), Hash>,
+    out: &mut Vec<CheckpointSegmentRef>,
+) -> Result<bool, sieveplate_core::CellError> {
+    use sieveplate_core::CellError;
+    let mut buckets: BTreeMap<u16, BTreeMap<&str, &T>> = BTreeMap::new();
+    for (key, value) in entries {
+        buckets
+            .entry(checkpoint_bucket(key))
+            .or_default()
+            .insert(key.as_str(), value);
+    }
+    let mut wrote_new = false;
+    for (bucket, map) in buckets {
+        let bytes = serde_json::to_vec(&map)
+            .map_err(|e| CellError::Store(format!("checkpoint segment encode: {e}")))?;
+        let hash = content_hash(&bytes);
+        let prev = previous.get(&(kind.to_string(), bucket));
+        let reuse = prev.is_some_and(|h| h == &hash) && store.has(&hash);
+        if !reuse {
+            let stored = store.put_deferred(&bytes)?;
+            debug_assert_eq!(stored, hash);
+            wrote_new = true;
+        }
+        out.push(CheckpointSegmentRef {
+            kind: kind.to_string(),
+            bucket,
+            hash,
+        });
+    }
+    Ok(wrote_new)
+}
+
+fn decode_segment<T: for<'de> Deserialize<'de>>(
+    store: &ContentStore,
+    seg: &CheckpointSegmentRef,
+) -> Result<BTreeMap<String, T>, sieveplate_core::CellError> {
+    use sieveplate_core::CellError;
+    let bytes = store.get(&seg.hash)?.ok_or_else(|| {
+        CellError::Store(format!(
+            "checkpoint segment {} / {} ({}) missing",
+            seg.kind, seg.bucket, seg.hash
+        ))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        CellError::Store(format!(
+            "checkpoint segment {} / {} decode: {e}",
+            seg.kind, seg.bucket
+        ))
+    })
+}
+
+fn decode_checkpoint_table(
+    bytes: &[u8],
+    store: &ContentStore,
+) -> Result<CellTable, sieveplate_core::CellError> {
+    use sieveplate_core::CellError;
+    if let Ok(manifest) = serde_json::from_slice::<CheckpointManifest>(bytes) {
+        if manifest.format != CHECKPOINT_FORMAT {
+            return Err(CellError::Store(format!(
+                "unsupported checkpoint format {:?}",
+                manifest.format
+            )));
+        }
+        let mut table = CellTable::default();
+        for seg in &manifest.segments {
+            match seg.kind.as_str() {
+                "cells" => table.cells.extend(decode_segment(store, seg)?),
+                "prepared" => table.prepared.extend(decode_segment(store, seg)?),
+                "prepared_coord" => table.prepared_coord.extend(decode_segment(store, seg)?),
+                "snap_caps" => table.snap_caps.extend(decode_segment(store, seg)?),
+                other => {
+                    return Err(CellError::Store(format!(
+                        "checkpoint segment has unknown kind {other:?}"
+                    )));
+                }
+            }
+        }
+        return Ok(table);
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|e| CellError::Store(format!("checkpoint table decode: {e}")))
+}
+
+/// Write `table` as deterministic content-addressed segments (plus a small
+/// manifest) and return the manifest hash. Segments whose bytes match the
+/// previous checkpoint's manifest are reused without rewriting or resyncing
+/// them; every new segment and the manifest are durable before this returns.
+pub fn put_checkpoint_table(
+    store: &ContentStore,
+    table: &CellTable,
+    previous_manifest: Option<&str>,
+) -> Result<Hash, sieveplate_core::CellError> {
+    use sieveplate_core::CellError;
+    let previous = match previous_manifest {
+        Some(h) => match store.get(h)? {
+            Some(bytes) => serde_json::from_slice::<CheckpointManifest>(&bytes)
+                .ok()
+                .filter(|m| m.format == CHECKPOINT_FORMAT),
+            None => None,
+        },
+        None => None,
+    };
+    let mut previous_refs: BTreeMap<(String, u16), Hash> = BTreeMap::new();
+    if let Some(m) = &previous {
+        for seg in &m.segments {
+            previous_refs.insert((seg.kind.clone(), seg.bucket), seg.hash.clone());
+        }
+    }
+    let mut segments = Vec::new();
+    let mut wrote_new = false;
+    wrote_new |= encode_segments(store, "cells", &table.cells, &previous_refs, &mut segments)?;
+    wrote_new |= encode_segments(
+        store,
+        "prepared",
+        &table.prepared,
+        &previous_refs,
+        &mut segments,
+    )?;
+    wrote_new |= encode_segments(
+        store,
+        "prepared_coord",
+        &table.prepared_coord,
+        &previous_refs,
+        &mut segments,
+    )?;
+    wrote_new |= encode_segments(
+        store,
+        "snap_caps",
+        &table.snap_caps,
+        &previous_refs,
+        &mut segments,
+    )?;
+    if wrote_new {
+        // Segments are referenced by the manifest: make them durable
+        // before publishing the manifest hash.
+        store.flush()?;
+    }
+    let manifest = CheckpointManifest {
+        format: CHECKPOINT_FORMAT.to_string(),
+        segments,
+    };
+    let bytes = serde_json::to_vec(&manifest)
+        .map_err(|e| CellError::Store(format!("checkpoint manifest encode: {e}")))?;
+    let hash = content_hash(&bytes);
+    if previous_manifest == Some(hash.as_str()) && store.has(&hash) {
+        return Ok(hash);
+    }
+    let stored = store.put(&bytes)?;
+    debug_assert_eq!(stored, hash);
+    Ok(hash)
+}
 
 /// What is needed to rebuild a cell's wrapper (everything but its state).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -238,27 +424,36 @@ pub fn last_checkpoint(records: &[EventRecord]) -> Option<usize> {
     records.iter().rposition(|r| r.kind == KIND_CHECKPOINT)
 }
 
+/// The manifest/table hash carried by a checkpoint record.
+pub fn checkpoint_table_hash(record: &EventRecord) -> Option<&str> {
+    record
+        .attrs
+        .iter()
+        .find(|(k, _)| k == "table")
+        .map(|(_, v)| v.as_str())
+}
+
+/// The table hash of the newest checkpoint record in `records`, if any.
+pub fn last_checkpoint_hash(records: &[EventRecord]) -> Option<&str> {
+    last_checkpoint(records).and_then(|i| checkpoint_table_hash(&records[i]))
+}
+
 /// Replay `records` (starting at the newest checkpoint, if any) into the
 /// current cell table. Pure over the log + store; no host needed, so
 /// offline tools (gc) share the exact logic recovery uses.
 pub fn table_from_records(
     records: &[EventRecord],
-    store: &sieveplate_store::ContentStore,
+    store: &ContentStore,
 ) -> Result<CellTable, sieveplate_core::CellError> {
     use sieveplate_core::CellError;
     let (mut table, tail) = match last_checkpoint(records) {
         Some(i) => {
-            let h = records[i]
-                .attrs
-                .iter()
-                .find(|(k, _)| k == "table")
-                .map(|(_, v)| v.clone())
+            let h = checkpoint_table_hash(&records[i])
                 .ok_or_else(|| CellError::Store("checkpoint without table".into()))?;
             let bytes = store
-                .get(&h)?
+                .get(h)?
                 .ok_or_else(|| CellError::Store(format!("checkpoint table {h} missing")))?;
-            let t: CellTable = serde_json::from_slice(&bytes)
-                .map_err(|e| CellError::Store(format!("checkpoint table decode: {e}")))?;
+            let t = decode_checkpoint_table(&bytes, store)?;
             (t, &records[i + 1..])
         }
         None => (CellTable::default(), records),
@@ -434,6 +629,209 @@ mod tests {
         )]);
         assert_eq!(t.cells.len(), 1);
         assert!(t.cells.contains_key("core/b"));
+    }
+
+    fn temp_store(tag: &str) -> (std::path::PathBuf, ContentStore) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sp-checkpoint-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let store = ContentStore::open(&dir).unwrap();
+        (dir, store)
+    }
+
+    fn entry(vat: &str, name: &str, snap: Option<&str>) -> TableEntry {
+        TableEntry {
+            spec: StoredSpec {
+                vat: vat.into(),
+                name: name.into(),
+                template: "builtin:kv".into(),
+                persist_on_turn: true,
+                sleep_after_ms: None,
+                caps: "Y2Fwcw==".into(),
+                isolation: None,
+                cellspec: None,
+                audit: Default::default(),
+                max_restarts: 0,
+            },
+            snap: snap.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn segmented_checkpoint_round_trips_all_maps_and_reads_old_format() {
+        let (dir, store) = temp_store("roundtrip");
+        let mut table = CellTable::default();
+        table
+            .cells
+            .insert("core/a".into(), entry("core", "a", Some("snap1")));
+        table
+            .cells
+            .insert("core/b".into(), entry("core", "b", None));
+        table
+            .prepared
+            .insert("core/a/tx1".into(), "rollback1".into());
+        table
+            .prepared_coord
+            .insert("core/a/tx1".into(), "coord1".into());
+        table.snap_caps.insert("snap1".into(), "Y2Fwcw==".into());
+
+        let h = put_checkpoint_table(&store, &table, None).unwrap();
+        let ck = rec(1, KIND_CHECKPOINT, &[("table", &h)]);
+        let got = table_from_records(std::slice::from_ref(&ck), &store).unwrap();
+        assert_eq!(got, table);
+
+        // A post-checkpoint record still replays on top of the segmented table.
+        let s = spec("core", "c");
+        let tail = rec(
+            2,
+            KIND_SPEC,
+            &[("vat", "core"), ("cell", "c"), ("spec", &s)],
+        );
+        let got = table_from_records(&[ck, tail], &store).unwrap();
+        assert!(got.cells.contains_key("core/c"));
+        assert_eq!(got.cells["core/a"], table.cells["core/a"]);
+
+        // Old whole-table JSON checkpoints remain readable.
+        let old_bytes = serde_json::to_vec(&table).unwrap();
+        let old_h = store.put(&old_bytes).unwrap();
+        let old_ck = rec(3, KIND_CHECKPOINT, &[("table", &old_h)]);
+        assert_eq!(table_from_records(&[old_ck], &store).unwrap(), table);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_table_reuses_every_segment_and_manifest() {
+        let (dir, store) = temp_store("unchanged");
+        let mut table = CellTable::default();
+        for i in 0..400 {
+            let name = format!("cell-{i}");
+            table
+                .cells
+                .insert(format!("core/{name}"), entry("core", &name, None));
+        }
+        let first = put_checkpoint_table(&store, &table, None).unwrap();
+        let before = store.stats().unwrap();
+
+        let second = put_checkpoint_table(&store, &table, Some(&first)).unwrap();
+        let after = store.stats().unwrap();
+        assert_eq!(second, first);
+        assert_eq!(after.puts_new, before.puts_new);
+        assert_eq!(after.puts_existing_verified, before.puts_existing_verified);
+        assert_eq!(after.puts_existing_repaired, before.puts_existing_repaired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_changed_cell_rewrites_only_its_segment_and_manifest() {
+        let (dir, store) = temp_store("scaling");
+        let mut table = CellTable::default();
+        for i in 0..2000 {
+            let name = format!("cell-{i}");
+            table
+                .cells
+                .insert(format!("core/{name}"), entry("core", &name, None));
+        }
+        let first = put_checkpoint_table(&store, &table, None).unwrap();
+        let before = store.stats().unwrap();
+
+        table.cells.get_mut("core/cell-1234").unwrap().snap = Some("snap-new".into());
+        let second = put_checkpoint_table(&store, &table, Some(&first)).unwrap();
+        let after = store.stats().unwrap();
+        assert_ne!(second, first);
+        // Only the bucket holding the changed cell plus the manifest are new;
+        // all other segment objects are reused unchanged.
+        let new_objects = after.puts_new - before.puts_new;
+        assert!(
+            new_objects <= 2,
+            "expected at most 2 new objects (segment + manifest), got {new_objects}"
+        );
+        let ck = rec(1, KIND_CHECKPOINT, &[("table", &second)]);
+        let got = table_from_records(&[ck], &store).unwrap();
+        assert_eq!(got, table);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_encoding_is_deterministic() {
+        let (dir, store) = temp_store("deterministic");
+        let mut table = CellTable::default();
+        for i in (0..50).rev() {
+            let name = format!("c{i}");
+            table
+                .cells
+                .insert(format!("v/{name}"), entry("v", &name, Some("s")));
+            table.prepared.insert(format!("v/{name}/t"), "r".into());
+            table
+                .prepared_coord
+                .insert(format!("v/{name}/t"), "g".into());
+            table.snap_caps.insert(format!("s{i}"), "c".into());
+        }
+        let a = put_checkpoint_table(&store, &table, None).unwrap();
+        let b = put_checkpoint_table(&store, &table, None).unwrap();
+        assert_eq!(a, b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_bare_table_checkpoint_is_readable() {
+        let (dir, store) = temp_store("compat-old");
+        let mut table = CellTable::default();
+        for i in 0..40 {
+            let name = format!("c{i}");
+            table.cells.insert(
+                format!("v/{name}"),
+                entry("v", &name, Some(&format!("s{i}"))),
+            );
+        }
+        // Legacy format: bare CellTable JSON stored as one object.
+        let bytes = serde_json::to_vec(&table).unwrap();
+        let old_hash = store.put(&bytes).unwrap();
+        let recs = vec![rec(1, KIND_CHECKPOINT, &[("table", &old_hash)])];
+        let got = table_from_records(&recs, &store).unwrap();
+        assert_eq!(got, table);
+
+        // Writing a new segmented checkpoint over an old one must not fail
+        // and must round-trip exactly.
+        let new_hash = put_checkpoint_table(&store, &table, Some(&old_hash)).unwrap();
+        let recs2 = vec![rec(2, KIND_CHECKPOINT, &[("table", &new_hash)])];
+        let got2 = table_from_records(&recs2, &store).unwrap();
+        assert_eq!(got2, table);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segmented_checkpoint_segments_are_gc_reachable() {
+        let (dir, store) = temp_store("gc-reach");
+        let mut table = CellTable::default();
+        for i in 0..40 {
+            let name = format!("c{i}");
+            table.cells.insert(
+                format!("v/{name}"),
+                entry("v", &name, Some(&format!("s{i}"))),
+            );
+        }
+        let manifest = put_checkpoint_table(&store, &table, None).unwrap();
+        let recs = vec![rec(1, KIND_CHECKPOINT, &[("table", &manifest)])];
+        let rs = sieveplate_store::gcroots::compute_roots(
+            std::path::Path::new(&dir),
+            &store,
+            &recs,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(rs.reachable.contains(&manifest));
+        assert!(rs.reachable.len() >= 2);
+        let (removed, _) = store.gc(&rs.reachable).unwrap();
+        assert_eq!(removed, 0);
+        let got = table_from_records(&recs, &store).unwrap();
+        assert_eq!(got, table);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

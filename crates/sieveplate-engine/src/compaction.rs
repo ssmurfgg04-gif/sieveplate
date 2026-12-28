@@ -358,9 +358,8 @@ pub fn compact_safely(
 
     // 1. fresh checkpoint of the cell table (durable before its record).
     let table = crate::recovery::table_from_records(&records, store)?;
-    let bytes =
-        serde_json::to_vec(&table).map_err(|e| CellError::Store(format!("table encode: {e}")))?;
-    let table_hash = store.put(&bytes)?;
+    let previous = crate::recovery::last_checkpoint_hash(&records);
+    let table_hash = crate::recovery::put_checkpoint_table(store, &table, previous)?;
     log.append(
         crate::recovery::KIND_CHECKPOINT,
         vec![("table".into(), table_hash.clone())],
