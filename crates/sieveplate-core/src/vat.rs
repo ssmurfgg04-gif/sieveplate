@@ -338,6 +338,8 @@ struct TurnBatch {
     /// A non-durable audit entry was buffered this batch; schedule the lazy
     /// audit flush once at the end.
     audit_dirty: bool,
+    /// Marks this vat active for the host-wide group committer.
+    active: Option<crate::committer::ActiveGuard>,
 }
 
 /// Audit-only entries of non-durable turns, packed in place in
@@ -1119,11 +1121,22 @@ impl Vat {
                     // are about to send again: let those that wait for this
                     // thread do so, or this batch takes the first few and
                     // the rest wait for a commit of their own.
+                    let mut ctrl = None;
                     if std::mem::take(&mut self.answered) > 1 {
                         tokio::task::yield_now().await;
+                        // Several senders were just answered; give them a moment
+                        // to enqueue the next turn so one durable commit covers
+                        // more work. Event-driven: returns as soon as a message
+                        // arrives.
+                        if batch.len() < MAX_TURN_BATCH {
+                            match tokio::time::timeout(std::time::Duration::from_millis(1), rx.recv()).await {
+                                Ok(Some(VatInput::Env(e))) => batch.push(e),
+                                Ok(Some(VatInput::Ctrl(c))) => ctrl = Some(c),
+                                Ok(None) | Err(_) => {}
+                            }
+                        }
                     }
-                    let mut ctrl = None;
-                    while batch.len() < MAX_TURN_BATCH {
+                    while ctrl.is_none() && batch.len() < MAX_TURN_BATCH {
                         match rx.try_recv() {
                             Ok(VatInput::Env(e)) => batch.push(e),
                             Ok(VatInput::Ctrl(c)) => {

@@ -70,6 +70,38 @@ pub(crate) struct Committer {
     shared: Arc<Shared>,
 }
 
+/// Marks a vat as running a batch while it stages turns and awaits the
+/// commit. Dropping (or [`ActiveGuard::release`]) unmarks it; the final
+/// commit of a batch releases before delivering replies so a lone caller
+/// hopping to the next vat never looks like a second busy vat.
+pub(crate) struct ActiveGuard {
+    shared: Arc<Shared>,
+    key: usize,
+    active: bool,
+}
+
+impl ActiveGuard {
+    pub(crate) fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut map = self.shared.active.lock();
+        if let Some(n) = map.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// State the committer thread shares with vats that commit inline.
 struct Shared {
     store: Arc<ContentStore>,
@@ -80,6 +112,11 @@ struct Shared {
     /// Uncontended commits in a row (see [`next_quiet`]); inline commits
     /// are allowed from [`QUIET_ROUNDS`] on.
     quiet: AtomicUsize,
+    /// Vats currently running a batch that may commit (staging or awaiting
+    /// its commit). Two busy vats commit while both are active even when
+    /// they stage in alternation; letting either commit inline would turn
+    /// every turn into its own fsync round and defeat cross-vat group commit.
+    active: Mutex<HashMap<usize, usize>>,
 }
 
 /// Single-batch, uncontended rounds in a row after which vats commit inline.
@@ -118,6 +155,7 @@ impl Committer {
             round: Mutex::new(()),
             queued: AtomicUsize::new(0),
             quiet: AtomicUsize::new(0),
+            active: Mutex::new(HashMap::new()),
         });
         let sh = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -132,13 +170,25 @@ impl Committer {
         c
     }
 
+    /// Mark a vat as running a batch that may commit; see [`ActiveGuard`].
+    pub(crate) fn active(&self, log: &Arc<EventLog>) -> ActiveGuard {
+        let key = Arc::as_ptr(log) as usize;
+        *self.shared.active.lock().entry(key).or_insert(0) += 1;
+        ActiveGuard {
+            shared: Arc::clone(&self.shared),
+            key,
+            active: true,
+        }
+    }
+
     /// Commit one vat's staged batch: returns once its objects are durable
     /// and its `turn.ok` records are fdatasynced (or the round failed).
     ///
     /// While commits are uncontended, a vat commits its batch itself,
     /// inline, as it did before the committer existed. A batch that finds a
-    /// round running or a batch queued ends that, and goes to the thread to
-    /// be committed with the others queued with it.
+    /// round running, a batch queued, or another vat running a batch ends
+    /// that, and goes to the thread to be committed with the others queued
+    /// with it.
     pub(crate) async fn commit(
         &self,
         log: Arc<EventLog>,
@@ -151,9 +201,11 @@ impl Committer {
             reply,
         };
         let sh = &self.shared;
+        let my_key = vat_key(&req);
         // Scoped so no guard is held across the await below.
         let req = {
-            let guard = if sh.queued.load(Ordering::Acquire) == 0 {
+            let solo = sh.active.lock().keys().all(|&k| k == my_key);
+            let guard = if solo && sh.queued.load(Ordering::Acquire) == 0 {
                 sh.round.try_lock()
             } else {
                 None
@@ -278,9 +330,9 @@ impl GatherPolicy {
         }
     }
 
-    /// (want, max wait, whether `want` came from the pairing guess).
-    fn plan(&mut self, first_vat: usize) -> (usize, Duration, bool) {
-        let max = self
+    /// (want, max wait, whether `want` came from a live pairing guess).
+    fn plan(&mut self, first_vat: usize, active_vats: usize) -> (usize, Duration, bool) {
+        let mut max = self
             .fixed
             .unwrap_or_else(|| (self.last_commit / 2).clamp(GATHER_MIN, GATHER_MAX));
         let hist = self.history.iter().copied().max().unwrap_or(1);
@@ -297,6 +349,20 @@ impl GatherPolicy {
                 want = vats.len();
                 paired = true;
             }
+        }
+        // Live signal: another vat is actively running a batch that will
+        // commit. Wait for it to arrive (event-driven recv wake) instead of
+        // committing alone and forcing alternation. Do not apply pairing
+        // backoff to this signal; it reflects current activity, not a guess.
+        let active = active_vats.clamp(1, 16);
+        if active > 1 && active > want {
+            want = active;
+            paired = false; // active-driven, not pairing-guess backoff
+        }
+        if active > 1 && self.fixed.is_none() {
+            // Give the peer time to finish its turn and enqueue. This is a
+            // max wait bound; gather returns as soon as the request arrives.
+            max = max.max(Duration::from_millis(1)).min(GATHER_MAX);
         }
         (want, max, paired)
     }
@@ -318,12 +384,29 @@ impl GatherPolicy {
     }
 }
 
+fn instrument_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SIEVE_COMMIT_INSTRUMENT").is_some())
+}
+
+#[derive(Default, Clone, Copy)]
+struct RoundTiming {
+    flush_us: u64,
+    append_us: u64,
+    sync_us: u64,
+    appended: usize,
+}
+
 fn run(sh: Arc<Shared>, rx: mpsc::Receiver<CommitReq>) {
     let mut policy = GatherPolicy::new(gather_override());
+    let instrument = instrument_enabled();
     while let Ok(first) = rx.recv() {
         sh.queued.fetch_sub(1, Ordering::AcqRel);
-        let (want, max, paired) = policy.plan(vat_key(&first));
+        let active_vats = sh.active.lock().len().max(1);
+        let (want, max, paired) = policy.plan(vat_key(&first), active_vats);
+        let gather_t0 = Instant::now();
         let reqs = gather(&rx, &sh.queued, first, want, max);
+        let gather_us = gather_t0.elapsed().as_micros() as u64;
         let batches = reqs.len();
         let mut vats: Vec<usize> = Vec::with_capacity(reqs.len());
         for r in &reqs {
@@ -332,11 +415,30 @@ fn run(sh: Arc<Shared>, rx: mpsc::Receiver<CommitReq>) {
                 vats.push(k);
             }
         }
+        let queued_after = sh.queued.load(Ordering::Acquire);
         let round = sh.round.lock();
         let t0 = Instant::now();
-        commit_round(&sh.store, reqs);
+        let rt = commit_round(&sh.store, reqs);
         let took = t0.elapsed();
         drop(round);
+        if instrument {
+            eprintln!(
+                "{{\"kind\":\"commit.round\",\"batches\":{},\"distinct_vats\":{},\"active_vats\":{},\"want\":{},\"max_ms\":{},\"gather_us\":{},\"flush_us\":{},\"append_us\":{},\"sync_us\":{},\"appended\":{},\"total_us\":{},\"queued_after\":{},\"paired\":{}}}",
+                batches,
+                vats.len(),
+                active_vats,
+                want,
+                max.as_millis(),
+                gather_us,
+                rt.flush_us,
+                rt.append_us,
+                rt.sync_us,
+                rt.appended,
+                took.as_micros() as u64,
+                queued_after,
+                paired
+            );
+        }
         let q = next_quiet(
             sh.quiet.load(Ordering::Acquire),
             batches,
@@ -352,7 +454,8 @@ fn vat_key(r: &CommitReq) -> usize {
     Arc::as_ptr(&r.log) as usize
 }
 
-fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
+fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) -> RoundTiming {
+    let mut rt = RoundTiming::default();
     // Every request was queued after its vat staged its objects, so
     // this flush (which begins now) covers all of them.
     // A round of several vats' batches syncs its many files concurrently
@@ -360,19 +463,22 @@ fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
     // by the disk's measured latency, since thread spawns cost a lone
     // turn as much as they save on a fast disk.
     let several = reqs.iter().skip(1).any(|r| vat_key(r) != vat_key(&reqs[0]));
+    let t0 = Instant::now();
     let flushed = if several {
         store.flush_spread()
     } else {
         store.flush()
     };
+    rt.flush_us = t0.elapsed().as_micros() as u64;
     if let Err(e) = flushed {
         let msg = e.to_string();
         for r in reqs {
             r.answer(Err(CellError::Store(msg.clone())));
         }
-        return;
+        return rt;
     }
     let mut appended = Vec::with_capacity(reqs.len());
+    let t0 = Instant::now();
     for r in reqs {
         // Crash-model injection site: state objects (snapshots, delta
         // links, outboxes) are durable, no `turn.ok` names them yet.
@@ -398,11 +504,15 @@ fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
             None => appended.push(r),
         }
     }
+    rt.append_us = t0.elapsed().as_micros() as u64;
+    rt.appended = appended.len();
     if appended.is_empty() {
-        return;
+        return rt;
     }
     let logs: Vec<&EventLog> = appended.iter().map(|r| r.log.as_ref()).collect();
+    let t0 = Instant::now();
     let res = EventLog::flush_many(&logs);
+    rt.sync_us = t0.elapsed().as_micros() as u64;
     drop(logs);
     for r in appended {
         let outcome = match &res {
@@ -417,6 +527,7 @@ fn commit_round(store: &ContentStore, reqs: Vec<CommitReq>) {
         };
         r.answer(outcome.map_err(|e| CellError::Store(e.to_string())));
     }
+    rt
 }
 
 #[cfg(not(test))]
@@ -538,7 +649,7 @@ mod tests {
     fn one_vat_never_waits() {
         let mut p = GatherPolicy::new(None);
         for _ in 0..20 {
-            let (want, _, paired) = p.plan(1);
+            let (want, _, paired) = p.plan(1, 1);
             assert_eq!(want, 1);
             assert!(!paired);
             p.done(vec![1], want, paired, MS);
@@ -550,14 +661,14 @@ mod tests {
         let mut p = GatherPolicy::new(None);
         p.done(vec![1], 1, false, MS);
         // B opens the next round right after A's: expect A back.
-        let (want, max, paired) = p.plan(2);
+        let (want, max, paired) = p.plan(2, 1);
         assert_eq!(want, 2);
         assert!(paired);
         assert_eq!(max, MS / 2);
         p.done(vec![2, 1], want, paired, MS);
         // From now on the history alone asks for both.
         for _ in 0..20 {
-            let (want, _, _) = p.plan(1);
+            let (want, _, _) = p.plan(1, 1);
             assert_eq!(want, 2);
             p.done(vec![1, 2], want, false, MS);
         }
@@ -570,7 +681,7 @@ mod tests {
         let mut prev = 0usize;
         for i in 0..400usize {
             let vat = i % 8 + 1;
-            let (want, _, paired) = p.plan(vat);
+            let (want, _, paired) = p.plan(vat, 1);
             if want > 1 {
                 waits += 1;
             }
@@ -587,11 +698,65 @@ mod tests {
     fn wait_is_half_the_last_commit_clamped() {
         let mut p = GatherPolicy::new(None);
         p.done(vec![1], 1, false, Duration::from_micros(50));
-        assert_eq!(p.plan(1).1, GATHER_MIN);
+        assert_eq!(p.plan(1, 1).1, GATHER_MIN);
         p.done(vec![1], 1, false, Duration::from_millis(30));
-        assert_eq!(p.plan(1).1, GATHER_MAX);
+        assert_eq!(p.plan(1, 1).1, GATHER_MAX);
         let mut f = GatherPolicy::new(Some(Duration::ZERO));
         f.done(vec![1], 1, false, MS);
-        assert_eq!(f.plan(2).1, Duration::ZERO);
+        assert_eq!(f.plan(2, 1).1, Duration::ZERO);
+    }
+
+    #[test]
+    fn active_vats_force_gather_with_event_driven_cap() {
+        let mut p = GatherPolicy::new(None);
+        let (want, max, paired) = p.plan(1, 2);
+        assert_eq!(want, 2);
+        assert!(!paired);
+        assert!(max >= Duration::from_millis(1));
+        assert!(max <= GATHER_MAX);
+    }
+
+    #[test]
+    fn two_active_vats_group_commit() {
+        let dir = std::env::temp_dir().join(format!("sp-commit-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(ContentStore::open(dir.join("store")).unwrap());
+        let host = EventLog::open(dir.join("events.jsonl")).unwrap();
+        let a = Arc::new(host.for_shard("va").unwrap());
+        let b = Arc::new(host.for_shard("vb").unwrap());
+        let committer = Committer::for_store(&store);
+        let _ga = committer.active(&a);
+        let _gb = committer.active(&b);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ra, rb) =
+            rt.block_on(async {
+                let ca = committer.clone();
+                let cb = committer.clone();
+                let la = Arc::clone(&a);
+                let lb = Arc::clone(&b);
+                let ha = tokio::spawn(async move {
+                    ca.commit(la, vec![vec![("n".into(), "a".into())]]).await
+                });
+                let hb = tokio::spawn(async move {
+                    cb.commit(lb, vec![vec![("n".into(), "b".into())]]).await
+                });
+                (ha.await.unwrap(), hb.await.unwrap())
+            });
+        assert!(ra.is_ok(), "vat a commit: {ra:?}");
+        assert!(rb.is_ok(), "vat b commit: {rb:?}");
+        let mut ns: Vec<String> = host
+            .records()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == "turn.ok")
+            .map(|r| r.attrs[0].1.clone())
+            .collect();
+        ns.sort();
+        assert_eq!(ns, vec!["a".to_string(), "b".to_string()]);
+        drop((_ga, _gb, a, b, host));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

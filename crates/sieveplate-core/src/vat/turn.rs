@@ -79,6 +79,7 @@ impl Vat {
     /// Runs and empties `batch` (the caller keeps the buffer).
     pub(super) async fn process_batch(&mut self, batch: &mut Vec<Envelope>) {
         let mut tb = std::mem::take(&mut self.tb_spare);
+        tb.active = Some(self.committer.active(&self.log));
         // Sleeping cells are woken together, if there is a reason to look
         // for them: the batch before this one, or a turn of this one, had to
         // wake a cell. Cells that are awake pay nothing for it.
@@ -89,7 +90,7 @@ impl Vat {
         let mut left = batch.drain(..);
         while let Some(env) = left.next() {
             if is_special(&env) {
-                self.commit_group(&mut tb).await;
+                self.commit_group(&mut tb, false).await;
                 self.special_turn(env).await;
             } else {
                 self.run_turn(env, &mut tb).await;
@@ -107,7 +108,7 @@ impl Vat {
         let mut local_turns = 0;
         loop {
             if self.local.is_empty() {
-                self.commit_group(&mut tb).await;
+                self.commit_group(&mut tb, false).await;
                 if self.local.is_empty() {
                     break;
                 }
@@ -124,7 +125,7 @@ impl Vat {
             }
             self.run_turn(env, &mut tb).await;
         }
-        self.commit_group(&mut tb).await;
+        self.commit_group(&mut tb, true).await;
         if tb.audit_dirty && self.audit_flush_at.is_none() {
             // Audit-only records of persist_on_turn = false turns (already
             // delivered by policy): flushed lazily, see AUDIT_FLUSH_DELAY.
@@ -783,8 +784,13 @@ impl Vat {
     /// turn fails: memory rolls back (in reverse, so each cell ends at the
     /// rollback point of its earliest staged turn), promises fail, nothing
     /// is delivered.
-    pub(super) async fn commit_group(&mut self, tb: &mut TurnBatch) {
+    pub(super) async fn commit_group(&mut self, tb: &mut TurnBatch, release_active: bool) {
         if tb.pending.is_empty() {
+            if release_active {
+                if let Some(g) = tb.active.as_mut() {
+                    g.release();
+                }
+            }
             return;
         }
         // Durable deliveries of this group go out after the non-durable
@@ -799,6 +805,11 @@ impl Vat {
                 self.committer.commit(Arc::clone(&self.log), turn_ok).await
             }
         };
+        if release_active {
+            if let Some(g) = tb.active.as_mut() {
+                g.release();
+            }
+        }
         match res {
             Err(e) => {
                 self.metrics

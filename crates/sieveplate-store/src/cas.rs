@@ -53,12 +53,12 @@
 //! after its stability check (the replacement is covered by the next
 //! `flush`, which syncs every queued handle).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[cfg(not(feature = "blake3"))]
@@ -329,6 +329,45 @@ type SyncOutcome = (
     Option<(std::io::ErrorKind, String)>,
 );
 
+/// How many flush sync rounds may overlap. One successor round can sync
+/// newly queued objects while the previous round's slow fsyncs are still in
+/// flight; further callers wait for the chain so batches still coalesce.
+const MAX_INFLIGHT_FLUSH_ROUNDS: usize = 2;
+
+#[derive(Debug)]
+struct FlushRound {
+    /// Highest ticket whose pending batch this round took.
+    cover: u64,
+    /// The batch sync finished; `ok` says whether it succeeded.
+    synced: bool,
+    ok: bool,
+}
+
+#[derive(Debug, Default)]
+struct FlushState {
+    next_ticket: u64,
+    /// Highest ticket whose round (and every predecessor) succeeded.
+    done: u64,
+    /// Tickets at or below this watermark were in flight when a round
+    /// failed; they report an error instead of claiming durability.
+    fail_through: u64,
+    fail_error: Option<(std::io::ErrorKind, String)>,
+    /// Leaders started but not yet returned (counting completed ones that
+    /// are still waiting for an earlier round to publish `done`).
+    active: usize,
+    next_round: u64,
+    /// Active/synced rounds in creation order. Covers are strictly increasing.
+    rounds: BTreeMap<u64, FlushRound>,
+}
+
+fn flush_state_error(st: &FlushState) -> StoreError {
+    let (kind, msg) = st.fail_error.clone().unwrap_or((
+        std::io::ErrorKind::Other,
+        "flush failed in a concurrent round".to_string(),
+    ));
+    StoreError::Io(std::io::Error::new(kind, msg))
+}
+
 /// A filesystem-backed, content-addressed object store.
 ///
 /// Clones share one pending-deferred list, one maintenance lock and one set
@@ -342,20 +381,12 @@ pub struct ContentStore {
     /// re-queueing a duplicate handle for an object whose original handle is
     /// still pending (flush clears the set when it takes the list).
     pending_inodes: Arc<parking_lot::Mutex<HashSet<u64>>>,
-    /// Serializes `flush` calls: a flush that begins after a `put_deferred`
-    /// returned must have synced that object when it returns, even if other
-    /// threads flush concurrently. Without this, a racing flush could take
-    /// the just-enqueued handle and this caller's flush would return before
-    /// that sync completes — breaking "durable on return" for the deferred
-    /// path.
-    flush_lock: Arc<parking_lot::Mutex<()>>,
-    /// Group commit across callers (e.g. every vat of a host): each
-    /// `flush` takes a ticket before waiting for `flush_lock`; a flush
-    /// covers every ticket issued before it took the pending list, and
-    /// records the highest covered ticket in `flush_done`. A waiter whose
-    /// ticket is already covered returns without another sync round.
-    flush_tickets: Arc<AtomicU64>,
-    flush_done: Arc<AtomicU64>,
+    /// Coordinates flush tickets and group-commit rounds. No lock is held
+    /// while a round fsyncs: one successor round may overlap the current
+    /// round, and a round only publishes success after its predecessor does,
+    /// preserving "a flush that begins after a put_deferred returned covers
+    /// that object or fails". The mutex is never held across fsyncs.
+    flush_state: Arc<(Mutex<FlushState>, Condvar)>,
     /// Shared for writer phases (`put`, `put_deferred`, `flush`), exclusive
     /// for maintenance (`gc`). See the module docs for the guarantees and
     /// the single-process caveat.
@@ -378,9 +409,7 @@ impl ContentStore {
             root,
             pending: Arc::new(parking_lot::Mutex::new(Vec::new())),
             pending_inodes: Arc::new(parking_lot::Mutex::new(HashSet::new())),
-            flush_lock: Arc::new(parking_lot::Mutex::new(())),
-            flush_tickets: Arc::new(AtomicU64::new(0)),
-            flush_done: Arc::new(AtomicU64::new(0)),
+            flush_state: Arc::new((Mutex::new(FlushState::default()), Condvar::new())),
             maintenance: Arc::new(RwLock::new(())),
             counters: Arc::new(Counters::default()),
             sync_avg_ns: Arc::new(AtomicU64::new(0)),
@@ -579,26 +608,32 @@ impl ContentStore {
             Ok(f) => match file_content_matches(&f, &hash, data.len() as u64) {
                 Ok(true) => {
                     // Skip the requeue when a handle for this inode is
-                    // already pending: its flush covers the object.
+                    // already pending: its flush covers the object. Lock
+                    // pending then pending_inodes (same order as flush) so
+                    // the check+enqueue is atomic and cannot deadlock.
                     let ino = fd_inode(&f);
+                    let parent = obj_path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.root.join("objects"));
+                    let mut pending = self.pending.lock();
+                    let mut inodes = self.pending_inodes.lock();
                     let already_pending = match ino {
-                        Some(ino) => self.pending_inodes.lock().contains(&ino),
+                        Some(ino) => inodes.contains(&ino),
                         None => false,
                     };
                     if !already_pending {
-                        let parent = obj_path
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| self.root.join("objects"));
-                        self.pending.lock().push(PendingFile::new(
+                        pending.push(PendingFile::new(
                             f,
                             obj_path,
                             parent,
                             Arc::new(data.to_vec()),
                         ));
                         if let Some(ino) = ino {
-                            self.pending_inodes.lock().insert(ino);
+                            inodes.insert(ino);
                         }
+                        drop(inodes);
+                        drop(pending);
                         self.counters
                             .puts_deferred_existing_requeued
                             .fetch_add(1, Ordering::Relaxed);
@@ -644,14 +679,18 @@ impl ContentStore {
         }
         fs::rename(&tmp, &obj_path)?;
         let ino = fd_inode(&f);
-        self.pending.lock().push(PendingFile::new(
-            f,
-            obj_path,
-            parent,
-            Arc::new(data.to_vec()),
-        ));
-        if let Some(ino) = ino {
-            self.pending_inodes.lock().insert(ino);
+        {
+            let mut pending = self.pending.lock();
+            let mut inodes = self.pending_inodes.lock();
+            pending.push(PendingFile::new(
+                f,
+                obj_path,
+                parent,
+                Arc::new(data.to_vec()),
+            ));
+            if let Some(ino) = ino {
+                inodes.insert(ino);
+            }
         }
         Ok(hash)
     }
@@ -678,13 +717,15 @@ impl ContentStore {
     /// fdatasync vs sync_all also showed no fdatasync advantage
     /// (p50 5.39ms vs 5.16ms), hence `sync_all` here.
     ///
-    /// The pending list is taken up front, so deferred puts that *race with
-    /// a running flush* (pushed after its list was taken) are NOT covered —
-    /// they remain pending for the next flush. That is the only uncovered
-    /// window: flushes are serialized by an internal lock, so any flush that
-    /// begins after a `put_deferred` has returned either takes that object's
-    /// handle itself, or an earlier flush took it — and an earlier flush
-    /// completes (file syncs and directory fsyncs) before this one starts.
+    /// The pending list is taken when a round starts, so deferred puts that
+    /// *race with a running flush* (pushed after its list was taken) are NOT
+    /// covered by that round — they remain pending for a later round. Any
+    /// flush that begins after a `put_deferred` has returned either has its
+    /// ticket covered by the round that took that object, or takes it in its
+    /// own round; a successful flush does not return until every ticket it
+    /// can depend on has been published as durable. One successor round may
+    /// overlap the current round's fsyncs (see `FlushState`); a successor
+    /// waits to publish success until all earlier rounds succeed.
     /// On error, files that failed to sync are re-queued and the
     /// first error is returned; files that did sync stay durable.
     pub fn flush(&self) -> Result<usize, StoreError> {
@@ -700,31 +741,66 @@ impl ContentStore {
     }
 
     fn flush_mode(&self, spread: bool) -> Result<usize, StoreError> {
-        // Serialize flushes (see the doc above): two concurrent flushes
-        // would otherwise each take part of the pending list and the later
-        // caller's flush could return while the earlier one's syncs are
-        // still in flight.
-        let ticket = self.flush_tickets.fetch_add(1, Ordering::SeqCst) + 1;
-        let _flush_guard = self.flush_lock.lock();
-        if self.flush_done.load(Ordering::SeqCst) >= ticket {
-            self.counters.flush_calls.fetch_add(1, Ordering::Relaxed);
-            // a flush that started after our ticket already completed:
-            // everything we put before calling is durable
-            self.counters
-                .flush_coalesced
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(0);
-        }
-        let cover = self.flush_tickets.load(Ordering::SeqCst);
-        let _maintenance = self.maintenance.read().unwrap_or_else(|p| p.into_inner());
         self.counters.flush_calls.fetch_add(1, Ordering::Relaxed);
-        let pending: Vec<PendingFile> = {
-            let mut g = self.pending.lock();
-            let taken = std::mem::take(&mut *g);
-            // The taken handles left the queue; drop their dedup markers so
-            // a later put_deferred (survivor path) can re-queue them.
-            self.pending_inodes.lock().clear();
-            taken
+        let _maintenance = self.maintenance.read().unwrap_or_else(|p| p.into_inner());
+        let (round_id, cover, pending) = {
+            let (state_lock, cv) = &*self.flush_state;
+            let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let ticket = {
+                st.next_ticket += 1;
+                st.next_ticket
+            };
+            loop {
+                // A completed round (or a successful group) already covers
+                // this call: everything put before the ticket is durable.
+                if st.done >= ticket {
+                    drop(st);
+                    self.counters
+                        .flush_coalesced
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(0);
+                }
+                if st.fail_through >= ticket {
+                    return Err(flush_state_error(&st));
+                }
+                // A round already took a batch covering this ticket; wait
+                // for it (and its predecessors) to publish success/failure.
+                let latest_cover = st
+                    .rounds
+                    .values()
+                    .next_back()
+                    .map(|r| r.cover)
+                    .unwrap_or(st.done);
+                if latest_cover >= ticket || st.active >= MAX_INFLIGHT_FLUSH_ROUNDS {
+                    st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                    continue;
+                }
+                // Become the leader of a new round. The cover snapshot and
+                // taking pending happen under the state lock, so no later
+                // round can take an object this round is expected to sync.
+                st.active += 1;
+                st.next_round += 1;
+                let round_id = st.next_round;
+                let cover = st.next_ticket;
+                st.rounds.insert(
+                    round_id,
+                    FlushRound {
+                        cover,
+                        synced: false,
+                        ok: false,
+                    },
+                );
+                let pending: Vec<PendingFile> = {
+                    let mut g = self.pending.lock();
+                    let taken = std::mem::take(&mut *g);
+                    // The taken handles left the queue; drop their dedup
+                    // markers so a later put_deferred (survivor path) can
+                    // re-queue them.
+                    self.pending_inodes.lock().clear();
+                    taken
+                };
+                break (round_id, cover, pending);
+            }
         };
         let mut dirs: HashSet<PathBuf> = HashSet::new();
         dirs.insert(self.root.clone());
@@ -821,12 +897,73 @@ impl ContentStore {
             g.extend(retry);
             self.pending_inodes.lock().extend(inodes);
         }
-        match first_err {
+        let outcome = match first_err {
             Some(e) => Err(e),
-            None => {
-                self.flush_done.fetch_max(cover, Ordering::SeqCst);
-                Ok(synced)
+            None => Ok(synced),
+        };
+        let (state_lock, cv) = &*self.flush_state;
+        let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
+        match &outcome {
+            Ok(_) => {
+                if let Some(r) = st.rounds.get_mut(&round_id) {
+                    r.synced = true;
+                    r.ok = true;
+                }
             }
+            Err(e) => {
+                if let Some(r) = st.rounds.get_mut(&round_id) {
+                    r.synced = true;
+                    r.ok = false;
+                }
+                let cutoff = st.next_ticket;
+                if cutoff > st.fail_through || st.fail_error.is_none() {
+                    let (kind, msg) = match e {
+                        StoreError::Io(io) => (io.kind(), io.to_string()),
+                        other => (std::io::ErrorKind::Other, other.to_string()),
+                    };
+                    if cutoff > st.fail_through {
+                        st.fail_through = cutoff;
+                    }
+                    st.fail_error = Some((kind, msg));
+                }
+            }
+        }
+        // Publish `done` across consecutive successful rounds, in order.
+        while let Some((&first_id, first)) = st.rounds.iter().next() {
+            if first.cover <= st.done {
+                st.rounds.remove(&first_id);
+                continue;
+            }
+            if !first.synced {
+                break;
+            }
+            let success = first.ok && first.cover > st.fail_through;
+            let cover_now = first.cover;
+            st.rounds.remove(&first_id);
+            if success {
+                st.done = cover_now;
+                continue;
+            }
+            break;
+        }
+        cv.notify_all();
+        loop {
+            if st.done >= cover {
+                st.rounds.remove(&round_id);
+                st.active = st.active.saturating_sub(1);
+                cv.notify_all();
+                return outcome;
+            }
+            if st.fail_through >= cover {
+                st.rounds.remove(&round_id);
+                st.active = st.active.saturating_sub(1);
+                cv.notify_all();
+                return match outcome {
+                    Err(e) => Err(e),
+                    Ok(_) => Err(flush_state_error(&st)),
+                };
+            }
+            st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
         }
     }
 

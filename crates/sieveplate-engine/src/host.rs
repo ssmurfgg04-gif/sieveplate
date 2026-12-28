@@ -1142,10 +1142,14 @@ impl Host {
     /// this, compacting the event log with `keep_from_seq` no higher than
     /// the checkpoint record's seq loses no cell information.
     pub fn checkpoint_cells(&self) -> Result<Hash, CellError> {
+        let previous = self
+            .log
+            .latest_in_shard(crate::recovery::KIND_CHECKPOINT)?
+            .as_ref()
+            .and_then(crate::recovery::checkpoint_table_hash)
+            .map(str::to_string);
         let table = self.cell_table()?;
-        let bytes = serde_json::to_vec(&table)
-            .map_err(|e| CellError::Store(format!("table encode: {e}")))?;
-        let h = self.store.put(&bytes)?;
+        let h = crate::recovery::put_checkpoint_table(&self.store, &table, previous.as_deref())?;
         self.log.append(
             crate::recovery::KIND_CHECKPOINT,
             vec![("table".into(), h.clone())],
