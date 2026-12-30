@@ -143,11 +143,42 @@ fn decode_checkpoint_table(
         .map_err(|e| CellError::Store(format!("checkpoint table decode: {e}")))
 }
 
+/// Store `table` for a checkpoint record and return the hash to log there.
+/// Durable on return.
+///
+/// A small table is one object, as in every release so far. A larger one is
+/// stored in segments, so that the next checkpoint only writes those that
+/// changed. 1.0.0 cannot read that, so the data directory (the parent of an
+/// `objects` store) is marked with its format first.
+pub fn put_checkpoint_table(
+    store: &ContentStore,
+    table: &CellTable,
+    previous: Option<&str>,
+) -> Result<Hash, sieveplate_core::CellError> {
+    use sieveplate_core::CellError;
+    let entries = table.cells.len()
+        + table.prepared.len()
+        + table.prepared_coord.len()
+        + table.snap_caps.len();
+    if entries <= usize::from(CHECKPOINT_BUCKETS) {
+        let bytes = serde_json::to_vec(table)
+            .map_err(|e| CellError::Store(format!("table encode: {e}")))?;
+        return Ok(store.put(&bytes)?);
+    }
+    let dir = store.root_dir();
+    if dir.file_name().is_some_and(|n| n == "objects") {
+        if let Some(root) = dir.parent() {
+            crate::host::raise_data_format(root)?;
+        }
+    }
+    put_segments(store, table, previous)
+}
+
 /// Write `table` as deterministic content-addressed segments (plus a small
 /// manifest) and return the manifest hash. Segments whose bytes match the
 /// previous checkpoint's manifest are reused without rewriting or resyncing
 /// them; every new segment and the manifest are durable before this returns.
-pub fn put_checkpoint_table(
+fn put_segments(
     store: &ContentStore,
     table: &CellTable,
     previous_manifest: Option<&str>,
@@ -680,7 +711,7 @@ mod tests {
             .insert("core/a/tx1".into(), "coord1".into());
         table.snap_caps.insert("snap1".into(), "Y2Fwcw==".into());
 
-        let h = put_checkpoint_table(&store, &table, None).unwrap();
+        let h = put_segments(&store, &table, None).unwrap();
         let ck = rec(1, KIND_CHECKPOINT, &[("table", &h)]);
         let got = table_from_records(std::slice::from_ref(&ck), &store).unwrap();
         assert_eq!(got, table);
@@ -771,8 +802,8 @@ mod tests {
                 .insert(format!("v/{name}/t"), "g".into());
             table.snap_caps.insert(format!("s{i}"), "c".into());
         }
-        let a = put_checkpoint_table(&store, &table, None).unwrap();
-        let b = put_checkpoint_table(&store, &table, None).unwrap();
+        let a = put_segments(&store, &table, None).unwrap();
+        let b = put_segments(&store, &table, None).unwrap();
         assert_eq!(a, b);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -797,7 +828,7 @@ mod tests {
 
         // Writing a new segmented checkpoint over an old one must not fail
         // and must round-trip exactly.
-        let new_hash = put_checkpoint_table(&store, &table, Some(&old_hash)).unwrap();
+        let new_hash = put_segments(&store, &table, Some(&old_hash)).unwrap();
         let recs2 = vec![rec(2, KIND_CHECKPOINT, &[("table", &new_hash)])];
         let got2 = table_from_records(&recs2, &store).unwrap();
         assert_eq!(got2, table);
@@ -815,7 +846,7 @@ mod tests {
                 entry("v", &name, Some(&format!("s{i}"))),
             );
         }
-        let manifest = put_checkpoint_table(&store, &table, None).unwrap();
+        let manifest = put_segments(&store, &table, None).unwrap();
         let recs = vec![rec(1, KIND_CHECKPOINT, &[("table", &manifest)])];
         let rs = sieveplate_store::gcroots::compute_roots(
             std::path::Path::new(&dir),
@@ -832,6 +863,48 @@ mod tests {
         let got = table_from_records(&recs, &store).unwrap();
         assert_eq!(got, table);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 1.0.0 reads a checkpoint as one bare table and format 2: what it
+    /// cannot read, it must be told about in FORMAT.
+    #[test]
+    fn a_segmented_checkpoint_marks_the_directory_first() {
+        let (root, _) = temp_store("marks");
+        let store = ContentStore::open(root.join("objects")).unwrap();
+        let format = || {
+            let b = std::fs::read(root.join("FORMAT")).ok()?;
+            let f: crate::DataFormat = serde_json::from_slice(&b).unwrap();
+            Some(f.format)
+        };
+        let mut table = CellTable::default();
+        for i in 0..256 {
+            let name = format!("c{i}");
+            table
+                .cells
+                .insert(format!("v/{name}"), entry("v", &name, None));
+        }
+        crate::check_data_format(&root).unwrap();
+        let small = put_checkpoint_table(&store, &table, None).unwrap();
+        let bytes = store.get(&small).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<CellTable>(&bytes).unwrap(), table);
+        assert_eq!(format(), Some(2), "an older build can read all of it");
+
+        table
+            .cells
+            .insert("v/more".into(), entry("v", "more", None));
+        let large = put_checkpoint_table(&store, &table, Some(&small)).unwrap();
+        let bytes = store.get(&large).unwrap().unwrap();
+        assert!(serde_json::from_slice::<CellTable>(&bytes).is_err());
+        assert_eq!(format(), Some(3));
+        let ck = rec(1, KIND_CHECKPOINT, &[("table", &large)]);
+        assert_eq!(table_from_records(&[ck], &store).unwrap(), table);
+
+        // A directory of a newer build is left alone.
+        let newer = br#"{"format":99,"written_by":"9.9.9"}"#;
+        std::fs::write(root.join("FORMAT"), newer).unwrap();
+        assert!(put_checkpoint_table(&store, &table, None).is_err());
+        assert_eq!(std::fs::read(root.join("FORMAT")).unwrap(), newer);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

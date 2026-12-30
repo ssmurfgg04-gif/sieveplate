@@ -1282,9 +1282,10 @@ impl EventLog {
     }
 
     /// Shards a flush through this handle must sync: every shard for the
-    /// `_host` handle; a vat handle's own shard, plus `_host` only when it
-    /// has unsynced records or a stored failure (a failed shard must keep
-    /// failing every flush that covers it).
+    /// `_host` handle; own shard + `_host` for a vat handle. (`_host`
+    /// even when it looks clean: a round that is syncing it right now has
+    /// cleared the flag already, and may yet fail. A clean shard costs no
+    /// fsync, see `sync_shards`.)
     fn sync_set(&self) -> Vec<Arc<ShardSync>> {
         if self.name == HOST_SHARD {
             return self
@@ -1293,7 +1294,6 @@ impl EventLog {
                 .map(|s| Arc::clone(&s.sync))
                 .collect();
         }
-        let mut v = vec![Arc::clone(&self.shard.sync)];
         let host = self
             .inner
             .shards
@@ -1301,11 +1301,8 @@ impl EventLog {
             .unwrap_or_else(|e| e.into_inner())
             .get(HOST_SHARD)
             .map(|h| Arc::clone(&h.sync));
-        if let Some(h) = host {
-            if h.dirty.load(Ordering::Acquire) || h.is_failed() {
-                v.push(h);
-            }
-        }
+        let mut v = vec![Arc::clone(&self.shard.sync)];
+        v.extend(host);
         v
     }
 

@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sieveplate_core::{
-    Cap, CapTable, CellError, Envelope, OutboxRelay, Port, Rights, Route, Unsettled,
+    Cap, CapTable, CellError, Envelope, OutboxRelay, Port, PromiseId, Promises, Rights, Route,
+    Unsettled,
 };
 use sieveplate_jail::proto::{unpack, ParentToWorker, Shipped, MAX_FRAME};
 use sieveplate_jail::{
@@ -108,6 +109,67 @@ struct Framed {
 /// The framed messages one worker process has been given, oldest first;
 /// `None` once the worker is gone and they have been handed back.
 type InWorker = Arc<Mutex<Option<VecDeque<Framed>>>>;
+
+/// Most promises of one worker that are kept track of.
+const WORKER_PROMISES: usize = 4096;
+
+/// What one worker calls its promises, and what they are on this host. The
+/// worker makes up its own ids; the host never uses them as they are, or a
+/// hostile one could settle, fail or listen to a promise of somebody else.
+#[derive(Default)]
+struct WorkerPromises {
+    ours: HashMap<PromiseId, PromiseId>,
+    /// The other way round.
+    theirs: HashMap<PromiseId, PromiseId>,
+    order: VecDeque<PromiseId>,
+    /// Piped onto in the turn under way, whose calls only follow when it
+    /// succeeds.
+    uncalled: Vec<PromiseId>,
+}
+
+impl WorkerPromises {
+    /// The host's promise for the worker's `id`, made when it is new.
+    fn here(&mut self, id: PromiseId, promises: &Promises) -> PromiseId {
+        if let Some(pid) = self.ours.get(&id) {
+            return *pid;
+        }
+        if self.order.len() >= WORKER_PROMISES {
+            if let Some(pid) = self.order.pop_front().and_then(|o| self.ours.remove(&o)) {
+                self.theirs.remove(&pid);
+                promises.cancel(pid);
+            }
+        }
+        let pid = promises.mint();
+        self.ours.insert(id, pid);
+        self.theirs.insert(pid, id);
+        self.order.push_back(id);
+        pid
+    }
+
+    /// `ctx.call`: the promise its answer settles.
+    fn call(&mut self, id: PromiseId, promises: &Promises) -> PromiseId {
+        self.uncalled.retain(|u| *u != id);
+        self.here(id, promises)
+    }
+
+    /// `ctx.pipe` onto `on`. A worker says so before the call itself, which
+    /// waits for the end of the turn.
+    fn pipe(&mut self, on: PromiseId, promises: &Promises) -> PromiseId {
+        if !self.ours.contains_key(&on) {
+            self.uncalled.push(on);
+        }
+        self.here(on, promises)
+    }
+
+    /// The turn failed: the calls it piped onto are never made.
+    fn turn_failed(&mut self, promises: &Promises) {
+        for id in std::mem::take(&mut self.uncalled) {
+            if let Some(pid) = self.ours.get(&id) {
+                promises.resolve_fail(*pid, "the turn that made this call failed".into());
+            }
+        }
+    }
+}
 
 /// The state a worker's next change is told from.
 #[derive(Default)]
@@ -192,6 +254,10 @@ pub struct ProcCell {
     in_worker: Mutex<InWorker>,
     /// It may send: its sends are committed with the state they come from.
     may_send: bool,
+    /// Its answers wait until the state they come from is on disk.
+    durable: bool,
+    /// Of the worker now running.
+    promises: Mutex<WorkerPromises>,
 }
 
 impl ProcCell {
@@ -443,7 +509,7 @@ impl ProcCellManager {
                 None => (None, Vec::new(), None),
             }
         };
-        let matters = key.is_some() || !sends.is_empty();
+        let matters = key.is_some() || !sends.is_empty() || (cell.durable && reply.is_some());
         let relay = self.relay.get().and_then(std::sync::Weak::upgrade);
         let staged = match &relay {
             Some(r) if !sends.is_empty() => r.stage(sends).map(Some),
@@ -673,7 +739,6 @@ impl ProcCellManager {
 
     /// Instantiate a process cell: spawn the worker, wire the fabric proxy,
     /// start the pumps.
-    #[allow(clippy::too_many_lines)]
     #[allow(clippy::too_many_arguments)]
     pub async fn create(
         self: &Arc<Self>,
@@ -684,6 +749,34 @@ impl ProcCellManager {
         caps: Vec<Cap>,
         sandbox: SandboxPolicy,
         restore_state: Option<(Vec<u8>, Option<Hash>)>,
+    ) -> Result<Arc<ProcCell>, CellError> {
+        self.create_as(
+            fabric,
+            name,
+            vat,
+            template,
+            caps,
+            sandbox,
+            restore_state,
+            false,
+        )
+        .await
+    }
+
+    /// [`ProcCellManager::create`]; the answers of a `durable` cell leave
+    /// once the state they come from is on disk (needs the host's log).
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_as(
+        self: &Arc<Self>,
+        fabric: &sieveplate_fabric::Fabric,
+        name: String,
+        vat: String,
+        template: String,
+        caps: Vec<Cap>,
+        sandbox: SandboxPolicy,
+        restore_state: Option<(Vec<u8>, Option<Hash>)>,
+        durable: bool,
     ) -> Result<Arc<ProcCell>, CellError> {
         let cell = Arc::new(ProcCell {
             name: name.clone(),
@@ -710,6 +803,8 @@ impl ProcCellManager {
             owed: Mutex::new(Default::default()),
             in_worker: Mutex::default(),
             may_send: self.relay.get().is_some() && caps.iter().any(|c| c.rights.has(Rights::SEND)),
+            durable,
+            promises: Mutex::default(),
         });
 
         // Spawn the jailed worker (pooled when warm; Init handshake inside).
@@ -730,7 +825,13 @@ impl ProcCellManager {
         let fabric2 = fabric.clone();
         let manager = Arc::clone(self);
         tokio::spawn(async move {
-            while let Some(env) = in_rx.recv().await {
+            while let Some(mut env) = in_rx.recv().await {
+                if env.kind == Envelope::KIND_REPLY {
+                    // (Settled on this host already.)
+                    if let Some(id) = lock(&cell2.promises).theirs.get(&env.id).copied() {
+                        env.id = id;
+                    }
+                }
                 if manager.relay(&env, |r| r.is_repeat(&env)) == Some(true) {
                     continue;
                 }
@@ -773,7 +874,10 @@ impl ProcCellManager {
                 if let Some(pid) = env.reply_to {
                     cell2.owe(pid);
                 }
-                if (env.dedup.is_some() || cell2.may_send) && !is_ping {
+                let framed = env.dedup.is_some()
+                    || cell2.may_send
+                    || (cell2.durable && env.reply_to.is_some());
+                if framed && !is_ping {
                     if let Ok(tx) = cell2.stdin_sender() {
                         let n = FRAME | cell2.req_counter.fetch_add(2, Ordering::SeqCst);
                         let in_worker = Arc::clone(&lock(&cell2.in_worker));
@@ -879,11 +983,16 @@ impl ProcCellManager {
         // This worker's own list: a later worker starts an empty one.
         let in_worker: InWorker = Arc::new(Mutex::new(Some(VecDeque::new())));
         *lock(&cell.in_worker) = Arc::clone(&in_worker);
+        *lock(&cell.promises) = WorkerPromises::default();
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
                 match msg {
-                    WorkerToParent::Envelope(env) => {
+                    WorkerToParent::Envelope(mut env) => {
+                        if let Some(id) = env.reply_to {
+                            let pid = lock(&cell.promises).call(id, fabric.promises());
+                            env.reply_to = Some(pid);
+                        }
                         // Parent-side authority boundary: validate the
                         // worker's self-port stamp AND re-check the parent
                         // CapTable on every non-reply envelope. The worker's
@@ -921,23 +1030,23 @@ impl ProcCellManager {
                             continue;
                         }
                         // Only this side names places in an outbox.
-                        let mut env = env;
                         env.dedup = None;
-                        if cell.may_send {
+                        if cell.may_send || cell.durable {
                             let mut q = lock(&in_worker);
                             let at = q.as_mut().and_then(|q| q.front_mut()).filter(|f| f.begun);
                             match at {
                                 Some(f) if env.kind == Envelope::KIND_REPLY => {
                                     // It says that the turn is done, which
-                                    // includes what it sends.
-                                    if !f.sends.is_empty() {
+                                    // includes what it sends and, for a
+                                    // durable cell, what it changed.
+                                    if cell.durable || !f.sends.is_empty() {
                                         f.reply = Some(env);
                                         continue;
                                     }
                                 }
                                 // (A call goes out at once: whoever waits
                                 // for its answer is gone after a crash.)
-                                Some(f) if env.reply_to.is_none() => {
+                                Some(f) if cell.may_send && env.reply_to.is_none() => {
                                     f.sends.push(env);
                                     continue;
                                 }
@@ -946,7 +1055,13 @@ impl ProcCellManager {
                         }
                         let _ = fabric.deliver(env).await;
                     }
-                    WorkerToParent::Pipe { pid, cont } => {
+                    WorkerToParent::Pipe { pid, mut cont } => {
+                        let pid = {
+                            let mut known = lock(&cell.promises);
+                            let pid = known.pipe(pid, fabric.promises());
+                            cont.next = cont.next.map(|n| known.here(n, fabric.promises()));
+                            pid
+                        };
                         if continuation_authorized(&cell.caps, &cont) {
                             let _ = fabric.pipe_continuation(pid, cont);
                         } else {
@@ -1031,6 +1146,7 @@ impl ProcCellManager {
                         }
                     }
                     WorkerToParent::Fault { reason } => {
+                        lock(&cell.promises).turn_failed(fabric.promises());
                         tracing::warn!(cell = %cell.full_name(), %reason, "worker fault");
                     }
                     WorkerToParent::Ready { .. } => {}
@@ -1057,7 +1173,11 @@ impl ProcCellManager {
                                 _ => None,
                             }
                         };
-                        if let Some(f) = done {
+                        if let Some(mut f) = done {
+                            // (A turn that changed nothing.)
+                            if let Some(rep) = f.reply.take() {
+                                let _ = fabric.deliver(rep).await;
+                            }
                             manager.relay(&f.env, |r| r.settle_out_of_vat(&f.env));
                         }
                     }
@@ -1069,6 +1189,7 @@ impl ProcCellManager {
                 }
             }
             // The worker is gone; what it had not finished is still owed.
+            lock(&cell.promises).turn_failed(fabric.promises());
             let left = lock(&in_worker).take();
             for f in left.into_iter().flatten() {
                 if let Some(rep) = f.reply {
@@ -1225,12 +1346,233 @@ mod cap_gate_tests {
             owed: Mutex::new(Default::default()),
             in_worker: Mutex::default(),
             may_send: false,
+            durable: false,
+            promises: Mutex::default(),
         };
         assert!(!cell.settle_owed(7), "never delivered: forged");
         cell.owe(7);
         assert!(cell.settle_owed(7));
         assert!(!cell.settle_owed(7), "second reply: duplicate");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process cell whose worker is this test: what it is given to say
+    /// goes to the real out pump.
+    struct Fake {
+        dir: PathBuf,
+        cell: Arc<ProcCell>,
+        fabric: sieveplate_fabric::Fabric,
+        says: mpsc::Sender<WorkerToParent>,
+        heard: mpsc::Receiver<sieveplate_core::VatInput>,
+        log: Option<Arc<sieveplate_store::EventLog>>,
+        _manager: Arc<ProcCellManager>,
+    }
+
+    fn fake(tag: &str, durable: bool, with_log: bool) -> Fake {
+        let dir = std::env::temp_dir().join(format!("sp-pump-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(ContentStore::open(dir.join("objects")).unwrap());
+        let manager = Arc::new(ProcCellManager::new(Arc::clone(&store), "none".into()));
+        let log = with_log
+            .then(|| Arc::new(sieveplate_store::EventLog::open(dir.join("events.jsonl")).unwrap()));
+        if let Some(l) = &log {
+            manager.set_log(Arc::clone(l));
+        }
+        let fabric = sieveplate_fabric::Fabric::new("h", Promises::new());
+        let (tx, heard) = mpsc::channel(8);
+        fabric.attach_local_vat("core", tx);
+        let cell = Arc::new(ProcCell {
+            name: "c".into(),
+            vat: "v".into(),
+            template: "t".into(),
+            caps: caps(),
+            sandbox: SandboxPolicy::default(),
+            store,
+            state_hash: Mutex::new(None),
+            saved: Mutex::default(),
+            proc: Mutex::new(None),
+            snapshot_waiters: Mutex::default(),
+            req_counter: AtomicU64::new(1),
+            owed: Mutex::default(),
+            in_worker: Mutex::default(),
+            may_send: false,
+            durable,
+            promises: Mutex::default(),
+        });
+        let (says, out_rx) = mpsc::channel(8);
+        manager.start_out_pump(Arc::clone(&cell), out_rx, &fabric);
+        Fake {
+            dir,
+            cell,
+            fabric,
+            says,
+            heard,
+            log,
+            _manager: manager,
+        }
+    }
+
+    fn call_out(id: PromiseId) -> WorkerToParent {
+        let to = Port::new("h", "core", "allowed");
+        WorkerToParent::Envelope(
+            Envelope::new(to, "get", vec![])
+                .with_from(Port::new("h", "v", "c"))
+                .with_reply_to(id),
+        )
+    }
+
+    fn pipe_out(on: PromiseId, next: PromiseId) -> WorkerToParent {
+        WorkerToParent::Pipe {
+            pid: on,
+            cont: sieveplate_core::Continuation {
+                to: Port::new("h", "core", "allowed"),
+                kind: "found".into(),
+                next: Some(next),
+            },
+        }
+    }
+
+    const SOON: std::time::Duration = std::time::Duration::from_secs(20);
+
+    async fn hears(f: &mut Fake) -> Envelope {
+        match tokio::time::timeout(SOON, f.heard.recv()).await.unwrap() {
+            Some(sieveplate_core::VatInput::Env(env)) => env,
+            _ => panic!("no message"),
+        }
+    }
+
+    /// `ctx.pipe` in a process cell: the answer to its call goes where it
+    /// was piped, and no id the worker makes up is ever the host's.
+    #[tokio::test]
+    async fn a_worker_pipes_onto_its_own_calls_only() {
+        let mut f = fake("pipe", false, false);
+        // Somebody else's promise, whose id the worker has guessed.
+        let victim = f.fabric.promises().mint();
+        let waiter = f.fabric.promises().waiter(victim);
+        f.says.send(pipe_out(7, victim)).await.unwrap();
+        f.says.send(call_out(7)).await.unwrap();
+        let call = hears(&mut f).await;
+        assert_eq!(call.kind, "get");
+        let pid = call.reply_to.unwrap();
+        let answer = |pid, text: &[u8]| {
+            let mut rep =
+                Envelope::new(Port::new("h", "", ""), Envelope::KIND_REPLY, text.to_vec());
+            rep.id = pid;
+            rep
+        };
+        f.fabric.deliver(answer(pid, b"it")).await.unwrap();
+        let found = hears(&mut f).await;
+        assert_eq!(
+            (found.kind.as_str(), &found.payload[..]),
+            ("found", &b"it"[..])
+        );
+        assert_ne!(found.reply_to, Some(victim));
+        // Nor by calling, or piping something it may not.
+        f.says.send(call_out(victim)).await.unwrap();
+        assert_ne!(hears(&mut f).await.reply_to, Some(victim));
+        let WorkerToParent::Pipe { pid, mut cont } = pipe_out(8, victim) else {
+            unreachable!()
+        };
+        cont.to = Port::new("h", "core", "forbidden");
+        f.says
+            .send(WorkerToParent::Pipe { pid, cont })
+            .await
+            .unwrap();
+        f.says.send(call_out(9)).await.unwrap();
+        hears(&mut f).await;
+        f.fabric.deliver(answer(victim, b"mine")).await.unwrap();
+        assert_eq!(waiter.await.unwrap().unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// The turn failed after `ctx.pipe`: its call is never made, and what
+    /// was piped onto it fails now, not when promises expire.
+    #[tokio::test]
+    async fn a_failed_turn_fails_what_it_piped() {
+        let f = fake("pipe-fault", false, false);
+        f.says.send(pipe_out(7, 8)).await.unwrap();
+        while lock(&f.cell.promises).ours.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let next = lock(&f.cell.promises).ours[&8];
+        let waiter = f.fabric.promises().waiter(next);
+        let reason = "no".to_string();
+        f.says.send(WorkerToParent::Fault { reason }).await.unwrap();
+        let end = tokio::time::timeout(SOON, waiter).await.unwrap().unwrap();
+        assert!(end.unwrap_err().contains("failed"));
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A caller's message is with the worker, which answers it and only then
+    /// ships its state. Returns the caller's promise.
+    async fn answered(f: &Fake) -> oneshot::Receiver<Result<Vec<u8>, String>> {
+        let pid = f.fabric.promises().mint();
+        let waiter = f.fabric.promises().waiter(pid);
+        f.cell.owe(pid);
+        let to = Port::new("h", "v", "c");
+        let in_worker = Arc::clone(&lock(&f.cell.in_worker));
+        lock(&in_worker).as_mut().unwrap().push_back(Framed {
+            env: Envelope::new(to, "put", vec![]).with_reply_to(pid),
+            begin: FRAME | 1,
+            end: FRAME | 2,
+            begun: false,
+            saved: false,
+            sends: Vec::new(),
+            reply: None,
+        });
+        let mut rep = failure_reply(pid, "done");
+        rep.id = pid;
+        for m in [
+            WorkerToParent::Pong { pid: FRAME | 1 },
+            WorkerToParent::Envelope(rep),
+        ] {
+            f.says.send(m).await.unwrap();
+        }
+        waiter
+    }
+
+    #[tokio::test]
+    async fn a_durable_cell_answers_once_its_state_is_saved() {
+        let f = fake("durable", true, true);
+        let mut waiter = answered(&f).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(waiter.try_recv().is_err(), "answered before the save");
+        let state = sieveplate_jail::proto::pack_change(None, b"new");
+        f.says
+            .send(WorkerToParent::Persist { state })
+            .await
+            .unwrap();
+        let end = tokio::time::timeout(SOON, waiter).await.unwrap().unwrap();
+        assert_eq!(end.unwrap(), b"done");
+        let recs = f.log.as_ref().unwrap().records().unwrap();
+        assert!(recs.iter().any(|r| r.kind == "cell.pstate"));
+
+        // A turn that changes nothing is answered when it ends.
+        let end = || WorkerToParent::Pong { pid: FRAME | 2 };
+        f.says.send(end()).await.unwrap();
+        while !lock(&lock(&f.cell.in_worker)).as_ref().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let waiter = answered(&f).await;
+        f.says.send(end()).await.unwrap();
+        let end = tokio::time::timeout(SOON, waiter).await.unwrap().unwrap();
+        assert_eq!(end.unwrap(), b"done");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[tokio::test]
+    async fn a_durable_cell_that_cannot_save_says_so() {
+        let f = fake("unsaved", true, false); // (no log to write to)
+        let waiter = answered(&f).await;
+        let state = sieveplate_jail::proto::pack_change(None, b"new");
+        f.says
+            .send(WorkerToParent::Persist { state })
+            .await
+            .unwrap();
+        let end = tokio::time::timeout(SOON, waiter).await.unwrap().unwrap();
+        let said = String::from_utf8(end.unwrap()).unwrap();
+        assert!(said.contains("not committed"), "{said}");
+        let _ = std::fs::remove_dir_all(&f.dir);
     }
 
     fn caps() -> CapTable {

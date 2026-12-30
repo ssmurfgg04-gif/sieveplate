@@ -329,6 +329,9 @@ type SyncOutcome = (
     Option<(std::io::ErrorKind, String)>,
 );
 
+/// Per-worker directory sync outcome: directories that failed, first error.
+type DirOutcome = (Vec<PathBuf>, Option<(std::io::ErrorKind, String)>);
+
 /// How many flush sync rounds may overlap. One successor round can sync
 /// newly queued objects while the previous round's slow fsyncs are still in
 /// flight; further callers wait for the chain so batches still coalesce.
@@ -358,6 +361,26 @@ struct FlushState {
     next_round: u64,
     /// Active/synced rounds in creation order. Covers are strictly increasing.
     rounds: BTreeMap<u64, FlushRound>,
+    /// Directories whose sync failed, for the next round to sync again.
+    retry_dirs: Vec<PathBuf>,
+}
+
+impl FlushState {
+    /// Publish `done` over the rounds that finished syncing, in order, up to
+    /// the first one still syncing. A round that failed, or was in flight
+    /// when another did, is passed over: rounds after it took what it could
+    /// not sync, and their callers wait for nothing else.
+    fn publish(&mut self) {
+        while let Some(first) = self.rounds.first_entry() {
+            if !first.get().synced && first.get().cover > self.done {
+                break;
+            }
+            let r = first.remove();
+            if r.ok && r.cover > self.fail_through {
+                self.done = self.done.max(r.cover);
+            }
+        }
+    }
 }
 
 fn flush_state_error(st: &FlushState) -> StoreError {
@@ -743,7 +766,7 @@ impl ContentStore {
     fn flush_mode(&self, spread: bool) -> Result<usize, StoreError> {
         self.counters.flush_calls.fetch_add(1, Ordering::Relaxed);
         let _maintenance = self.maintenance.read().unwrap_or_else(|p| p.into_inner());
-        let (round_id, cover, pending) = {
+        let (round_id, cover, pending, retry_dirs) = {
             let (state_lock, cv) = &*self.flush_state;
             let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
             let ticket = {
@@ -799,10 +822,10 @@ impl ContentStore {
                     self.pending_inodes.lock().clear();
                     taken
                 };
-                break (round_id, cover, pending);
+                break (round_id, cover, pending, std::mem::take(&mut st.retry_dirs));
             }
         };
-        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        let mut dirs: HashSet<PathBuf> = retry_dirs.into_iter().collect();
         dirs.insert(self.root.clone());
         dirs.insert(self.root.join("objects"));
         dirs.insert(self.root.join("tmp"));
@@ -869,25 +892,28 @@ impl ContentStore {
             }
         }
         let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| d.exists()).collect();
-        let dir_errs: Vec<Option<(std::io::ErrorKind, String)>> =
-            par_buckets(dirs, workers, |bucket| {
-                let mut err = None;
-                for d in bucket {
-                    let t0 = Instant::now();
-                    let r = sync_dir(&d);
-                    if let Some(avg) = avg {
-                        note_sync(avg, t0.elapsed());
-                    }
-                    if let Err(e) = r {
-                        if err.is_none() {
-                            err = Some((e.kind(), e.to_string()));
-                        }
-                    }
+        let dir_errs: Vec<DirOutcome> = par_buckets(dirs, workers, |bucket| {
+            let mut failed = Vec::new();
+            let mut err = None;
+            for d in bucket {
+                let t0 = Instant::now();
+                let r = sync_dir(&d);
+                if let Some(avg) = avg {
+                    note_sync(avg, t0.elapsed());
                 }
-                err
-            });
-        if first_err.is_none() {
-            if let Some((kind, msg)) = dir_errs.into_iter().flatten().next() {
+                if let Err(e) = r {
+                    if err.is_none() {
+                        err = Some((e.kind(), e.to_string()));
+                    }
+                    failed.push(d);
+                }
+            }
+            (failed, err)
+        });
+        let mut failed_dirs: Vec<PathBuf> = Vec::new();
+        for (failed, err) in dir_errs {
+            failed_dirs.extend(failed);
+            if let (None, Some((kind, msg))) = (&first_err, err) {
                 first_err = Some(StoreError::Io(std::io::Error::new(kind, msg)));
             }
         }
@@ -901,51 +927,40 @@ impl ContentStore {
             Some(e) => Err(e),
             None => Ok(synced),
         };
+        self.finish_round(round_id, cover, outcome, failed_dirs)
+    }
+
+    /// End of a flush round: record how its sync went, publish what that
+    /// settles, and wait until this round itself is settled (an earlier one
+    /// may still be syncing).
+    fn finish_round(
+        &self,
+        round_id: u64,
+        cover: u64,
+        outcome: Result<usize, StoreError>,
+        failed_dirs: Vec<PathBuf>,
+    ) -> Result<usize, StoreError> {
         let (state_lock, cv) = &*self.flush_state;
         let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
-        match &outcome {
-            Ok(_) => {
-                if let Some(r) = st.rounds.get_mut(&round_id) {
-                    r.synced = true;
-                    r.ok = true;
-                }
-            }
-            Err(e) => {
-                if let Some(r) = st.rounds.get_mut(&round_id) {
-                    r.synced = true;
-                    r.ok = false;
-                }
-                let cutoff = st.next_ticket;
-                if cutoff > st.fail_through || st.fail_error.is_none() {
-                    let (kind, msg) = match e {
-                        StoreError::Io(io) => (io.kind(), io.to_string()),
-                        other => (std::io::ErrorKind::Other, other.to_string()),
-                    };
-                    if cutoff > st.fail_through {
-                        st.fail_through = cutoff;
-                    }
-                    st.fail_error = Some((kind, msg));
-                }
+        if let Some(r) = st.rounds.get_mut(&round_id) {
+            r.synced = true;
+            r.ok = outcome.is_ok();
+        }
+        // Together with the failure below: a round that starts after it and
+        // succeeds has synced these too.
+        st.retry_dirs.extend(failed_dirs);
+        if let Err(e) = &outcome {
+            let cutoff = st.next_ticket;
+            if cutoff > st.fail_through || st.fail_error.is_none() {
+                let (kind, msg) = match e {
+                    StoreError::Io(io) => (io.kind(), io.to_string()),
+                    other => (std::io::ErrorKind::Other, other.to_string()),
+                };
+                st.fail_through = st.fail_through.max(cutoff);
+                st.fail_error = Some((kind, msg));
             }
         }
-        // Publish `done` across consecutive successful rounds, in order.
-        while let Some((&first_id, first)) = st.rounds.iter().next() {
-            if first.cover <= st.done {
-                st.rounds.remove(&first_id);
-                continue;
-            }
-            if !first.synced {
-                break;
-            }
-            let success = first.ok && first.cover > st.fail_through;
-            let cover_now = first.cover;
-            st.rounds.remove(&first_id);
-            if success {
-                st.done = cover_now;
-                continue;
-            }
-            break;
-        }
+        st.publish();
         cv.notify_all();
         loop {
             if st.done >= cover {
@@ -1799,6 +1814,63 @@ mod tests {
         assert!(store.pending.lock().is_empty(), "every put synced");
         let s = store.stats().unwrap();
         assert_eq!(s.flush_calls, 2 + 160);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Round 1 still syncs, round 2 fails, round 3 finishes: when round 1 is
+    /// done, round 3 is published at once. (It used to stay unpublished, and
+    /// its caller waited until somebody else flushed.)
+    #[test]
+    fn a_finished_round_behind_a_failed_one_is_published() {
+        let dir = std::env::temp_dir().join(format!(
+            "sp-flush-overlap-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let store = ContentStore::open(&dir).unwrap();
+        // Round 1, as `flush_mode` leaves it while its fsyncs run.
+        {
+            let mut st = store.flush_state.0.lock().unwrap();
+            st.next_ticket = 1;
+            st.next_round = 1;
+            st.active = 1;
+            st.rounds.insert(
+                1,
+                FlushRound {
+                    cover: 1,
+                    synced: false,
+                    ok: false,
+                },
+            );
+        }
+        store.put_deferred(b"taken by round 2").unwrap();
+        store.inject_sync_faults(2); // the fsync and the rewrite's fsync
+        assert!(store.flush().is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let third = store.clone();
+        std::thread::spawn(move || tx.send(third.flush()));
+        let t0 = Instant::now();
+        while !store
+            .flush_state
+            .0
+            .lock()
+            .unwrap()
+            .rounds
+            .values()
+            .any(|r| r.synced)
+        {
+            assert!(t0.elapsed() < Duration::from_secs(20), "round 3 never ran");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(rx.try_recv().is_err(), "acked before round 1 was done");
+        let _ = store.finish_round(1, 1, Ok(0), Vec::new());
+        let r = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("round 3 is done, but its caller still waits");
+        assert_eq!(r.unwrap(), 1, "round 3 synced what round 2 could not");
+        let st = store.flush_state.0.lock().unwrap();
+        assert_eq!((st.active, st.rounds.len()), (0, 0));
+        drop(st);
         let _ = fs::remove_dir_all(&dir);
     }
 }

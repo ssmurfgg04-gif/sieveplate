@@ -13,7 +13,7 @@ How this is held to:
   keeps the host identity, writes on top of the old log, and verifies the
   mixed log again.
 - The `upgrade` workflow runs it for every earlier release (v0.1.0,
-  v0.1.1 and v0.2.0 today) on each change to the runtime crates and on `main`. Add the
+  v0.1.1, v0.2.0 and v1.0.0 today) on each change to the runtime crates and on `main`. Add the
   new tag to its matrix when a release ships.
 - Event log records: format 1 (JSON lines) and format 2 (binary) are both
   read; one log can hold both (`docs/event-log-format.md`).
@@ -22,9 +22,12 @@ How this is held to:
 
 Each data directory holds `FORMAT` (`{"format": 2, "written_by": "0.1.1"}`),
 written on start. Format 3 adds process and WebAssembly states larger than
-4 KiB that are saved as [what changed](durability-classes.md#states-saved-as-what-changed).
-A directory is only marked 3 once it holds one of those, so without such
-cells you can still go back to 1.0.0. A build that finds a **newer** format than it reads
+4 KiB that are saved as [what changed](durability-classes.md#states-saved-as-what-changed),
+and checkpoints of more than 256 cells, which are saved in segments so that
+the next one only writes those that changed (a checkpoint is made when the
+event log is compacted). A directory is only marked 3 once it holds one of
+those, so without them you can still go back to 1.0.0
+(`scripts/downgrade-check.sh` tests both cases with the real 1.0.0). A build that finds a **newer** format than it reads
 refuses to start, says which version wrote the data, and changes nothing:
 
 ```text

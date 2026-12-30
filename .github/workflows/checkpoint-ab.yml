@@ -16,18 +16,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: checkout head
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          path: head
+          fetch-depth: 0
 
-      - name: checkout base
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.base }}
-          path: base
+      - uses: ./.github/actions/rust-setup
 
-      - uses: dtolnay/rust-toolchain@stable
+      # (A worktree, because `actions/checkout` takes no short commit ids.)
+      - name: both trees
+        env:
+          BASE: ${{ inputs.base }}
+        run: |
+          git worktree add base "$BASE"
+          git worktree add head "$GITHUB_SHA"
 
       - name: write bench
         run: |
@@ -101,9 +102,12 @@ jobs:
       - name: run
         run: |
           set -euo pipefail
+          for t in base head; do
+            (cd "$t" && cargo build --release -p sieveplate-engine --example checkpoint_bench)
+          done
           run_one () {
             local tree=$1 label=$2 n=$3
-            (cd "$tree" && cargo run --release -p sieveplate-engine --example checkpoint_bench -- "/tmp/cp-$label-$n" "$n" 2>/tmp/${label}-${n}.err | tail -1)
+            "$tree/target/release/examples/checkpoint_bench" "/tmp/cp-$label-$n" "$n" | tail -1
           }
           mkdir -p /tmp/out
           {
@@ -111,13 +115,13 @@ jobs:
             echo
             echo "| tree | n | result |"
             echo "|---|---:|---|"
-            for n in 10000 100000; do
+            for n in 100 10000 100000; do
               echo "| base | $n | $(run_one base base $n) |"
               echo "| head | $n | $(run_one head head $n) |"
             done
-          } | tee /tmp/out/summary.md
+          } | tee /tmp/out/summary.md | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: checkpoint-ab
           path: /tmp/out

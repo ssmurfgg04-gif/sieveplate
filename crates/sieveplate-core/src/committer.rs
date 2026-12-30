@@ -70,22 +70,17 @@ pub(crate) struct Committer {
     shared: Arc<Shared>,
 }
 
-/// Marks a vat as running a batch while it stages turns and awaits the
-/// commit. Dropping (or [`ActiveGuard::release`]) unmarks it; the final
-/// commit of a batch releases before delivering replies so a lone caller
-/// hopping to the next vat never looks like a second busy vat.
+/// Marks a vat as running a batch while it stages durable turns and awaits
+/// their commit. Dropping it unmarks the vat; the final commit of a batch
+/// does so before delivering replies, so a lone caller hopping to the next
+/// vat never looks like a second busy vat.
 pub(crate) struct ActiveGuard {
     shared: Arc<Shared>,
     key: usize,
-    active: bool,
 }
 
-impl ActiveGuard {
-    pub(crate) fn release(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
         let mut map = self.shared.active.lock();
         if let Some(n) = map.get_mut(&self.key) {
             *n -= 1;
@@ -93,12 +88,6 @@ impl ActiveGuard {
                 map.remove(&self.key);
             }
         }
-    }
-}
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -177,8 +166,14 @@ impl Committer {
         ActiveGuard {
             shared: Arc::clone(&self.shared),
             key,
-            active: true,
         }
+    }
+
+    /// How many vats other than this one are running a batch that may commit.
+    pub(crate) fn others_active(&self, log: &Arc<EventLog>) -> usize {
+        let key = Arc::as_ptr(log) as usize;
+        let map = self.shared.active.lock();
+        map.len() - usize::from(map.contains_key(&key))
     }
 
     /// Commit one vat's staged batch: returns once its objects are durable
@@ -714,6 +709,25 @@ mod tests {
         assert!(!paired);
         assert!(max >= Duration::from_millis(1));
         assert!(max <= GATHER_MAX);
+    }
+
+    #[test]
+    fn a_vat_does_not_count_itself_among_the_others() {
+        let dir = std::env::temp_dir().join(format!("sp-commit-others-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(ContentStore::open(dir.join("store")).unwrap());
+        let host = EventLog::open(dir.join("events.jsonl")).unwrap();
+        let a = Arc::new(host.for_shard("va").unwrap());
+        let b = Arc::new(host.for_shard("vb").unwrap());
+        let committer = Committer::for_store(&store);
+        assert_eq!(committer.others_active(&a), 0);
+        let ga = committer.active(&a);
+        assert_eq!(committer.others_active(&a), 0);
+        assert_eq!(committer.others_active(&b), 1);
+        drop(ga);
+        assert_eq!(committer.others_active(&b), 0);
+        drop((committer, a, b, host));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

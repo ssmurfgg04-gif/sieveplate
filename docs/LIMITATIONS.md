@@ -1,7 +1,7 @@
 # Limitations
 
 What sieveplate cannot do, does slowly, or has not proven, as of
-25 December 2026 on `main`. Each point is open today. Findings that have been
+30 December 2026 on `main`. Each point is open today. Findings that have been
 fixed are in [limitations-history.md](limitations-history.md).
 
 ## Not proven
@@ -64,9 +64,6 @@ The full model: [SECURITY.md](../SECURITY.md).
 - **Replies, and calls waiting for an answer**, live in memory only.
 - **Repeats are recognised within limits.** A vat remembers the last 100,000
   message keys. A message sent again after more than that is applied again.
-- **Process cells answer before their save is on disk**, unless the turn also
-  sent a message. If the cell's process or the host dies in that moment, a
-  change that was already answered is lost.
 - **Whole-state saves.** `builtin:kv`, the kits, process and WebAssembly cells,
   and cells in a cluster write what changed. For Rust cells without
   `take_delta` on one machine the host writes only the 1 KiB pieces that
@@ -96,9 +93,7 @@ The full model: [SECURITY.md](../SECURITY.md).
 
 - **No Windows.** On macOS there are no process cells, no `sieve exec`, and no
   file or eBPF event sources.
-- **Process cells cannot pipe.** `ctx.pipe` in a `process` cell sends nothing;
-  thread cells can.
 - **The kits are not on PyPI or npm yet**.
   [More about their limits](kits.md#where-it-ends).
-- **Newer data does not open in older versions.** Take a backup before you
+- **Newer data may not open in older versions**, which then say so. Take a backup before you
   upgrade ([upgrades](upgrades.md)).

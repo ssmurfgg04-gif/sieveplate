@@ -22,7 +22,7 @@ env:
 
 jobs:
   durable-turns:
-    name: durable and fast turns, vats x senders (5 interleaved runs)
+    name: durable and fast turns, vats x senders (6 interleaved runs)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -40,16 +40,22 @@ jobs:
       - name: run
         env:
           GAPS_MATRIX_ONLY: "1"
-          GAPS_CASES: "1:1:1,8:1:1,1:4:1,2:4:1,4:4:1,8:4:1,1:16:1,2:16:1,4:16:1,8:16:1,8:16:0"
+          GAPS_CASES: "1:1:1,8:1:1,1:4:1,2:4:1,4:4:1,8:4:1,1:16:1,2:16:1,4:16:1,8:16:1"
         run: |
           mkdir -p out; nproc | tee out/nproc.txt; grep -m1 'model name' /proc/cpuinfo | tee out/cpu.txt; df -T /tmp | tee out/fs.txt
-          for i in 1 2 3 4 5; do
-            for v in before after; do
+          # Who goes first alternates: always "before" first made "after" look
+          # 4 to 11% slower in the short in-memory case.
+          round() {
+            for v in $([ $(($1 % 2)) = 0 ] && echo before after || echo after before); do
               rm -rf /tmp/sv-$v; mkdir -p /tmp/sv-$v
-              /tmp/$v gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^RESULT //" | sed "s/^/$v run$i /" | tee -a out/ab.log
+              /tmp/$v gaps /tmp/sv-$v 2>>out/$v.err | grep vats_x_senders | sed "s/^RESULT //" | sed "s/^/$v run$1 /" | tee -a out/ab.log
             done
-          done
-      - name: summary (median of 5)
+          }
+          for i in 1 2 3 4 5 6; do round $i; done
+          # In-memory turns: one run lasts about 25 ms, so take many.
+          export GAPS_CASES="8:16:0"
+          for i in $(seq 60); do round $i; done
+      - name: summary (medians)
         run: |
           python3 - <<'PY' | tee out/summary.md
           import json, statistics, collections
