@@ -16,6 +16,7 @@ on:
       - "crates/sieveplate-ctl/**"
       - "crates/sieveplate-fabric/**"
       - "scripts/upgrade-check.sh"
+      - "scripts/downgrade-check.sh"
       - ".github/workflows/upgrade.yml"
   workflow_dispatch:
 
@@ -29,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: [v0.1.0, v0.1.1, v0.2.0]
+        from: [v0.1.0, v0.1.1, v0.2.0, v1.0.0]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-setup
@@ -38,12 +39,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # 1.0.0 was only published on crates.io.
+          if [ "${{ matrix.from }}" = v1.0.0 ]; then
+            cargo install sieveplate-ctl --version 1.0.0 --locked --root "$PWD/old-crate"
+            mkdir -p old && cp old-crate/bin/sieve old/sieve
+            old/sieve --version
+            exit 0
+          fi
           mkdir -p old && cd old
           gh release download "${{ matrix.from }}" -R "$GITHUB_REPOSITORY" -p 'sieve-linux-x86_64.tar.gz'
           tar xzf sieve-linux-x86_64.tar.gz
           ./sieve --version
       - name: upgrade ${{ matrix.from }} -> this build
         run: scripts/upgrade-check.sh old/sieve target/release/sieve
+      - name: 1.0.0 opens a checkpoint of few cells and refuses one of many
+        if: matrix.from == 'v1.0.0'
+        run: scripts/downgrade-check.sh old/sieve target/release/sieve
       - name: downgrade is refused cleanly
         run: |
           set -euo pipefail

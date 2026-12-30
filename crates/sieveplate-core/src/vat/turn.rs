@@ -79,7 +79,6 @@ impl Vat {
     /// Runs and empties `batch` (the caller keeps the buffer).
     pub(super) async fn process_batch(&mut self, batch: &mut Vec<Envelope>) {
         let mut tb = std::mem::take(&mut self.tb_spare);
-        tb.active = Some(self.committer.active(&self.log));
         // Sleeping cells are woken together, if there is a reason to look
         // for them: the batch before this one, or a turn of this one, had to
         // wake a cell. Cells that are awake pay nothing for it.
@@ -481,6 +480,12 @@ impl Vat {
                         other => (other, (None, false)),
                     };
                     let (redo, rebase) = redo;
+                    // From here to the commit, other vats' commits may wait
+                    // for this one. (Only now: turns that save nothing must
+                    // not take a lock that all vats share.)
+                    if tb.active.is_none() {
+                        tb.active = Some(self.committer.active(&self.log));
+                    }
                     let staged = self.stage_turn(
                         &cname,
                         env.kind.to_string(),
@@ -787,9 +792,7 @@ impl Vat {
     pub(super) async fn commit_group(&mut self, tb: &mut TurnBatch, release_active: bool) {
         if tb.pending.is_empty() {
             if release_active {
-                if let Some(g) = tb.active.as_mut() {
-                    g.release();
-                }
+                tb.active = None;
             }
             return;
         }
@@ -806,9 +809,7 @@ impl Vat {
             }
         };
         if release_active {
-            if let Some(g) = tb.active.as_mut() {
-                g.release();
-            }
+            tb.active = None;
         }
         match res {
             Err(e) => {

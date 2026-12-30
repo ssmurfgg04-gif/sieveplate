@@ -40,8 +40,9 @@ Details worth knowing:
   would be applied again.
 - Order is kept per sender in normal running, not across a redelivery.
 - A process or wasm cell's messages leave after its state is saved, and so
-  does its reply if the turn sent any. If the save fails, nothing leaves and
-  the turn is undone.
+  does its reply if the turn sent any. The reply of a `durable` process cell
+  always waits for the save. If the save fails, nothing leaves, the caller is
+  told and the turn is undone.
 - In [cluster mode](cluster-mode.md#messages-between-cells) the messages are
   saved with the cell in the shared store, so they also survive the loss of
   the whole machine.

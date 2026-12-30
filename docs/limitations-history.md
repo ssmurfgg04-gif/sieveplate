@@ -127,3 +127,16 @@ power cut right after the answer could undo it, and a cell moved to another
 host could be lost on both; all four wait since Dec 26. A cell made anew while
 its predecessor was being destroyed could be logged before the end of the old
 one and was gone after the next restart (`lost_failures.rs`).
+
+## Fixed on December 30, 2026
+
+- **Process cells answered before their save was on disk**, unless the turn
+  also sent a message, so a crash at that moment lost a change that was
+  already answered. The answer of a `durable` process cell now waits for the
+  save, and says so if it fails (`proc_cell.rs`,
+  `a_durable_cell_answers_once_its_state_is_saved`).
+- **`ctx.pipe` in a process cell sent nothing.** It now works as in a thread
+  cell (`a_worker_pipes_onto_its_own_calls_only`). The promise ids a worker
+  sends are now translated by the host. Before, a hostile worker could put
+  somebody else's id into a call or a pipe, and so settle or fail that
+  caller's promise.

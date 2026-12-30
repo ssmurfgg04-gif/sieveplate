@@ -289,9 +289,10 @@ pub struct Host {
 /// the last releases' data in CI).
 ///
 /// Format 3 has states of process and WebAssembly cells stored as what
-/// changed (`sieveplate_store::patchchain`). A directory is marked with it
-/// just before the first of those is written, so one that never holds any
-/// can still be opened by a build that reads up to format 2.
+/// changed (`sieveplate_store::patchchain`), and checkpoints of many cells
+/// in segments (`recovery::put_checkpoint_table`). A directory is marked
+/// with it just before the first of those is written, so one that never
+/// holds any can still be opened by a build that reads up to format 2.
 pub const DATA_FORMAT: u32 = 3;
 /// What a new directory is marked with.
 const FIRST_FORMAT: u32 = 2;
@@ -357,6 +358,28 @@ fn mark_data_format(root: &Path, format: &DataFormat) -> Result<(), CellError> {
     Ok(())
 }
 
+/// Mark `root` with [`DATA_FORMAT`], if it is not yet: to be called before
+/// anything is written there that an older build cannot read.
+pub(crate) fn raise_data_format(root: &Path) -> Result<(), CellError> {
+    // Cells and the log compactor may get here at the same time.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    // (Refuses a directory from a newer build.)
+    check_data_format(root)?;
+    let found: DataFormat = serde_json::from_slice(&std::fs::read(root.join("FORMAT"))?)
+        .map_err(|e| CellError::Store(e.to_string()))?;
+    if found.format == DATA_FORMAT {
+        return Ok(());
+    }
+    mark_data_format(
+        root,
+        &DataFormat {
+            format: DATA_FORMAT,
+            ..found
+        },
+    )
+}
+
 /// Lets states be stored as what changed, once the directory is marked so
 /// that an older build leaves it alone.
 pub(crate) struct ChangesAllowed {
@@ -376,11 +399,7 @@ impl ChangesAllowed {
     pub(crate) fn yes(&self) -> bool {
         let mut marked = self.marked.lock().unwrap_or_else(|p| p.into_inner());
         if !*marked {
-            let format = DataFormat {
-                format: DATA_FORMAT,
-                written_by: env!("CARGO_PKG_VERSION").to_string(),
-            };
-            match mark_data_format(&self.root, &format) {
+            match raise_data_format(&self.root) {
                 Ok(()) => *marked = true,
                 Err(e) => tracing::warn!(error = %e, "data format not marked: states stay whole"),
             }
@@ -948,7 +967,7 @@ impl Host {
             self.log_proc_spec(spec, "process")?;
             let created = self
                 .procs
-                .create(
+                .create_as(
                     &self.fabric,
                     spec.name.clone(),
                     spec.vat.clone(),
@@ -956,6 +975,7 @@ impl Host {
                     caps,
                     spec.sandbox.clone(),
                     None,
+                    spec.persist_on_turn,
                 )
                 .await;
             if let Err(e) = created {
@@ -1486,7 +1506,7 @@ impl Host {
             }
             Isolation::Process => self
                 .procs
-                .create(
+                .create_as(
                     &self.fabric,
                     spec.name.clone(),
                     spec.vat.clone(),
@@ -1494,6 +1514,7 @@ impl Host {
                     caps,
                     spec.sandbox.clone(),
                     state.map(|(h, b)| (b, Some(h))),
+                    spec.persist_on_turn,
                 )
                 .await
                 .map(|_| ()),

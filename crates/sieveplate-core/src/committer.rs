@@ -70,22 +70,17 @@ pub(crate) struct Committer {
     shared: Arc<Shared>,
 }
 
-/// Marks a vat as running a batch while it stages turns and awaits the
-/// commit. Dropping (or [`ActiveGuard::release`]) unmarks it; the final
-/// commit of a batch releases before delivering replies so a lone caller
-/// hopping to the next vat never looks like a second busy vat.
+/// Marks a vat as running a batch while it stages durable turns and awaits
+/// their commit. Dropping it unmarks the vat; the final commit of a batch
+/// does so before delivering replies, so a lone caller hopping to the next
+/// vat never looks like a second busy vat.
 pub(crate) struct ActiveGuard {
     shared: Arc<Shared>,
     key: usize,
-    active: bool,
 }
 
-impl ActiveGuard {
-    pub(crate) fn release(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
         let mut map = self.shared.active.lock();
         if let Some(n) = map.get_mut(&self.key) {
             *n -= 1;
@@ -93,12 +88,6 @@ impl ActiveGuard {
                 map.remove(&self.key);
             }
         }
-    }
-}
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -177,7 +166,6 @@ impl Committer {
         ActiveGuard {
             shared: Arc::clone(&self.shared),
             key,
-            active: true,
         }
     }
 

@@ -1077,6 +1077,31 @@ fn vat_flush_syncs_only_dirty_own_and_host_shards() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A round is syncing the `_host` shard (its dirty flag is cleared) when a
+/// vat flushes, and that sync fails: the vat's flush fails too.
+#[test]
+fn vat_flush_reports_a_host_sync_that_fails_meanwhile() {
+    let dir = tdir("host-fails");
+    let log = EventLog::open(dir.join("events.jsonl")).unwrap();
+    let a = log.for_shard("va").unwrap();
+    log.append("host.rec", vec![]).unwrap();
+    a.append("x", vec![]).unwrap();
+    let host = Arc::clone(&log.shard.sync);
+    let round = log.inner.stats.round.lock();
+    log.shard.barrier().unwrap();
+    assert!(host.dirty.swap(false, Ordering::AcqRel));
+    let flush = std::thread::spawn(move || a.flush().is_err());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    host.poison(ErrorKind::Other, "fdatasync failed".into());
+    drop(round);
+    assert!(
+        flush.join().unwrap(),
+        "reported durable over a failed host shard"
+    );
+    drop(log);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn compaction_spans_shards() {
     let dir = tdir("compact");

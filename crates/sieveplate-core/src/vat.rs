@@ -1129,7 +1129,12 @@ impl Vat {
                         // more work. Event-driven: returns as soon as a message
                         // arrives.
                         if batch.len() < MAX_TURN_BATCH {
-                            match tokio::time::timeout(std::time::Duration::from_millis(1), rx.recv()).await {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_millis(1),
+                                rx.recv(),
+                            )
+                            .await
+                            {
                                 Ok(Some(VatInput::Env(e))) => batch.push(e),
                                 Ok(Some(VatInput::Ctrl(c))) => ctrl = Some(c),
                                 Ok(None) | Err(_) => {}
