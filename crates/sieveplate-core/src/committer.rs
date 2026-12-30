@@ -169,6 +169,13 @@ impl Committer {
         }
     }
 
+    /// How many vats other than this one are running a batch that may commit.
+    pub(crate) fn others_active(&self, log: &Arc<EventLog>) -> usize {
+        let key = Arc::as_ptr(log) as usize;
+        let map = self.shared.active.lock();
+        map.len() - usize::from(map.contains_key(&key))
+    }
+
     /// Commit one vat's staged batch: returns once its objects are durable
     /// and its `turn.ok` records are fdatasynced (or the round failed).
     ///
@@ -702,6 +709,25 @@ mod tests {
         assert!(!paired);
         assert!(max >= Duration::from_millis(1));
         assert!(max <= GATHER_MAX);
+    }
+
+    #[test]
+    fn a_vat_does_not_count_itself_among_the_others() {
+        let dir = std::env::temp_dir().join(format!("sp-commit-others-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(ContentStore::open(dir.join("store")).unwrap());
+        let host = EventLog::open(dir.join("events.jsonl")).unwrap();
+        let a = Arc::new(host.for_shard("va").unwrap());
+        let b = Arc::new(host.for_shard("vb").unwrap());
+        let committer = Committer::for_store(&store);
+        assert_eq!(committer.others_active(&a), 0);
+        let ga = committer.active(&a);
+        assert_eq!(committer.others_active(&a), 0);
+        assert_eq!(committer.others_active(&b), 1);
+        drop(ga);
+        assert_eq!(committer.others_active(&b), 0);
+        drop((committer, a, b, host));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

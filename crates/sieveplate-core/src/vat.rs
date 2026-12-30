@@ -231,6 +231,10 @@ enum RollbackPoint {
     Lost,
 }
 
+/// A vat that has just answered several callers waits up to 1 ms for the first
+/// to send again, unless this many other vats are busy with durable turns.
+const WAIT_BELOW_BUSY_VATS: usize = 4;
+
 /// Upper bound on envelopes processed (and group-committed) together when
 /// several are already queued in the mailbox.
 const MAX_TURN_BATCH: usize = 64;
@@ -1127,8 +1131,12 @@ impl Vat {
                         // Several senders were just answered; give them a moment
                         // to enqueue the next turn so one durable commit covers
                         // more work. Event-driven: returns as soon as a message
-                        // arrives.
-                        if batch.len() < MAX_TURN_BATCH {
+                        // arrives. Not when many vats are busy: their commits
+                        // are grouped already, and the wait only adds to them
+                        // (8 vats, 16 senders: -15%; 4 vats: +26%).
+                        if batch.len() < MAX_TURN_BATCH
+                            && self.committer.others_active(&self.log) < WAIT_BELOW_BUSY_VATS
+                        {
                             match tokio::time::timeout(
                                 std::time::Duration::from_millis(1),
                                 rx.recv(),
