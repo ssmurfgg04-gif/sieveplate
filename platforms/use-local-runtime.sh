@@ -12,6 +12,10 @@ cd "$(dirname "$0")"
   done
 } >> Cargo.toml
 
+# Cargo.lock names the published version. Until those entries are updated,
+# cargo leaves a patch with another version (1.1.0 for 1.0.0) unused.
+cargo update --quiet $(printf -- '-p sieveplate-%s ' store core cells fabric jail engine)
+
 # Cargo ignores a patch whose version does not fit (a runtime 2.x while
 # this workspace asks for 1.x), so say so instead of testing the
 # published crates under the wrong name.
