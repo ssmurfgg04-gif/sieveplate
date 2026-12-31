@@ -302,18 +302,26 @@ async fn run_role(
             let payload = json!({"k": "greeting", "v": value})
                 .to_string()
                 .into_bytes();
-            let put = host
-                .fabric
-                .call(
-                    ledger_port(&target),
-                    "put",
-                    payload,
-                    Duration::from_secs(90),
-                )
-                .await;
-            if let Err(e) = put {
-                println!("BUS-DEMO FAIL reason=put-via-mesh err={e}");
-                return 4;
+            // A call is tried once, and one that is under way when a link is
+            // replaced is lost: hosts that start minutes apart still redial
+            // each other now. Writing the same value again is harmless.
+            loop {
+                let put = host
+                    .fabric
+                    .call(
+                        ledger_port(&target),
+                        "put",
+                        payload.clone(),
+                        Duration::from_secs(90),
+                    )
+                    .await;
+                let Err(e) = put else { break };
+                if Instant::now() + Duration::from_secs(300) > deadline {
+                    println!("BUS-DEMO FAIL reason=put-via-mesh err={e}");
+                    return 4;
+                }
+                println!("PUT-RETRY me={} target={target} err={e}", args.name);
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
             let got = host
                 .fabric
