@@ -1,9 +1,9 @@
 name: crates-yank
 
-# Yanks version 1.0.0 of the ten sieveplate crates that have a 1.1.0: in
-# 1.0.0 a hostile process cell can answer or fail another caller's request.
-# New projects then no longer get it; a project whose Cargo.lock names it
-# still builds. Runs only by hand, when `confirm` repeats the version, and
+# Yanks versions 0.1.1, 0.2.0 and 1.0.0 of the ten sieveplate crates that
+# have a 1.1.0: in all three a hostile process cell can answer or fail
+# another caller's request. New projects then no longer get them; a project whose Cargo.lock names one
+# still builds. Runs only by hand, when `confirm` repeats the versions, and
 # does nothing else. To take it back: cargo yank --undo.
 #
 # Needs the CARGO_REGISTRY_TOKEN repository secret, with yank permission.
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: 'Type: yank 1.0.0'
+        description: 'Type: yank 0.1.1 0.2.0 1.0.0'
         type: string
         default: ''
 
@@ -32,11 +32,11 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           CONFIRM: ${{ inputs.confirm }}
-          VERSION: 1.0.0
+          VERSIONS: 0.1.1 0.2.0 1.0.0
         run: |
           set -euo pipefail
-          if [ "$CONFIRM" != "yank $VERSION" ]; then
-            echo "::error::confirm must be exactly 'yank $VERSION'; nothing was yanked"
+          if [ "$CONFIRM" != "yank $VERSIONS" ]; then
+            echo "::error::confirm must be exactly 'yank $VERSIONS'; nothing was yanked"
             exit 1
           fi
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
@@ -44,6 +44,8 @@ jobs:
           fi
           # Stops at the first refusal. Yanking twice is harmless, so a run
           # that stopped part-way can simply be run again.
-          for c in store core cells fabric engine jail senses sysdef hearth ctl; do
-            cargo yank --version "$VERSION" "sieveplate-$c"
+          for v in $VERSIONS; do
+            for c in store core cells fabric engine jail senses sysdef hearth ctl; do
+              cargo yank --version "$v" "sieveplate-$c"
+            done
           done

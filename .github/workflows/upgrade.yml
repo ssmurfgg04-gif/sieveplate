@@ -41,7 +41,10 @@ jobs:
         run: |
           # 1.0.0 was only published on crates.io.
           if [ "${{ matrix.from }}" = v1.0.0 ]; then
-            cargo install sieveplate-ctl --version 1.0.0 --locked --root "$PWD/old-crate"
+            # Yanked, so not by its version: from its package, whose lock
+            # file may still name yanked versions. Outside this workspace.
+            curl -sSfL https://static.crates.io/crates/sieveplate-ctl/sieveplate-ctl-1.0.0.crate | tar xz -C "$RUNNER_TEMP"
+            cargo install --path "$RUNNER_TEMP/sieveplate-ctl-1.0.0" --locked --root "$PWD/old-crate"
             mkdir -p old && cp old-crate/bin/sieve old/sieve
             old/sieve --version
             exit 0
