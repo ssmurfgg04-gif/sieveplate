@@ -453,13 +453,22 @@ impl Runner {
         kind: &str,
         m: &Msg,
     ) -> Result<Answer, KitError> {
+        let started = std::time::Instant::now();
         let mut crashes = 0;
         let mut wait = Duration::from_millis(100);
         loop {
             if !self.owns(e) {
                 return Err(KitError::new(Code::Unavailable, "the cell has moved"));
             }
-            let r = self.send(to, kind, m).await;
+            let r = {
+                let mut send = std::pin::pin!(self.send(to, kind, m));
+                loop {
+                    match tokio::time::timeout(STUCK, &mut send).await {
+                        Ok(r) => break r,
+                        Err(_) => stuck(e, to, kind, started, "no answer yet"),
+                    }
+                }
+            };
             match &r {
                 Err(e) if e.code == Code::Crashed => {
                     crashes += 1;
@@ -467,7 +476,11 @@ impl Runner {
                         return r;
                     }
                 }
-                Err(e) if matches!(e.code, Code::Unavailable | Code::Timeout) => {}
+                Err(err) if matches!(err.code, Code::Unavailable | Code::Timeout) => {
+                    if started.elapsed() > STUCK {
+                        stuck(e, to, kind, started, &err.message);
+                    }
+                }
                 _ => return r,
             }
             tokio::time::sleep(wait).await;
@@ -716,6 +729,17 @@ impl Runner {
         lock(&self.waiters).clear();
         self.outside.stop().await;
     }
+}
+
+/// A message that is tried for longer than this shows in the log.
+const STUCK: Duration = Duration::from_secs(20);
+
+fn stuck(e: &Effect, to: &str, kind: &str, since: std::time::Instant, why: &str) {
+    let s = since.elapsed().as_secs();
+    let (from, id) = (&e.src, &e.eid);
+    tracing::warn!(
+        "message {kind} ({id}) from {from} to {to} not delivered after {s} s, still trying: {why}"
+    );
 }
 
 impl Effect {
