@@ -106,12 +106,6 @@ async-trait = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-**This page describes 1.1.** If [crates.io](https://crates.io/crates/sieveplate-engine)
-still shows 1.0.0, use `git = "https://github.com/ssmurfgg04-gif/sieveplate"` in
-place of the version for both crates: 1.0.0 lacks the Python and TypeScript kits,
-WebAssembly cells in `sieve run`, messages that survive a crash of the receiver,
-and the cluster speeds below.
-
 ## Python and TypeScript
 
 The same cells without writing Rust. The packages are not on PyPI or npm yet,

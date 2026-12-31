@@ -63,6 +63,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "aws-lc-rs"
+version = "1.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
+dependencies = [
+ "aws-lc-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "pkg-config",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -188,6 +210,15 @@ dependencies = [
  "block-buffer 0.12.2",
  "crypto-common 0.2.2",
  "inout",
+]
+
+[[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -569,6 +600,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ed25519"
@@ -1602,6 +1639,7 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
+ "aws-lc-rs",
  "log",
  "once_cell",
  "ring",
@@ -1626,6 +1664,7 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",
@@ -1782,9 +1821,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sieveplate-cells"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4116fd736fd9595345d78575b863ac07cf3664d344a4ccb3aa51ddbe8d5ea107"
+checksum = "bbeecf9f49a781f7ffb505c2d8aad6c12cf3b85422d9ac4f37662b093bcec1a6"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1799,9 +1838,9 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-core"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72d4e02481657137b8d5606ecebbdc53af75c9ee2f4d8aec8ec89810a76eccb7"
+checksum = "bd81894d1631ca0d44149881fefd305a436afe655054d8e3a6f97f7e3ae26039"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1820,13 +1859,14 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-engine"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ff4a5ed90bf04870f5109f4fd8681f875d081d6814ea866fee8a3852693a786"
+checksum = "ff520321aeec441609e1626259b0aef1348ec959304792b05c843c13eb2d9254"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bincode",
+ "chacha20poly1305",
  "serde",
  "serde_json",
  "sieveplate-cells",
@@ -1844,9 +1884,9 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-fabric"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "098a8410decff0306d727702ede898b486bae0f80601206f453b11f4316fb754"
+checksum = "9fce467cd33eba215835b4fe2f514a7b874bf98fa8afb8ad6d8ee1483eddf304"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1873,9 +1913,9 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-jail"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c40bd2fa00a089b1b42317832cf3d8e2f2f7377b809bfc2220719b432e4a86d"
+checksum = "a867459caac581944143ebd0ba73f5dd035bd0a1bc752bad692024d9cdecae07"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1927,19 +1967,22 @@ dependencies = [
 
 [[package]]
 name = "sieveplate-store"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "634f556a2f8409035406332ef2bacb41da83d6e386930b2ead27d70895304d05"
+checksum = "9846827264166710c0f9c752c90d8782a9d7888b0e0445e47012d2f409b57da0"
 dependencies = [
  "chacha20poly1305",
+ "foldhash",
  "getrandom 0.4.4",
  "hex",
  "libc",
  "parking_lot",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "webpki-roots 1.0.12",
  "zeroize",
  "zstd 0.13.6",
 ]
