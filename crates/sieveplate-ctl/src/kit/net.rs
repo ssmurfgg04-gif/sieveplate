@@ -293,6 +293,7 @@ impl Runner {
     /// is still open in it, in the order it was asked for. Returns the
     /// incarnation for which that has been done.
     async fn open_up(self: &Arc<Self>, name: &str) -> Result<u64, NotHere> {
+        let _slow = Slow(Instant::now(), "open_up", format!("{:?}", name));
         let net = self.net_of();
         let vat = vat_of(name);
         let inc = net.node.incarnation(&vat, name).ok_or(NotHere)?;
@@ -335,6 +336,7 @@ impl Runner {
         kind: &str,
         payload: Vec<u8>,
     ) -> Result<Result<Vec<u8>, KitError>, NotHere> {
+        let _slow = Slow(Instant::now(), "run_here", format!("{:?}", (name, kind)));
         let open = self.open_up(name).await?;
         let vat = vat_of(name);
         let r = self
@@ -421,6 +423,7 @@ impl Runner {
         m: &Msg,
         sleep_after_ms: u64,
     ) -> Result<Answer, KitError> {
+        let _slow = Slow(Instant::now(), "send_net", format!("{:?}", (to, kind)));
         let net = self.net_of();
         let (vat, name) =
             place(to).ok_or_else(|| KitError::new(Code::Invalid, format!("'{to}' is no cell")))?;
@@ -436,7 +439,7 @@ impl Runner {
             let Some(m) = net.attempt(to, m) else {
                 return Err(unavailable("the cell has moved"));
             };
-            let r = match net.node.find(&vat, &name).await {
+            let r = match { let _s = Slow(Instant::now(), "find", name.clone()); net.node.find(&vat, &name).await } {
                 Route::Local => self.deliver_here(&name, kind, &m).await,
                 Route::Redirect(other) => {
                     let ask = Ask::Deliver {
@@ -464,7 +467,7 @@ impl Runner {
                 }
                 Route::Unowned => {
                     let s = spec(&name, &vat, KIT_CELL, vec![], Some(sleep_after_ms));
-                    match net.node.adopt_or_create(&s).await {
+                    match { let _s = Slow(Instant::now(), "adopt", name.clone()); net.node.adopt_or_create(&s).await } {
                         Ok((inc, new)) => {
                             if new {
                                 self.nothing_open(&name, inc).await;
@@ -537,6 +540,7 @@ impl Runner {
     }
 
     async fn ask(&self, node: &str, ask: &Ask) -> Result<Told, String> {
+        let _slow = Slow(Instant::now(), "ask", format!("{:?}", (node, &self.net_of().node.id, serde_json::to_string(ask).unwrap_or_default().chars().take(90).collect::<String>())));
         let b = serde_json::to_vec(ask).map_err(|e| e.to_string())?;
         let r = self.net_of().node.ask(node, &b).await?;
         let r = r.ok_or("it has given no address")?;
@@ -584,6 +588,9 @@ impl Runner {
         });
     }
 }
+
+struct Slow(Instant, &'static str, String);
+impl Drop for Slow { fn drop(&mut self) { let t=self.0.elapsed(); if t > Duration::from_secs(5) { eprintln!("SLOW {} {} {:?}", self.1, self.2, t); } } }
 
 struct Service(Weak<Runner>);
 
